@@ -196,7 +196,7 @@ pub async fn scan_airplay_outputs(
         .iter()
         .filter_map(|d| {
             let uid = d.output_uid()?;
-            if own_uid.is_some_and(|o| o.eq_ignore_ascii_case(uid)) {
+            if own_uid == Some(uid) {
                 return None;
             }
             Some((uid.to_string(), d.name().to_string()))

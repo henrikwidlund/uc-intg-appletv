@@ -438,7 +438,7 @@ impl Snapshot {
             return d;
         }
         let data_changed = match (&self.artwork_data, &np.artwork_data) {
-            (Some(a), Some(b)) => a.as_ptr() != b.as_ptr() || a.len() != b.len(),
+            (Some(a), Some(b)) => !same_image(a, b),
             (a, b) => a.is_some() != b.is_some(),
         };
         if data_changed && np.artwork_data.is_some() && self.title.is_some() {
@@ -507,9 +507,8 @@ impl Snapshot {
 
     /// Copy the artwork fields of a now playing update.
     fn update_artwork(&mut self, np: &NowPlaying, item_changed: bool) -> Dirty {
-        // Compare the buffers, not the bytes: ratv keeps the buffer while the image is the same.
         let data_changed = match (&self.artwork_data, &np.artwork_data) {
-            (Some(a), Some(b)) => a.as_ptr() != b.as_ptr() || a.len() != b.len(),
+            (Some(a), Some(b)) => !same_image(a, b),
             (a, b) => a.is_some() != b.is_some(),
         };
         if data_changed {
@@ -803,6 +802,12 @@ impl Snapshot {
         }
         self.output_combos = combos;
     }
+}
+
+/// Same image bytes. Checks the buffer first: ratv usually keeps the buffer while the image is
+/// the same.
+fn same_image(a: &Bytes, b: &Bytes) -> bool {
+    a.len() == b.len() && (a.as_ptr() == b.as_ptr() || a == b)
 }
 
 /// Move to the next combination of indexes in lexicographic order.
@@ -1331,6 +1336,15 @@ mod tests {
         np.artwork_data = None;
         assert_eq!(Dirty::NONE, s.update_now_playing(&np));
         assert!(s.artwork_data.is_none());
+    }
+
+    #[test]
+    fn same_image_compares_bytes() {
+        let a = Bytes::from_static(b"img");
+        assert!(same_image(&a, &a.clone()));
+        assert!(same_image(&a, &Bytes::from(b"img".to_vec())));
+        assert!(!same_image(&a, &Bytes::from_static(b"imh")));
+        assert!(!same_image(&a, &Bytes::from_static(b"im")));
     }
 
     #[test]
