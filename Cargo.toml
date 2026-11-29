@@ -19,7 +19,7 @@ dhat-heap = ["dep:dhat"]
 
 [dependencies]
 uc_api = { git = "https://github.com/unfoldedcircle/api-model-rs", rev = "336beb1", features = ["prost"] }
-ratv = { git = "https://github.com/henrikwidlund/ratv", rev = "b3537ec40990ad218d4b23e1e14cadd803f00e5d", features = ["opus"] }
+ratv = { git = "https://github.com/henrikwidlund/ratv", rev = "92872ec71bb902132ccac12f0639b7dd469259b8", features = ["opus"] }
 
 # WebSocket server
 actix = "0.13"

@@ -5,7 +5,6 @@
 
 use crate::config_store::{DeviceConfig, SiriMode, fnv1a};
 use crate::device::commands::{Call, Planner, Seek, exec_all};
-use crate::device::discovery::network_not_ready;
 use crate::device::state::{
     ARTWORK_SIZE, AccountInfo, AppInfo, Dirty, ItemArtwork, Power, Snapshot,
 };
@@ -22,7 +21,7 @@ use futures::future::Either;
 use futures::{Stream, StreamExt};
 use log::{Level, debug, info, log_enabled, warn};
 use ratv::companion::{AttentionState, Event};
-use ratv::mrp::{NowPlaying, PlaybackState, Volume};
+use ratv::mrp::{NowPlaying, PlaybackState, Volume, next_chapter_start};
 use ratv::{AppleTv, ClientOptions, Endpoints, Protocol};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -105,10 +104,6 @@ const HOME_GRACE: Duration = Duration::from_secs(1);
 const CHAPTER_TIMER_MARGIN: Duration = Duration::from_millis(250);
 /// Screen changes in this time after an app launch come from the launch.
 const LAUNCH_GRACE: Duration = Duration::from_secs(5);
-/// The first screen event in this time after a new Companion event stream starts is the answer
-/// to the connect requests of ratv (session start, supported actions). It does not mean that the
-/// screen changed.
-const SESSION_START_GRACE: Duration = Duration::from_millis(250);
 
 /// Lists that are kept between restarts. A missing list is empty.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -200,6 +195,8 @@ struct Timers {
     missing: Option<SpawnHandle>,
     /// Waits until one of the open protocols closes.
     closed: Option<SpawnHandle>,
+    /// Waits until ratv knows now playing.
+    first_state: Option<SpawnHandle>,
     screen: Option<SpawnHandle>,
     /// Running AirPlay scan.
     scan: Option<SpawnHandle>,
@@ -299,8 +296,6 @@ pub struct AppleTvActor {
     /// Incremented when Companion connects or closes. Results of older Companion requests are
     /// ignored. A handle from `connect_missing` that keeps Companion keeps this value.
     companion_gen: u64,
-    /// Start of the Companion event stream. Taken by the first screen event.
-    companion_since: Option<Instant>,
     /// Set while MRP connects after a connect with Companion only. Holds the end of the
     /// command wait for it, see [`MRP_JOIN_WAIT`].
     mrp_join: watch::Sender<Option<tokio::time::Instant>>,
@@ -393,7 +388,6 @@ impl AppleTvActor {
             disconnects: 0,
             stale_config: false,
             companion_gen: 0,
-            companion_since: None,
             mrp_join: watch::Sender::new(None),
             artwork_after_mrp: false,
             np: None,
@@ -587,7 +581,7 @@ impl AppleTvActor {
                     act.lost_connection(ctx);
                     act.set_status(DeviceStatus::AuthError);
                 }
-                Err(ConnectError::Failed(e)) if network_not_ready(&e) && act.network_retry(ctx) => {
+                Err(ConnectError::Failed(e)) if e.is_network_down() && act.network_retry(ctx) => {
                     debug!("[{}] network not ready: {e}", act.cfg.name);
                 }
                 Err(e) => {
@@ -668,9 +662,9 @@ impl AppleTvActor {
         // Companion is open, so only the MRP mode can need the join.
         self.s.siri = siri_available(&tv, self.ctx.siri_mode()) || join_mrp;
         if !join_mrp {
-            let own_uid = tv.mrp().and_then(|m| m.device_info().device_uid.clone());
-            if self.s.own_output_uid != own_uid {
-                self.s.own_output_uid = own_uid;
+            let own_uid = tv.mrp().and_then(ratv::mrp::Client::own_output_uid);
+            if self.s.own_output_uid.as_deref() != own_uid {
+                self.s.own_output_uid = own_uid.map(str::to_owned);
                 dirty |= Dirty::OUTPUTS;
             }
         }
@@ -691,7 +685,6 @@ impl AppleTvActor {
         // The stream of a kept Companion still runs.
         if !keep_companion && let Some(companion) = tv.companion() {
             self.companion_gen += 1;
-            self.companion_since = Some(now);
             let companion_gen = self.companion_gen;
             let events = BroadcastStream::new(companion.events()).map(move |e| CompanionEvent {
                 companion_gen,
@@ -714,13 +707,14 @@ impl AppleTvActor {
         self.set_status(DeviceStatus::Connected);
         // A kept Companion has these from the handle before.
         if !keep_companion {
-            // One request at a time: ratv closes Companion after two silent timeouts in a row.
+            // One request at a time: the power state first, then the apps and accounts.
             self.query_power(ctx, 0, true);
         }
         // Until the device sends its state, the channels hold empty values. Using them would clear
         // what the Remote shows, so they are used only when they have data, after the first
         // update or after a wait. The first value can already have data without a change mark.
-        if self.np_has_data() {
+        let np_known = self.np_known();
+        if np_known {
             dirty |= self.update_now_playing(ctx);
         }
         if self
@@ -733,12 +727,7 @@ impl AppleTvActor {
         if mrp_open && self.artwork_after_mrp {
             dirty |= self.update_artwork(ctx);
         }
-        ctx.run_later(FIRST_STATE_WAIT, move |act, ctx| {
-            if act.generation == generation {
-                let dirty = act.update_now_playing(ctx) | act.update_volume();
-                act.emit(dirty);
-            }
-        });
+        self.first_state_wait(np_known, ctx);
         self.emit(dirty);
 
         self.scan_outputs(ctx);
@@ -749,42 +738,63 @@ impl AppleTvActor {
         }
     }
 
-    /// The now playing channel has data from the device.
-    fn np_has_data(&self) -> bool {
-        self.np.as_ref().is_some_and(|rx| {
-            rx.has_changed().unwrap_or(false) || *rx.borrow() != NowPlaying::default()
-        })
+    /// Use now playing and the volume after [`FIRST_STATE_WAIT`], also without data. Without
+    /// `np_known`, now playing is used as soon as ratv knows it: it can know it without a change
+    /// of the channel, for example when Companion says that nothing plays.
+    fn first_state_wait(&mut self, np_known: bool, ctx: &mut Context<Self>) {
+        let generation = self.generation;
+        if let Some(old) = self.timers.first_state.take() {
+            ctx.cancel_future(old);
+        }
+        if !np_known && let Some(tv) = self.tv.clone() {
+            let handle = ctx.spawn(
+                async move { tv.wait_now_playing_known(FIRST_STATE_WAIT).await }
+                    .into_span(self)
+                    .map(move |known, act, ctx| act.first_state_done(generation, known, ctx)),
+            );
+            self.timers.first_state = Some(handle);
+        }
+        // The volume has no such check, and MRP alone may never make now playing known.
+        ctx.run_later(FIRST_STATE_WAIT, move |act, ctx| {
+            if act.generation == generation {
+                let dirty = act.update_now_playing(ctx) | act.update_volume();
+                act.emit(dirty);
+            }
+        });
+    }
+
+    /// End of the wait of [`first_state_wait`](Self::first_state_wait) for `generation`.
+    /// Does nothing for an older generation.
+    fn first_state_done(&mut self, generation: u64, known: bool, ctx: &mut Context<Self>) {
+        if self.generation != generation {
+            return;
+        }
+        self.timers.first_state = None;
+        if known {
+            let dirty = self.update_now_playing(ctx);
+            self.emit(dirty);
+        }
+    }
+
+    /// Now playing has data from the device: ratv knows it, or the channel has data. The channel
+    /// can have data that ratv does not count, for example from a protocol that closed.
+    fn np_known(&self) -> bool {
+        self.tv.as_ref().is_some_and(AppleTv::now_playing_known)
+            || self.np.as_ref().is_some_and(|rx| {
+                rx.has_changed().unwrap_or(false) || *rx.borrow() != NowPlaying::default()
+            })
     }
 
     /// Wait until one of the open protocols closes. When the other protocol is still open, it
     /// stays in use and the closed one is connected again.
     fn watch_closed(&mut self, ctx: &mut Context<Self>) {
-        let Some(tv) = &self.tv else { return };
-        // `AppleTv::closed` returns at once after one protocol closed, so wait on the open ones.
-        let companion = tv.companion().filter(|c| c.is_connected()).cloned();
-        let mrp = tv.mrp().filter(|m| m.is_connected()).cloned();
+        let Some(tv) = self.tv.clone() else { return };
         let generation = self.generation;
         let fut = async move {
-            // Both closed before this check: the callback sees no open protocol and reconnects.
-            if companion.is_none() && mrp.is_none() {
-                return (Protocol::Companion, None);
-            }
-            let companion = async {
-                match &companion {
-                    Some(c) => c.closed().await,
-                    None => std::future::pending().await,
-                }
-            };
-            let mrp = async {
-                match &mrp {
-                    Some(m) => m.closed().await,
-                    None => std::future::pending().await,
-                }
-            };
-            tokio::select! {
-                reason = companion => (Protocol::Companion, reason),
-                reason = mrp => (Protocol::Mrp, reason),
-            }
+            // Both closed before this call: the callback sees no open protocol and reconnects.
+            tv.closed_protocol()
+                .await
+                .unwrap_or((Protocol::Companion, None))
         };
         let handle = ctx.spawn(
             fut.into_span(self)
@@ -852,7 +862,6 @@ impl AppleTvActor {
             Protocol::Companion => {
                 // Results of requests to the closed client are not used.
                 self.companion_gen += 1;
-                self.companion_since = None;
                 self.attention = None;
                 self.expected_power = None;
                 self.s.set_power(Power::Unknown)
@@ -909,7 +918,6 @@ impl AppleTvActor {
     fn close(&mut self, ctx: &mut Context<Self>) {
         self.generation += 1;
         self.companion_gen += 1;
-        self.companion_since = None;
         self.attempt += 1;
         // A connection that drops at once keeps the reconnect delay growing.
         if self
@@ -939,16 +947,32 @@ impl AppleTvActor {
         self.missing_network_end = None;
         self.end_mrp_join();
         self.artwork_after_mrp = false;
+        // No `..`: a new timer field must be handled here. The reconnect timer stays.
+        let Timers {
+            reconnect,
+            poll,
+            chapter,
+            missing,
+            closed,
+            first_state,
+            screen,
+            scan,
+            now_playing,
+            volume,
+            companion,
+        } = std::mem::take(&mut self.timers);
+        self.timers.reconnect = reconnect;
         for handle in [
-            self.timers.poll.take(),
-            self.timers.chapter.take(),
-            self.timers.missing.take(),
-            self.timers.closed.take(),
-            self.timers.screen.take(),
-            self.timers.scan.take(),
-            self.timers.now_playing.take(),
-            self.timers.volume.take(),
-            self.timers.companion.take(),
+            poll,
+            chapter,
+            missing,
+            closed,
+            first_state,
+            screen,
+            scan,
+            now_playing,
+            volume,
+            companion,
         ]
         .into_iter()
         .flatten()
@@ -960,19 +984,74 @@ impl AppleTvActor {
         }
     }
 
-    fn cancel_timers(&mut self, ctx: &mut Context<Self>) {
-        let t = std::mem::take(&mut self.timers);
+    /// Cancel the timers of a handle that is replaced. The reconnect, chapter and screen timers
+    /// and the Companion stream stay.
+    fn cancel_handle_timers(&mut self, ctx: &mut Context<Self>) {
+        // No `..`: a new timer field must be handled here. The Companion stream goes on if
+        // Companion stays open.
+        let Timers {
+            reconnect,
+            poll,
+            chapter,
+            missing,
+            closed,
+            first_state,
+            screen,
+            scan,
+            now_playing,
+            volume,
+            companion,
+        } = std::mem::take(&mut self.timers);
+        self.timers = Timers {
+            reconnect,
+            chapter,
+            screen,
+            companion,
+            ..Timers::default()
+        };
         for handle in [
-            t.reconnect,
-            t.poll,
-            t.chapter,
-            t.missing,
-            t.closed,
-            t.screen,
-            t.scan,
-            t.now_playing,
-            t.volume,
-            t.companion,
+            poll,
+            missing,
+            closed,
+            first_state,
+            scan,
+            now_playing,
+            volume,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            ctx.cancel_future(handle);
+        }
+    }
+
+    fn cancel_timers(&mut self, ctx: &mut Context<Self>) {
+        // No `..`: a new timer field must be handled here.
+        let Timers {
+            reconnect,
+            poll,
+            chapter,
+            missing,
+            closed,
+            first_state,
+            screen,
+            scan,
+            now_playing,
+            volume,
+            companion,
+        } = std::mem::take(&mut self.timers);
+        for handle in [
+            reconnect,
+            poll,
+            chapter,
+            missing,
+            closed,
+            first_state,
+            screen,
+            scan,
+            now_playing,
+            volume,
+            companion,
         ]
         .into_iter()
         .flatten()
@@ -1167,7 +1246,7 @@ impl AppleTvActor {
                 act.mrp_join_failed(e, ctx);
             }
             match result {
-                Err(e) if network_not_ready(&e) => act.missing_network_retry(ctx),
+                Err(e) if e.is_network_down() => act.missing_network_retry(ctx),
                 // Retries cannot fix the pairing. The next connect tries again.
                 Err(e) if pairing_not_valid(&e) => act.stop_missing(&e, joined, ctx),
                 Err(e) => {
@@ -1206,7 +1285,7 @@ impl AppleTvActor {
         }
         dirty |= self.clear_protocol_state(Protocol::Mrp);
         // After the first state wait, a connect without MRP has also cleared the MRP fields.
-        if self.np_has_data()
+        if self.np_known()
             || self
                 .connected_at
                 .is_some_and(|t| t.elapsed() >= FIRST_STATE_WAIT)
@@ -1270,20 +1349,7 @@ impl AppleTvActor {
             (false, true) => "MRP",
             (false, false) => "no new protocol",
         };
-        for handle in [
-            self.timers.poll.take(),
-            self.timers.missing.take(),
-            self.timers.closed.take(),
-            self.timers.scan.take(),
-            // The Companion stream goes on if Companion stays open.
-            self.timers.now_playing.take(),
-            self.timers.volume.take(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            ctx.cancel_future(handle);
-        }
+        self.cancel_handle_timers(ctx);
         self.tv = None;
         self.np = None;
         self.volume = None;
@@ -1306,15 +1372,8 @@ impl AppleTvActor {
             return;
         }
         let companion_gen = self.companion_gen;
-        ctx.spawn(
-            async move {
-                match tv.companion() {
-                    Some(c) => c.power_state().await,
-                    None => Err(ratv::Error::NotConnected("Companion")),
-                }
-            }
-            .into_span(self)
-            .map(move |result, act, ctx| {
+        ctx.spawn(async move { tv.power_state().await }.into_span(self).map(
+            move |result, act, ctx| {
                 if act.companion_gen != companion_gen {
                     return;
                 }
@@ -1340,8 +1399,8 @@ impl AppleTvActor {
                 if then_poll {
                     act.poll_companion(ctx, 0);
                 }
-            }),
-        );
+            },
+        ));
     }
 
     fn set_attention(&mut self, state: AttentionState) {
@@ -1610,7 +1669,7 @@ impl AppleTvActor {
         if let Some(data) = self.s.artwork_data.clone() {
             debug!("[{}] artwork {id:?} from Companion", self.cfg.name);
             let id = id.unwrap_or_else(|| format!("{:016x}", fnv1a(&data)));
-            return self.save_artwork(&id, None, data, (item, item_key));
+            return self.save_artwork(&id, self.s.artwork_mime, data, (item, item_key));
         }
         // A fetch fails while the app has no player. The image of the item before must not stay.
         if self.s.item_has_no_artwork() {
@@ -1804,12 +1863,7 @@ impl AppleTvActor {
             return None;
         }
         let pos = self.s.position(now())?;
-        let next = self
-            .s
-            .chapters
-            .iter()
-            .filter_map(|c| c.start)
-            .find(|&start| start > pos + 0.5)?;
+        let next = next_chapter_start(&self.s.chapters, pos)?;
         chapter_delay(next - pos, rate)
     }
 
@@ -1826,7 +1880,7 @@ impl AppleTvActor {
         };
         let companion_gen = self.companion_gen;
         let fetch_apps = poll_due(self.apps_fetched);
-        // One after the other: ratv closes Companion after two silent timeouts in a row.
+        // One after the other, so the device gets one Companion request at a time.
         let fut = async move {
             let apps = if fetch_apps {
                 Some(tv.apps().await)
@@ -2078,7 +2132,8 @@ impl AppleTvActor {
         let ended = flags.clone();
         // Returns the number of audio chunks sent to the Apple TV.
         let fut = move |tv: Option<AppleTv>| async move {
-            let tv = tv.ok_or(ratv::Error::NotConnected("Apple TV"))?;
+            // The error of ratv `start_siri` when no protocol is open.
+            let tv = tv.ok_or(ratv::Error::NotConnected(Protocol::Companion))?;
             // Ended without audio: do not start Siri. No chunks gives the "no audio" error.
             if flags.aborted.load(Ordering::Relaxed) {
                 return Ok(Some(0));
@@ -2199,7 +2254,7 @@ async fn connect_device(
                 pairing_failed_at = Some((ep, e));
             }
             // A scan fails the same way.
-            Err(e) if network_not_ready(&e) => return (None, Err(ConnectError::Failed(e))),
+            Err(e) if e.is_network_down() => return (None, Err(ConnectError::Failed(e))),
             Err(e) => debug!("[{}] last endpoints failed, scanning: {e}", cfg.name),
         }
     }
@@ -2240,13 +2295,13 @@ async fn connect_device(
 }
 
 /// Connect Companion first: it is faster and has the power state, so a slow MRP does not hold
-/// it back. MRP is then connected with `connect_missing`. Returns the handle and `true` if MRP
-/// is still to be connected.
+/// it back. MRP is then connected with `connect_missing`, unless it connected during the race.
+/// Returns the handle and `true` if MRP is still to be connected.
 ///
 /// MRP alone is tried when Companion fails, and also when Companion takes longer than
 /// [`COMPANION_HEAD_START`]. So a device with only MRP still connects. A fast Companion error
 /// adds the MRP connect time, a slow one at most [`COMPANION_HEAD_START`]. MRP is not tried when
-/// the network is not ready: it fails the same way.
+/// the network is not ready: it fails the same way. When both connect, the handle has both.
 async fn connect_endpoints(
     ep: Endpoints,
     credentials: &ratv::Credentials,
@@ -2270,22 +2325,25 @@ async fn connect_endpoints(
         Box::pin(AppleTv::connect(&companion_ep, credentials, options)),
         || Box::pin(AppleTv::connect(&mrp_ep, credentials, options)),
         COMPANION_HEAD_START,
-        |e| !network_not_ready(e),
+        |e: &ratv::Error| !e.is_network_down(),
     )
     .await;
-    // Companion won: MRP is connected again with `connect_missing`, which needs one handle.
-    if let Some(tv) = extra {
-        close_later(tv, tracing::Span::current());
+    match (result, extra) {
+        // The handles share their clients with the new one, so they are dropped without close.
+        (Ok((tv, _)), Some(mrp)) => {
+            AppleTv::from_clients(tv.companion().cloned(), mrp.mrp().cloned(), options)
+                .map(|tv| (tv, false))
+        }
+        (result, _) => result,
     }
-    result
 }
 
 /// Run `companion`. Start `mrp` when `companion` fails and `try_mrp` allows it, or when
 /// `companion` takes longer than `head_start`. A Companion result wins. When both fail, the
 /// Companion error is returned, as `AppleTv::connect` does.
 ///
-/// Returns the result with `true` if it came from `companion`, and an MRP result that is not
-/// used and must be closed.
+/// Returns the result with `true` if it came from `companion`. When both connect, also returns
+/// the MRP result.
 async fn companion_first<T, E, C, M>(
     companion: C,
     mrp: impl FnOnce() -> M,
@@ -2328,14 +2386,6 @@ fn missing(tv: &AppleTv) -> impl Iterator<Item = Protocol> + '_ {
     [Protocol::Companion, Protocol::Mrp]
         .into_iter()
         .filter(|&p| !tv.is_open(p))
-}
-
-/// Returns `true` if a screen event at `now` is the first one since the Companion event stream
-/// started at `since`, and comes within [`SESSION_START_GRACE`]. Clears `since`.
-fn session_start_event(since: &mut Option<Instant>, now: Instant) -> bool {
-    since
-        .take()
-        .is_some_and(|t| now.saturating_duration_since(t) < SESSION_START_GRACE)
 }
 
 /// IP address of the endpoints.
@@ -2388,7 +2438,7 @@ async fn start_siri(tv: &AppleTv, mode: SiriMode) -> Result<ratv::Siri, ratv::Er
     match mode {
         SiriMode::Auto => tv.start_siri().await,
         SiriMode::Mrp => {
-            let mrp = tv.mrp().ok_or(ratv::Error::NotConnected("MRP"))?;
+            let mrp = tv.mrp().ok_or(ratv::Error::NotConnected(Protocol::Mrp))?;
             mrp.start_siri().await.map(ratv::Siri::Mrp)
         }
     }
@@ -2434,6 +2484,11 @@ fn siri_event(
                 "Apple TV did not start listening. Check that Siri is on: Settings > General > \
                  Siri.",
             );
+        }
+        // No protocol is open: from ratv `start_siri`, or no handle.
+        Err(e @ ratv::Error::NotConnected(Protocol::Companion)) => {
+            warn!("[{name}] Siri failed: {e}");
+            "Apple TV is not connected".to_string()
         }
         Err(e) => {
             warn!("[{name}] Siri failed: {e}");
@@ -2590,13 +2645,6 @@ impl Handler<CompanionEvent> for AppleTvActor {
             Some(Event::ScreenChanged {
                 guide_supported, ..
             }) => {
-                if session_start_event(&mut self.companion_since, Instant::now()) {
-                    debug!(
-                        "[{}] screen event after the Companion connect skipped",
-                        self.cfg.name
-                    );
-                    return;
-                }
                 debug!(
                     "[{}] screen changed, guide supported: {guide_supported}",
                     self.cfg.name
@@ -3379,22 +3427,6 @@ mod tests {
     }
 
     #[test]
-    fn only_the_first_screen_event_right_after_the_companion_connect_is_skipped() {
-        let start = Instant::now();
-        let after = |ms| start + Duration::from_millis(ms);
-        assert!(!session_start_event(&mut None, start));
-        let mut since = Some(start);
-        assert!(session_start_event(&mut since, after(2)));
-        assert!(!session_start_event(&mut since, after(3)), "second event");
-        let mut since = Some(start);
-        assert!(!session_start_event(
-            &mut since,
-            start + SESSION_START_GRACE
-        ));
-        assert!(since.is_none());
-    }
-
-    #[test]
     fn cache_with_a_missing_list_loads() {
         let cache: DeviceCache =
             serde_json::from_str(r#"{"apps":[{"bundle_id":"com.example","name":"App"}]}"#)
@@ -3757,6 +3789,7 @@ mod tests {
     enum Slot {
         NowPlaying,
         Missing,
+        FirstState,
     }
 
     /// Keeps a task that does not end in a slot. The flag is set when the task is stopped.
@@ -3785,6 +3818,13 @@ mod tests {
                     self.timers.missing = Some(ctx.spawn(task.into_actor(self)));
                     self.missing_network_end = Some(Instant::now() + LONG);
                 }
+                Slot::FirstState => {
+                    let task = async move {
+                        let _flag = flag;
+                        std::future::pending::<()>().await;
+                    };
+                    self.timers.first_state = Some(ctx.spawn(task.into_actor(self)));
+                }
             }
         }
     }
@@ -3795,11 +3835,16 @@ mod tests {
     enum Step {
         Close,
         CancelTimers,
+        HandleTimers,
         StopMissing,
         LostConnection,
         WantAgain,
         StartMissing,
         ScheduleMissing,
+        FirstStateWait,
+        /// Ends the first state wait of the generation before the current one.
+        FirstStateDoneOld,
+        FirstStateDone,
         Nothing,
     }
 
@@ -3809,11 +3854,17 @@ mod tests {
             match msg {
                 Step::Close => self.close(ctx),
                 Step::CancelTimers => self.cancel_timers(ctx),
+                Step::HandleTimers => self.cancel_handle_timers(ctx),
                 Step::StopMissing => self.stop_missing(&ratv::Error::NoEndpoints, false, ctx),
                 Step::LostConnection => self.lost_connection(ctx),
                 Step::WantAgain => self.want_again(ctx),
                 Step::StartMissing => self.start_missing(None, ctx),
                 Step::ScheduleMissing => self.schedule_missing(ctx),
+                Step::FirstStateWait => self.first_state_wait(true, ctx),
+                Step::FirstStateDoneOld => {
+                    self.first_state_done(self.generation.wrapping_sub(1), true, ctx);
+                }
+                Step::FirstStateDone => self.first_state_done(self.generation, true, ctx),
                 Step::Nothing => {}
             }
             self.missing_network_end.is_some()
@@ -3853,6 +3904,39 @@ mod tests {
             next.load(Ordering::Relaxed),
             "cancel_timers stops the stream"
         );
+    }
+
+    #[actix::test]
+    async fn first_state_wait_stops_on_close_cancel_handle_and_restart() {
+        let actor = idle_actor("first state", None);
+        for (stop, what) in [
+            (Step::Close, "close"),
+            (Step::CancelTimers, "cancel_timers"),
+            (Step::HandleTimers, "a new handle"),
+            (Step::FirstStateWait, "a new wait"),
+        ] {
+            let flag = task(&actor, Slot::FirstState).await;
+            let _ = step(&actor, stop).await;
+            assert!(flag.load(Ordering::Relaxed), "{what} stops the wait");
+        }
+    }
+
+    #[actix::test]
+    async fn first_state_done_ignores_old_generation() {
+        let actor = idle_actor("first state done", None);
+        let _flag = task(&actor, Slot::FirstState).await;
+        let _ = step(&actor, Step::FirstStateDoneOld).await;
+        let kept = actor
+            .send(Run(|a: &mut AppleTvActor| a.timers.first_state.is_some()))
+            .await
+            .expect("send");
+        assert!(kept, "an old wait does not touch the current one");
+        let _ = step(&actor, Step::FirstStateDone).await;
+        let kept = actor
+            .send(Run(|a: &mut AppleTvActor| a.timers.first_state.is_some()))
+            .await
+            .expect("send");
+        assert!(!kept, "the current wait clears its handle");
     }
 
     /// Runs the function on the actor and returns its result.
@@ -4031,7 +4115,7 @@ mod tests {
 
     #[test]
     fn siri_text_after_auth_error() {
-        let not_connected = || Err(ratv::Error::NotConnected("Apple TV"));
+        let not_connected = || Err(ratv::Error::NotConnected(Protocol::Companion));
         assert_eq!(
             Some(PAIRING_INVALID),
             auth_error_text(DeviceStatus::AuthError, &not_connected())
@@ -4791,7 +4875,7 @@ mod tests {
         let r = companion_first(async { rx.await.unwrap() }, mrp, head, |_| true).await;
         assert_eq!(r, (Ok(("c", true)), None), "Companion wins, MRP is stopped");
 
-        // MRP ends first: Companion still wins, the MRP handle is returned to close.
+        // MRP ends first: Companion still wins, and the MRP handle is returned too.
         let (tx, rx) = oneshot::channel::<ConnectOutcome>();
         let mrp = move || async move {
             let _ = tx.send(Ok("c"));
@@ -4982,6 +5066,14 @@ mod tests {
         assert!(
             event(Err(ratv::Error::SiriNotRecording), false)
                 .is_some_and(|m| m.contains("Siri is on"))
+        );
+        assert_eq!(
+            Some("Apple TV is not connected".into()),
+            event(Err(ratv::Error::NotConnected(Protocol::Companion)), false)
+        );
+        assert_eq!(
+            Some("MRP is not connected".into()),
+            event(Err(ratv::Error::NotConnected(Protocol::Mrp)), false)
         );
     }
 

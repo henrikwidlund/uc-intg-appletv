@@ -7,7 +7,7 @@ use crate::device::state::{Dirty, Snapshot};
 use crate::entities::SelectKind;
 use crate::entities::media_player::{SelectOp, current_app};
 use crate::errors::ServiceError;
-use ratv::mrp::{LanguageOption, QueueItem, RepeatMode, ShuffleMode};
+use ratv::mrp::{LanguageOption, QueueItem, RepeatMode, ShuffleMode, language_index};
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
 use std::str::FromStr;
@@ -260,11 +260,7 @@ fn current_language<'a>(
     options: &'a [LanguageOption],
     current: Option<&LanguageOption>,
 ) -> Option<Cow<'a, str>> {
-    let current = current?;
-    let i = options
-        .iter()
-        .position(|o| o.identifier.is_some() && o.identifier == current.identifier)
-        .or_else(|| options.iter().position(|o| o == current))?;
+    let i = language_index(options, current?)?;
     nth_unique(raw_language_names(options), i)
 }
 
@@ -488,6 +484,16 @@ mod tests {
             current(&s, SelectKind::Subtitles, 0.0)
         );
         s.captions_enabled = Some(false);
+        assert_eq!(
+            Some(Cow::Borrowed("Off")),
+            current(&s, SelectKind::Subtitles, 0.0)
+        );
+        // Subtitles are on, but the track is not in the list.
+        s.captions_enabled = Some(true);
+        s.subtitle_language = Some(LanguageOption {
+            identifier: Some("de".into()),
+            ..LanguageOption::default()
+        });
         assert_eq!(
             Some(Cow::Borrowed("Off")),
             current(&s, SelectKind::Subtitles, 0.0)

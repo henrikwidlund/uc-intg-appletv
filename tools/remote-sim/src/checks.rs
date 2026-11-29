@@ -2457,7 +2457,7 @@ async fn set_device_rate(
             }
         },
         Err(e @ ratv::Error::CommandFailed { .. }) => format!("tvOS refused rate {rate}: {e}"),
-        Err(ratv::Error::InvalidArgument(_)) => {
+        Err(ratv::Error::NotListed(_)) => {
             return Err(Fail::skip(format!("rate {rate} is not listed by the app")));
         }
         // The MRP connection of the second connection closed: not an error of the driver.

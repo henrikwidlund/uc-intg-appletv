@@ -49,7 +49,8 @@ impl ArtworkStore {
     }
 
     /// Keep the image of a device, unless it is kept already. The oldest image is removed
-    /// when more than [`KEEP`] are kept. Returns the file name.
+    /// when more than [`KEEP`] are kept. Without a known MIME type, the file name ends in
+    /// `.jpg`. Returns the file name.
     pub fn save(
         &self,
         device: &str,
@@ -57,7 +58,7 @@ impl ArtworkStore {
         mime_type: Option<&str>,
         data: Bytes,
     ) -> Box<str> {
-        let ext = mime_type.map_or_else(|| sniff(&data), extension);
+        let ext = mime_type.map_or("jpg", extension);
         let name: Box<str> = format!("{:016x}.{ext}", fnv1a(artwork_id.as_bytes())).into();
         let mut files = self.lock();
         if touch(&mut files, device, &name) {
@@ -110,15 +111,6 @@ fn touch(files: &mut HashMap<Box<str>, VecDeque<Image>>, device: &str, name: &st
         list.push_back(img);
     }
     true
-}
-
-/// File extension from the first bytes of an image. JPEG if unknown.
-fn sniff(data: &[u8]) -> &'static str {
-    if data.starts_with(b"\x89PNG") {
-        "png"
-    } else {
-        "jpg"
-    }
 }
 
 fn extension(mime_type: &str) -> &'static str {

@@ -138,6 +138,7 @@ stateDiagram-v2
   again and keeps the status.
 - With the MRP join, Companion connects first and the status becomes `Connected`. MRP connects
   next. Commands wait for MRP for at most 0.5 s. Siri over MRP waits for the end of the join.
+  If MRP connects while Companion connects, both are used at once and there is no join.
 - After a requested `Disconnect`, the entities keep their state. After a lost connection, they
   become unavailable.
 - `AuthError` stays after a `Disconnect`. There is no reconnect until the next `Connect`.

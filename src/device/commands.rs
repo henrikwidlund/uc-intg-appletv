@@ -8,8 +8,8 @@ use crate::device::state::{Power, Snapshot};
 use crate::entities::media_player::{Action, SelectOp, Swipe};
 use crate::entities::{SelectKind, select};
 use crate::errors::ServiceError;
-use ratv::mrp::{Command, LanguageOption, PlaybackState, RepeatMode, ShuffleMode};
-use ratv::{AppleTv, Key};
+use ratv::mrp::{LanguageOption, PlaybackState, RepeatMode, ShuffleMode, language_index};
+use ratv::{AppleTv, Key, Protocol};
 use std::time::Duration;
 
 /// Skip interval in seconds if the app does not report one.
@@ -297,23 +297,24 @@ impl Planner<'_> {
     }
 }
 
-/// Fail fast for calls the app does not support. The Apple TV does not answer them, so they
-/// would only end with a timeout.
+/// Fail fast when nothing plays, with a text that says why.
+///
+/// ratv sends shuffle and repeat without a command list, and refuses a rate without one with
+/// the same error as an app that does not list it. With a list, ratv checks all three, see
+/// `ServiceError::from`.
 fn check_support(s: &Snapshot, call: &Call) -> Result<(), ServiceError> {
-    let (command, name) = match call {
-        Call::Repeat(_) => (Command::ChangeRepeatMode, "repeat"),
-        Call::Shuffle(_) => (Command::ChangeShuffleMode, "shuffle"),
-        Call::PlaybackRate(_) => (Command::ChangePlaybackRate, "playback speed"),
-        _ => return Ok(()),
-    };
-    if s.commands.contains(&command) {
+    if !s.commands.is_empty() {
         return Ok(());
     }
-    Err(ServiceError::NotSupported(if s.commands.is_empty() {
-        format!("Nothing is playing: {name} is not available")
-    } else {
-        format!("The app does not support {name}")
-    }))
+    let name = match call {
+        Call::PlaybackRate(_) => "playback speed",
+        Call::Repeat(_) => "repeat",
+        Call::Shuffle(_) => "shuffle",
+        _ => return Ok(()),
+    };
+    Err(ServiceError::NotSupported(format!(
+        "Nothing is playing: {name} is not available"
+    )))
 }
 
 /// Play an app or an Up Next item.
@@ -332,13 +333,6 @@ fn play_media(s: &Snapshot, id: &str) -> Result<Call, ServiceError> {
         return Err(ServiceError::BadRequest("Empty media_id".into()));
     }
     Ok(Call::LaunchApp(bundle_id.to_string()))
-}
-
-fn language_index(options: &[LanguageOption], current: &LanguageOption) -> Option<usize> {
-    options
-        .iter()
-        .position(|o| o.identifier.is_some() && o.identifier == current.identifier)
-        .or_else(|| options.iter().position(|o| o == current))
 }
 
 fn next_language<'a>(
@@ -451,7 +445,7 @@ pub async fn exec(tv: &AppleTv, call: Call) -> Result<(), ratv::Error> {
         }
         Call::LaunchApp(id) => tv.launch_app(&id).await,
         Call::SetOutputs(uids) => {
-            let mrp = tv.mrp().ok_or(ratv::Error::NotConnected("MRP"))?;
+            let mrp = tv.mrp().ok_or(ratv::Error::NotConnected(Protocol::Mrp))?;
             let uids: Vec<&str> = uids.iter().map(String::as_str).collect();
             mrp.set_outputs(&uids).await
         }
@@ -475,6 +469,7 @@ pub async fn exec(tv: &AppleTv, call: Call) -> Result<(), ratv::Error> {
 mod tests {
     use super::*;
     use crate::device::state::AppInfo;
+    use ratv::mrp::Command;
 
     fn plan(s: &Snapshot, seek: &mut Option<Seek>, actions: &[Action]) -> Vec<Call> {
         let mut p = Planner {
@@ -494,7 +489,7 @@ mod tests {
     #[test]
     fn only_surely_unsent_runs_are_sent_again() {
         let closed = ratv::Error::Closed;
-        assert!(not_sent(&ratv::Error::NotConnected("MRP"), false));
+        assert!(not_sent(&ratv::Error::NotConnected(Protocol::Mrp), false));
         assert!(not_sent(&closed, true));
         assert!(
             !not_sent(&closed, false),
@@ -639,7 +634,11 @@ mod tests {
 
     #[test]
     fn unsupported_commands_fail_fast() {
-        let mut s = Snapshot::default();
+        let mut s = Snapshot {
+            supported_rates: vec![1.0, 2.0],
+            ..Default::default()
+        };
+        let speed = Action::Select(SelectKind::PlaybackSpeed, SelectOp::Option("2x".into()));
         let mut p = Planner {
             s: &s,
             seek: &mut None,
@@ -648,15 +647,17 @@ mod tests {
             screensaver: false,
         };
         let mut out = Vec::new();
-        assert!(matches!(
-            p.plan(&Action::Repeat(RepeatMode::All), &mut out),
-            Err(ServiceError::NotSupported(_))
-        ));
-        s.commands = vec![Command::ChangeRepeatMode];
         assert_eq!(
-            vec![Call::Repeat(RepeatMode::All)],
-            plan(&s, &mut None, &[Action::Repeat(RepeatMode::All)])
+            Err(ServiceError::NotSupported(
+                "Nothing is playing: playback speed is not available".into()
+            )),
+            p.plan(&speed, &mut out)
         );
+        // With a command list, ratv checks the rate.
+        s.commands = vec![Command::Play];
+        assert_eq!(vec![Call::PlaybackRate(2.0)], plan(&s, &mut None, &[speed]));
+        // Nothing plays: shuffle and repeat are refused here.
+        s.commands.clear();
         let mut p = Planner {
             s: &s,
             seek: &mut None,
@@ -664,9 +665,67 @@ mod tests {
             muted: None,
             screensaver: false,
         };
-        assert!(
-            p.plan(&Action::Shuffle(ShuffleMode::Songs), &mut out)
-                .is_err()
+        for (action, name) in [
+            (Action::Repeat(RepeatMode::All), "repeat"),
+            (Action::Shuffle(ShuffleMode::Songs), "shuffle"),
+        ] {
+            assert_eq!(
+                Err(ServiceError::NotSupported(format!(
+                    "Nothing is playing: {name} is not available"
+                ))),
+                p.plan(&action, &mut out)
+            );
+        }
+        // With a command list, ratv checks shuffle and repeat.
+        s.commands = vec![Command::Play];
+        assert_eq!(
+            vec![
+                Call::Repeat(RepeatMode::All),
+                Call::Shuffle(ShuffleMode::Songs)
+            ],
+            plan(
+                &s,
+                &mut None,
+                &[
+                    Action::Repeat(RepeatMode::All),
+                    Action::Shuffle(ShuffleMode::Songs)
+                ]
+            )
+        );
+    }
+
+    #[test]
+    fn cycle_subtitle_goes_to_next_entry() {
+        let option = |tag: &str| LanguageOption {
+            language_tag: Some(tag.into()),
+            ..LanguageOption::default()
+        };
+        let en = option("en");
+        let mut s = Snapshot {
+            subtitle_languages: vec![option("__AUTO__"), en.clone()],
+            // The current Auto option differs from its list entry.
+            subtitle_language: Some(LanguageOption {
+                display_name: Some("Auto".into()),
+                ..option("__AUTO__")
+            }),
+            subtitles_auto: true,
+            ..Snapshot::default()
+        };
+        assert_eq!(
+            vec![Call::EnableLanguage(en.clone())],
+            plan(&s, &mut None, &[Action::CycleSubtitle])
+        );
+        s.subtitle_language = Some(en);
+        s.subtitles_auto = false;
+        assert_eq!(
+            vec![Call::DisableSubtitles],
+            plan(&s, &mut None, &[Action::CycleSubtitle])
+        );
+        // Shown as off: the first entry is next.
+        s.captions_enabled = Some(false);
+        assert_eq!(
+            vec![Call::EnableLanguage(option("__AUTO__"))],
+            plan(&s, &mut None, &[Action::CycleSubtitle])
         );
     }
 

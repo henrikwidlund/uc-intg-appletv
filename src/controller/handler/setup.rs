@@ -72,7 +72,7 @@ impl Found {
             model: device.model().unwrap_or_default().to_string(),
             address: device.addresses.first().map(|a| a.ip),
             endpoints: Endpoints::from(device),
-            known_ids: discovery::device_ids(device).map(str::to_string).collect(),
+            known_ids: device.identifiers().map(str::to_string).collect(),
         })
     }
 }
@@ -455,10 +455,7 @@ impl Controller {
                         .iter()
                         .filter(|d| {
                             act.setup_replace
-                                || !act
-                                    .devices
-                                    .values()
-                                    .any(|c| c.cfg.matches(discovery::device_ids(d)))
+                                || !act.devices.values().any(|c| c.cfg.matches(d.identifiers()))
                         })
                         .filter_map(Found::new)
                         .collect();
@@ -794,11 +791,8 @@ impl Controller {
                     let found: Vec<Found> = devices
                         .iter()
                         .filter(|d| {
-                            cfg.matches(discovery::device_ids(d))
-                                || !act
-                                    .devices
-                                    .values()
-                                    .any(|c| c.cfg.matches(discovery::device_ids(d)))
+                            cfg.matches(d.identifiers())
+                                || !act.devices.values().any(|c| c.cfg.matches(d.identifiers()))
                         })
                         .filter_map(Found::new)
                         .collect();

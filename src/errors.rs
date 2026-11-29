@@ -6,6 +6,7 @@
 
 use actix::MailboxError;
 use log::error;
+use ratv::mrp::Command;
 use std::io::ErrorKind;
 
 /// Text for a request that was not sent because the Apple TV does not read.
@@ -17,8 +18,18 @@ pub const fn not_read(e: &ratv::Error) -> bool {
 }
 
 /// No answer, or the Apple TV does not read. Counts toward a reconnect.
-pub const fn timed_out(e: &ratv::Error) -> bool {
-    matches!(e, ratv::Error::Timeout | ratv::Error::NoAnswer(_)) || not_read(e)
+pub fn timed_out(e: &ratv::Error) -> bool {
+    e.is_timeout() || not_read(e)
+}
+
+/// Name of a command in a user text.
+const fn command_name(command: Command) -> &'static str {
+    match command {
+        Command::ChangeShuffleMode | Command::AdvanceShuffleMode => "shuffle",
+        Command::ChangeRepeatMode | Command::AdvanceRepeatMode => "repeat",
+        Command::ChangePlaybackRate => "playback speed",
+        _ => "this command",
+    }
 }
 
 /// Errors returned to the Remote as WebSocket error responses.
@@ -101,8 +112,14 @@ impl From<ratv::Error> for ServiceError {
         match e {
             ratv::Error::NotConnected(p) => Self::ServiceUnavailable(format!("{p} not connected")),
             ratv::Error::Disconnected | ratv::Error::Closed => Self::NotConnected,
-            ratv::Error::Timeout | ratv::Error::NoAnswer(_) => Self::Timeout,
             e if not_read(&e) => Self::ServiceUnavailable(NOT_SENT.into()),
+            e if e.is_timeout() => Self::Timeout,
+            // The app's command list lacks the command. For a rate: lacks the rate, or there is
+            // no list. Nothing was sent.
+            ratv::Error::NotListed(command) => Self::NotSupported(format!(
+                "The app does not support {}",
+                command_name(command)
+            )),
             ratv::Error::InvalidArgument(_) | ratv::Error::NoTextField | ratv::Error::NoChapter => {
                 Self::BadRequest(e.to_string())
             }
@@ -122,7 +139,6 @@ impl From<ratv::Error> for ServiceError {
                 Self::BadRequest("The input is too large to send to the Apple TV".into())
             }
             // Only connect and pair return `Io`. Never a bad request.
-            ratv::Error::Io(io) if io.kind() == ErrorKind::TimedOut => Self::Timeout,
             ratv::Error::Io(io) => Self::ServiceUnavailable(io.to_string()),
             e => Self::ServiceUnavailable(e.to_string()),
         }
@@ -139,13 +155,17 @@ mod tests {
         for e in &not_read_errors {
             assert!(not_read(e) && timed_out(e), "{e}");
         }
-        for e in [ratv::Error::Timeout, ratv::Error::NoAnswer("x")] {
+        for e in [
+            ratv::Error::Timeout,
+            ratv::Error::NoAnswer("x"),
+            io(ErrorKind::TimedOut),
+        ] {
             assert!(!not_read(&e) && timed_out(&e), "{e}");
         }
         for e in [
             ratv::Error::Closed,
             ratv::Error::Disconnected,
-            ratv::Error::NotConnected("MRP"),
+            ratv::Error::NotConnected(ratv::Protocol::Mrp),
         ] {
             assert!(!not_read(&e) && !timed_out(&e), "{e}");
         }
@@ -167,8 +187,14 @@ mod tests {
     }
 
     #[test]
-    fn ratv_io_is_timeout_or_unavailable() {
+    fn ratv_timeouts_and_io_errors() {
         assert_eq!(ServiceError::Timeout, io(ErrorKind::TimedOut).into());
+        let step = ratv::Error::PairingStep {
+            step: "pair-verify M2",
+            skipped: Vec::new(),
+            source: Box::new(ratv::Error::Timeout),
+        };
+        assert_eq!(ServiceError::Timeout, step.into());
         for kind in [
             ErrorKind::ConnectionRefused,
             ErrorKind::InvalidInput,
@@ -203,8 +229,24 @@ mod tests {
     fn invalid_argument_text() {
         assert_eq!(
             ServiceError::BadRequest("invalid rate".into()),
-            ratv::Error::InvalidArgument("rate").into()
+            ratv::Error::InvalidArgument(ratv::Argument::Rate).into()
         );
+    }
+
+    #[test]
+    fn not_listed_text() {
+        for (command, what) in [
+            (Command::ChangeShuffleMode, "shuffle"),
+            (Command::AdvanceShuffleMode, "shuffle"),
+            (Command::ChangeRepeatMode, "repeat"),
+            (Command::AdvanceRepeatMode, "repeat"),
+            (Command::ChangePlaybackRate, "playback speed"),
+        ] {
+            assert_eq!(
+                ServiceError::NotSupported(format!("The app does not support {what}")),
+                ratv::Error::NotListed(command).into()
+            );
+        }
     }
 
     #[test]

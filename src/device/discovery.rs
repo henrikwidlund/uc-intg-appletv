@@ -14,37 +14,6 @@ const SCAN_TIMEOUT: Duration = Duration::from_secs(3);
 /// Time for a unicast scan to a known address.
 const UNICAST_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// The identifiers of a discovered device: AirPlay, MRP and Companion.
-pub fn device_ids(device: &Device) -> impl Iterator<Item = &str> {
-    [
-        device
-            .service(ServiceKind::AirPlay)
-            .and_then(|s| s.txt.get("deviceid")),
-        device
-            .service(ServiceKind::MediaRemote)
-            .and_then(|s| s.txt.get("UniqueIdentifier")),
-        device
-            .service(ServiceKind::Companion)
-            .and_then(|s| s.txt.get("rpMRtID")),
-    ]
-    .into_iter()
-    .flatten()
-}
-
-/// Returns `true` for an Apple TV. HomePod devices also report tvOS, so the model is checked.
-pub fn is_apple_tv(device: &Device) -> bool {
-    device.model().is_some_and(is_supported_model)
-}
-
-/// Apple TV HD (`AppleTV5,3`) and newer. Older models have no tvOS.
-fn is_supported_model(model: &str) -> bool {
-    model
-        .strip_prefix("AppleTV")
-        .and_then(|v| v.split(',').next())
-        .and_then(|major| major.parse::<u32>().ok())
-        .is_some_and(|major| major >= 5)
-}
-
 /// Scan for Apple TV devices. With an address, that host is asked first.
 ///
 /// If the host does not answer, a multicast scan is used and only devices with that address
@@ -54,7 +23,7 @@ pub async fn scan_apple_tvs(address: Option<IpAddr>) -> Result<Vec<Device>, ratv
     options.timeout = SCAN_TIMEOUT;
     let Some(ip) = address else {
         let mut devices = scan(&options).await?;
-        devices.retain(is_apple_tv);
+        devices.retain(Device::is_apple_tv);
         return Ok(devices);
     };
 
@@ -67,27 +36,16 @@ pub async fn scan_apple_tvs(address: Option<IpAddr>) -> Result<Vec<Device>, ratv
         devices = scan_until(&options, |d| has_ip(d) && has_endpoints(d)).await?;
         devices.retain(has_ip);
     }
-    devices.retain(is_apple_tv);
+    devices.retain(Device::is_apple_tv);
     Ok(devices)
 }
 
-/// Returns `true` for errors that come while the network of the Remote starts, for example after wake-up.
-pub fn network_not_ready(e: &ratv::Error) -> bool {
-    use std::io::ErrorKind;
-    matches!(
-        e,
-        ratv::Error::Io(io) if matches!(
-            io.kind(),
-            ErrorKind::NetworkUnreachable | ErrorKind::HostUnreachable | ErrorKind::NetworkDown
-        )
-    )
-}
-
-/// Ask one address. An error that is not [`network_not_ready`] gives an empty list, so the
-/// caller scans the network. The scan socket cannot send to some addresses, for example IPv6.
+/// Ask one address. An error that is not [`ratv::Error::is_network_down`] gives an empty list,
+/// so the caller scans the network. The scan socket cannot send to some addresses, for example
+/// IPv6.
 async fn scan_address(options: &ScanOptions, ip: IpAddr) -> Result<Vec<Device>, ratv::Error> {
     match scan(options).await {
-        Err(e) if !network_not_ready(&e) => {
+        Err(e) if !e.is_network_down() => {
             debug!("scan of {ip} failed: {e}");
             Ok(Vec::new())
         }
@@ -107,7 +65,7 @@ pub async fn find(cfg: &DeviceConfig) -> Result<Option<Device>, ratv::Error> {
         if let Some(device) = scan_address(&options, ip)
             .await?
             .into_iter()
-            .find(|d| cfg.matches(device_ids(d)))
+            .find(|d| cfg.matches(d.identifiers()))
         {
             debug!("[{}] found at {ip}", cfg.name);
             return Ok(Some(device));
@@ -117,7 +75,7 @@ pub async fn find(cfg: &DeviceConfig) -> Result<Option<Device>, ratv::Error> {
 
     let mut options = ScanOptions::default();
     options.timeout = SCAN_TIMEOUT;
-    let found = |d: &Device| cfg.matches(device_ids(d));
+    let found = |d: &Device| cfg.matches(d.identifiers());
     Ok(scan_until(&options, |d| found(d) && has_endpoints(d))
         .await?
         .into_iter()
@@ -138,7 +96,7 @@ fn has_endpoints(device: &Device) -> bool {
 /// Returns `true` if something changed.
 pub fn update_config(cfg: &mut DeviceConfig, device: &Device) -> bool {
     let mut changed = false;
-    for id in merge_ids(&mut cfg.known_ids, device_ids(device)) {
+    for id in merge_ids(&mut cfg.known_ids, device.identifiers()) {
         info!("[{}] new identifier: {id}", cfg.name);
         changed = true;
     }
@@ -209,21 +167,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn network_errors() {
-        use std::io::{Error, ErrorKind};
-        assert!(network_not_ready(
-            &Error::from(ErrorKind::NetworkUnreachable).into()
-        ));
-        assert!(network_not_ready(
-            &Error::from(ErrorKind::HostUnreachable).into()
-        ));
-        assert!(!network_not_ready(
-            &Error::from(ErrorKind::ConnectionRefused).into()
-        ));
-        assert!(!network_not_ready(&ratv::Error::Timeout));
-    }
-
-    #[test]
     fn merge_keeps_known_ids() {
         let mut known = vec!["a".to_string(), "b".to_string()];
         assert_eq!(0, merge_ids(&mut known, ["b"].into_iter()).count());
@@ -252,27 +195,5 @@ mod tests {
         let b = ["y".to_string(), "x".to_string()];
         assert!(same_ids(&a, &b));
         assert!(!same_ids(&a, &b[..1]));
-    }
-
-    #[test]
-    fn supported_models() {
-        for model in [
-            "AppleTV5,3",
-            "AppleTV6,2",
-            "AppleTV11,1",
-            "AppleTV14,1",
-            "AppleTV18,1",
-        ] {
-            assert!(is_supported_model(model), "{model}");
-        }
-        for model in [
-            "AppleTV3,2",
-            "AppleTV2,1",
-            "AudioAccessory5,1",
-            "AppleTV",
-            "AppleTVx,1",
-        ] {
-            assert!(!is_supported_model(model), "{model}");
-        }
     }
 }

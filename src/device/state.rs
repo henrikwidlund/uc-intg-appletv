@@ -11,7 +11,7 @@ use bytes::Bytes;
 use ratv::companion::AttentionState;
 use ratv::mrp::{
     AudioFormat, Chapter, Command, LanguageOption, MediaSubType, MediaType, NowPlaying,
-    OutputDevice, PlaybackState, QueueItem, RepeatMode, ShuffleMode, Volume,
+    OutputDevice, PlaybackState, QueueItem, RepeatMode, ShuffleMode, Volume, chapter_index,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -191,6 +191,8 @@ pub struct Snapshot {
     pub artwork_fetch: bool,
     /// Image of the item from Companion. Saves the fetch over MRP.
     pub artwork_data: Option<Bytes>,
+    /// MIME type of `artwork_data`, from its first bytes. `None` if not known.
+    pub artwork_mime: Option<&'static str>,
     /// Changes when title, artist or album change.
     pub item_seq: u32,
     /// `item_seq` of the item that `artwork_url` belongs to.
@@ -423,6 +425,7 @@ impl Snapshot {
             let image = np.artwork_data.as_ref().filter(|_| self.title.is_some());
             self.artwork_id = None;
             self.artwork_data = image.cloned();
+            self.artwork_mime = image.and_then(|_| np.artwork_mime_type());
             // With an image, it is served from the data. Without one, it is fetched when MRP
             // connects.
             self.artwork_fetch = self.title.is_some();
@@ -445,6 +448,7 @@ impl Snapshot {
             // Shown from the data. Without an id, the file name comes from the data, so a file
             // of the MRP image is not replaced. MRP later sends the id as a change.
             self.artwork_data.clone_from(&np.artwork_data);
+            self.artwork_mime = np.artwork_mime_type();
             self.artwork_id = None;
             self.artwork_fetch = true;
             d |= Dirty::ARTWORK;
@@ -513,6 +517,7 @@ impl Snapshot {
         };
         if data_changed {
             self.artwork_data.clone_from(&np.artwork_data);
+            self.artwork_mime = np.artwork_mime_type();
         }
         if self.artwork_id != np.artwork_id {
             self.artwork_id.clone_from(&np.artwork_id);
@@ -643,12 +648,9 @@ impl Snapshot {
         Some(self.duration.map_or(pos, |d| pos.min(d)).max(0.0))
     }
 
-    /// Index of the chapter that contains the position.
+    /// Index of the chapter that contains the position, see [`chapter_index`].
     pub fn current_chapter(&self, now: f64) -> Option<usize> {
-        let pos = self.position(now)?;
-        self.chapters
-            .iter()
-            .rposition(|c| c.start.is_some_and(|s| s <= pos + 0.5))
+        chapter_index(&self.chapters, self.position(now)?)
     }
 
     /// Output uids of the group besides the Apple TV.
@@ -1329,13 +1331,18 @@ mod tests {
         let image = Bytes::from_static(b"\xff\xd8\xff");
         np.artwork_data = Some(image.clone());
         assert_eq!(Dirty::ARTWORK, s.update_now_playing(&np));
+        assert_eq!(Some("image/jpeg"), s.artwork_mime);
         // The same buffer again is no change.
         np.artwork_data = Some(image);
         assert_eq!(Dirty::NONE, s.update_now_playing(&np));
+        np.artwork_data = Some(Bytes::from_static(b"\x89PNG\r\n"));
+        assert_eq!(Dirty::ARTWORK, s.update_now_playing(&np));
+        assert_eq!(Some("image/png"), s.artwork_mime);
         // A lost image keeps the shown one.
         np.artwork_data = None;
         assert_eq!(Dirty::NONE, s.update_now_playing(&np));
         assert!(s.artwork_data.is_none());
+        assert_eq!(None, s.artwork_mime);
     }
 
     #[test]
@@ -1432,6 +1439,17 @@ mod tests {
             ..Snapshot::default()
         };
         assert_eq!(Some(1), s.current_chapter(0.0));
+        // A position just before a chapter start counts as in that chapter.
+        let s = Snapshot {
+            elapsed: Some(59.2),
+            ..s
+        };
+        assert_eq!(Some(1), s.current_chapter(0.0));
+        let s = Snapshot {
+            elapsed: Some(58.9),
+            ..s
+        };
+        assert_eq!(Some(0), s.current_chapter(0.0));
     }
 
     #[test]
