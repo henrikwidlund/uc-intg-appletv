@@ -2676,7 +2676,7 @@ const MODE_COMMANDS: [(&str, ratv::mrp::Command); 2] = [
 ];
 
 /// Names of the [`MODE_COMMANDS`] that the app does not list. `None` if the app lists no
-/// command: the driver then refuses because nothing plays.
+/// command: the driver then only logs that nothing plays.
 fn unlisted_names(
     count: usize,
     supports: impl Fn(ratv::mrp::Command) -> bool,

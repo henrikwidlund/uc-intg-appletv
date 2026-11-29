@@ -155,7 +155,7 @@ sequenceDiagram
 
     R->>C: entity_command
     C->>D: Command
-    D->>D: check parameters, connect if needed
+    D->>D: check parameters and the command list, connect if needed
     D-->>C: Ok or error
     C-->>R: result
     Note over D,T: The command runs in the background,<br/>after the connect and the command before it.
@@ -166,5 +166,7 @@ sequenceDiagram
 ```
 
 - The result tells only that the command was accepted. Errors after the result are only logged.
+- Shuffle and repeat that the app does not list are refused before the result, while MRP is open,
+  now playing is known and no other command waits or runs.
 - Voice commands answer through the controller with `DeviceEvent::Accepted`, so the result comes
   before the assistant events.

@@ -13,7 +13,7 @@ use crate::errors::ServiceError;
 use crate::util::{DeserializeMsgData, return_fut_err, return_fut_ok};
 use crate::{APP_VERSION, built_info};
 use actix::{Handler, ResponseFuture};
-use log::debug;
+use log::{debug, warn};
 use serde::Deserialize;
 use serde_json::Value;
 use strum::EnumMessage;
@@ -56,6 +56,9 @@ impl Handler<R2RequestMsg> for Controller {
         debug!("R2RequestMsg: {:?}", msg.request);
         // A Remote that sends a request is awake: not in standby and not after `disconnect`.
         if !self.sessions.contains_key(&msg.ws_id) {
+            // The connection adds its session before it reads, so this is a driver fault, or a
+            // request that waited for a full controller mailbox while the connection closed.
+            warn!("[{}] request without a session", msg.ws_id);
             return_fut_err!(ServiceError::NotFound("No session found".into()));
         }
         let woke = self.wake(&msg.ws_id);

@@ -83,6 +83,14 @@ impl From<MailboxError> for ServiceError {
 }
 
 impl ServiceError {
+    /// A refusal or bad input that the user cannot fix on the Remote. Logged at info.
+    pub const fn is_refusal(&self) -> bool {
+        matches!(
+            self,
+            Self::NotSupported(_) | Self::BadRequest(_) | Self::NotFound(_)
+        )
+    }
+
     /// Error for a message to a device actor that was not handled.
     pub fn from_device_mailbox(e: MailboxError) -> Self {
         match e {
@@ -206,6 +214,26 @@ mod tests {
                 matches!(io(kind).into(), ServiceError::ServiceUnavailable(_)),
                 "{kind:?}"
             );
+        }
+    }
+
+    #[test]
+    fn refusals() {
+        for e in [
+            ServiceError::NotSupported(String::new()),
+            ServiceError::BadRequest(String::new()),
+            ServiceError::NotFound(String::new()),
+        ] {
+            assert!(e.is_refusal(), "{e}");
+        }
+        for e in [
+            ServiceError::InternalServerError(String::new()),
+            ServiceError::SerializationError(String::new()),
+            ServiceError::NotConnected,
+            ServiceError::ServiceUnavailable(String::new()),
+            ServiceError::Timeout,
+        ] {
+            assert!(!e.is_refusal(), "{e}");
         }
     }
 

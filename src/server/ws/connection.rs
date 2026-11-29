@@ -13,7 +13,7 @@ use actix::{Actor, ActorFutureExt, Addr, AsyncContext, Handler, WrapFuture};
 use actix_ws::{AggregatedMessage, CloseCode, CloseReason, ProtocolError, Session};
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
-use log::{debug, error, info, warn};
+use log::{Level, debug, error, info, log, warn};
 use prost::Message;
 use std::borrow::Cow;
 use std::io::ErrorKind;
@@ -382,7 +382,15 @@ impl WsConn {
                         Ok(Some(response)) => sender.do_send(SendWsMessage::Msg(response)),
                         Ok(None) => {}
                         Err(e) => {
-                            warn!(
+                            // Refusals and bad parameters at info, as the device actor logs
+                            // them.
+                            let level = if e.is_refusal() {
+                                Level::Info
+                            } else {
+                                Level::Warn
+                            };
+                            log!(
+                                level,
                                 "[{id}] Error processing received message '{}': {e}",
                                 msg.msg.as_deref().unwrap_or_default()
                             );

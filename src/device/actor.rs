@@ -4,7 +4,7 @@
 //! Actor for one Apple TV: connection, state updates and commands.
 
 use crate::config_store::{DeviceConfig, SiriMode, fnv1a};
-use crate::device::commands::{Call, Planner, Seek, exec_all};
+use crate::device::commands::{Call, Planner, Seek, check_listed, exec_all};
 use crate::device::state::{
     ARTWORK_SIZE, AccountInfo, AppInfo, Dirty, ItemArtwork, Power, Snapshot,
 };
@@ -2852,7 +2852,8 @@ impl Handler<Command> for AppleTvActor {
 impl AppleTvActor {
     /// Checks and starts an entity command. Most commands run in the background.
     fn command(&mut self, msg: Command, ctx: &mut Context<Self>) -> Result<(), ServiceError> {
-        // `stop_send` and invalid parameters need no connection.
+        // `stop_send`, invalid parameters and unlisted shuffle or repeat are answered before a
+        // connect starts.
         if msg.kind == EntityKind::Remote && msg.cmd_id == IntgRemoteCommand::StopSend.as_ref() {
             self.stop.send_modify(|n| *n = n.wrapping_add(1));
             debug!("[{}] stop_send: commands stopped", self.cfg.name);
@@ -2861,7 +2862,9 @@ impl AppleTvActor {
         let run = if msg.kind == EntityKind::VoiceAssistant {
             None
         } else {
-            Some(Self::parse(&msg)?)
+            let run = Self::parse(&msg)?;
+            self.refuse_unlisted(&run)?;
+            Some(run)
         };
         self.connect_for_command(ctx);
         let Some(run) = run else {
@@ -2880,6 +2883,26 @@ impl AppleTvActor {
             running: false,
         };
         self.start_run(msg, run, start, ctx)
+    }
+
+    /// Refuse shuffle and repeat that the app does not list, see [`check_listed`]. Reads the
+    /// now playing channel of the current connection, which holds the MRP command list that ratv
+    /// checks. Only when the run would see the same list: MRP is open, ratv knows now playing,
+    /// and no command waits or runs before it, for example an app launch. Otherwise ratv checks
+    /// the list when it runs the call.
+    fn refuse_unlisted(&self, run: &remote::RemoteRun) -> Result<(), ServiceError> {
+        check_listed(&run.actions, || {
+            let live = self.waiting_cmds == 0
+                && self.cmd_lock.try_lock().is_ok()
+                && self
+                    .tv
+                    .as_ref()
+                    .is_some_and(|tv| tv.is_open(Protocol::Mrp) && tv.now_playing_known());
+            self.np
+                .as_ref()
+                .filter(|_| live)
+                .map(watch::Receiver::borrow)
+        })
     }
 
     /// Start a connect for a command if there is no connection. The core can send a command
@@ -3070,12 +3093,8 @@ impl AppleTvActor {
     fn log_failure(&self, cmd_id: &str, e: &ServiceError, send_again: bool) {
         match e {
             // The device refused it in its current state, or the item is gone, for example
-            // from Up Next. The user cannot fix it on the Remote.
-            ServiceError::NotSupported(_)
-            | ServiceError::BadRequest(_)
-            | ServiceError::NotFound(_) => {
-                info!("[{}] {cmd_id} not run: {e}", self.cfg.name);
-            }
+            // from Up Next.
+            e if e.is_refusal() => info!("[{}] {cmd_id} not run: {e}", self.cfg.name),
             _ if send_again => info!("[{}] {cmd_id} failed: {e}", self.cfg.name),
             _ => warn!("[{}] {cmd_id} failed: {e}", self.cfg.name),
         }
@@ -3919,6 +3938,37 @@ mod tests {
             let _ = step(&actor, stop).await;
             assert!(flag.load(Ordering::Relaxed), "{what} stops the wait");
         }
+    }
+
+    /// Without a connection, a now playing channel does not refuse.
+    #[actix::test]
+    async fn unlisted_without_connection_does_not_refuse() {
+        let actor = idle_actor("unlisted", None);
+        let results = actor
+            .send(Run(|act: &mut AppleTvActor| {
+                let mut np = NowPlaying::default();
+                np.commands = vec![ratv::mrp::Command::Play];
+                act.np = Some(watch::channel(np).1);
+                [
+                    command(
+                        EntityKind::MediaPlayer,
+                        "shuffle",
+                        serde_json::json!({ "shuffle": true }),
+                    ),
+                    command(
+                        EntityKind::MediaPlayer,
+                        "repeat",
+                        serde_json::json!({ "repeat": "ALL" }),
+                    ),
+                ]
+                .map(|msg| {
+                    let run = AppleTvActor::parse(&msg).expect("parse");
+                    act.refuse_unlisted(&run)
+                })
+            }))
+            .await
+            .expect("send");
+        assert_eq!([Ok(()), Ok(())], results);
     }
 
     #[actix::test]

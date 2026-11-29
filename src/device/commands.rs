@@ -8,8 +8,11 @@ use crate::device::state::{Power, Snapshot};
 use crate::entities::media_player::{Action, SelectOp, Swipe};
 use crate::entities::{SelectKind, select};
 use crate::errors::ServiceError;
-use ratv::mrp::{LanguageOption, PlaybackState, RepeatMode, ShuffleMode, language_index};
+use ratv::mrp::{
+    Command, LanguageOption, NowPlaying, PlaybackState, RepeatMode, ShuffleMode, language_index,
+};
 use ratv::{AppleTv, Key, Protocol};
+use std::ops::Deref;
 use std::time::Duration;
 
 /// Skip interval in seconds if the app does not report one.
@@ -297,11 +300,55 @@ impl Planner<'_> {
     }
 }
 
-/// Fail fast when nothing plays, with a text that says why.
+/// Refuse shuffle and repeat that the app does not list. The driver answers the Remote before
+/// the run starts, so this runs before the answer. `live` gives the now playing value that the
+/// run will see, or `None` if that is not known. It is read only when an action needs the list.
+/// Passes without a value or with an empty list.
+pub fn check_listed<N: Deref<Target = NowPlaying>>(
+    actions: &[Action],
+    live: impl FnOnce() -> Option<N>,
+) -> Result<(), ServiceError> {
+    let mut needed = actions.iter().filter_map(listed_command).peekable();
+    if needed.peek().is_none() {
+        return Ok(());
+    }
+    let Some(np) = live() else {
+        return Ok(());
+    };
+    let commands = &np.commands;
+    // Same rule as ratv `Support::of`. The text comes from `ServiceError::from`.
+    if commands.is_empty() {
+        return Ok(());
+    }
+    needed
+        .find(|c| !commands.contains(c))
+        .map_or(
+            Ok(()),
+            |command| Err(ratv::Error::NotListed(command).into()),
+        )
+}
+
+/// Command that the app must list for the action, as ratv checks it.
+const fn listed_command(action: &Action) -> Option<Command> {
+    match action {
+        Action::Shuffle(_) | Action::Select(SelectKind::Shuffle, _) => {
+            Some(Command::ChangeShuffleMode)
+        }
+        Action::Repeat(_) | Action::Select(SelectKind::Repeat, _) => {
+            Some(Command::ChangeRepeatMode)
+        }
+        _ => None,
+    }
+}
+
+/// Fail fast when nothing plays, with a text that says why. Runs when the call is planned,
+/// after the answer to the Remote, so its error is only logged. The snapshot list can lag the
+/// live list for a short time.
 ///
 /// ratv sends shuffle and repeat without a command list, and refuses a rate without one with
 /// the same error as an app that does not list it. With a list, ratv checks all three, see
-/// `ServiceError::from`.
+/// `ServiceError::from`. [`check_listed`] refuses unlisted shuffle and repeat before the answer
+/// while the list is live.
 fn check_support(s: &Snapshot, call: &Call) -> Result<(), ServiceError> {
     if !s.commands.is_empty() {
         return Ok(());
@@ -469,7 +516,6 @@ pub async fn exec(tv: &AppleTv, call: Call) -> Result<(), ratv::Error> {
 mod tests {
     use super::*;
     use crate::device::state::AppInfo;
-    use ratv::mrp::Command;
 
     fn plan(s: &Snapshot, seek: &mut Option<Seek>, actions: &[Action]) -> Vec<Call> {
         let mut p = Planner {
@@ -691,6 +737,47 @@ mod tests {
                     Action::Shuffle(ShuffleMode::Songs)
                 ]
             )
+        );
+    }
+
+    #[test]
+    fn check_listed_refuses_unlisted_shuffle_and_repeat() {
+        let shuffle = Action::Select(SelectKind::Shuffle, SelectOp::Option("Songs".into()));
+        let repeat = Action::Select(SelectKind::Repeat, SelectOp::Option("All".into()));
+        let actions = [
+            Action::Shuffle(ShuffleMode::Songs),
+            shuffle.clone(),
+            Action::Repeat(RepeatMode::All),
+            repeat.clone(),
+        ];
+        let mut np = NowPlaying::default();
+        // Without a list, the plan and ratv decide.
+        assert_eq!(Ok(()), check_listed(&actions, || Some(&np)));
+        np.commands = vec![Command::Play, Command::ChangeRepeatMode];
+        let refused = |what: &str| {
+            Err(ServiceError::NotSupported(format!(
+                "The app does not support {what}"
+            )))
+        };
+        for action in [Action::Shuffle(ShuffleMode::Songs), shuffle] {
+            let run = [Action::Play, action];
+            assert_eq!(refused("shuffle"), check_listed(&run, || Some(&np)));
+            // Without the value the run will see, nothing is refused.
+            assert_eq!(Ok(()), check_listed(&run, || None::<&NowPlaying>));
+        }
+        for action in [Action::Repeat(RepeatMode::All), repeat] {
+            assert_eq!(Ok(()), check_listed(&[action], || Some(&np)));
+        }
+        np.commands = vec![Command::ChangeShuffleMode];
+        assert_eq!(refused("repeat"), check_listed(&actions, || Some(&np)));
+        np.commands.push(Command::ChangeRepeatMode);
+        assert_eq!(Ok(()), check_listed(&actions, || Some(&np)));
+        // Other actions do not read `live`.
+        assert_eq!(
+            Ok(()),
+            check_listed(&[Action::Play], || -> Option<&NowPlaying> {
+                panic!("live read")
+            })
         );
     }
 

@@ -30,10 +30,10 @@ impl WsConn {
         request: &mut WsMessage,
         controller_addr: &Addr<Controller>,
     ) -> Result<Request<Controller, R2RequestMsg>, ServiceError> {
-        let msg = request
-            .msg
-            .as_deref()
-            .ok_or_else(|| ServiceError::BadRequest("Missing property: msg".into()))?;
+        let Some(msg) = request.msg.as_deref() else {
+            warn!("[{session_id}] Request without msg");
+            return Err(ServiceError::BadRequest("Missing property: msg".into()));
+        };
 
         debug!("[{session_id}] Got request: {msg}");
 
