@@ -291,6 +291,8 @@ pub struct Ctx {
     pub was_on: bool,
     /// Questions to the owner in the current step and the answers, for the report.
     pub answers: Vec<String>,
+    /// Notes of the current step, for the report.
+    pub notes: Vec<String>,
     /// Speech for the Siri checks, 16 kHz mono 16 bit PCM with the silence. Made once.
     pub siri_pcm: Option<Vec<u8>>,
     /// Lines of the terminal, from [`checks::stdin_lines`].
@@ -367,6 +369,12 @@ impl Ctx {
             line.push_str(&self.answers.join("; "));
             line.push(']');
             self.answers.clear();
+        }
+        if !self.notes.is_empty() {
+            line.push_str(" [note: ");
+            line.push_str(&self.notes.join("; "));
+            line.push(']');
+            self.notes.clear();
         }
         println!("{line}");
         self.report.push(line);
@@ -513,6 +521,7 @@ async fn main() {
         key: String::new(),
         was_on: true,
         answers: Vec::new(),
+        notes: Vec::new(),
         declined: None,
         played_app: None,
         siri_pcm: None,

@@ -9,7 +9,7 @@
 
 use crate::driver::log::{DriverLog, RawLog, driver_log, has_any, log_after};
 use crate::driver::{Driver, LogMark, RustLog};
-use crate::oracle::{self, Content, Modes, Oracle};
+use crate::oracle::{self, Content, Modes, NO_ORACLE_MRP, Oracle};
 use crate::ws::{Client, field_ids, field_value};
 use crate::{Check, Ctx, Fail};
 use actix_ws_client::WebSocketConfig;
@@ -204,9 +204,6 @@ fn oracle(ctx: &Ctx) -> Result<&Oracle, Fail> {
         .ok_or_else(|| Fail::skip("no second connection to compare with"))
 }
 
-/// Skip text when the second connection has no MRP.
-const NO_ORACLE_MRP: &str = "the second connection has no MRP";
-
 /// The oracle with an open MRP connection, or a skip. The command list, shuffle, repeat and the
 /// rate come only over MRP, so read them through this.
 fn oracle_mrp(ctx: &Ctx) -> Result<&Oracle, Fail> {
@@ -216,6 +213,31 @@ fn oracle_mrp(ctx: &Ctx) -> Result<&Oracle, Fail> {
     } else {
         Err(Fail::skip(NO_ORACLE_MRP))
     }
+}
+
+/// Open the second connection again if its MRP or Companion is closed, for example after the
+/// Apple TV closed MRP in standby. Turns the Apple TV on first, see [`driver_on`]. Skips without a
+/// second connection, when the new connection fails, or when it has no MRP. After a failed connect
+/// the old connection stays. Other errors, for example from `on`, the power wait or the 3 s
+/// listen, are a FAIL.
+async fn reopen_oracle(ctx: &mut Ctx) -> Result<(), Fail> {
+    let o = oracle(ctx)?;
+    if o.has_mrp() && o.has_companion() {
+        return Ok(());
+    }
+    // The power wait reads Companion of the second connection: wait with the new one.
+    let woke = driver_on(ctx).await?;
+    reconnect_oracle(ctx).await.map_err(|e| {
+        if e.skip {
+            Fail::skip(format!("second connection not open again: {}", e.msg))
+        } else {
+            e
+        }
+    })?;
+    if woke {
+        wait_power(ctx, true, 10).await?;
+    }
+    oracle_mrp(ctx).map(|_| ())
 }
 
 // ---------------------------------------------------------------- setup
@@ -524,9 +546,21 @@ fn decline(ctx: &mut Ctx, need: Content, reason: String) {
 /// Check that the Apple TV plays `need`. If not, open the app that played before when nothing
 /// plays or the item has no title, then ask the owner until it is right or the owner skips.
 /// When MRP of the second connection shows the content, it waits up to 10 s for the driver.
+/// First it opens the second connection again if its MRP or Companion is closed, see
+/// [`reopen_oracle`]. If that skips, it adds a note to the step result and goes on with what is
+/// open.
 /// Without the second connection or its MRP, only the driver state counts, at once, see
 /// [`need_playback`].
 async fn need_content(ctx: &mut Ctx, need: Content, seen: PlaybackSeen) -> Result<(), Fail> {
+    if ctx.oracle.is_some()
+        && let Err(e) = reopen_oracle(ctx).await
+    {
+        if !e.skip {
+            return Err(e);
+        }
+        ctx.notes
+            .push(format!("{e}, the check goes on with less to compare"));
+    }
     if !has_mrp(ctx) {
         return need_playback(ctx, seen);
     }
@@ -738,11 +772,7 @@ pub async fn states(ctx: &mut Ctx) -> Check {
                 .as_ref()
                 .and_then(Oracle::active_app)
                 .map(str::to_owned);
-            let closed = closed_lines(&ctx.driver, mark);
-            ensure!(
-                closed.is_empty(),
-                "a driver connection closed when the second connection started: {closed}"
-            );
+            driver_kept(ctx, mark)?;
             ensure!(
                 mp_state(ctx) != "UNAVAILABLE",
                 "the media player is UNAVAILABLE after the second connection started"
@@ -1149,16 +1179,26 @@ async fn wait_power(ctx: &mut Ctx, awake: bool, secs: u64) -> Result<(), Fail> {
     Ok(())
 }
 
+/// Turn the Apple TV on if the driver shows OFF, see [`driver_on`], and wait until the second
+/// connection reports it awake.
 async fn turn_on(ctx: &mut Ctx) -> Result<(), Fail> {
+    if driver_on(ctx).await? {
+        wait_power(ctx, true, 10).await?;
+    }
+    Ok(())
+}
+
+/// Send `on` if the driver shows OFF and wait until it does not. Returns true if it sent `on`.
+async fn driver_on(ctx: &mut Ctx) -> Result<bool, Fail> {
     if mp_state(ctx) != "OFF" {
-        return Ok(());
+        return Ok(false);
     }
     mp_command(ctx, "on", json!({})).await?;
     let mp = ctx.mp();
     ctx.client
         .wait_attr(&mp, "state", 15, |v| v != "OFF")
         .await?;
-    wait_power(ctx, true, 10).await
+    Ok(true)
 }
 
 pub async fn power(ctx: &mut Ctx) -> Check {
@@ -2499,11 +2539,8 @@ async fn set_device_rate(
 
 /// Speeds set on the Apple TV: 1.5x shows PLAYING, 2x is shown as information.
 pub async fn speed(ctx: &mut Ctx) -> Check {
-    oracle(ctx)?;
-    // ratv sets the rate over MRP.
-    if !has_mrp(ctx) {
-        return Err(Fail::skip("the second connection has no MRP"));
-    }
+    // ratv sets the rate over MRP, so skip without it. `need_content` goes on without it.
+    reopen_oracle(ctx).await?;
     need_content(ctx, Content::Playing, PlaybackSeen::Driver).await?;
     let before = stable_playback(ctx).await?;
     let result = speeds(ctx, before == "PAUSED").await;
@@ -2696,7 +2733,8 @@ fn refusal(name: &str, response: &Value, took: Duration) -> Result<u128, Fail> {
 /// and repeat at once with the NotSupported error, ratv refuses the rate at once, and nothing
 /// changes on the Apple TV.
 pub async fn unlisted(ctx: &mut Ctx) -> Check {
-    oracle_mrp(ctx)?;
+    // The command list comes over MRP, so skip without it. `need_content` goes on without it.
+    reopen_oracle(ctx).await?;
     let (names, state) = need_unlisted(ctx).await?;
     let mut notes = Vec::with_capacity(names.len() + 1);
     for name in names {
@@ -3224,7 +3262,7 @@ async fn wait_home(ctx: &mut Ctx, mark: LogMark) -> Result<String, Fail> {
             "the app removed its item on HOME: no old item is left to test",
         )),
         None => Ok(format!(
-            "Home Screen {seen} ms after HOME, item not known: no MRP on the second connection"
+            "Home Screen {seen} ms after HOME, item not known: {NO_ORACLE_MRP}"
         )),
     }
 }
@@ -4184,9 +4222,13 @@ pub async fn driver_restart(ctx: &mut Ctx) -> Check {
         if !old_item {
             return Err(e);
         }
-        reconnect_oracle(ctx)
-            .await
-            .map_err(|r| Fail::new(format!("{}; second connection not open again: {r}", e.msg)))?;
+        reconnect_oracle(ctx).await.map_err(|r| {
+            if r.skip {
+                Fail::new(format!("{}; second connection not open again: {r}", e.msg))
+            } else {
+                Fail::new(format!("{}; {r}", e.msg))
+            }
+        })?;
         verify(ctx, 10)
             .await
             .map_err(|e| Fail::new(format!("{} (with a new second connection)", e.msg)))?;
@@ -4465,15 +4507,30 @@ fn bad_files(ctx: &Ctx) -> Vec<std::path::PathBuf> {
         .collect()
 }
 
-/// Close the second connection and open a new one, then wait 3 s for its state.
+/// Open a new second connection, then close the old one and use the new one. Waits 3 s for the
+/// state of the new connection. A connect failure is a skip with the connect error, and the old
+/// connection stays.
 async fn reconnect_oracle(ctx: &mut Ctx) -> Result<(), Fail> {
     let address = ctx.opt.address.ok_or_else(|| Fail::new("no address"))?;
-    if let Some(old) = ctx.oracle.take() {
+    let new = Oracle::connect(address, &ctx.opt.credentials)
+        .await
+        .map_err(|e| Fail::skip(e.msg))?;
+    if let Some(old) = ctx.oracle.replace(new) {
         old.close().await;
     }
-    ctx.oracle = Some(Oracle::connect(address, &ctx.opt.credentials).await?);
     // Time for the new connection to get the state of the Apple TV, like in `states`.
     ctx.client.listen(3).await
+}
+
+/// FAIL if a driver connection to the Apple TV closed after `mark`, when the second connection
+/// started.
+fn driver_kept(ctx: &Ctx, mark: LogMark) -> Result<(), Fail> {
+    let closed = closed_lines(&ctx.driver, mark);
+    ensure!(
+        closed.is_empty(),
+        "a driver connection closed when the second connection started: {closed}"
+    );
+    Ok(())
 }
 
 /// Driver log lines when the connection to the Apple TV closes.
@@ -4523,8 +4580,9 @@ pub async fn atv_restart(ctx: &mut Ctx) -> Check {
     let available = start.elapsed().as_millis();
     // The second connection closed with the restart.
     let oracle = match reconnect_oracle(ctx).await {
-        Ok(()) => "",
-        Err(_) => ", second connection not open again",
+        Ok(()) => String::new(),
+        Err(e) if e.skip => format!(", second connection not open again: {e}"),
+        Err(e) => format!(", second connection open again, then: {e}"),
     };
     Ok(format!(
         "closed after {closed_ms} ms, connected after {joined_ms} ms, {state} after \
@@ -4548,11 +4606,10 @@ pub async fn third_party(ctx: &mut Ctx) -> Check {
     if !terminal() {
         return Err(Fail::skip(NO_TERMINAL));
     }
+    // Before `turn_on`: it reads Companion of the second connection, which can be closed.
+    reopen_oracle(ctx).await?;
     turn_on(ctx).await?;
-    let o = oracle(ctx)?;
-    if !o.has_mrp() {
-        return Err(Fail::skip("no MRP on the second connection"));
-    }
+    let o = oracle_mrp(ctx)?;
     let youtube = o
         .app_name(YOUTUBE)
         .map(str::to_owned)
@@ -4645,9 +4702,9 @@ pub async fn third_party(ctx: &mut Ctx) -> Check {
     // Without the paused item, nothing from YouTube can update now playing in the window, so the
     // check proves less.
     let item = match oracle(ctx)?.has_item() {
-        Some(true) => "the paused item stayed",
-        Some(false) => "the paused item is gone",
-        None => "item unknown: no MRP on the second connection",
+        Some(true) => "the paused item stayed".to_owned(),
+        Some(false) => "the paused item is gone".to_owned(),
+        None => format!("item unknown: {NO_ORACLE_MRP}"),
     };
     press(ctx, "HOME").await?;
     Ok(format!(

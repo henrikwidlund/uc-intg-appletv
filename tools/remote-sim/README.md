@@ -77,6 +77,13 @@ Some checks in detail:
   (or repeat), and the modes on the Apple TV must not change. If the app does not list rate 1.5, the
   second connection tries to set it: ratv must refuse it in less than 500 ms with `NotListed`,
   and the rate must not change.
+- If MRP or Companion of the second connection is closed, checks that need content (`playback`,
+  `languages`, `artwork`, `wake_command`, `wake_artwork`, `speed`, `unlisted`, `home_playing`,
+  `wake_home`) and `third_party` turn the Apple TV on and open the second connection again. If the
+  new connection fails, `speed`, `unlisted` and `third_party` skip, and the other checks add a note
+  to the result and compare less. Other errors fail the check. `power`, `siri_wake` and
+  `siri_direct` do not open the second connection again: they need its Companion connection,
+  which stays open in standby.
 - `atv_restart` asks you to restart the Apple TV and measures the reconnect. It runs only with
   `--only atv_restart`.
 

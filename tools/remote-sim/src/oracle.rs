@@ -20,6 +20,9 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 /// Client name shown on the Apple TV.
 const NAME: &str = "remote-sim";
 
+/// Text when the second connection has no MRP.
+pub const NO_ORACLE_MRP: &str = "the second connection has no MRP";
+
 /// Content that a check needs on the Apple TV. The order is used only to not ask again after a
 /// decline: a check skips when the owner declined its content or an earlier variant.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -235,6 +238,11 @@ impl Oracle {
         self.tv.siri_enabled()
     }
 
+    /// True if the Companion connection is open.
+    pub fn has_companion(&self) -> bool {
+        self.tv.is_open(Protocol::Companion)
+    }
+
     /// True if the MRP connection is open.
     pub fn has_mrp(&self) -> bool {
         self.tv.is_open(Protocol::Mrp)
@@ -243,7 +251,7 @@ impl Oracle {
     /// What the current item lacks for `need`. `None` if it has all of it. Needs MRP.
     pub fn missing(&self, need: Content) -> Option<String> {
         if !self.tv.is_open(Protocol::Mrp) {
-            return Some("no MRP on the second connection".into());
+            return Some(NO_ORACLE_MRP.into());
         }
         let rx = self.tv.now_playing();
         let np = rx.borrow();
@@ -421,7 +429,7 @@ fn ensure_protocols(tv: &AppleTv) -> Result<(), Fail> {
     match (tv.companion().is_some(), tv.mrp().is_some()) {
         (true, true) => Ok(()),
         (false, _) => Err(Fail::new("the second connection has no Companion")),
-        (_, false) => Err(Fail::new("the second connection has no MRP")),
+        (_, false) => Err(Fail::new(NO_ORACLE_MRP)),
     }
 }
 
