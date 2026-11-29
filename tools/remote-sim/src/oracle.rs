@@ -10,7 +10,7 @@
 use crate::Fail;
 use ratv::companion::{App, AttentionState};
 use ratv::discovery::{MDNS_PORT, ScanOptions, scan};
-use ratv::mrp::{NowPlaying, PlaybackState, Volume};
+use ratv::mrp::{Command, NowPlaying, PlaybackState, RepeatMode, ShuffleMode, Volume};
 use ratv::{AppleTv, ClientOptions, Credentials, Endpoints, ExposeSecret, PairOptions, Protocol};
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
@@ -51,6 +51,9 @@ impl Content {
         }
     }
 }
+
+/// Shuffle and repeat modes as the Apple TV reports them.
+pub type Modes = (Option<ShuffleMode>, Option<RepeatMode>);
 
 pub struct Oracle {
     tv: AppleTv,
@@ -170,6 +173,29 @@ impl Oracle {
     /// than 1.0.
     pub fn playback_speeds(&self) -> Vec<f32> {
         self.tv.now_playing().borrow().playback_speeds()
+    }
+
+    /// Number of commands that the app lists, without a copy of now playing. 0 if nothing
+    /// plays or the app sent no list.
+    pub fn command_count(&self) -> usize {
+        self.tv.now_playing().borrow().commands.len()
+    }
+
+    /// True if the app lists `command`, without a copy of now playing.
+    pub fn supports(&self, command: Command) -> bool {
+        self.tv.now_playing().borrow().supports(command)
+    }
+
+    /// Shuffle and repeat modes, without a copy of now playing.
+    pub fn shuffle_repeat(&self) -> Modes {
+        let rx = self.tv.now_playing();
+        let np = rx.borrow();
+        (np.shuffle, np.repeat)
+    }
+
+    /// All rates that the app lists for the rate command, also scan rates.
+    pub fn supported_rates(&self) -> Vec<f32> {
+        self.tv.now_playing().borrow().supported_rates.clone()
     }
 
     /// Send speech to Siri over this connection, not through the driver, like the `remote`

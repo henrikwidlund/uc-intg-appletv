@@ -39,7 +39,7 @@ use std::time::Instant;
 use ws::Client;
 
 /// All steps in the order of [`run`].
-const STEPS: [&str; 40] = [
+const STEPS: [&str; 41] = [
     "metadata",
     "setup_input",
     "setup",
@@ -60,6 +60,7 @@ const STEPS: [&str; 40] = [
     "wake_command",
     "wake_artwork",
     "speed",
+    "unlisted",
     "home_playing",
     "wake_home",
     "third_party",
@@ -713,6 +714,7 @@ async fn middle_steps(ctx: &mut Ctx) {
     ctx.step("wake_command", checks::wake_command).await;
     ctx.step("wake_artwork", checks::wake_artwork).await;
     ctx.step("speed", checks::speed).await;
+    ctx.step("unlisted", checks::unlisted).await;
     ctx.step("home_playing", checks::home_playing).await;
     ctx.step("wake_home", checks::wake_home).await;
     // Needs a person, so only with `--only third_party`.

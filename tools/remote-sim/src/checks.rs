@@ -9,7 +9,7 @@
 
 use crate::driver::log::{DriverLog, RawLog, driver_log, has_any, log_after};
 use crate::driver::{Driver, LogMark, RustLog};
-use crate::oracle::{self, Content, Oracle};
+use crate::oracle::{self, Content, Modes, Oracle};
 use crate::ws::{Client, field_ids, field_value};
 use crate::{Check, Ctx, Fail};
 use actix_ws_client::WebSocketConfig;
@@ -202,6 +202,20 @@ fn oracle(ctx: &Ctx) -> Result<&Oracle, Fail> {
     ctx.oracle
         .as_ref()
         .ok_or_else(|| Fail::skip("no second connection to compare with"))
+}
+
+/// Skip text when the second connection has no MRP.
+const NO_ORACLE_MRP: &str = "the second connection has no MRP";
+
+/// The oracle with an open MRP connection, or a skip. The command list, shuffle, repeat and the
+/// rate come only over MRP, so read them through this.
+fn oracle_mrp(ctx: &Ctx) -> Result<&Oracle, Fail> {
+    let oracle = oracle(ctx)?;
+    if oracle.has_mrp() {
+        Ok(oracle)
+    } else {
+        Err(Fail::skip(NO_ORACLE_MRP))
+    }
 }
 
 // ---------------------------------------------------------------- setup
@@ -2608,6 +2622,255 @@ async fn speeds(ctx: &mut Ctx, paused: bool) -> Check {
     Ok(notes.join(", ") + ", " + reset)
 }
 
+/// Longest time for a refusal of a command that the app does not list. Nothing goes to the
+/// Apple TV, so only the work of the driver and ratv counts. 500 ms is well under the 1 s that
+/// ratv waits for the command list after the MRP connect, so such a wait fails the check. It is
+/// also far under the 10 s command limit of the driver.
+const REFUSE_LIMIT: Duration = Duration::from_millis(500);
+
+/// Rate for the rate part of [`unlisted`]. The Apple TV app on tvOS 27.2.1 lists only scan
+/// rates.
+const UNLISTED_RATE: f32 = 1.5;
+
+/// Media player commands and the MRP commands that the driver sends for them.
+const MODE_COMMANDS: [(&str, ratv::mrp::Command); 2] = [
+    ("shuffle", ratv::mrp::Command::ChangeShuffleMode),
+    ("repeat", ratv::mrp::Command::ChangeRepeatMode),
+];
+
+/// Names of the [`MODE_COMMANDS`] that the app does not list. `None` if the app lists no
+/// command: the driver then refuses because nothing plays.
+fn unlisted_names(
+    count: usize,
+    supports: impl Fn(ratv::mrp::Command) -> bool,
+) -> Option<Vec<&'static str>> {
+    (count > 0).then(|| {
+        MODE_COMMANDS
+            .iter()
+            .filter(|(_, c)| !supports(*c))
+            .map(|(name, _)| *name)
+            .collect()
+    })
+}
+
+/// Parameters of the media player command `name` that change the mode `before`, and the
+/// parameters that set it back. Albums shuffle is set back as songs shuffle: the media player
+/// has only on and off.
+fn mode_params(name: &str, before: Modes) -> (Value, Value) {
+    use ratv::mrp::{RepeatMode, ShuffleMode};
+    if name == "shuffle" {
+        let on = matches!(before.0, Some(ShuffleMode::Songs | ShuffleMode::Albums));
+        (json!({ "shuffle": !on }), json!({ "shuffle": on }))
+    } else {
+        let now = match before.1 {
+            Some(RepeatMode::All) => "ALL",
+            Some(RepeatMode::One) => "ONE",
+            _ => "OFF",
+        };
+        let other = if now == "OFF" { "ALL" } else { "OFF" };
+        (json!({ "repeat": other }), json!({ "repeat": now }))
+    }
+}
+
+/// Check the response to the media player command `name` that the app does not list: code 501,
+/// NOT_IMPLEMENTED and "The app does not support {name}", in less than [`REFUSE_LIMIT`].
+/// Returns the time in ms.
+fn refusal(name: &str, response: &Value, took: Duration) -> Result<u128, Fail> {
+    let data = &response["msg_data"];
+    let expected = format!("The app does not support {name}");
+    ensure!(
+        response["code"] == 501 && data["code"] == "NOT_IMPLEMENTED" && data["message"] == expected,
+        "{name}: code {}, {data}, expected 501 NOT_IMPLEMENTED {expected:?}",
+        response["code"]
+    );
+    ensure!(
+        took < REFUSE_LIMIT,
+        "{name} refused after {} ms, limit {} ms",
+        took.as_millis(),
+        REFUSE_LIMIT.as_millis()
+    );
+    Ok(took.as_millis())
+}
+
+/// Shuffle, repeat and a rate that the playing app does not list: the driver refuses shuffle
+/// and repeat at once with the NotSupported error, ratv refuses the rate at once, and nothing
+/// changes on the Apple TV.
+pub async fn unlisted(ctx: &mut Ctx) -> Check {
+    oracle_mrp(ctx)?;
+    let (names, state) = need_unlisted(ctx).await?;
+    let mut notes = Vec::with_capacity(names.len() + 1);
+    for name in names {
+        notes.push(refused_mode(ctx, name).await?);
+    }
+    notes.push(unlisted_rate(ctx, state == "PAUSED").await?);
+    Ok(notes.join(", "))
+}
+
+/// Wait for content whose app lists commands, but not shuffle or not repeat. Until then, ask the
+/// owner to start a video in the Apple TV app, or skip. Returns the names of the
+/// [`MODE_COMMANDS`] that the app does not list, and the state from [`stable_playback`].
+async fn need_unlisted(ctx: &mut Ctx) -> Result<(Vec<&'static str>, String), Fail> {
+    let mut keys = Ask::Action {
+        done: "it plays",
+        skip: SKIP_CHECK,
+    };
+    loop {
+        need_content(ctx, Content::Playing, PlaybackSeen::Driver).await?;
+        // The driver and the second connection agree on the play state.
+        let state = stable_playback(ctx).await?;
+        // Without MRP there is no command list, and another video does not help.
+        let oracle = oracle_mrp(ctx)?;
+        let names = unlisted_names(oracle.command_count(), |c| oracle.supports(c));
+        let why = match names {
+            Some(names) if !names.is_empty() => return Ok((names, state)),
+            Some(_) => "lists shuffle and repeat",
+            None => "lists no commands",
+        };
+        let now = oracle.now_text().unwrap_or_else(|| "an item".to_owned());
+        let reason = format!("{now}: the app {why}");
+        let text = format!(
+            "Now playing: {now}. The app {why}. Open a video in the Apple TV app, start it and \
+             wait until it plays."
+        );
+        match ask(ctx, keys, &text).await? {
+            Answer::Done => {}
+            Answer::NoTerminal => return Err(Fail::skip(format!("{reason}, {NO_TERMINAL}"))),
+            Answer::NoInput => return Err(Fail::skip(format!("{reason} (no input)"))),
+            Answer::Skip | Answer::Yes | Answer::No => {
+                return Err(Fail::skip(format!("{reason}, the owner skipped")));
+            }
+        }
+        // Time for the new item to load.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let o = oracle_mrp(ctx)?;
+            if unlisted_names(o.command_count(), |c| o.supports(c)).is_some_and(|n| !n.is_empty()) {
+                break;
+            }
+            ctx.client.listen_ms(500).await?;
+        }
+        keys = Ask::Action {
+            done: "check again",
+            skip: SKIP_CHECK,
+        };
+    }
+}
+
+/// Send the media player command `name` (shuffle or repeat) that the app does not list. The
+/// driver must refuse it, see [`refusal`], and the modes on the Apple TV must not change, see
+/// [`same_modes`]. On any other outcome, the old mode is sent back.
+async fn refused_mode(ctx: &mut Ctx, name: &'static str) -> Result<String, Fail> {
+    let before = oracle_mrp(ctx)?.shuffle_repeat();
+    let (params, restore) = mode_params(name, before);
+    let mp = ctx.mp();
+    let outcome: Result<String, Fail> = async {
+        let (response, took) = ctx
+            .client
+            .command("media_player", &mp, name, params)
+            .await?;
+        let ms = refusal(name, &response, took)?;
+        // Time for a mode change to show on the second connection.
+        ctx.client.listen(1).await?;
+        let after = oracle_mrp(ctx)?.shuffle_repeat();
+        ensure!(
+            same_modes(before, after),
+            "{name}: the modes changed on the Apple TV: {before:?} -> {after:?}"
+        );
+        Ok(format!("{name} refused in {ms} ms"))
+    }
+    .await;
+    if outcome.is_err() {
+        // Best effort, the first error is returned. The driver refuses the old mode too if the
+        // app does not list the command.
+        let _ = ctx.client.command("media_player", &mp, name, restore).await;
+    }
+    outcome
+}
+
+/// True if the modes are the same. An unknown mode counts as off, as on the driver, so a late
+/// report of off is not a change.
+fn same_modes(a: Modes, b: Modes) -> bool {
+    use ratv::mrp::{RepeatMode, ShuffleMode};
+    let off = |m: Modes| {
+        (
+            m.0.unwrap_or(ShuffleMode::Off),
+            m.1.unwrap_or(RepeatMode::Off),
+        )
+    };
+    off(a) == off(b)
+}
+
+/// True if both rates are known and differ by 0.01 or more. A rate that is reported late is not
+/// a change.
+fn rate_changed(a: Option<f32>, b: Option<f32>) -> bool {
+    matches!((a, b), (Some(a), Some(b)) if (a - b).abs() >= 0.01)
+}
+
+/// Set [`UNLISTED_RATE`] through the second connection when the app does not list it. ratv must
+/// refuse it in less than [`REFUSE_LIMIT`] with `NotListed(ChangePlaybackRate)`, and the rate on
+/// the Apple TV must not change, see [`rate_changed`]. On any other outcome, the rate is set
+/// back: PLAY, then PAUSE if `paused`. Returns a note, also when the app lists the rate and this
+/// part does not run.
+async fn unlisted_rate(ctx: &mut Ctx, paused: bool) -> Result<String, Fail> {
+    let oracle = oracle_mrp(ctx)?;
+    let rates = oracle.supported_rates();
+    if oracle.accepts_rate(UNLISTED_RATE) {
+        return Ok(format!(
+            "rate not tested: the app lists {UNLISTED_RATE}x, its rates: {rates:?}"
+        ));
+    }
+    let before = oracle.rate();
+    let outcome: Result<String, Fail> = async {
+        let start = Instant::now();
+        let result = oracle_mrp(ctx)?.set_rate(UNLISTED_RATE).await;
+        let took = start.elapsed();
+        match result {
+            Err(ratv::Error::NotListed(ratv::mrp::Command::ChangePlaybackRate)) => {}
+            // The MRP connection of the second connection closed: not an error of the driver.
+            Err(ratv::Error::NotConnected(_) | ratv::Error::Disconnected | ratv::Error::Closed) => {
+                return Err(Fail::skip(NO_ORACLE_MRP));
+            }
+            Ok(()) => {
+                return Err(Fail::new(format!(
+                    "rate {UNLISTED_RATE}x was sent, the app lists {rates:?}"
+                )));
+            }
+            Err(e) => {
+                return Err(Fail::new(format!(
+                    "rate {UNLISTED_RATE}x: {e}, expected NotListed(ChangePlaybackRate)"
+                )));
+            }
+        }
+        ensure!(
+            took < REFUSE_LIMIT,
+            "rate {UNLISTED_RATE}x refused after {} ms, limit {} ms",
+            took.as_millis(),
+            REFUSE_LIMIT.as_millis()
+        );
+        // Time for a rate change to show on the second connection.
+        ctx.client.listen(1).await?;
+        let after = oracle_mrp(ctx)?.rate();
+        ensure!(
+            !rate_changed(before, after),
+            "rate {UNLISTED_RATE}x refused, but the rate changed: {before:?} -> {after:?}"
+        );
+        Ok(format!(
+            "rate {UNLISTED_RATE}x refused in {} ms (listed: {rates:?})",
+            took.as_millis()
+        ))
+    }
+    .await;
+    if outcome.is_err() {
+        // Best effort, the first error is returned. PLAY ends any rate.
+        let _ = mp_command(ctx, "PLAY", json!({})).await;
+        let _ = wait_rate(ctx, 1.0).await;
+        if paused {
+            let _ = set_play_state(ctx, "PAUSED").await;
+        }
+    }
+    outcome
+}
+
 /// HOME while an app plays clears now playing on the driver, or the Apple TV stops the app.
 pub async fn home_playing(ctx: &mut Ctx) -> Check {
     need_content(ctx, Content::Playing, PlaybackSeen::Driver).await?;
@@ -4797,5 +5060,86 @@ mod tests {
         assert_eq!(Some(Answer::No), parse_answer(question, "n"));
         assert_eq!(Some(Answer::Skip), parse_answer(question, "s"));
         assert_eq!(None, parse_answer(question, ""));
+    }
+
+    #[test]
+    fn unlisted_modes() {
+        use ratv::mrp::Command;
+        assert_eq!(None, unlisted_names(0, |_| false), "no command list");
+        assert_eq!(
+            Some(vec!["shuffle", "repeat"]),
+            unlisted_names(1, |_| false)
+        );
+        let only_repeat = |c| c == Command::ChangeRepeatMode;
+        assert_eq!(Some(vec!["shuffle"]), unlisted_names(2, only_repeat));
+        assert_eq!(Some(Vec::new()), unlisted_names(2, |_| true));
+    }
+
+    #[test]
+    fn mode_params_change_and_restore() {
+        use ratv::mrp::{RepeatMode, ShuffleMode};
+        assert_eq!(
+            (json!({ "shuffle": true }), json!({ "shuffle": false })),
+            mode_params("shuffle", (None, None))
+        );
+        assert_eq!(
+            (json!({ "shuffle": false }), json!({ "shuffle": true })),
+            mode_params("shuffle", (Some(ShuffleMode::Albums), None))
+        );
+        assert_eq!(
+            (json!({ "repeat": "ALL" }), json!({ "repeat": "OFF" })),
+            mode_params("repeat", (None, Some(RepeatMode::Off)))
+        );
+        assert_eq!(
+            (json!({ "repeat": "OFF" }), json!({ "repeat": "ONE" })),
+            mode_params("repeat", (None, Some(RepeatMode::One)))
+        );
+    }
+
+    #[test]
+    fn refusal_needs_code_text_and_time() {
+        let fast = Duration::from_millis(20);
+        let response = |code, error, message| json!({ "code": code, "msg_data": { "code": error, "message": message } });
+        let ok = response(501, "NOT_IMPLEMENTED", "The app does not support shuffle");
+        assert_eq!(
+            20,
+            refusal("shuffle", &ok, fast).map_err(|e| e.msg).unwrap()
+        );
+        assert!(refusal("shuffle", &ok, REFUSE_LIMIT).is_err(), "slow");
+        assert!(refusal("repeat", &ok, fast).is_err(), "other name");
+        let nothing = response(
+            501,
+            "NOT_IMPLEMENTED",
+            "Nothing is playing: shuffle is not available",
+        );
+        assert!(refusal("shuffle", &nothing, fast).is_err());
+        let sent = json!({ "code": 200, "msg_data": {} });
+        assert!(refusal("shuffle", &sent, fast).is_err());
+    }
+
+    #[test]
+    fn rate_change_rule() {
+        assert!(!rate_changed(None, None));
+        assert!(!rate_changed(Some(1.0), Some(1.005)));
+        assert!(rate_changed(Some(1.0), Some(1.5)));
+        assert!(rate_changed(Some(0.0), Some(1.0)));
+        assert!(!rate_changed(None, Some(0.0)), "reported late");
+        assert!(!rate_changed(Some(1.0), None));
+    }
+
+    #[test]
+    fn unknown_mode_is_off() {
+        use ratv::mrp::{RepeatMode, ShuffleMode};
+        assert!(same_modes((None, None), (None, None)));
+        assert!(same_modes(
+            (None, None),
+            (Some(ShuffleMode::Off), Some(RepeatMode::Off))
+        ));
+        assert!(!same_modes((None, None), (Some(ShuffleMode::Songs), None)));
+        assert!(!same_modes((None, Some(RepeatMode::All)), (None, None)));
+        assert!(!same_modes(
+            (Some(ShuffleMode::Songs), None),
+            (Some(ShuffleMode::Albums), None)
+        ));
     }
 }

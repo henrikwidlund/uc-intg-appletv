@@ -45,6 +45,7 @@ The checks include:
 - Commands, artwork and Siri right after a wake from standby.
 - Home while an app plays.
 - Playback speeds set on the Apple TV.
+- Shuffle, repeat and rates that the playing app does not list.
 
 When the second connection shows the Home Screen and nothing plays, the checks accept a cleared
 title and source on the driver. `standby` requires title, image and source cleared.
@@ -69,6 +70,13 @@ Some checks in detail:
   off with _Save settings_. It checks that driver and ratv debug lines start and stop. Then it
   starts the driver with the option on. At the end it sets `settings.json` back, also after a
   failure, and starts the driver with `RUST_LOG` again.
+- `unlisted` needs an app that lists commands, but not shuffle or not repeat. The Apple TV app on
+  tvOS 27.2.1 is such an app. If the playing app lists both or no commands, it asks you to start a
+  video in the Apple TV app. It sends the shuffle and repeat commands that the app does not list.
+  The driver must answer in less than 500 ms with error 501 and "The app does not support shuffle"
+  (or repeat), and the modes on the Apple TV must not change. If the app does not list rate 1.5, the
+  second connection tries to set it: ratv must refuse it in less than 500 ms with `NotListed`,
+  and the rate must not change.
 - `atv_restart` asks you to restart the Apple TV and measures the reconnect. It runs only with
   `--only atv_restart`.
 
@@ -78,6 +86,8 @@ Some checks ask on the terminal:
 
 - To start the right video when it is missing.
 - To choose a speed on the TV when tvOS does not take it from the second connection.
+- To start a video in the Apple TV app when the playing app lists shuffle and repeat, or no
+  commands.
 - Whether Siri answered.
 
 The prompt says what each key does. For the Siri question, s + Enter does not wait for the answer.
