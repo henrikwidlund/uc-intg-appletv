@@ -37,10 +37,10 @@ async fn main() -> io::Result<()> {
     let loaded = config_store::load_settings(&settings.config_home);
     let driver_settings = loaded.as_ref().copied().unwrap_or_default();
     logging::init(driver_settings.debug_log);
+    info!("Starting {} {APP_VERSION}", built_info::PKG_NAME);
     if let Err(e) = &loaded {
         error!("{e}. Using the default settings");
     }
-    info!("Starting {} {APP_VERSION}", built_info::PKG_NAME);
     if driver_settings.debug_log && !logging::rust_log_sets_filter() {
         info!("Debug log is on");
     }

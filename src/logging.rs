@@ -457,8 +457,16 @@ mod tests {
     /// ratv logs with `tracing`. The driver needs these lines in its log, with the span.
     #[tokio::test]
     async fn ratv_log_lines_reach_the_log() {
+        // With only one dispatcher, `tracing` asks the dispatcher of the thread that first logs at
+        // a callsite whether the callsite is on. A test thread without a dispatcher then turns the
+        // callsite off for all threads. A second dispatcher that stays alive stops this.
+        static SECOND: OnceLock<tracing::Dispatch> = OnceLock::new();
+        SECOND.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new()));
         let (sub, capture) = subscriber(option_filter(true), false);
         let _guard = tracing::subscriber::set_default(sub);
+        // Another test thread can register a callsite before this dispatcher exists and store it
+        // as off after the rebuild of `set_default`. A second rebuild turns it on again.
+        tracing::callsite::rebuild_interest_cache();
         // Nothing listens on this port, so the connect fails fast (on Windows after about 2 s) and
         // ratv logs it. A fixed port can be in use on a test machine.
         let addr = std::net::TcpListener::bind("127.0.0.1:0")

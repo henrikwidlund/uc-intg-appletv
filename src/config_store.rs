@@ -503,7 +503,7 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
 /// messages can quote values of the file, for example credentials.
 fn read_error_text(path: &Path, e: &io::Error) -> String {
     e.get_ref()
-        .and_then(|i| i.downcast_ref::<serde_json::Error>())
+        .and_then(<dyn std::error::Error + Send + Sync>::downcast_ref::<serde_json::Error>)
         .map_or_else(
             || format!("Error reading {}: {e}", path.display()),
             |j| {
