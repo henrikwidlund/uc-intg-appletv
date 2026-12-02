@@ -148,6 +148,12 @@ impl Oracle {
         Ok(companion.power_state().await?)
     }
 
+    /// Power state from the Companion events, without a request. Unknown without Companion. Can
+    /// be old: [`power`](Self::power) asks the Apple TV.
+    pub fn last_power_state(&self) -> AttentionState {
+        self.tv.last_power_state()
+    }
+
     pub fn now_playing(&self) -> NowPlaying {
         self.tv.now_playing().borrow().clone()
     }

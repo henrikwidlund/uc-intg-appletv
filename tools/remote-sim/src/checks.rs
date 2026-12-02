@@ -13,6 +13,7 @@ use crate::oracle::{Content, Modes, NO_ORACLE_MRP, Oracle};
 use crate::ws::{Client, field_ids, field_value};
 use crate::{Check, Ctx, Fail};
 use actix_ws_client::WebSocketConfig;
+use ratv::companion::AttentionState;
 use ratv::mrp::{PlaybackState, same_rate};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -2433,6 +2434,109 @@ async fn wake_toggle(ctx: &mut Ctx) -> Check {
     Ok(format!(
         "{before} -> {toggled} once, connected after {took} ms{again}"
     ))
+}
+
+/// play_pause in the screensaver with a paused video wakes the Apple TV and plays the video.
+pub async fn screensaver_play(ctx: &mut Ctx) -> Check {
+    // The screensaver shows only in the Companion power state, the paused video only over MRP.
+    // `need_content` goes on without them.
+    reopen_oracle(ctx).await?;
+    if !oracle_mrp(ctx)?.has_companion() {
+        return Err(Fail::skip(
+            "the second connection has no Companion: the screensaver is not seen",
+        ));
+    }
+    need_content(ctx, Content::Playing, PlaybackSeen::Driver).await?;
+    let was = stable_playback(ctx).await?;
+    let result = screensaver_toggle(ctx).await;
+    // A screensaver that is still shown would block the next checks.
+    let left = leave_screensaver(ctx).await;
+    // Set the play state from before the check back, on all paths. The first error is returned.
+    let restore = set_play_state(ctx, &was).await;
+    let note = result?;
+    left?;
+    restore?;
+    Ok(note)
+}
+
+/// The part of [`screensaver_play`] after the content check. It leaves the video playing.
+async fn screensaver_toggle(ctx: &mut Ctx) -> Check {
+    set_play_state(ctx, "PAUSED").await?;
+    let mp = ctx.mp();
+    mp_command(ctx, "SCREENSAVER", json!({})).await?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        // From the power events, like the driver reads it.
+        let power = oracle(ctx)?.last_power_state();
+        if power == AttentionState::Screensaver {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(Fail::skip(format!(
+                "no screensaver 5 s after SCREENSAVER: power state {power:?}"
+            )));
+        }
+        ctx.client.listen_ms(250).await?;
+    }
+    // Time for the same event to reach the driver.
+    ctx.client.listen_ms(500).await?;
+    let mark = ctx.driver.log_len();
+    let start = Instant::now();
+    mp_command(ctx, "play_pause", json!({})).await?;
+    ctx.client.wait_text(&mp, "state", 10, "PLAYING").await?;
+    wait_playback(ctx, PlaybackState::Playing).await?;
+    let took = start.elapsed().as_millis();
+    // A second Menu would go back a screen and stop the video: it must still play 3 s later.
+    ctx.client.listen(3).await?;
+    // Asked, not from the events: a play without the wake can keep the screensaver on the screen.
+    let power = oracle(ctx)?.power().await.map_err(|e| Fail {
+        msg: format!("power state 3 s after play_pause: {}", e.msg),
+        ..e
+    })?;
+    ensure!(
+        power != AttentionState::Screensaver,
+        "the Apple TV still shows the screensaver"
+    );
+    let shown = mp_state(ctx);
+    ensure!(
+        shown == "PLAYING",
+        "state {shown} 3 s later, expected PLAYING"
+    );
+    if let Some(o) = ctx.oracle.as_ref() {
+        let device = o.playback_state();
+        ensure!(
+            entity_state(device) == "PLAYING",
+            "the Apple TV is {} 3 s later, expected PLAYING",
+            device_text(Some(device))
+        );
+    }
+    let log = driver_log(&ctx.driver, mark);
+    let sent = log.count(&["] play_pause -> "]);
+    ensure!(
+        sent == 1,
+        "{sent} 'play_pause ->' lines in the log, expected 1"
+    );
+    ensure!(
+        !log.contains(HOME_CLEAR),
+        "the driver cleared now playing as if the Home Screen showed"
+    );
+    Ok(format!(
+        "PAUSED in the screensaver -> PLAYING after {took} ms"
+    ))
+}
+
+/// Press BACK once if the Apple TV still shows the screensaver. BACK on another screen would
+/// leave the player, so the power state is asked, and an error gives no BACK.
+async fn leave_screensaver(ctx: &mut Ctx) -> Result<(), Fail> {
+    let shown = match ctx.oracle.as_ref() {
+        Some(o) => matches!(o.power().await, Ok(AttentionState::Screensaver)),
+        None => false,
+    };
+    if shown {
+        press(ctx, "BACK").await?;
+        ctx.client.listen_ms(500).await?;
+    }
+    Ok(())
 }
 
 /// The image shows again after a standby and wake.
