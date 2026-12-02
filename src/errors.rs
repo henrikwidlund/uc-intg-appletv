@@ -12,9 +12,33 @@ use std::io::ErrorKind;
 /// Text for a request that was not sent because the Apple TV does not read.
 pub const NOT_SENT: &str = "Apple TV does not read, not sent";
 
+/// The error inside [`ratv::Error::PairingStep`], else `e`. Most `is_*` functions of ratv, for
+/// example `is_timeout`, use the same rule.
+fn cause(e: &ratv::Error) -> &ratv::Error {
+    match e {
+        ratv::Error::PairingStep { source, .. } => cause(source),
+        e => e,
+    }
+}
+
 /// The Apple TV does not read: the request was not queued, or was removed from the queue.
-pub const fn not_read(e: &ratv::Error) -> bool {
-    matches!(e, ratv::Error::SendTimeout(_) | ratv::Error::QueueFull)
+pub fn not_read(e: &ratv::Error) -> bool {
+    matches!(
+        cause(e),
+        ratv::Error::SendTimeout(_) | ratv::Error::QueueFull
+    )
+}
+
+/// The network of this computer is down. False when only the Apple TV cannot be reached, so a
+/// scan can still find it at a new address. [`ratv::Error::is_network_down`] is true for both.
+pub fn network_down(e: &ratv::Error) -> bool {
+    let ratv::Error::Io(io) = cause(e) else {
+        return false;
+    };
+    matches!(
+        io.kind(),
+        ErrorKind::NetworkDown | ErrorKind::NetworkUnreachable
+    )
 }
 
 /// No answer, or the Apple TV does not read. Counts toward a reconnect.
@@ -164,7 +188,16 @@ mod tests {
 
     #[test]
     fn timed_out_and_not_read() {
-        let not_read_errors = [ratv::Error::SendTimeout("press"), ratv::Error::QueueFull];
+        let step = ratv::Error::PairingStep {
+            step: "pair-setup M2",
+            skipped: Vec::new(),
+            source: Box::new(ratv::Error::QueueFull),
+        };
+        let not_read_errors = [
+            ratv::Error::SendTimeout("press"),
+            ratv::Error::QueueFull,
+            step,
+        ];
         for e in &not_read_errors {
             assert!(not_read(e) && timed_out(e), "{e}");
         }
@@ -181,6 +214,30 @@ mod tests {
             ratv::Error::NotConnected(ratv::Protocol::Mrp),
         ] {
             assert!(!not_read(&e) && !timed_out(&e), "{e}");
+        }
+    }
+
+    #[test]
+    fn network_down_only_for_this_computer() {
+        use std::io::Error as IoError;
+        for kind in [ErrorKind::NetworkDown, ErrorKind::NetworkUnreachable] {
+            let step = ratv::Error::PairingStep {
+                step: "pair-setup M2",
+                skipped: Vec::new(),
+                source: Box::new(ratv::Error::Io(IoError::from(kind))),
+            };
+            assert!(
+                network_down(&ratv::Error::Io(IoError::from(kind))),
+                "{kind}"
+            );
+            assert!(network_down(&step), "{kind}");
+        }
+        for e in [
+            ratv::Error::Io(IoError::from(ErrorKind::HostUnreachable)),
+            ratv::Error::Io(IoError::from(ErrorKind::ConnectionRefused)),
+            ratv::Error::Timeout,
+        ] {
+            assert!(!network_down(&e), "{e}");
         }
     }
 

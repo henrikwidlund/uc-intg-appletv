@@ -4,6 +4,7 @@
 //! Find Apple TV devices and AirPlay outputs on the network.
 
 use crate::config_store::DeviceConfig;
+use crate::errors::network_down;
 use log::{debug, info};
 use ratv::discovery::{Address, Device, MDNS_PORT, ScanOptions, ServiceKind, scan, scan_until};
 use std::net::{IpAddr, SocketAddr};
@@ -40,12 +41,11 @@ pub async fn scan_apple_tvs(address: Option<IpAddr>) -> Result<Vec<Device>, ratv
     Ok(devices)
 }
 
-/// Ask one address. An error that is not [`ratv::Error::is_network_down`] gives an empty list,
-/// so the caller scans the network. The scan socket cannot send to some addresses, for example
-/// IPv6.
+/// Ask one address. An error that is not [`network_down`] gives an empty list, so the caller
+/// scans the network. The scan socket cannot send to some addresses, for example IPv6.
 async fn scan_address(options: &ScanOptions, ip: IpAddr) -> Result<Vec<Device>, ratv::Error> {
     match scan(options).await {
-        Err(e) if !e.is_network_down() => {
+        Err(e) if !network_down(&e) => {
             debug!("scan of {ip} failed: {e}");
             Ok(Vec::new())
         }

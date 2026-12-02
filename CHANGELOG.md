@@ -22,6 +22,7 @@ it. Releases up to `v0.0.2-pre12` have their notes only on GitHub.
 - Steadier connection: better reconnect after a lost connection, and a disconnect waits for a
   running command.
 - More detail in the debug log. The message trace hides PINs and backups.
+- Warnings in the log show which connection they belong to.
 - The setup page says which network the search covers.
 - Lists of devices, apps and AirPlay outputs are sorted without regard to upper and lower case.
 
@@ -30,6 +31,7 @@ it. Releases up to `v0.0.2-pre12` have their notes only on GitHub.
 - Now playing of apps like Netflix and YouTube on tvOS 27.2.
 - A paused video was sometimes cleared right after a connect.
 - The same artwork was sometimes sent again.
+- An Apple TV with a new network address was sometimes not found again.
 - The connection to the Remote did not always close cleanly.
 
 ### Security

@@ -14,7 +14,7 @@ use crate::device::{
     pairing_not_valid,
 };
 use crate::entities::{self, EntityKind, media_player, remote, select};
-use crate::errors::ServiceError;
+use crate::errors::{ServiceError, network_down};
 use actix::prelude::*;
 use bytes::Bytes;
 use futures::future::Either;
@@ -2254,7 +2254,7 @@ async fn connect_device(
                 pairing_failed_at = Some((ep, e));
             }
             // A scan fails the same way.
-            Err(e) if e.is_network_down() => return (None, Err(ConnectError::Failed(e))),
+            Err(e) if network_down(&e) => return (None, Err(ConnectError::Failed(e))),
             Err(e) => debug!("[{}] last endpoints failed, scanning: {e}", cfg.name),
         }
     }

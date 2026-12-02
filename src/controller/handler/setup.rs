@@ -1412,18 +1412,10 @@ fn setup_span(ws_id: &str) -> tracing::Span {
 }
 
 fn log_pairing_failure(ws_id: &str, e: &ratv::Error) {
-    if not_read(pairing_cause(e)) {
+    if not_read(e) {
         warn!("[{ws_id}] pairing failed: {NOT_SENT} ({e})");
     } else {
         warn!("[{ws_id}] pairing failed: {e}");
-    }
-}
-
-/// The error inside [`ratv::Error::PairingStep`], else `e`.
-fn pairing_cause(e: &ratv::Error) -> &ratv::Error {
-    match e {
-        ratv::Error::PairingStep { source, .. } => pairing_cause(source),
-        e => e,
     }
 }
 
@@ -1473,7 +1465,7 @@ mod tests {
             skipped: Vec::new(),
             source: Box::new(ratv::Error::SendTimeout("x")),
         };
-        assert!(not_read(pairing_cause(&step)), "same cause as setup_error");
+        assert!(not_read(&step), "same cause as setup_error");
         assert_eq!(IntegrationSetupError::Other, setup_error(&step));
     }
 

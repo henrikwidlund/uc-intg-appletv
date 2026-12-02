@@ -290,8 +290,13 @@ mod tests {
         tracing::subscriber::with_default(sub, || {
             let addr = "10.0.0.1:49152";
             let id = 1_u32;
-            let span =
-                tracing::error_span!(target: "ratv", "session", protocol = "mrp", id, addr = %addr);
+            let span = tracing::error_span!(
+                target: "ratv::log",
+                "session",
+                protocol = "mrp",
+                id,
+                addr = %addr
+            );
             let _entered = span.enter();
             tracing::debug!(target: "ratv::mrp", addr = %addr, "connected");
             let inner = tracing::error_span!(target: "ratv", "inner");
@@ -308,6 +313,32 @@ mod tests {
             ],
             rests
         );
+    }
+
+    /// ratv `session` spans have level error and target `ratv::log`. Without the debug log, a
+    /// ratv warning keeps its span. A filter for only one other ratv module drops the span.
+    #[test]
+    fn session_span_without_debug_log() {
+        let emit = || {
+            let span = tracing::error_span!(target: "ratv::log", "session", id = 1_u32);
+            let _entered = span.enter();
+            tracing::warn!(target: "ratv::companion::io", "skipped");
+        };
+        let (sub, normal) = subscriber(option_filter(false), false);
+        tracing::subscriber::with_default(sub, emit);
+        let (sub, module) = subscriber(env_filter_of("ratv::companion=debug"), false);
+        tracing::subscriber::with_default(sub, emit);
+        let (sub, with_ratv) = subscriber(env_filter_of("ratv=info,ratv::companion=debug"), false);
+        tracing::subscriber::with_default(sub, emit);
+        let rest = |c: &Capture| -> Vec<String> {
+            c.lines()
+                .iter()
+                .map(|l| l.rsplit_once("] ").expect("message").1.to_owned())
+                .collect()
+        };
+        assert_eq!(vec!["skipped session{id=1}"], rest(&normal));
+        assert_eq!(vec!["skipped"], rest(&module));
+        assert_eq!(vec!["skipped session{id=1}"], rest(&with_ratv));
     }
 
     #[test]

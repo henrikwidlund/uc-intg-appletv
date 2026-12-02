@@ -148,8 +148,10 @@ whole file.
 With `RUST_LOG` set and not empty, the tool also writes the ratv log of its second connection,
 which it uses to check the Apple TV, to `sim.log` in the same folder. `RUST_LOG` selects what is
 logged, and the tool prints the path. `RUST_LOG` must turn on ratv logs (a `ratv` target or a
-global level), or the file stays empty. If `RUST_LOG` is not a valid filter, the tool prints
-"RUST_LOG not valid: {e}, no sim.log", where `{e}` is the error, and writes no `sim.log`.
+global level), or the file stays empty. A filter for only some ratv modules, for example
+`ratv::mrp=trace`, leaves out the connection of each line: add `ratv=info` to it. If `RUST_LOG`
+is not a valid filter, the tool prints "RUST_LOG not valid: {e}, no sim.log", where `{e}` is the
+error, and writes no `sim.log`.
 
 ## Checks of the tool
 

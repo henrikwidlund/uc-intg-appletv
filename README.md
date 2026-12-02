@@ -266,8 +266,10 @@ addr=192.168.1.20:49152}` (one line).
 - `session{...}`: the ratv connection, pairing or connect. Each session gets its own `id`, so all
   lines of one connection have the same `id`.
 
-New spans start only at debug level: with the debug log on, or with `RUST_LOG` set to
-`info,uc_intg_appletv=debug,ratv=debug`.
+`device` and `setup` spans start only at debug level: with the debug log on, or with `RUST_LOG`
+set to `info,uc_intg_appletv=debug,ratv=debug`. `session` spans are on at every level, so ratv
+warnings show their connection. A `RUST_LOG` without a global level that turns on only ratv
+modules, for example `ratv::mrp=debug`, turns them off: add `ratv=info` to it.
 
 A connection keeps the spans it got when it connected. After the debug log is turned on or off, or
 after the Apple TV is renamed, its lines show the new spans from the next connect.
