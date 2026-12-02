@@ -409,6 +409,32 @@ mod tests {
     }
 
     #[test]
+    fn test_line_matches_the_driver_layout() {
+        let line = line("x");
+        let parsed = parse_line(line.trim_end()).expect("a log line");
+        assert_eq!(
+            ("INFO", "uc_intg_appletv::device::actor", "x"),
+            (parsed.level, parsed.target, parsed.message)
+        );
+        assert!(line.starts_with("[2026-11-28T10:00:00.000Z INFO  "));
+        let src = include_str!("../../../../src/logging.rs");
+        assert!(src.contains(r#""{}[{:.3} {} {}] ","#), "line start");
+        for level in ["ERROR", "WARN ", "INFO ", "DEBUG", "TRACE"] {
+            let name = level.trim_end();
+            assert!(
+                src.contains(&format!("Level::{name} => \"{level}\",")),
+                "padded level {name}"
+            );
+        }
+        let cargo = include_str!("../../../../Cargo.toml");
+        let package = DRIVER_TARGET.replace('_', "-");
+        assert!(
+            cargo.contains(&format!("\nname = \"{package}\"\n")),
+            "the target is the crate name"
+        );
+    }
+
+    #[test]
     fn debug_lines_count_only_the_level_and_target() {
         let log = RawLog(
             "[2026-11-28T10:00:00.123Z DEBUG uc_intg_appletv::device::actor] [A] x\n\

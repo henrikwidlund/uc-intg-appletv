@@ -739,15 +739,15 @@ pub async fn entities(ctx: &mut Ctx) -> Check {
     Ok(format!("key {}, {} entities", ctx.key, ids.len()))
 }
 
+/// Driver log line when the Apple TV refuses the pairing.
+const PAIRING_INVALID: &str = "pairing is not valid anymore";
+
 pub async fn states(ctx: &mut Ctx) -> Check {
     ctx.client.send_event("connect").await?;
     let count = subscribe_all(ctx).await?;
     let state = match wait_available(ctx, 30).await {
         Ok(state) => state,
-        Err(e)
-            if driver_log(&ctx.driver, ctx.driver.log_start())
-                .contains("pairing is not valid anymore") =>
-        {
+        Err(e) if driver_log(&ctx.driver, ctx.driver.log_start()).contains(PAIRING_INVALID) => {
             return Err(Fail::new(format!(
                 "{e}. The driver pairing in {} is not valid anymore: run `remote-sim \
                  pair-driver <address>`",
@@ -1087,10 +1087,16 @@ const QUICK_SETTLE_SECS: u64 = 3;
 /// Longest wait in s for the full connect after the last `exit_standby`.
 const QUICK_CONNECT_SECS: u64 = 15;
 
+/// Part of the driver log line when both protocols connect at the same time.
+const CONNECTED_IN: &str = "] connected in ";
+
+/// Part of the driver log line when Companion connects first and MRP comes next.
+const MRP_NEXT: &str = ", MRP next";
+
 /// Parts of the one driver log line of a new connect: both protocols in one go, or Companion
 /// first with MRP next. A protocol that is added later logs `<protocol> connected in` without
 /// them.
-const CONNECT_LINES: [&str; 2] = ["] connected in ", ", MRP next"];
+const CONNECT_LINES: [&str; 2] = [CONNECTED_IN, MRP_NEXT];
 
 /// Checks the driver lines after the last `exit_standby` of [`quick_wake`]: exactly one connect,
 /// no line at level WARN or ERROR and no closed connection. A failed or partial connect logs at
@@ -1237,6 +1243,10 @@ pub async fn power(ctx: &mut Ctx) -> Check {
 
 // ---------------------------------------------------------------- commands
 
+/// Driver log line when `stop_send` stops a running `send_cmd`.
+// Not "not sent: stopped by stop_send": that is a waiting command, not the running one.
+const SEND_STOPPED: &str = "send_cmd stopped by stop_send";
+
 pub async fn remote_commands(ctx: &mut Ctx) -> Check {
     turn_on(ctx).await?;
     let remote = ctx.remote();
@@ -1260,8 +1270,6 @@ pub async fn remote_commands(ctx: &mut Ctx) -> Check {
         "repeat 3 with delay 200 answered after {repeat} ms"
     );
     // A long run stops at `stop_send`.
-    // Not "not sent: stopped by stop_send": that is a waiting command, not the running one.
-    let stopped = "send_cmd stopped by stop_send";
     let mark = ctx.driver.log_len();
     ctx.client
         .command_ok(
@@ -1275,7 +1283,7 @@ pub async fn remote_commands(ctx: &mut Ctx) -> Check {
     ctx.client
         .command_ok("remote", &remote, "stop_send", json!({}))
         .await?;
-    wait_log(ctx, mark, stopped, 3).await?;
+    wait_log(ctx, mark, SEND_STOPPED, 3).await?;
     ctx.client
         .command_ok(
             "remote",
@@ -1340,6 +1348,9 @@ pub async fn simple_commands(ctx: &mut Ctx) -> Check {
     Ok("navigation commands work".into())
 }
 
+/// Driver log line when the driver refuses `select_option`.
+const SELECT_REFUSED: &str = "select_option not run";
+
 pub async fn app_select(ctx: &mut Ctx) -> Check {
     turn_on(ctx).await?;
     let mp = ctx.mp();
@@ -1370,7 +1381,6 @@ pub async fn app_select(ctx: &mut Ctx) -> Check {
         .wait_text(&select, "current_option", 2, &target)
         .await?;
     // The app list is device state: the command answers at once and the refusal is logged.
-    let refused = "select_option not run";
     let mark = ctx.driver.log_len();
     let code = command_code(
         ctx,
@@ -1381,7 +1391,7 @@ pub async fn app_select(ctx: &mut Ctx) -> Check {
     )
     .await?;
     ensure!(code == 200, "unknown app: code {code}");
-    wait_log(ctx, mark, refused, 10).await?;
+    wait_log(ctx, mark, SELECT_REFUSED, 10).await?;
     press(ctx, "HOME").await?;
     Ok(format!(
         "{target} shown after {took} ms, unknown app refused in the log"
@@ -2249,7 +2259,13 @@ pub async fn artwork(ctx: &mut Ctx) -> Check {
 
 /// Parts of the driver log lines of a full connect: both protocols in one go, or MRP after
 /// Companion.
-const FULL_CONNECT: [&str; 2] = ["] connected in ", "MRP connected in"];
+const FULL_CONNECT: [&str; 2] = [CONNECTED_IN, MRP_CONNECTED];
+
+/// Driver log line when MRP is added to a Companion connection.
+const MRP_CONNECTED: &str = "MRP connected in";
+
+/// Part of the driver log lines when a protocol does not connect.
+const DID_NOT_CONNECT: &str = "did not connect";
 
 /// True if a driver line of `log` shows a full connect.
 fn joined(log: &DriverLog) -> bool {
@@ -2278,7 +2294,7 @@ async fn wait_joined(
         }
         if Instant::now() >= deadline {
             let mut msg = format!("no full connect {secs} s after exit_standby");
-            for line in log.lines_with(&["did not connect"]) {
+            for line in log.lines_with(&[DID_NOT_CONNECT]) {
                 msg.push_str(" | ");
                 msg.push_str(line);
             }
@@ -2326,6 +2342,24 @@ async fn set_play_state(ctx: &mut Ctx, state: &str) -> Result<(), Fail> {
 
 /// Driver log line when play_pause is sent again after a closed connection.
 const SENT_AGAIN: &str = "play_pause not sent, sending again";
+
+/// Driver log line when play_pause is sent.
+const PLAY_PAUSE_SENT: &str = "] play_pause -> ";
+
+/// Driver log line when play_pause is not sent.
+const PLAY_PAUSE_NOT_SENT: &str = "play_pause not sent:";
+
+/// Driver log line when play_pause fails.
+const PLAY_PAUSE_FAILED: &str = "play_pause failed";
+
+/// Driver log line when play_pause fails, with the `:` before the error.
+const PLAY_PAUSE_FAILED_ERROR: &str = "play_pause failed:";
+
+/// Name of the driver error for a missing connection, as the driver logs it with `{:?}`.
+const NOT_CONNECTED: &str = "NotConnected";
+
+/// Parts of driver log lines when play_pause after a wake does not work.
+const WAKE_COMMAND_BAD: [&str; 3] = [NOT_CONNECTED, DID_NOT_CONNECT, PLAY_PAUSE_NOT_SENT];
 
 /// Make sure the video plays: send PLAY if needed, then wait until the driver and the second
 /// connection show PLAYING for 3 s. Skips if it does not play.
@@ -2391,23 +2425,22 @@ async fn wake_toggle(ctx: &mut Ctx) -> Check {
     // A second toggle comes within a short time.
     ctx.client.listen(3).await?;
     let log = driver_log(&ctx.driver, mark);
-    let sent = log.count(&["] play_pause -> "]);
+    let sent = log.count(&[PLAY_PAUSE_SENT]);
     let again = log.contains(SENT_AGAIN);
     ensure!(
         sent == 1 || (sent == 2 && again),
         "{sent} 'play_pause ->' lines in the log, expected 1"
     );
     // The first try logs "play_pause failed" before it is sent again: that line is allowed.
-    let base = ["NotConnected", "did not connect", "play_pause not sent:"];
     let split = log.first_with(&[SENT_AGAIN]).unwrap_or(0);
     let (head, tail) = (log.lines_before(split), log.lines_from(split));
     let mut bad: Vec<&str> = head
-        .matches(&base)
-        .filter(|l| !l.message.contains("play_pause failed:"))
+        .matches(&WAKE_COMMAND_BAD)
+        .filter(|l| !l.message.contains(PLAY_PAUSE_FAILED_ERROR))
         .map(|l| l.line)
         .collect();
-    bad.extend(tail.lines_with(&base));
-    bad.extend(tail.lines_with(&["play_pause failed"]));
+    bad.extend(tail.lines_with(&WAKE_COMMAND_BAD));
+    bad.extend(tail.lines_with(&[PLAY_PAUSE_FAILED]));
     ensure!(bad.is_empty(), "{}", bad.join(" | "));
     ensure!(
         !log.contains(HOME_CLEAR),
@@ -2511,7 +2544,7 @@ async fn screensaver_toggle(ctx: &mut Ctx) -> Check {
         );
     }
     let log = driver_log(&ctx.driver, mark);
-    let sent = log.count(&["] play_pause -> "]);
+    let sent = log.count(&[PLAY_PAUSE_SENT]);
     ensure!(
         sent == 1,
         "{sent} 'play_pause ->' lines in the log, expected 1"
@@ -2538,6 +2571,12 @@ async fn leave_screensaver(ctx: &mut Ctx) -> Result<(), Fail> {
     }
     Ok(())
 }
+
+/// Driver log line when the artwork cannot be fetched.
+const ARTWORK_FAILED: &str = "artwork failed";
+
+/// Driver log line when the artwork waits for MRP.
+const ARTWORK_AT_MRP: &str = "is fetched when MRP connects";
 
 /// The image shows again after a standby and wake.
 pub async fn wake_artwork(ctx: &mut Ctx) -> Check {
@@ -2569,12 +2608,12 @@ pub async fn wake_artwork(ctx: &mut Ctx) -> Check {
     // An artwork error or a new image can come after the first image.
     ctx.client.listen(2).await?;
     let log = driver_log(&ctx.driver, mark);
-    let failed = log.lines_with(&["artwork failed"]);
+    let failed = log.lines_with(&[ARTWORK_FAILED]);
     ensure!(failed.is_empty(), "{}", failed.join(" | "));
     let after = ctx.client.text(&mp, "media_image_url");
     ensure!(!after.is_empty(), "the image went away 2 s after it showed");
     let note = fetch_artwork(ctx, &after).await?;
-    let later = if log.contains("is fetched when MRP connects") {
+    let later = if log.contains(ARTWORK_AT_MRP) {
         ", fetched after the MRP join"
     } else {
         ""
@@ -3010,6 +3049,9 @@ async fn unlisted_rate(ctx: &mut Ctx, paused: bool) -> Result<String, Fail> {
     outcome
 }
 
+/// Driver log line when the Apple TV reports a new screen.
+const SCREEN_CHANGED: &str = "screen changed";
+
 /// HOME while an app plays clears now playing on the driver, or the Apple TV stops the app.
 pub async fn home_playing(ctx: &mut Ctx) -> Check {
     need_content(ctx, Content::Playing, PlaybackSeen::Driver).await?;
@@ -3076,7 +3118,7 @@ pub async fn home_playing(ctx: &mut Ctx) -> Check {
             if plays {
                 return Err(Fail::skip("the app keeps playing on the Home Screen"));
             }
-            if !driver_log(&ctx.driver, mark).contains("screen changed") {
+            if !driver_log(&ctx.driver, mark).contains(SCREEN_CHANGED) {
                 return Err(Fail::skip(
                     "HOME did not reach the Home Screen: no screen change from the Apple TV",
                 ));
@@ -3881,6 +3923,24 @@ async fn siri_session(ctx: &mut Ctx, pcm: &[u8]) -> Check {
         })
 }
 
+/// Start of the driver log line when a voice session begins.
+const VOICE_BEGIN: &str = "=> voice_begin(";
+
+/// Start of the driver log line when a voice session ends.
+const VOICE_END: &str = "=> voice_end(";
+
+/// Text after the number of chunks in the voice end line.
+const VOICE_CHUNKS: &str = " chunks, ";
+
+/// Text after the number of bytes in the voice end line.
+const VOICE_BYTES: &str = " bytes";
+
+/// Driver log line when Siri fails.
+const SIRI_FAILED: &str = "Siri failed";
+
+/// Driver log text of a Siri session in the Auto mode.
+const SIRI_AUTO: &str = "mode Auto";
+
 /// The automatic checks of [`siri_session`] after the audio: the end event and the log. `sent`
 /// is the number of audio bytes sent. `early` is an end event that came while the audio was
 /// sent.
@@ -3905,28 +3965,28 @@ async fn siri_result(
         None => return Err(Fail::new("no assistant_event finished or error in 30 s")),
     };
     // The voice_end line can come a short time after the end event.
-    let end_line = format!("=> voice_end({session}): ");
+    let end_line = format!("{VOICE_END}{session}): ");
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut log = driver_log(&ctx.driver, mark);
     while !log.contains(&end_line) && Instant::now() < deadline {
         ctx.client.listen_ms(100).await?;
         log = driver_log(&ctx.driver, mark);
     }
-    let failed = log.lines_with(&["Siri failed"]);
+    let failed = log.lines_with(&[SIRI_FAILED]);
     ensure!(failed.is_empty(), "{}", failed.join(" | "));
     if let Err(message) = end {
         return Err(Fail::new(format!("assistant error: {message}")));
     }
     ensure!(
-        log.contains(&format!("=> voice_begin({session})")),
+        log.contains(&format!("{VOICE_BEGIN}{session})")),
         "no voice_begin line in the log"
     );
     let bytes = log
         .entries()
         .find_map(|l| {
             let rest = l.message.split_once(&end_line)?.1;
-            let (_, rest) = rest.split_once(" chunks, ")?;
-            rest.split_once(" bytes")?.0.parse::<u64>().ok()
+            let (_, rest) = rest.split_once(VOICE_CHUNKS)?;
+            rest.split_once(VOICE_BYTES)?.0.parse::<u64>().ok()
         })
         .ok_or_else(|| Fail::new("no voice_end line in the log 2 s after the end"))?;
     // The driver counts each chunk, also after the session ended. Fewer bytes means a lost
@@ -3936,7 +3996,7 @@ async fn siri_result(
         "voice_end with {bytes} bytes, {sent} sent"
     );
     ensure!(
-        log.contains("mode Auto"),
+        log.contains(SIRI_AUTO),
         "the Siri session did not use the Auto mode"
     );
     ctx.client.refresh_states().await?;
@@ -4159,24 +4219,35 @@ pub async fn ws_idle(ctx: &mut Ctx) -> Check {
     Ok("45 s without messages".into())
 }
 
+/// Driver log text before the peer address of a new Remote connection.
+const WS_NEW: &str = "New WebSocket connection from: ";
+
+/// Driver log text after `[id]` when a Remote connection ends.
+const WS_STOPPED: &str = " stopped";
+
+/// Driver log line when the driver reads the close frame of the Remote.
+const WS_CLOSE_FRAME: &str = "Remote closed connection";
+
+/// Driver log line of the controller when a Remote connection ends.
+const WS_DISCONNECTED: &str = "Remote disconnected";
+
 /// A Remote that closes the connection. The driver must read the close frame and end the session.
 /// This client waits until the driver closes the connection. The client of older Remote firmware
 /// closes the socket right after its close frame; the driver test
 /// `close_frame_before_end_of_connection_is_read` covers that case.
 pub async fn ws_close(ctx: &mut Ctx) -> Check {
-    const NEW: &str = "New WebSocket connection from: ";
     let mark = ctx.driver.log_len();
     let client = Client::connect(ctx.driver.port).await?;
     // The driver logs lines of a connection with its peer address as `[id]`.
     let log = driver_log(&ctx.driver, mark);
     let Some(id) = log.entries().find_map(|l| {
         l.message
-            .split_once(NEW)
+            .split_once(WS_NEW)
             .map(|(_, id)| format!("[{}]", id.trim()))
     }) else {
         return Err(Fail::new("the driver logged no new connection"));
     };
-    let stopped = format!("{id} stopped");
+    let stopped = format!("{id}{WS_STOPPED}");
     client.close().await;
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
@@ -4187,7 +4258,7 @@ pub async fn ws_close(ctx: &mut Ctx) -> Check {
             .filter(|m| m.contains(&id))
             .collect();
         if lines.iter().any(|m| m.contains(&stopped)) {
-            if lines.iter().any(|m| m.contains("Remote closed connection")) {
+            if lines.iter().any(|m| m.contains(WS_CLOSE_FRAME)) {
                 return Ok("the driver read the close frame".into());
             }
             // The connection logs why it closes in its last line before `stopped`. The controller
@@ -4195,7 +4266,7 @@ pub async fn ws_close(ctx: &mut Ctx) -> Check {
             let how = lines
                 .into_iter()
                 .take_while(|l| !l.contains(&stopped))
-                .filter(|l| !l.contains("Remote disconnected"))
+                .filter(|l| !l.contains(WS_DISCONNECTED))
                 .last()
                 .map_or("no close line", |l| {
                     l.split_once(&id).map_or(l, |(_, rest)| rest.trim())
@@ -4436,6 +4507,18 @@ async fn restore_settings(path: &std::path::Path, before: Option<&[u8]>) -> Resu
     .map_err(|e| Fail::new(format!("{} not set back: {e}", path.display())))
 }
 
+/// Driver log text when the setup changes the debug log option but `RUST_LOG` is set.
+const RUST_LOG_USED: &str = "RUST_LOG is used instead";
+
+/// Driver log line when the setup turns the debug log on.
+const DEBUG_ON: &str = "] debug log on";
+
+/// Driver log line when the setup turns the debug log off.
+const DEBUG_OFF: &str = "] debug log off";
+
+/// Driver log line at the start when the debug log option is on.
+const DEBUG_AT_START: &str = "Debug log is on";
+
 /// Start the driver with the debug log option off, turn it on in the setup, then off, then start
 /// the driver with the option on. `settings` is the settings file before the step. The driver
 /// starts without `RUST_LOG`, because `RUST_LOG` overrides the option.
@@ -4458,11 +4541,11 @@ async fn debug_log_checks(ctx: &mut Ctx, settings: Option<&[u8]>) -> Check {
     let mark = ctx.driver.log_len();
     save_debug_log(ctx, DebugLog::On).await?;
     ensure!(
-        !driver_log(&ctx.driver, mark).contains("RUST_LOG is used instead"),
+        !driver_log(&ctx.driver, mark).contains(RUST_LOG_USED),
         "the driver uses RUST_LOG, but it was started without it"
     );
     wake_again(ctx).await?;
-    let (driver, ratv) = log_after(&ctx.driver, mark, "] debug log on")?.debug_lines();
+    let (driver, ratv) = log_after(&ctx.driver, mark, DEBUG_ON)?.debug_lines();
     ensure!(
         driver > 0 && ratv > 0,
         "{driver} driver and {ratv} ratv debug lines after the option was turned on"
@@ -4471,7 +4554,7 @@ async fn debug_log_checks(ctx: &mut Ctx, settings: Option<&[u8]>) -> Check {
 
     let mark = ctx.driver.log_len();
     save_debug_log(ctx, DebugLog::Off).await?;
-    log_after(&ctx.driver, mark, "] debug log off")?;
+    log_after(&ctx.driver, mark, DEBUG_OFF)?;
     wait_settings(ctx, DebugLog::Off).await?;
     // A debug line that was written while the option changed does not count.
     let mark = ctx.driver.log_len();
@@ -4488,7 +4571,7 @@ async fn debug_log_checks(ctx: &mut Ctx, settings: Option<&[u8]>) -> Check {
     let mark = ctx.driver.log_len();
     restart_ready(ctx, RustLog::Unset).await?;
     ensure!(
-        driver_log(&ctx.driver, mark).contains("Debug log is on"),
+        driver_log(&ctx.driver, mark).contains(DEBUG_AT_START),
         "no 'Debug log is on' line after a start with the option on"
     );
     ensure!(
@@ -4825,6 +4908,9 @@ pub async fn restore_power(ctx: &mut Ctx) -> Check {
     Ok("the Apple TV is off again, like at the start".into())
 }
 
+/// Start of the name the driver gives a config file it cannot read. The driver logs it at ERROR.
+const BAD_CONFIG: &str = "config.json.bad-";
+
 pub async fn log(ctx: &mut Ctx) -> Check {
     let text = RawLog::whole(&ctx.driver);
     // After a failed setup the driver may have no config, so also use the source file.
@@ -4861,7 +4947,7 @@ pub async fn log(ctx: &mut Ctx) -> Check {
     let errors: Vec<&str> = text
         .level_lines("ERROR")
         .into_iter()
-        .filter(|l| !l.contains("config.json.bad-"))
+        .filter(|l| !l.contains(BAD_CONFIG))
         .collect();
     let warnings = text.level_lines("WARN");
     for line in errors.iter().chain(&warnings) {
@@ -5301,5 +5387,180 @@ mod tests {
             (Some(ShuffleMode::Songs), None),
             (Some(ShuffleMode::Albums), None)
         ));
+    }
+
+    /// The part of `src` before its `#[cfg(test)]` tests module.
+    fn code_part(src: &str) -> &str {
+        const CFG: &str = "\n#[cfg(test)]\n";
+        src.match_indices(CFG)
+            .find(|&(at, _)| {
+                src[at + CFG.len()..]
+                    .lines()
+                    .next()
+                    .is_some_and(|l| l.ends_with("mod tests {"))
+            })
+            .map_or(src, |(at, _)| &src[..at])
+    }
+
+    /// Each text that the checks look for in driver lines is in a code line of the driver source.
+    /// Each text is written as it is in the source, with its format placeholders.
+    #[test]
+    fn driver_texts_are_in_the_driver_source() {
+        let actor = (
+            "src/device/actor.rs",
+            include_str!("../../../src/device/actor.rs"),
+        );
+        let connection = (
+            "src/server/ws/connection.rs",
+            include_str!("../../../src/server/ws/connection.rs"),
+        );
+        let setup = (
+            "src/controller/handler/setup.rs",
+            include_str!("../../../src/controller/handler/setup.rs"),
+        );
+        let config_store = (
+            "src/config_store.rs",
+            include_str!("../../../src/config_store.rs"),
+        );
+        // The command ids come from the Remote.
+        let send_cmd = |t: &str| t.replacen("send_cmd", "{cmd_id}", 1);
+        let select = |t: &str| t.replacen("select_option", "{cmd_id}", 1);
+        let play_pause = |t: &str| t.replacen("play_pause", "{}", 1);
+        let (protocol, connected) = MRP_CONNECTED.split_once(' ').unwrap();
+        let (mode, auto) = SIRI_AUTO.split_once(' ').unwrap();
+        let debug_log = DEBUG_ON.strip_suffix(" on").unwrap();
+        assert_eq!(Some(debug_log), DEBUG_OFF.strip_suffix(" off"));
+        let config_file = BAD_CONFIG.strip_suffix(".bad-").unwrap();
+        let mut texts = vec![
+            ("PAIRING_INVALID", format!("] {PAIRING_INVALID}, "), actor),
+            ("NO_PLAYER_CHECK", format!("] {NO_PLAYER_CHECK}, "), actor),
+            ("HOME_CLEAR", format!("] {HOME_CLEAR} ("), actor),
+            ("HOME_LEFT", format!("] {HOME_LEFT}\""), actor),
+            ("HOME_CLOSED", format!("] {HOME_CLOSED}\""), actor),
+            (
+                "CONNECTED_IN",
+                format!("\"[{{}}{CONNECTED_IN}{{ms}} ms"),
+                actor,
+            ),
+            ("MRP_NEXT", format!("{MRP_NEXT}\""), actor),
+            (
+                "MRP_CONNECTED",
+                format!("] {{added}} {connected} {{ms}} ms"),
+                actor,
+            ),
+            ("MRP_CONNECTED", format!("=> \"{protocol}\","), actor),
+            (
+                "DID_NOT_CONNECT",
+                format!("{DID_NOT_CONNECT}: {{e}}"),
+                actor,
+            ),
+            (
+                "SEND_STOPPED",
+                format!("] {}\"", send_cmd(SEND_STOPPED)),
+                actor,
+            ),
+            (
+                "SELECT_REFUSED",
+                format!("] {}: {{e}}", select(SELECT_REFUSED)),
+                actor,
+            ),
+            ("PLAY_PAUSE_SENT", play_pause(PLAY_PAUSE_SENT), actor),
+            (
+                "SENT_AGAIN",
+                format!("] {}\"", play_pause(SENT_AGAIN)),
+                actor,
+            ),
+            (
+                "PLAY_PAUSE_NOT_SENT",
+                format!("] {} {{reason}}", play_pause(PLAY_PAUSE_NOT_SENT)),
+                actor,
+            ),
+            (
+                "PLAY_PAUSE_FAILED",
+                format!("] {}", play_pause(PLAY_PAUSE_FAILED)),
+                actor,
+            ),
+            (
+                "PLAY_PAUSE_FAILED_ERROR",
+                format!("] {} {{e}}", play_pause(PLAY_PAUSE_FAILED_ERROR)),
+                actor,
+            ),
+            (
+                "NOT_CONNECTED",
+                format!("    {NOT_CONNECTED},"),
+                ("src/errors.rs", include_str!("../../../src/errors.rs")),
+            ),
+            ("ARTWORK_FAILED", format!("] {ARTWORK_FAILED}: "), actor),
+            (
+                "ARTWORK_AT_MRP",
+                format!("{{id:?}} {ARTWORK_AT_MRP}\""),
+                actor,
+            ),
+            ("SCREEN_CHANGED", format!("] {SCREEN_CHANGED}, "), actor),
+            ("SIRI_FAILED", format!("] {SIRI_FAILED}: "), actor),
+            ("SIRI_AUTO", format!(": {mode} {{}}\""), actor),
+            (
+                "SIRI_AUTO",
+                format!("Self::{auto} => \"{auto} ("),
+                config_store,
+            ),
+            ("VOICE_BEGIN", format!("] {VOICE_BEGIN}{{}})"), connection),
+            (
+                "VOICE_END",
+                format!("] {VOICE_END}{{session_id}}): {{}}{VOICE_CHUNKS}{{}}{VOICE_BYTES}, "),
+                connection,
+            ),
+            (
+                "WS_NEW",
+                format!("\"{WS_NEW}{{client_id}}\""),
+                (
+                    "src/server/ws/mod.rs",
+                    include_str!("../../../src/server/ws/mod.rs"),
+                ),
+            ),
+            ("WS_STOPPED", format!("\"[{{}}]{WS_STOPPED}\""), connection),
+            (
+                "WS_CLOSE_FRAME",
+                format!("] {WS_CLOSE_FRAME}. Reason: "),
+                connection,
+            ),
+            (
+                "WS_DISCONNECTED",
+                format!("] {WS_DISCONNECTED}\""),
+                (
+                    "src/controller/handler/r2_connection.rs",
+                    include_str!("../../../src/controller/handler/r2_connection.rs"),
+                ),
+            ),
+            ("RUST_LOG_USED", format!(", {RUST_LOG_USED}\""), setup),
+            (
+                "DEBUG_ON",
+                format!("{debug_log} {{}}\", if on {{ \"on\" }} else {{ \"off\" }}"),
+                setup,
+            ),
+            (
+                "DEBUG_AT_START",
+                format!("\"{DEBUG_AT_START}\""),
+                ("src/main.rs", include_str!("../../../src/main.rs")),
+            ),
+            ("CLOSED", format!("\"[{{}}{}\"", CLOSED[0]), actor),
+            (
+                "BAD_CONFIG",
+                format!("CONFIG_FILE: &str = \"{config_file}\";"),
+                config_store,
+            ),
+            ("BAD_CONFIG", "{CONFIG_FILE}.bad-".to_owned(), config_store),
+        ];
+        // The protocol names come from the `Debug` output of `ratv::Protocol`.
+        texts.extend(CLOSED[1..].iter().map(|t| {
+            let (_, closed) = t.split_once(' ').unwrap();
+            ("CLOSED", format!("] {{protocol:?}} {closed}"), actor)
+        }));
+        for (name, text, (file, src)) in texts {
+            let found = code_part(src)
+                .lines()
+                .any(|l| !l.trim_start().starts_with("//") && l.contains(&text));
+            assert!(found, "{name}: {text:?} is not in a code line of {file}");
+        }
     }
 }
