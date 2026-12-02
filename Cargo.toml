@@ -16,7 +16,7 @@ mdns-sd = ["dep:mdns-sd"]
 
 [dependencies]
 uc_api = { git = "https://github.com/unfoldedcircle/api-model-rs", rev = "336beb1", features = ["prost"] }
-ratv = { git = "https://github.com/henrikwidlund/ratv", rev = "d6d3d59b63aa7380859c4e4098e4aa57fda379a1", features = ["opus"] }
+ratv = { git = "https://github.com/henrikwidlund/ratv", rev = "5c33e1e64a8449c5c261567b2a871b29043c383e", features = ["opus"] }
 
 # WebSocket server
 actix = "0.13"
