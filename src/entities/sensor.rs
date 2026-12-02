@@ -5,7 +5,7 @@
 
 use crate::device::state::{Dirty, Power, Snapshot};
 use crate::entities::{SelectKind, SensorKind, select};
-use ratv::mrp::{AudioFormat, PlaybackState};
+use ratv::mrp::{AudioFormat, AudioTier, PlaybackState};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
 use uc_api::SensorDeviceClass;
@@ -136,21 +136,17 @@ fn episode(s: &Snapshot) -> Option<String> {
 }
 
 fn audio_format(f: &AudioFormat) -> String {
-    // ratv does not export the tier enum, so the proto names are used.
-    let tier = f
-        .tier
-        .is_some()
-        .then(|| f.tier().as_str_name())
-        .and_then(|t| match t {
-            "LowBandwidthStereo" => Some("Stereo"),
-            "HighQualityStereo" => Some("High quality stereo"),
-            "Lossless" => Some("Lossless"),
-            "HighResolutionLossless" => Some("Hi-Res Lossless"),
-            "Spatial" => Some("Spatial"),
-            _ => None,
-        });
-    match (tier, f.spatialized == Some(true)) {
-        (Some(t), true) if t != "Spatial" => format!("{t}, spatial"),
+    // An unknown tier value is left out.
+    let tier = f.tier.and_then(|t| AudioTier::try_from(t).ok());
+    let name = tier.map(|t| match t {
+        AudioTier::LowBandwidthStereo => "Stereo",
+        AudioTier::HighQualityStereo => "High quality stereo",
+        AudioTier::Lossless => "Lossless",
+        AudioTier::HighResolutionLossless => "Hi-Res Lossless",
+        AudioTier::Spatial => "Spatial",
+    });
+    match (name, f.spatialized == Some(true)) {
+        (Some(t), true) if tier != Some(AudioTier::Spatial) => format!("{t}, spatial"),
         (Some(t), _) => t.to_string(),
         (None, true) => "Spatial".into(),
         (None, false) => String::new(),
@@ -160,6 +156,34 @@ fn audio_format(f: &AudioFormat) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_format_names() {
+        let format = |tier: Option<i32>, spatialized: Option<bool>| {
+            audio_format(&AudioFormat {
+                tier,
+                spatialized,
+                ..AudioFormat::default()
+            })
+        };
+        assert_eq!("", format(None, None));
+        assert_eq!("Spatial", format(None, Some(true)));
+        assert_eq!(
+            "Stereo",
+            format(Some(AudioTier::LowBandwidthStereo as i32), None)
+        );
+        assert_eq!(
+            "Hi-Res Lossless, spatial",
+            format(Some(AudioTier::HighResolutionLossless as i32), Some(true))
+        );
+        assert_eq!(
+            "Spatial",
+            format(Some(AudioTier::Spatial as i32), Some(true))
+        );
+        // An unknown tier value is left out.
+        assert_eq!("", format(Some(99), Some(false)));
+        assert_eq!("Spatial", format(Some(0), Some(true)));
+    }
 
     #[test]
     fn playback_speed_without_rate_options() {

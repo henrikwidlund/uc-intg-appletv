@@ -168,8 +168,6 @@ pub struct Snapshot {
     pub subtitle_languages: Vec<LanguageOption>,
     pub audio_language: Option<LanguageOption>,
     pub subtitle_language: Option<LanguageOption>,
-    /// Subtitles are set to Auto. `subtitle_language` is then the Auto option.
-    pub subtitles_auto: bool,
     /// True if subtitles are shown, from Companion.
     pub captions_enabled: Option<bool>,
     pub chapters: Vec<Chapter>,
@@ -309,7 +307,6 @@ impl Snapshot {
             self.subtitle_language,
             np.subtitle_language
         );
-        update!(d, Dirty::LANGUAGE, self.subtitles_auto, np.subtitles_auto());
         update!(
             d,
             Dirty::LANGUAGE,
@@ -491,9 +488,7 @@ impl Snapshot {
             self.subtitle_languages.clear();
             d |= Dirty::LANGUAGES;
         }
-        let language = clear(&mut self.audio_language)
-            | clear(&mut self.subtitle_language)
-            | std::mem::take(&mut self.subtitles_auto);
+        let language = clear(&mut self.audio_language) | clear(&mut self.subtitle_language);
         if language {
             d |= Dirty::LANGUAGE;
         }
@@ -637,15 +632,15 @@ impl Snapshot {
         Dirty::ALL
     }
 
-    /// Current playback position in seconds.
-    pub fn position(&self, now: f64) -> Option<f64> {
-        let elapsed = self.elapsed?;
-        let Some(ts) = self.elapsed_timestamp else {
-            return Some(elapsed);
-        };
-        let rate = f64::from(self.rate.unwrap_or(0.0));
-        let pos = elapsed + (now - ts).max(0.0) * rate;
-        Some(self.duration.map_or(pos, |d| pos.min(d)).max(0.0))
+    /// Current playback position in seconds, see [`ratv::mrp::position`].
+    pub const fn position(&self, now: f64) -> Option<f64> {
+        ratv::mrp::position(
+            self.elapsed,
+            self.elapsed_timestamp,
+            self.rate,
+            self.duration,
+            now,
+        )
     }
 
     /// Index of the chapter that contains the position, see [`chapter_index`].

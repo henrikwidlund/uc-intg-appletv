@@ -9,14 +9,13 @@ use crate::entities::media_player::{Action, SelectOp, Swipe};
 use crate::entities::{SelectKind, select};
 use crate::errors::ServiceError;
 use ratv::mrp::{
-    Command, LanguageOption, NowPlaying, PlaybackState, RepeatMode, ShuffleMode, language_index,
+    Command, LanguageOption, NowPlaying, PlaybackState, RepeatMode, ShuffleMode, SubtitleState,
+    language_index, listed, skip_interval, subtitle_state,
 };
 use ratv::{AppleTv, Key, Protocol};
 use std::ops::Deref;
 use std::time::Duration;
 
-/// Skip interval in seconds if the app does not report one.
-const DEFAULT_SKIP: f64 = 10.0;
 /// Time for a swipe.
 const SWIPE_TIME: Duration = Duration::from_millis(200);
 
@@ -133,9 +132,9 @@ impl Planner<'_> {
             Action::Skip(forward) => {
                 // ratv seeks instead if the app has no skip command.
                 if *forward {
-                    Call::Skip(s.skip_forward_interval.unwrap_or(DEFAULT_SKIP))
+                    Call::Skip(skip_interval(s.skip_forward_interval))
                 } else {
-                    Call::Skip(-s.skip_backward_interval.unwrap_or(DEFAULT_SKIP).abs())
+                    Call::Skip(-skip_interval(s.skip_backward_interval))
                 }
             }
             Action::Volume(v) => {
@@ -184,12 +183,19 @@ impl Planner<'_> {
                     return Err(ServiceError::BadRequest("No subtitles".into()));
                 }
                 // Off, then each subtitle, then off again. Shown as off like the select.
-                let off = s.captions_enabled == Some(false) && !s.subtitles_auto;
-                let current = s
-                    .subtitle_language
-                    .as_ref()
-                    .filter(|_| !off)
-                    .and_then(|c| language_index(&s.subtitle_languages, c));
+                let current = match subtitle_state(
+                    &s.subtitle_languages,
+                    s.subtitle_language.as_ref(),
+                    s.captions_enabled,
+                ) {
+                    Some(SubtitleState::Track(i)) => Some(i),
+                    // If the Auto option is in the list, the entry after it is next.
+                    Some(SubtitleState::Auto) => s
+                        .subtitle_language
+                        .as_ref()
+                        .and_then(|c| language_index(&s.subtitle_languages, c)),
+                    Some(SubtitleState::Off) | None => None,
+                };
                 match current {
                     Some(i) if i + 1 >= s.subtitle_languages.len() => Call::DisableSubtitles,
                     Some(i) => Call::EnableLanguage(s.subtitle_languages[i + 1].clone()),
@@ -315,13 +321,9 @@ pub fn check_listed<N: Deref<Target = NowPlaying>>(
     let Some(np) = live() else {
         return Ok(());
     };
-    let commands = &np.commands;
-    // Same rule as ratv `Support::of`. The text comes from `ServiceError::from`.
-    if commands.is_empty() {
-        return Ok(());
-    }
+    // The text comes from `ServiceError::from`.
     needed
-        .find(|c| !commands.contains(c))
+        .find(|c| listed(&np.commands, *c) == Some(false))
         .map_or(
             Ok(()),
             |command| Err(ratv::Error::NotListed(command).into()),
@@ -795,7 +797,6 @@ mod tests {
                 display_name: Some("Auto".into()),
                 ..option("__AUTO__")
             }),
-            subtitles_auto: true,
             ..Snapshot::default()
         };
         assert_eq!(
@@ -803,7 +804,6 @@ mod tests {
             plan(&s, &mut None, &[Action::CycleSubtitle])
         );
         s.subtitle_language = Some(en);
-        s.subtitles_auto = false;
         assert_eq!(
             vec![Call::DisableSubtitles],
             plan(&s, &mut None, &[Action::CycleSubtitle])
@@ -813,6 +813,32 @@ mod tests {
         assert_eq!(
             vec![Call::EnableLanguage(option("__AUTO__"))],
             plan(&s, &mut None, &[Action::CycleSubtitle])
+        );
+        // On, but the track is not in the list: the first entry is next.
+        s.captions_enabled = Some(true);
+        s.subtitle_language = Some(option("de"));
+        assert_eq!(
+            vec![Call::EnableLanguage(option("__AUTO__"))],
+            plan(&s, &mut None, &[Action::CycleSubtitle])
+        );
+        // Auto with captions off is still Auto: the entry after it is next.
+        s.captions_enabled = Some(false);
+        s.subtitle_language = Some(option("__AUTO__"));
+        assert_eq!(
+            vec![Call::EnableLanguage(option("en"))],
+            plan(&s, &mut None, &[Action::CycleSubtitle])
+        );
+        s.subtitle_languages.clear();
+        let mut p = Planner {
+            s: &s,
+            seek: &mut None,
+            power: Power::Unknown,
+            muted: None,
+            screensaver: false,
+        };
+        assert_eq!(
+            Err(ServiceError::BadRequest("No subtitles".into())),
+            p.plan(&Action::CycleSubtitle, &mut Vec::new())
         );
     }
 
@@ -827,6 +853,13 @@ mod tests {
         s.skip_backward_interval = Some(15.0);
         assert_eq!(
             vec![Call::Skip(30.0), Call::Skip(-15.0)],
+            plan(&s, &mut None, &[Action::Skip(true), Action::Skip(false)])
+        );
+        // Intervals that are not above 0 give 10 s.
+        s.skip_forward_interval = Some(0.0);
+        s.skip_backward_interval = Some(-5.0);
+        assert_eq!(
+            vec![Call::Skip(10.0), Call::Skip(-10.0)],
             plan(&s, &mut None, &[Action::Skip(true), Action::Skip(false)])
         );
     }

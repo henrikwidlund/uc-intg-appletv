@@ -178,15 +178,10 @@ impl Oracle {
         self.tv.now_playing().borrow().playback_speeds()
     }
 
-    /// Number of commands that the app lists, without a copy of now playing. 0 if nothing
-    /// plays or the app sent no list.
-    pub fn command_count(&self) -> usize {
-        self.tv.now_playing().borrow().commands.len()
-    }
-
-    /// True if the app lists `command`, without a copy of now playing.
-    pub fn supports(&self, command: Command) -> bool {
-        self.tv.now_playing().borrow().supports(command)
+    /// Whether the app lists `command`, `None` without a command list. Without a copy of now
+    /// playing.
+    pub fn listed(&self, command: Command) -> Option<bool> {
+        self.tv.now_playing().borrow().listed(command)
     }
 
     /// Shuffle and repeat modes, without a copy of now playing.

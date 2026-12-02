@@ -13,7 +13,7 @@ use crate::oracle::{Content, Modes, NO_ORACLE_MRP, Oracle};
 use crate::ws::{Client, field_ids, field_value};
 use crate::{Check, Ctx, Fail};
 use actix_ws_client::WebSocketConfig;
-use ratv::mrp::PlaybackState;
+use ratv::mrp::{PlaybackState, same_rate};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
@@ -1479,7 +1479,7 @@ async fn wait_rate(ctx: &mut Ctx, expected: f32) -> Result<(), Fail> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let rate = oracle.rate();
-        if rate.is_some_and(|r| (r - expected).abs() < 0.01) {
+        if rate.is_some_and(|r| same_rate(r, expected)) {
             return Ok(());
         }
         ensure!(
@@ -1669,7 +1669,7 @@ fn scan_rate(ctx: &Ctx) -> bool {
     ctx.oracle
         .as_ref()
         .and_then(Oracle::rate)
-        .is_some_and(|r| r > 0.0 && (r - 1.0).abs() >= 0.01)
+        .is_some_and(|r| r > 0.0 && !same_rate(r, 1.0))
 }
 
 /// Selects the 1x playback speed, if the driver offers it.
@@ -2499,7 +2499,7 @@ async fn set_device_rate(
             Ok(()) => return Ok("set by the second connection"),
             Err(e) => {
                 let now = ctx.oracle.as_ref().and_then(Oracle::rate);
-                match now.filter(|r| (r - 1.0).abs() >= 0.01) {
+                match now.filter(|r| !same_rate(*r, 1.0)) {
                     // Another rate, for example a scan: end it with PLAY before the owner acts.
                     Some(other) => {
                         mp_command(ctx, "PLAY", json!({})).await?;
@@ -2610,7 +2610,7 @@ async fn speeds(ctx: &mut Ctx, paused: bool) -> Check {
             .oracle
             .as_ref()
             .and_then(Oracle::rate)
-            .is_some_and(|r| (r - 1.0).abs() < 0.01);
+            .is_some_and(|r| same_rate(r, 1.0));
         let mut note = "back to 1x";
         if !at_1x {
             mp_command(ctx, "PLAY", json!({})).await?;
@@ -2676,16 +2676,15 @@ const MODE_COMMANDS: [(&str, ratv::mrp::Command); 2] = [
 /// Names of the [`MODE_COMMANDS`] that the app does not list. `None` if the app lists no
 /// command: the driver then only logs that nothing plays.
 fn unlisted_names(
-    count: usize,
-    supports: impl Fn(ratv::mrp::Command) -> bool,
+    listed: impl Fn(ratv::mrp::Command) -> Option<bool>,
 ) -> Option<Vec<&'static str>> {
-    (count > 0).then(|| {
-        MODE_COMMANDS
-            .iter()
-            .filter(|(_, c)| !supports(*c))
-            .map(|(name, _)| *name)
-            .collect()
-    })
+    let mut names = Vec::new();
+    for (name, command) in MODE_COMMANDS {
+        if !listed(command)? {
+            names.push(name);
+        }
+    }
+    Some(names)
 }
 
 /// Parameters of the media player command `name` that change the mode `before`, and the
@@ -2756,7 +2755,7 @@ async fn need_unlisted(ctx: &mut Ctx) -> Result<(Vec<&'static str>, String), Fai
         let state = stable_playback(ctx).await?;
         // Without MRP there is no command list, and another video does not help.
         let oracle = oracle_mrp(ctx)?;
-        let names = unlisted_names(oracle.command_count(), |c| oracle.supports(c));
+        let names = unlisted_names(|c| oracle.listed(c));
         let why = match names {
             Some(names) if !names.is_empty() => return Ok((names, state)),
             Some(_) => "lists shuffle and repeat",
@@ -2780,7 +2779,7 @@ async fn need_unlisted(ctx: &mut Ctx) -> Result<(Vec<&'static str>, String), Fai
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
             let o = oracle_mrp(ctx)?;
-            if unlisted_names(o.command_count(), |c| o.supports(c)).is_some_and(|n| !n.is_empty()) {
+            if unlisted_names(|c| o.listed(c)).is_some_and(|n| !n.is_empty()) {
                 break;
             }
             ctx.client.listen_ms(500).await?;
@@ -2836,10 +2835,10 @@ fn same_modes(a: Modes, b: Modes) -> bool {
     off(a) == off(b)
 }
 
-/// True if both rates are known and differ by 0.01 or more. A rate that is reported late is not
+/// True if both rates are known and not [`same_rate`]. A rate that is reported late is not
 /// a change.
 fn rate_changed(a: Option<f32>, b: Option<f32>) -> bool {
-    matches!((a, b), (Some(a), Some(b)) if (a - b).abs() >= 0.01)
+    matches!((a, b), (Some(a), Some(b)) if !same_rate(a, b))
 }
 
 /// Set [`UNLISTED_RATE`] through the second connection when the app does not list it. ratv must
@@ -5120,14 +5119,16 @@ mod tests {
     #[test]
     fn unlisted_modes() {
         use ratv::mrp::Command;
-        assert_eq!(None, unlisted_names(0, |_| false), "no command list");
+        let list = |commands: &'static [Command]| move |c| ratv::mrp::listed(commands, c);
+        assert_eq!(None, unlisted_names(list(&[])), "no command list");
         assert_eq!(
             Some(vec!["shuffle", "repeat"]),
-            unlisted_names(1, |_| false)
+            unlisted_names(list(&[Command::Play]))
         );
-        let only_repeat = |c| c == Command::ChangeRepeatMode;
-        assert_eq!(Some(vec!["shuffle"]), unlisted_names(2, only_repeat));
-        assert_eq!(Some(Vec::new()), unlisted_names(2, |_| true));
+        let only_repeat = list(&[Command::ChangeRepeatMode]);
+        assert_eq!(Some(vec!["shuffle"]), unlisted_names(only_repeat));
+        let both = list(&[Command::ChangeShuffleMode, Command::ChangeRepeatMode]);
+        assert_eq!(Some(Vec::new()), unlisted_names(both));
     }
 
     #[test]

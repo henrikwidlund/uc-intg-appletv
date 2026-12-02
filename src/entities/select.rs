@@ -7,7 +7,10 @@ use crate::device::state::{Dirty, Snapshot};
 use crate::entities::SelectKind;
 use crate::entities::media_player::{SelectOp, current_app};
 use crate::errors::ServiceError;
-use ratv::mrp::{LanguageOption, QueueItem, RepeatMode, ShuffleMode, language_index};
+use ratv::mrp::{
+    LanguageOption, QueueItem, RepeatMode, ShuffleMode, SubtitleState, language_index, same_rate,
+    subtitle_state,
+};
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
 use std::str::FromStr;
@@ -123,15 +126,20 @@ pub fn current(s: &Snapshot, kind: SelectKind, now: f64) -> Option<Cow<'_, str>>
         }
         SelectKind::Subtitles => {
             if s.subtitle_languages.is_empty() {
-                None
-            } else if s.subtitles_auto {
-                Some(Cow::Borrowed(SUBTITLES_AUTO))
-            } else if s.captions_enabled == Some(false) {
-                // Companion says that no subtitles are shown.
-                Some(Cow::Borrowed(SUBTITLES_OFF))
-            } else {
-                current_language(&s.subtitle_languages, s.subtitle_language.as_ref())
-                    .or(Some(Cow::Borrowed(SUBTITLES_OFF)))
+                return None;
+            }
+            match subtitle_state(
+                &s.subtitle_languages,
+                s.subtitle_language.as_ref(),
+                s.captions_enabled,
+            ) {
+                Some(SubtitleState::Auto) => Some(Cow::Borrowed(SUBTITLES_AUTO)),
+                Some(SubtitleState::Track(i)) => {
+                    nth_unique(raw_language_names(&s.subtitle_languages), i)
+                        .or(Some(Cow::Borrowed(SUBTITLES_OFF)))
+                }
+                // Off, or on with a track that is not known.
+                Some(SubtitleState::Off) | None => Some(Cow::Borrowed(SUBTITLES_OFF)),
             }
         }
         SelectKind::Account => s.current_account.as_deref().map(Cow::Borrowed),
@@ -144,7 +152,7 @@ pub fn current(s: &Snapshot, kind: SelectKind, now: f64) -> Option<Cow<'_, str>>
             let r = s.rate.filter(|r| *r > 0.0)?;
             s.supported_rates
                 .iter()
-                .find(|x| (*x - r).abs() < 0.01)
+                .find(|x| same_rate(**x, r))
                 .map(|x| Cow::Owned(rate_name(*x)))
         }
         SelectKind::Shuffle => Some(Cow::Borrowed(match s.shuffle? {
@@ -511,7 +519,6 @@ mod tests {
         let s = Snapshot {
             subtitle_languages: vec![auto.clone(), option("en")],
             subtitle_language: Some(auto),
-            subtitles_auto: true,
             ..Snapshot::default()
         };
         assert_eq!(
@@ -526,7 +533,6 @@ mod tests {
         // The Auto entry keeps its name when another subtitle is on.
         let s = Snapshot {
             subtitle_language: Some(option("en")),
-            subtitles_auto: false,
             ..s
         };
         assert_eq!(

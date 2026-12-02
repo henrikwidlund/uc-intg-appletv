@@ -21,7 +21,7 @@ use futures::future::Either;
 use futures::{Stream, StreamExt};
 use log::{Level, debug, info, log_enabled, warn};
 use ratv::companion::{AttentionState, Event};
-use ratv::mrp::{NowPlaying, PlaybackState, Volume, next_chapter_start};
+use ratv::mrp::{LanguageOption, NowPlaying, PlaybackState, Volume, next_chapter_start, same_rate};
 use ratv::{AppleTv, ClientOptions, Endpoints, Protocol};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -1472,7 +1472,7 @@ impl AppleTvActor {
             && self
                 .s
                 .rate
-                .is_some_and(|r| r.abs() < 0.01 || (r - 1.0).abs() < 0.01)
+                .is_some_and(|r| same_rate(r, 0.0) || same_rate(r, 1.0))
         {
             debug!("[{}] fast forward or rewind ended", self.cfg.name);
             self.seek = None;
@@ -1604,14 +1604,13 @@ impl AppleTvActor {
 
     /// Current and available languages, to compare the ids.
     fn log_languages(&self) {
-        let ids = |list: &[ratv::mrp::LanguageOption]| -> Vec<(Option<String>, Option<String>)> {
+        let ids = |list: &[LanguageOption]| -> Vec<(Option<String>, Option<String>)> {
             list.iter()
                 .map(|o| (o.identifier.clone(), o.language_tag.clone()))
                 .collect()
         };
-        let id = |o: Option<&ratv::mrp::LanguageOption>| {
-            o.map(|o| (o.identifier.clone(), o.language_tag.clone()))
-        };
+        let id =
+            |o: Option<&LanguageOption>| o.map(|o| (o.identifier.clone(), o.language_tag.clone()));
         debug!(
             "[{}] audio: {:?} of {:?}, subtitles: {:?} of {:?}, auto: {}, shown: {:?}",
             self.cfg.name,
@@ -1619,7 +1618,10 @@ impl AppleTvActor {
             ids(&self.s.audio_languages),
             id(self.s.subtitle_language.as_ref()),
             ids(&self.s.subtitle_languages),
-            self.s.subtitles_auto,
+            self.s
+                .subtitle_language
+                .as_ref()
+                .is_some_and(LanguageOption::is_auto),
             self.s.captions_enabled
         );
     }
