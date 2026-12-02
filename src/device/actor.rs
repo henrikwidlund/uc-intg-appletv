@@ -303,7 +303,6 @@ pub struct AppleTvActor {
     artwork_after_mrp: bool,
     np: Option<watch::Receiver<NowPlaying>>,
     volume: Option<watch::Receiver<Volume>>,
-    attention: Option<AttentionState>,
     seek: Option<Seek>,
     siri: Option<SiriSession>,
     /// Held while a Siri session exists on the device.
@@ -392,7 +391,6 @@ impl AppleTvActor {
             artwork_after_mrp: false,
             np: None,
             volume: None,
-            attention: None,
             seek: None,
             siri: None,
             siri_lock: Arc::default(),
@@ -707,8 +705,8 @@ impl AppleTvActor {
         self.set_status(DeviceStatus::Connected);
         // A kept Companion has these from the handle before.
         if !keep_companion {
-            // One request at a time: the power state first, then the apps and accounts.
-            self.query_power(ctx, 0, true);
+            // The power state first, then the apps and accounts, one request at a time.
+            self.read_power(ctx, true);
         }
         // Until the device sends its state, the channels hold empty values. Using them would clear
         // what the Remote shows, so they are used only when they have data, after the first
@@ -862,7 +860,6 @@ impl AppleTvActor {
             Protocol::Companion => {
                 // Results of requests to the closed client are not used.
                 self.companion_gen += 1;
-                self.attention = None;
                 self.expected_power = None;
                 self.s.set_power(Power::Unknown)
             }
@@ -929,7 +926,6 @@ impl AppleTvActor {
         }
         self.np = None;
         self.volume = None;
-        self.attention = None;
         self.seek = None;
         self.siri = None;
         if self.home_since.take().is_some() {
@@ -1403,8 +1399,28 @@ impl AppleTvActor {
         ));
     }
 
+    /// Read the power state that ratv keeps from the connect and from events. Ask the device only
+    /// if it is not known. With `then_poll`, the apps and accounts are fetched after it.
+    fn read_power(&mut self, ctx: &mut Context<Self>, then_poll: bool) {
+        let Some(tv) = self
+            .tv
+            .as_ref()
+            .filter(|tv| tv.is_open(Protocol::Companion))
+        else {
+            return;
+        };
+        match tv.last_power_state() {
+            AttentionState::Unknown => self.query_power(ctx, 0, then_poll),
+            state => {
+                self.set_attention(state);
+                if then_poll {
+                    self.poll_companion(ctx, 0);
+                }
+            }
+        }
+    }
+
     fn set_attention(&mut self, state: AttentionState) {
-        self.attention = Some(state);
         self.expected_power = None;
         let dirty = self.s.set_power(state.into());
         self.emit(dirty);
@@ -2045,7 +2061,6 @@ impl AppleTvActor {
             seek: &mut seek,
             power: self.expected_power.unwrap_or(self.s.power),
             muted: self.expected_mute.or(self.s.muted),
-            screensaver: self.attention == Some(AttentionState::Screensaver),
         };
         let mut calls = Vec::with_capacity(run.actions.len() * run.repeat as usize);
         for i in 0..run.repeat {
@@ -2662,10 +2677,11 @@ impl Handler<CompanionEvent> for AppleTvActor {
                 }
             }
             Some(_) => {}
-            // Events were lost: ask again. ratv keeps the media control flags of a lost event.
+            // Events were lost: read again. ratv keeps the power state and media control flags of a
+            // lost event.
             None => {
                 self.log_media_flags("after lost events");
-                self.query_power(ctx, 0, false);
+                self.read_power(ctx, false);
                 if self.player_shown() {
                     self.leave_home(ctx);
                 }

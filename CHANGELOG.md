@@ -33,6 +33,8 @@ it. Releases up to `v0.0.2-pre12` have their notes only on GitHub.
 - The same artwork was sometimes sent again.
 - An Apple TV with a new network address was sometimes not found again.
 - The connection to the Remote did not always close cleanly.
+- Play/pause in the screensaver did not always resume a paused video.
+- Play/pause pressed more than once in the screensaver sometimes went back a screen.
 
 ### Security
 

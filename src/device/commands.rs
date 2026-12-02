@@ -9,8 +9,8 @@ use crate::entities::media_player::{Action, SelectOp, Swipe};
 use crate::entities::{SelectKind, select};
 use crate::errors::ServiceError;
 use ratv::mrp::{
-    Command, LanguageOption, NowPlaying, PlaybackState, RepeatMode, ShuffleMode, SubtitleState,
-    language_index, listed, skip_interval, subtitle_state,
+    Command, LanguageOption, NowPlaying, RepeatMode, ShuffleMode, SubtitleState, language_index,
+    listed, skip_interval, subtitle_state,
 };
 use ratv::{AppleTv, Key, Protocol};
 use std::ops::Deref;
@@ -78,7 +78,6 @@ pub struct Planner<'a> {
     /// Power and mute for toggles: the last set values until the device reports them.
     pub power: Power,
     pub muted: Option<bool>,
-    pub screensaver: bool,
 }
 
 impl Planner<'_> {
@@ -103,14 +102,7 @@ impl Planner<'_> {
             }
             Action::Press(k) => Call::Press(*k),
             Action::Hold(k, d) => Call::Hold(*k, *d),
-            Action::PlayPause if self.screensaver => {
-                // Wake from the screensaver first. The Python driver does the same.
-                out.push(Call::Press(Key::Menu));
-                if matches!(s.state, Some(PlaybackState::Paused)) {
-                    out.push(Call::Press(Key::Select));
-                }
-                return Ok(());
-            }
+            // ratv wakes the device from the screensaver.
             Action::PlayPause => Call::PlayPause,
             Action::PlayPauseKey => Call::Press(Key::PlayPause),
             Action::Play => Call::Play,
@@ -525,7 +517,6 @@ mod tests {
             seek,
             power: s.power,
             muted: s.muted,
-            screensaver: false,
         };
         let mut out = Vec::new();
         for a in actions {
@@ -635,25 +626,6 @@ mod tests {
     }
 
     #[test]
-    fn screensaver_play_pause() {
-        let s = Snapshot {
-            state: Some(PlaybackState::Paused),
-            ..Snapshot::default()
-        };
-        let mut seek = None;
-        let mut p = Planner {
-            s: &s,
-            seek: &mut seek,
-            power: s.power,
-            muted: None,
-            screensaver: true,
-        };
-        let mut out = Vec::new();
-        p.plan(&Action::PlayPause, &mut out).expect("plan");
-        assert_eq!(vec![Call::Press(Key::Menu), Call::Press(Key::Select)], out);
-    }
-
-    #[test]
     fn play_media_ids() {
         let mut item = ratv::mrp::QueueItem::default();
         item.id = Some("42".into());
@@ -692,7 +664,6 @@ mod tests {
             seek: &mut None,
             power: Power::Unknown,
             muted: None,
-            screensaver: false,
         };
         let mut out = Vec::new();
         assert_eq!(
@@ -711,7 +682,6 @@ mod tests {
             seek: &mut None,
             power: Power::Unknown,
             muted: None,
-            screensaver: false,
         };
         for (action, name) in [
             (Action::Repeat(RepeatMode::All), "repeat"),
@@ -834,7 +804,6 @@ mod tests {
             seek: &mut None,
             power: Power::Unknown,
             muted: None,
-            screensaver: false,
         };
         assert_eq!(
             Err(ServiceError::BadRequest("No subtitles".into())),
