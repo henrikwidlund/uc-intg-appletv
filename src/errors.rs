@@ -12,19 +12,10 @@ use std::io::ErrorKind;
 /// Text for a request that was not sent because the Apple TV does not read.
 pub const NOT_SENT: &str = "Apple TV does not read, not sent";
 
-/// The error inside [`ratv::Error::PairingStep`], else `e`. Most `is_*` functions of ratv, for
-/// example `is_timeout`, use the same rule.
-fn cause(e: &ratv::Error) -> &ratv::Error {
-    match e {
-        ratv::Error::PairingStep { source, .. } => cause(source),
-        e => e,
-    }
-}
-
 /// The Apple TV does not read: the request was not queued, or was removed from the queue.
-pub fn not_read(e: &ratv::Error) -> bool {
+pub const fn not_read(e: &ratv::Error) -> bool {
     matches!(
-        cause(e),
+        e.root_cause(),
         ratv::Error::SendTimeout(_) | ratv::Error::QueueFull
     )
 }
@@ -32,7 +23,7 @@ pub fn not_read(e: &ratv::Error) -> bool {
 /// The network of this computer is down. False when only the Apple TV cannot be reached, so a
 /// scan can still find it at a new address. [`ratv::Error::is_network_down`] is true for both.
 pub fn network_down(e: &ratv::Error) -> bool {
-    let ratv::Error::Io(io) = cause(e) else {
+    let ratv::Error::Io(io) = e.root_cause() else {
         return false;
     };
     matches!(
