@@ -170,3 +170,24 @@ sequenceDiagram
   now playing is known and no other command waits or runs.
 - Voice commands answer through the controller with `DeviceEvent::Accepted`, so the result comes
   before the assistant events.
+
+## State changes
+
+- ratv reports changes through watch channels and events. `AppleTvActor` updates its `Snapshot`
+  and marks what changed with `Dirty` flags. `emit` builds the attributes of the entities that the
+  flags touch and sends them as `DeviceEvent::Changes`.
+- The controller merges the attributes into its cache (`diff`) and sends only the changed ones as
+  `entity_change`. `media_position_updated_at` is sent only with a new position, duration or
+  state.
+- The answer of `get_entity_states` holds the subscribed entities, or all entities when the Remote
+  has no subscriptions. The entities left out of the answer are marked stale.
+- A Remote in standby gets no `entity_change`. After the Remote read the entity states, an entity
+  with a change that the Remote does not get is marked stale: a change in standby, or a change of
+  an entity that it did not subscribe.
+- The Remote wakes at `exit_standby`, `connect`, or any request while it is in standby or after
+  `disconnect`. Then it gets the current state of each stale subscribed entity once. If the
+  request is `get_entity_states`, its answer holds them. The other stale entities are sent when
+  the Remote subscribes them.
+- Lists of entity states (the states that the Remote reads, a new subscription and the missed
+  states) go out in this order: media players, then remotes, then the other entities. In each
+  group: devices in list order, then entity id.

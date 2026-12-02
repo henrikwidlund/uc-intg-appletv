@@ -51,22 +51,41 @@ macro_rules! return_fut_err {
 pub(crate) use return_fut_err;
 pub(crate) use return_fut_ok;
 
-/// Allocation count for the `dhat_` tests.
+/// Allocation counts for the `dhat_` tests.
 #[cfg(all(test, feature = "dhat-heap"))]
 pub mod alloc_count {
     use std::sync::{Mutex, PoisonError};
 
+    /// Runs of the measured code in each test.
+    pub const RUNS: u64 = 100;
+
     /// Only one dhat profiler can run at a time.
     static LOCK: Mutex<()> = Mutex::new(());
 
-    /// Run `f` and return its result and the number of allocations it made. Other threads also
-    /// count, so run these tests alone.
-    pub fn blocks<R>(f: impl FnOnce() -> R) -> (R, u64) {
+    /// Mean allocations of one run, rounded up.
+    #[derive(Debug, Clone, Copy)]
+    pub struct Allocs {
+        pub blocks: u64,
+        pub bytes: u64,
+    }
+
+    /// Runs `f` once to warm up, then [`RUNS`] times. Returns the result of the last run and the
+    /// mean allocations of one measured run. Each run must do the work of one real event: when `f`
+    /// changes state that later runs read, change its input in each run. Other threads also count,
+    /// so run these tests alone.
+    pub fn measure<R>(mut f: impl FnMut() -> R) -> (R, Allocs) {
         let _lock = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let _profiler = dhat::Profiler::builder().testing().build();
-        let before = dhat::HeapStats::get().total_blocks;
-        let result = f();
-        let after = dhat::HeapStats::get().total_blocks;
-        (result, after - before)
+        let mut result = f();
+        let before = dhat::HeapStats::get();
+        for _ in 0..RUNS {
+            result = f();
+        }
+        let after = dhat::HeapStats::get();
+        let allocs = Allocs {
+            blocks: (after.total_blocks - before.total_blocks).div_ceil(RUNS),
+            bytes: (after.total_bytes - before.total_bytes).div_ceil(RUNS),
+        };
+        (result, allocs)
     }
 }

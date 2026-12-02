@@ -1066,17 +1066,22 @@ mod tests {
         };
         let mut cache = Map::new();
         event(&s, &mut cache);
-        s.elapsed = Some(20.0);
-        let (text, blocks) = crate::util::alloc_count::blocks(|| event(&s, &mut cache));
-        assert!(text.contains("\"media_position\":20"), "{text}");
+        let (text, allocs) = crate::util::alloc_count::measure(|| {
+            s.elapsed = Some(if s.elapsed == Some(20.0) { 30.0 } else { 20.0 });
+            event(&s, &mut cache)
+        });
+        assert!(
+            text.contains("\"media_position\":20") || text.contains("\"media_position\":30"),
+            "{text}"
+        );
         assert!(text.contains("media_position_updated_at"), "{text}");
         assert!(
             !text.contains("media_duration"),
             "only changed attributes: {text}"
         );
-        // Attribute names and the map, the changed names, the timestamp and the text. The text
-        // can grow when its timestamp is long: 12 is the most.
-        assert!(blocks <= 12, "{blocks} allocations");
+        // Attribute names and the map, the changed names, the timestamp and the text. The bytes
+        // change a little between test runs.
+        assert!(allocs.blocks <= 12 && allocs.bytes <= 1760, "{allocs:?}");
     }
 
     #[test]

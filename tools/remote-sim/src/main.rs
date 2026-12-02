@@ -474,6 +474,33 @@ fn exit(message: &str) -> ! {
     std::process::exit(2);
 }
 
+/// Writes the ratv log of the second connection to `sim.log` in `dir`. Only if `RUST_LOG` is set
+/// and not empty; it selects what is logged.
+fn start_log(dir: &Path) {
+    if std::env::var_os("RUST_LOG").is_none_or(|v| v.is_empty()) {
+        return;
+    }
+    let filter = match tracing_subscriber::EnvFilter::try_from_default_env() {
+        Ok(filter) => filter,
+        Err(e) => {
+            eprintln!("RUST_LOG not valid: {e}, no sim.log");
+            return;
+        }
+    };
+    let path = dir.join("sim.log");
+    match std::fs::File::create(&path) {
+        Ok(file) => {
+            tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_writer(std::sync::Mutex::new(file))
+                .with_ansi(false)
+                .init();
+            println!("Log of the tool: {}", path.display());
+        }
+        Err(e) => eprintln!("cannot create {}: {e}", path.display()),
+    }
+}
+
 // The WebSocket client is an actix actor and needs an actix system.
 #[actix::main]
 async fn main() {
@@ -505,6 +532,7 @@ async fn main() {
     if let Err(e) = tokio::fs::create_dir_all(&dir).await {
         exit(&format!("cannot create {}: {e}", dir.display()));
     }
+    start_log(&dir);
     let mut driver = Driver::new(&bin, &dir, opt.port);
     if let Err(e) = driver.start().await {
         exit(&e.msg);

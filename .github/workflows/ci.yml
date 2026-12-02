@@ -105,8 +105,14 @@ jobs:
         with:
           persist-credentials: false
 
+      # The limits are the counts measured with the minimum Rust version of Cargo.toml. std of
+      # another Rust version can allocate differently.
       - name: Install Rust
-        run: rustup update stable && rustup default stable
+        shell: bash
+        run: |
+          msrv="$(grep -m1 '^rust-version' Cargo.toml | sed -E 's/rust-version = "(.*)"/\1/')"
+          rustup toolchain install "$msrv" --profile minimal
+          rustup default "$msrv"
 
       - name: Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

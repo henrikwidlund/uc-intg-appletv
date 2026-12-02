@@ -1261,7 +1261,7 @@ fn discover_page() -> Value {
             {
                 "id": "info",
                 "label": { "en": "Discover or connect to Apple TV device" },
-                "field": { "label": { "value": { "en": "Leave blank to use auto-discovery and click _Next_.\n\nAuto-discovery finds devices on the same network as the remote. Enter the IP address for a device on another network." } } }
+                "field": { "label": { "value": { "en": "Leave blank to use auto-discovery and click _Next_.\n\nAuto-discovery finds devices on the same network as this integration (the Remote, or the computer it runs on), or through an mDNS reflector. Enter the IP address for a device on another network." } } }
             },
             {
                 "id": "address",

@@ -3642,19 +3642,20 @@ mod tests {
             .send(Run(move |act: &mut AppleTvActor| {
                 act.s.power = Power::On;
                 let mut count = |msg: &Command| {
-                    let (calls, blocks) = crate::util::alloc_count::blocks(|| {
+                    let (calls, allocs) = crate::util::alloc_count::measure(|| {
                         let run = AppleTvActor::parse(msg).expect("parse");
                         act.plan(&run).expect("plan")
                     });
                     assert_eq!(1, calls.len(), "{calls:?}");
-                    blocks
+                    allocs
                 };
                 (count(&play), count(&key))
             }))
             .await
             .expect("send");
         // The list of actions and the list of calls.
-        assert!(counts.0 <= 2 && counts.1 <= 2, "{counts:?} allocations");
+        assert!(counts.0.blocks <= 2 && counts.0.bytes <= 136, "{counts:?}");
+        assert!(counts.1.blocks <= 2 && counts.1.bytes <= 136, "{counts:?}");
     }
 
     /// A new position: build the attributes of all entities and send them to the controller.
@@ -3664,21 +3665,29 @@ mod tests {
     async fn dhat_position_emit() {
         let actor = idle_actor("dhat-emit", None);
         settle_store(&actor).await;
-        let blocks = actor
+        let allocs = actor
             .send(Run(|act: &mut AppleTvActor| {
                 act.s.power = Power::On;
                 act.s.state = Some(PlaybackState::Playing);
-                act.s.elapsed = Some(20.0);
-                act.s.elapsed_timestamp = Some(now());
                 act.s.rate = Some(1.0);
                 act.s.duration = Some(200.0);
-                crate::util::alloc_count::blocks(|| act.emit(Dirty::POSITION)).1
+                let mut elapsed = 0.0;
+                crate::util::alloc_count::measure(|| {
+                    elapsed += 1.0;
+                    act.s.elapsed = Some(elapsed);
+                    act.s.elapsed_timestamp = Some(now());
+                    act.emit(Dirty::POSITION);
+                })
+                .1
             }))
             .await
             .expect("send");
-        // 4 for the list of changes with the media player attributes, 2 for the message to the
+        // The list of changes with the media player attributes, and the message to the
         // controller.
-        assert!((1..=6).contains(&blocks), "{blocks} allocations");
+        assert!(
+            (1..=6).contains(&allocs.blocks) && allocs.bytes <= 1095,
+            "{allocs:?}"
+        );
     }
 
     /// A new item: build the artwork URL with the cached base and send the image.
@@ -3688,7 +3697,7 @@ mod tests {
     async fn dhat_artwork_url() {
         let actor = idle_actor("dhat-artwork", Some(IpAddr::from([192, 0, 2, 9])));
         settle_store(&actor).await;
-        let blocks = actor
+        let allocs = actor
             .send(Run(|act: &mut AppleTvActor| {
                 act.s.power = Power::On;
                 act.s.state = Some(PlaybackState::Playing);
@@ -3704,19 +3713,26 @@ mod tests {
                 assert!(act.show_file(first, 1));
                 let second = save(act, "art2");
                 let path = format!("/artwork/{}/{second}", act.key);
-                let (shown, blocks) = crate::util::alloc_count::blocks(|| act.show_file(second, 2));
-                assert!(shown);
+                // The names are made before the measure: the actor keeps the shown name.
+                let mut names = vec![second; crate::util::alloc_count::RUNS as usize + 1];
+                let mut item = 1;
+                let allocs = crate::util::alloc_count::measure(|| {
+                    item += 1;
+                    let name = names.pop().expect("name");
+                    assert!(act.show_file(name, item));
+                })
+                .1;
                 let url = act.s.artwork_url.as_deref().expect("url");
                 assert!(
                     url.starts_with("http://192.0.2.9:0/") && url.ends_with(&path),
                     "{url}"
                 );
-                blocks
+                allocs
             }))
             .await
             .expect("send");
         // The URL, and the attributes and the event of the image.
-        assert!(blocks <= 9, "{blocks} allocations");
+        assert!(allocs.blocks <= 9 && allocs.bytes <= 1257, "{allocs:?}");
     }
 
     #[actix::test]

@@ -929,11 +929,14 @@ mod tests {
         np.elapsed_timestamp = Some(100.0);
         np.duration = Some(200.0);
         s.update_now_playing(&np);
-        np.elapsed = Some(20.0);
-        np.elapsed_timestamp = Some(110.0);
-        let (dirty, blocks) = crate::util::alloc_count::blocks(|| s.update_now_playing(&np));
-        assert_eq!(Dirty::POSITION, dirty);
-        assert_eq!(0, blocks);
+        let mut step = 0.0;
+        let ((), allocs) = crate::util::alloc_count::measure(|| {
+            step += 1.0;
+            np.elapsed = Some(10.0 + step);
+            np.elapsed_timestamp = Some(100.0 + step);
+            assert_eq!(Dirty::POSITION, s.update_now_playing(&np));
+        });
+        assert!(allocs.blocks == 0 && allocs.bytes == 0, "{allocs:?}");
     }
 
     #[test]

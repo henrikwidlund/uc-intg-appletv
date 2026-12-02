@@ -78,7 +78,8 @@ from one integration to the other.
   not report a model, are not shown in the setup.
   Tested with an Apple TV 4K (1st generation) on tvOS 26.6.1 and an Apple TV from 2026 (AppleTV18,1)
   on tvOS 27.2.1.
-- The Apple TV and the Remote are on the same network or use an mDNS reflector.
+- The Apple TV and the Remote (or the computer that runs the driver) are on the same network or
+  use an mDNS reflector.
   Multicast DNS (mDNS) must not be blocked.
 - On the Apple TV, in the AirPlay settings: set _Allow Access_ to _Anyone on the Same Network_.
 - For the voice assistant, Siri must be on in the Apple TV settings: Settings > General > Siri.
@@ -100,6 +101,9 @@ Start the setup again to add, remove, configure or pair a device again.
 Install the new version the same way: _Install custom_ with the new file. Or use the
 [Integration Manager](https://github.com/JackJPowell/uc-intg-manager) by JackJPowell.
 The configuration and the entities stay.
+
+After an update, add the media player and remote entities again to get new features, UI pages and
+simple commands. The Remote keeps the lists that it got when the entity was added.
 
 ## Setup options
 
@@ -300,13 +304,16 @@ cargo test --locked
 cargo deny check
 ```
 
-The allocation tests use dhat. They count the allocations of all threads, so they run alone:
+The allocation tests use dhat. They count the allocations of all threads, so they run alone. Run
+them with the `rust-version` of `Cargo.toml`, as CI does:
 
 ```shell
 cargo test --locked --features dhat-heap dhat_ -- --ignored --test-threads=1
 ```
 
-To add one, measure with `util::alloc_count::blocks` and set the limit to the measured count.
+To add one, measure with `util::alloc_count::measure` and set the limits to the measured blocks
+and bytes. Each run of the measured code must do the work of one real event: when it changes
+state that later runs read, change its input in each run.
 Name it `dhat_…`, gate it with the `dhat-heap` feature and mark it `#[ignore]`.
 
 ratv is a git dependency with a fixed commit. To test local ratv changes, add this to

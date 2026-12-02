@@ -144,3 +144,20 @@ The driver log is in the folder that the run prints. Checks read only the log li
 driver start or after a point in their step. They look for texts only in lines of the driver itself,
 not in lines of ratv. `debug_log` also counts the debug lines of ratv. The `log` step reads the
 whole file.
+
+With `RUST_LOG` set and not empty, the tool also writes the ratv log of its second connection,
+which it uses to check the Apple TV, to `sim.log` in the same folder. `RUST_LOG` selects what is
+logged, and the tool prints the path. `RUST_LOG` must turn on ratv logs (a `ratv` target or a
+global level), or the file stays empty. If `RUST_LOG` is not a valid filter, the tool prints
+"RUST_LOG not valid: {e}, no sim.log", where `{e}` is the error, and writes no `sim.log`.
+
+## Checks of the tool
+
+CI checks the format of the tool, runs clippy and runs its unit tests, but not the checks against
+an Apple TV. Run the same checks after you change the tool:
+
+```shell
+cargo fmt --all --check --manifest-path tools/remote-sim/Cargo.toml
+cargo clippy --locked --all-targets --manifest-path tools/remote-sim/Cargo.toml -- -D warnings
+cargo test --locked --manifest-path tools/remote-sim/Cargo.toml
+```

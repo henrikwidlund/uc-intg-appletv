@@ -8,7 +8,7 @@ use crate::controller::devices::Trigger;
 use crate::controller::{Controller, NewR2Session, R2Session, R2SessionDisconnect, SendWsMessage};
 use crate::device::RemoteAddressChanged;
 use actix::{Context, Handler};
-use log::{error, info};
+use log::info;
 use uc_api::ws::WsMessage;
 
 impl Handler<NewR2Session> for Controller {
@@ -18,9 +18,7 @@ impl Handler<NewR2Session> for Controller {
         let mut session = R2Session::new(msg.addr);
         // Get the version information of the Remote for the log.
         let request = WsMessage::simple_request(session.new_msg_id(), "get_version");
-        if let Err(e) = session.recipient.try_send(SendWsMessage::Msg(request)) {
-            error!("[{}] Error sending get_version: {e}", msg.id);
-        }
+        Self::send_to_session(&msg.id, &session, SendWsMessage::Msg(request));
         info!("[{}] Remote connected", msg.id);
         if let Some(ip) = msg.local_ip
             && self.device_ctx.set_remote_ip(ip)
