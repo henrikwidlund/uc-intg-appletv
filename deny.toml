@@ -35,4 +35,6 @@ allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = [
     "https://github.com/unfoldedcircle/api-model-rs",
     "https://github.com/henrikwidlund/ratv",
+    # Used only by tools/remote-sim.
+    "https://github.com/unfoldedcircle/actix-ws-client",
 ]

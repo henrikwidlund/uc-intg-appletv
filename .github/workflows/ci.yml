@@ -46,6 +46,10 @@ jobs:
       - name: Clippy without default features
         run: cargo clippy --locked --all-targets --no-default-features
 
+      # Checks that ratv and the driver build with the trace logs of full messages.
+      - name: Clippy with sensitive logs
+        run: cargo clippy --locked --all-targets --features sensitive-logs
+
       - name: Docs
         env:
           RUSTDOCFLAGS: -D warnings
@@ -168,7 +172,7 @@ jobs:
 
       # remote-sim has its own workspace and is not part of this run.
       - name: Coverage
-        run: cargo llvm-cov --locked --summary-only --fail-under-lines 75
+        run: cargo llvm-cov --locked --summary-only --ignore-filename-regex '(test_support|test_util|tests)\.rs' --fail-under-lines 75
 
   msrv:
     name: Minimum Rust version

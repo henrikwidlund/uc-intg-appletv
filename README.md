@@ -156,6 +156,8 @@ The driver reads these environment variables:
 `config.json` contains the pairing keys. On Linux and macOS, only the owner can read it.
 The folder also holds `settings.json` (debug log and Siri protocol), the cache files and the
 `artwork` folder. A `config.json` that cannot be read is moved to `config.json.bad-<time>`.
+A `settings.json` that cannot be read gives the default settings; the next save writes a new file
+over it, if it can.
 
 ### Docker
 
@@ -304,14 +306,20 @@ How the driver works: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 cargo fmt --all --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo clippy --locked --all-targets --no-default-features -- -D warnings
+cargo clippy --locked --all-targets --features sensitive-logs -- -D warnings
 cargo test --locked
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --document-private-items
 cargo deny check
+cargo deny --manifest-path tools/remote-sim/Cargo.toml check
 ```
 
 CI also measures the test coverage with
 [cargo-llvm-cov](https://github.com/taiki-e/cargo-llvm-cov):
-`cargo llvm-cov --locked --summary-only`. CI fails below 75 % line coverage.
+`cargo llvm-cov --locked --summary-only --ignore-filename-regex '(test_support|test_util|tests)\.rs'`.
+CI fails below 75 % line coverage.
+
+The `sensitive-logs` feature adds trace logs with the full Apple TV messages. They can hold text
+input and account names: use it only for tests, never in a release.
 
 The allocation tests (`alloc_…`) run with the other tests. They count only the allocations of the
 calling thread. To add one, measure with `util::alloc_count::measure`. Set the blocks limit to the

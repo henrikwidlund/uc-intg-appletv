@@ -54,9 +54,11 @@ Describe breaking changes in the PR and explain why they are needed.
     cargo fmt --all --check
     cargo clippy --locked --all-targets -- -D warnings
     cargo clippy --locked --all-targets --no-default-features -- -D warnings
+    cargo clippy --locked --all-targets --features sensitive-logs -- -D warnings
     cargo test --locked
     RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --document-private-items
     cargo deny check
+    cargo deny --manifest-path tools/remote-sim/Cargo.toml check
     ```
     - All checks must pass.
     - Add the changes for users to `CHANGELOG.md` under `[Unreleased]`: one short line each, in

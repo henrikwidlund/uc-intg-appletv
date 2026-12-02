@@ -104,7 +104,7 @@ jobs:
 
       - name: Install the Remote toolchain
         run: |
-          wget -qO- ${{ env.SDK_URL }} | tar -xz
+          curl -sSfL --proto =https --proto-redir =https --retry 3 "$SDK_URL" | tar -xz
           ./${{ env.SDK_NAME }}/relocate-sdk.sh
           # Remove a symlink that breaks the cargo build. If /usr becomes a real directory, rm fails
           # and shows that the SDK changed.
@@ -252,7 +252,7 @@ jobs:
 
   release:
     name: GitHub release
-    if: contains(github.ref, 'tags/v')
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: [changelog, build, native]
     runs-on: ubuntu-24.04
     permissions:
