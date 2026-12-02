@@ -915,10 +915,8 @@ mod tests {
     }
 
     /// A position update is the most frequent update. It must not allocate.
-    #[cfg(feature = "dhat-heap")]
-    #[ignore = "counts the allocations of all threads, run alone"]
     #[test]
-    fn dhat_position_update() {
+    fn alloc_position_update() {
         let mut s = Snapshot::default();
         let mut np = NowPlaying::default();
         np.title = Some("Song".into());

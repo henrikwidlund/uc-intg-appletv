@@ -7,6 +7,14 @@ updates:
     cooldown:
       default-days: 14
 
+  # The test tool has its own Cargo.lock.
+  - package-ecosystem: "cargo"
+    directory: "/tools/remote-sim"
+    schedule:
+      interval: "daily"
+    cooldown:
+      default-days: 14
+
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:

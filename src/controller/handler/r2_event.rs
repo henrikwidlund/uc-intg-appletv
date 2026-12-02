@@ -8,7 +8,7 @@ use crate::controller::devices::Trigger;
 use crate::controller::handler::AbortDriverSetup;
 use crate::controller::{Controller, R2EventMsg};
 use actix::{AsyncContext, Handler};
-use log::error;
+use log::warn;
 use uc_api::intg::ws::R2Event;
 
 impl Handler<R2EventMsg> for Controller {
@@ -16,7 +16,7 @@ impl Handler<R2EventMsg> for Controller {
 
     fn handle(&mut self, msg: R2EventMsg, ctx: &mut Self::Context) -> Self::Result {
         let Some(session) = self.sessions.get_mut(&msg.ws_id) else {
-            error!("Session not found: {}", msg.ws_id);
+            warn!("[{}] Event without a session", msg.ws_id);
             return;
         };
 

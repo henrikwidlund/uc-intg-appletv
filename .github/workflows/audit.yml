@@ -50,5 +50,11 @@ jobs:
             cargo install --force cargo-deny
           fi;
 
+      # Each check runs even if one before it fails, so all results show.
       - run: cargo audit
-      - run: cargo deny check
+      - name: Audit remote-sim
+        if: ${{ !cancelled() }}
+        run: cargo audit --file tools/remote-sim/Cargo.lock
+      - name: Deny
+        if: ${{ !cancelled() }}
+        run: cargo deny check

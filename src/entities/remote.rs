@@ -434,4 +434,118 @@ mod tests {
         let p = params(json!({ "command": "remote.on" }));
         assert!(command("send_cmd", Some(&p)).is_err());
     }
+
+    // The `#[proptest]` macro writes paths that the lint finds too long.
+    #[allow(unused_qualifications)]
+    mod props {
+        use super::super::{Action, MAX_DELAY_MS, MAX_HOLD_MS, MAX_REPEAT, command};
+        use super::params;
+        use crate::entities::media_player::SimpleCommand;
+        use proptest::prelude::*;
+        use serde_json::{Value, json};
+        use std::time::Duration;
+        use strum::VariantArray;
+        use test_strategy::proptest;
+
+        /// Command ids of the remote entity.
+        const REMOTE_IDS: &[&str] = &[
+            "on",
+            "off",
+            "toggle",
+            "send_cmd",
+            "send_cmd_sequence",
+            "stop_send",
+        ];
+
+        /// Media player command names that are also remote commands.
+        const MEDIA_NAMES: &[&str] = &["play_pause", "cursor_up", "home", "volume_up"];
+
+        /// A simple command, a media player command in any case, a `remote.` name, a name that is
+        /// too long, or any text.
+        fn name() -> impl Strategy<Value = String> {
+            prop_oneof![
+                prop::sample::select(SimpleCommand::VARIANTS).prop_map(|c| c.as_ref().to_owned()),
+                (prop::sample::select(MEDIA_NAMES), any::<bool>()).prop_map(|(n, upper)| {
+                    if upper {
+                        n.to_ascii_uppercase()
+                    } else {
+                        n.to_owned()
+                    }
+                }),
+                "remote\\.[a-z_]{0,10}",
+                "[a-z_]{33,40}",
+                any::<String>(),
+            ]
+        }
+
+        /// Null, a number or text, also small numbers and numbers as text.
+        fn value() -> impl Strategy<Value = Value> {
+            prop_oneof![
+                Just(Value::Null),
+                (0u64..30).prop_map(Value::from),
+                any::<u64>().prop_map(Value::from),
+                any::<i64>().prop_map(Value::from),
+                any::<f64>().prop_map(Value::from),
+                (" ?", any::<u64>(), " ?").prop_map(|(a, n, b)| Value::from(format!("{a}{n}{b}"))),
+                any::<String>().prop_map(Value::from),
+            ]
+        }
+
+        /// Any command name, repeat, delay and hold: no panic, and the values stay in their
+        /// limits.
+        #[proptest]
+        fn send_cmd_limits(
+            #[strategy(name())] name: String,
+            #[strategy(value())] repeat: Value,
+            #[strategy(value())] delay: Value,
+            #[strategy(value())] hold: Value,
+        ) {
+            let p = params(json!({
+                "command": name, "repeat": repeat, "delay": delay, "hold": hold
+            }));
+            if let Ok(run) = command("send_cmd", Some(&p)) {
+                prop_assert!((1..=MAX_REPEAT).contains(&run.repeat));
+                prop_assert!(run.delay <= Duration::from_millis(MAX_DELAY_MS));
+                for action in &run.actions {
+                    if let Action::Hold(_, hold) = action {
+                        prop_assert!(*hold <= Duration::from_millis(MAX_HOLD_MS));
+                    }
+                }
+            }
+        }
+
+        /// Any command id, with or without parameters, a `command` of any kind, and a `sequence`
+        /// that is a list of names and other values or no list: no panic.
+        #[proptest]
+        fn command_never_panics(
+            #[strategy(prop_oneof![
+                prop::sample::select(REMOTE_IDS).prop_map(str::to_owned),
+                any::<String>(),
+            ])]
+            cmd_id: String,
+            #[strategy(prop_oneof![name().prop_map(Value::from), value()])] cmd: Value,
+            #[strategy(prop_oneof![
+                prop::collection::vec(prop_oneof![name().prop_map(Value::from), value()], 0..6)
+                    .prop_map(Value::from),
+                value(),
+            ])]
+            sequence: Value,
+            with_params: bool,
+        ) {
+            let p = params(json!({ "command": cmd, "sequence": sequence }));
+            let _ = command(&cmd_id, with_params.then_some(&p));
+        }
+
+        /// A sequence of simple commands gives one action for each command.
+        #[proptest]
+        fn sequence_of_simple_commands(
+            #[strategy(prop::collection::vec(prop::sample::select(SimpleCommand::VARIANTS), 1..8))]
+            commands: Vec<SimpleCommand>,
+        ) {
+            let names: Vec<&str> = commands.iter().map(AsRef::as_ref).collect();
+            let p = params(json!({ "sequence": names }));
+            let run = command("send_cmd_sequence", Some(&p)).expect("sequence");
+            prop_assert_eq!(names.len(), run.actions.len());
+        }
+    }
 }

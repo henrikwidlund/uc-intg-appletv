@@ -1,0 +1,38 @@
+# Changelog
+
+All notable changes to this project are listed in this file.
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+A release takes the text of its section as release notes. This text replaces text that was typed
+on the GitHub release page. Before a release, rename `[Unreleased]` to the version without the
+`v`, for example `[0.0.2-pre13] - 2026-12-02`. Then add a new empty `[Unreleased]` section above
+it. Releases up to `v0.0.2-pre12` have their notes only on GitHub.
+
+## [Unreleased]
+
+### Added
+
+- `UNMUTE` simple command for the remote entity.
+
+### Changed
+
+- Commands that the current app cannot run are not sent.
+- A wake onto the Home Screen clears the old paused item.
+- Steadier connection: better reconnect after a lost connection, and a disconnect waits for a
+  running command.
+- More detail in the debug log. The message trace hides PINs and backups.
+- The setup page says which network the search covers.
+- Lists of devices, apps and AirPlay outputs are sorted without regard to upper and lower case.
+
+### Fixed
+
+- Now playing of apps like Netflix and YouTube on tvOS 27.2.
+- A paused video was sometimes cleared right after a connect.
+- The same artwork was sometimes sent again.
+- The connection to the Remote did not always close cleanly.
+
+### Security
+
+- Dependency updates that fix known vulnerabilities.
+- The Docker build leaves out local configuration and pairing credentials.

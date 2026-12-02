@@ -291,6 +291,8 @@ cargo build --release
 The release build for the Remote uses the [UCR2 toolchain](https://github.com/unfoldedcircle/ucr2-toolchain).
 See `.github/workflows/build.yml`. A tag like `v1.2.3` creates a GitHub release with the archive.
 A tag with `-`, like `v1.2.3-beta.1`, creates a pre-release.
+The tag needs a section for its version, without the `v`, in `CHANGELOG.md`. Without it, the
+build and the GitHub release stop. Docker images are still pushed.
 
 ### Development
 
@@ -299,22 +301,24 @@ How the driver works: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 ```shell
 cargo fmt --all --check
 cargo clippy --locked --all-targets -- -D warnings
-cargo clippy --locked --all-targets --features dhat-heap -- -D warnings
+cargo clippy --locked --all-targets --no-default-features -- -D warnings
 cargo test --locked
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --document-private-items
 cargo deny check
 ```
 
-The allocation tests use dhat. They count the allocations of all threads, so they run alone. Run
-them with the `rust-version` of `Cargo.toml`, as CI does:
+CI also measures the test coverage with
+[cargo-llvm-cov](https://github.com/taiki-e/cargo-llvm-cov):
+`cargo llvm-cov --locked --summary-only`. CI fails below 75 % line coverage.
 
-```shell
-cargo test --locked --features dhat-heap dhat_ -- --ignored --test-threads=1
-```
+The allocation tests (`alloc_…`) run with the other tests. They count only the allocations of the
+calling thread. To add one, measure with `util::alloc_count::measure`. Set the blocks limit to the
+measured value and the bytes limit about 5 % above it, because other targets and Rust versions can
+allocate a little more. Each run of the measured code must do the work of one real event: when it
+changes state that later runs read, change its input in each run.
 
-To add one, measure with `util::alloc_count::measure` and set the limits to the measured blocks
-and bytes. Each run of the measured code must do the work of one real event: when it changes
-state that later runs read, change its input in each run.
-Name it `dhat_…`, gate it with the `dhat-heap` feature and mark it `#[ignore]`.
+Add the changes for users to `CHANGELOG.md`. A release uses the section of its version as release
+notes.
 
 ratv is a git dependency with a fixed commit. To test local ratv changes, add this to
 `~/.cargo/config.toml` and remove it when you are done:

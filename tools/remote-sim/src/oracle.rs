@@ -432,8 +432,3 @@ fn ensure_protocols(tv: &AppleTv) -> Result<(), Fail> {
         (_, false) => Err(Fail::new(NO_ORACLE_MRP)),
     }
 }
-
-/// The Apple TV is on.
-pub const fn is_awake(state: AttentionState) -> bool {
-    !matches!(state, AttentionState::Asleep | AttentionState::Unknown)
-}

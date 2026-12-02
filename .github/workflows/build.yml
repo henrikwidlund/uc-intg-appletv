@@ -33,8 +33,48 @@ env:
   LINKER: ucr2-aarch64-none-linux-gnu-gcc
 
 jobs:
+  # A tag needs a section in CHANGELOG.md: it is the text of the release. Checked first, so a
+  # missing section stops the run before the long builds.
+  changelog:
+    name: Release notes
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The section of CHANGELOG.md with the version of the tag, without the heading.
+      - name: Release notes
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="${TAG#v}"
+          awk -v v="$version" '
+            index($0, "## [" v "]") == 1 { found = 1; next }
+            found && /^## \[/ { exit }
+            # Link lines like `[1.0.0]: https://...` are not part of a section.
+            /^\[[^]]+\]: / { next }
+            found { print }
+          ' CHANGELOG.md > release-notes.md
+          if ! grep -q '[^[:space:]]' release-notes.md; then
+            echo "::error::CHANGELOG.md has no section for $version"
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-notes
+          path: release-notes.md
+          if-no-files-found: error
+          retention-days: 3
+
   build:
     name: Remote build
+    needs: changelog
+    # The changelog job runs only for tags. Without it, the build runs too.
+    if: ${{ !failure() && !cancelled() }}
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout
@@ -109,8 +149,11 @@ jobs:
 
   native:
     name: Native build (${{ matrix.os }} ${{ matrix.arch }})
+    needs: changelog
     # Runs on main too, so tag builds can use the cache saved there.
-    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      !failure() && !cancelled()
+      && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     strategy:
       fail-fast: false
       matrix:
@@ -210,7 +253,7 @@ jobs:
   release:
     name: GitHub release
     if: contains(github.ref, 'tags/v')
-    needs: [build, native]
+    needs: [changelog, build, native]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -231,7 +274,8 @@ jobs:
         with:
           # Tags with a suffix, for example v0.1.0-beta.1, are pre-releases.
           prerelease: ${{ contains(github.ref_name, '-') }}
-          generate_release_notes: true
+          # From the changelog job. It replaces text that was typed in the GitHub release page.
+          body_path: release-notes.md
           files: |
             *.tar.gz
             *.zip

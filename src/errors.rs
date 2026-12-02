@@ -85,10 +85,15 @@ impl From<MailboxError> for ServiceError {
 impl ServiceError {
     /// A refusal or bad input that the user cannot fix on the Remote. Logged at info.
     pub const fn is_refusal(&self) -> bool {
-        matches!(
-            self,
-            Self::NotSupported(_) | Self::BadRequest(_) | Self::NotFound(_)
-        )
+        // No `_` arm, so a new variant must be added to one of the arms.
+        match self {
+            Self::NotSupported(_) | Self::BadRequest(_) | Self::NotFound(_) => true,
+            Self::InternalServerError(_)
+            | Self::SerializationError(_)
+            | Self::NotConnected
+            | Self::ServiceUnavailable(_)
+            | Self::Timeout => false,
+        }
     }
 
     /// Error for a message to a device actor that was not handled.
@@ -119,7 +124,7 @@ impl From<ratv::Error> for ServiceError {
     fn from(e: ratv::Error) -> Self {
         match e {
             ratv::Error::NotConnected(p) => Self::ServiceUnavailable(format!("{p} not connected")),
-            ratv::Error::Disconnected | ratv::Error::Closed => Self::NotConnected,
+            e if e.is_closed() => Self::NotConnected,
             e if not_read(&e) => Self::ServiceUnavailable(NOT_SENT.into()),
             e if e.is_timeout() => Self::Timeout,
             // The app's command list lacks the command. For a rate: lacks the rate, or there is

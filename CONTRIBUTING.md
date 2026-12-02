@@ -53,13 +53,16 @@ Describe breaking changes in the PR and explain why they are needed.
     ```
     cargo fmt --all --check
     cargo clippy --locked --all-targets -- -D warnings
-    cargo clippy --locked --all-targets --features dhat-heap -- -D warnings
+    cargo clippy --locked --all-targets --no-default-features -- -D warnings
     cargo test --locked
-    cargo test --locked --features dhat-heap dhat_ -- --ignored --test-threads=1
+    RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --document-private-items
     cargo deny check
     ```
     - All checks must pass.
-    - Run the allocation tests with the `rust-version` of `Cargo.toml`, as CI does.
+    - Add the changes for users to `CHANGELOG.md` under `[Unreleased]`: one short line each, in
+      words that users of the Remote understand.
+    - Commit new files in `proptest-regressions/`. A property test that fails writes the case
+      there, and the test runs it first after that.
 7. Create a PR against the **main** branch.
     - Describe the issue or improvement, the type of change and linked issues.
     - Check that all CI checks pass.

@@ -9,7 +9,7 @@
 
 use crate::driver::log::{DriverLog, RawLog, driver_log, has_any, log_after};
 use crate::driver::{Driver, LogMark, RustLog};
-use crate::oracle::{self, Content, Modes, NO_ORACLE_MRP, Oracle};
+use crate::oracle::{Content, Modes, NO_ORACLE_MRP, Oracle};
 use crate::ws::{Client, field_ids, field_value};
 use crate::{Check, Ctx, Fail};
 use actix_ws_client::WebSocketConfig;
@@ -793,7 +793,7 @@ async fn mismatches(ctx: &Ctx) -> Result<Vec<String>, Fail> {
     let mp = ctx.mp();
     let mut out = Vec::new();
 
-    let awake = oracle::is_awake(oracle.power().await?);
+    let awake = oracle.power().await?.is_on();
     let state = c.text(&mp, "state");
     if awake == (state == "OFF") {
         out.push(format!("state {state}, Apple TV awake {awake}"));
@@ -1087,7 +1087,7 @@ const QUICK_SETTLE_SECS: u64 = 3;
 const QUICK_CONNECT_SECS: u64 = 15;
 
 /// Parts of the one driver log line of a new connect: both protocols in one go, or Companion
-/// first with MRP next. A protocol that is added later logs "<protocol> connected in" without
+/// first with MRP next. A protocol that is added later logs `<protocol> connected in` without
 /// them.
 const CONNECT_LINES: [&str; 2] = ["] connected in ", ", MRP next"];
 
@@ -1168,7 +1168,7 @@ async fn wait_power(ctx: &mut Ctx, awake: bool, secs: u64) -> Result<(), Fail> {
         return Ok(());
     };
     let deadline = Instant::now() + Duration::from_secs(secs);
-    while oracle::is_awake(oracle.power().await?) != awake {
+    while oracle.power().await?.is_on() != awake {
         ensure!(
             Instant::now() < deadline,
             "the Apple TV is not {} after {secs} s",
@@ -2515,9 +2515,7 @@ async fn set_device_rate(
             return Err(Fail::skip(format!("rate {rate} is not listed by the app")));
         }
         // The MRP connection of the second connection closed: not an error of the driver.
-        Err(
-            e @ (ratv::Error::Disconnected | ratv::Error::Closed | ratv::Error::NotConnected(_)),
-        ) => {
+        Err(e) if e.is_closed() || matches!(e, ratv::Error::NotConnected(_)) => {
             return Err(Fail::skip(format!("rate {rate}: {e}")));
         }
         Err(e) => return Err(Fail::new(format!("rate {rate}: {e}"))),
@@ -2865,7 +2863,7 @@ async fn unlisted_rate(ctx: &mut Ctx, paused: bool) -> Result<String, Fail> {
         match result {
             Err(ratv::Error::NotListed(ratv::mrp::Command::ChangePlaybackRate)) => {}
             // The MRP connection of the second connection closed: not an error of the driver.
-            Err(ratv::Error::NotConnected(_) | ratv::Error::Disconnected | ratv::Error::Closed) => {
+            Err(e) if e.is_closed() || matches!(e, ratv::Error::NotConnected(_)) => {
                 return Err(Fail::skip(NO_ORACLE_MRP));
             }
             Ok(()) => {

@@ -58,7 +58,7 @@ impl Handler<R2RequestMsg> for Controller {
         if !self.sessions.contains_key(&msg.ws_id) {
             // The connection adds its session before it reads, so this is a driver fault, or a
             // request that waited for a full controller mailbox while the connection closed.
-            warn!("[{}] request without a session", msg.ws_id);
+            warn!("[{}] Request without a session", msg.ws_id);
             return_fut_err!(ServiceError::NotFound("No session found".into()));
         }
         let woke = self.wake(&msg.ws_id);

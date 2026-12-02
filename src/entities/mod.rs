@@ -263,4 +263,46 @@ mod tests {
         assert_eq!(None, EntityKind::parse("remote.KEY.app"));
         assert_eq!(None, EntityKind::parse("light.KEY"));
     }
+
+    // The `#[proptest]` macro writes paths that the lint finds too long.
+    #[allow(unused_qualifications)]
+    mod props {
+        use super::super::EntityKind;
+        use proptest::prelude::*;
+        use test_strategy::proptest;
+
+        /// An entity id gives back its device key and kind.
+        #[proptest]
+        fn entity_id_round_trip(#[strategy("[A-Za-z0-9_-]{1,20}")] key: String) {
+            for kind in EntityKind::all() {
+                let id = kind.entity_id(&key);
+                prop_assert_eq!(Some((key.as_str(), kind)), EntityKind::parse(&id));
+            }
+        }
+
+        /// Entity types, and one that is not used.
+        const TYPES: &[&str] = &[
+            "media_player",
+            "remote",
+            "voice_assistant",
+            "select",
+            "sensor",
+            "light",
+        ];
+
+        /// A type with no, one or two parts after it, or any text.
+        fn id() -> impl Strategy<Value = String> {
+            prop_oneof![
+                (prop::sample::select(TYPES), "(\\.\\w{0,4}(\\.\\w{0,16})?)?")
+                    .prop_map(|(ty, rest)| format!("{ty}{rest}")),
+                any::<String>(),
+            ]
+        }
+
+        /// Ids with known and unknown types, with and without a suffix, and any text: no panic.
+        #[proptest]
+        fn parse_never_panics(#[strategy(id())] id: String) {
+            let _ = EntityKind::parse(&id);
+        }
+    }
 }

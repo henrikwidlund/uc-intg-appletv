@@ -65,6 +65,9 @@ struct EventRef<'a, T> {
     msg_data: T,
 }
 
+/// Start size of the text of an event, in bytes.
+const EVENT_CAPACITY: usize = 512;
+
 /// Serialize an event once, to send it to each Remote.
 fn event_text<T: Serialize>(msg: &str, cat: EventCategory, data: T) -> Option<ByteString> {
     let event = EventRef {
@@ -74,8 +77,11 @@ fn event_text<T: Serialize>(msg: &str, cat: EventCategory, data: T) -> Option<By
         ts: jiff::Timestamp::now(),
         msg_data: data,
     };
-    match serde_json::to_string(&event) {
-        Ok(text) => Some(text.into()),
+    // Most events fit, so the text is not copied while it grows.
+    let mut buf = Vec::with_capacity(EVENT_CAPACITY);
+    match serde_json::to_writer(&mut buf, &event) {
+        // serde_json writes valid UTF-8, so this does not fail.
+        Ok(()) => String::from_utf8(buf).ok().map(Into::into),
         Err(e) => {
             warn!("{msg} serialize error: {e}");
             None
@@ -1029,10 +1035,8 @@ mod tests {
     }
 
     /// A new position: build the attributes, merge them into the cache and build the event text.
-    #[cfg(feature = "dhat-heap")]
-    #[ignore = "counts the allocations of all threads, run alone"]
     #[test]
-    fn dhat_position_event() {
+    fn alloc_position_event() {
         use crate::device::state::{Dirty, Snapshot};
         use crate::entities::{EntityKind, attributes};
         use ratv::mrp::PlaybackState;
@@ -1080,8 +1084,9 @@ mod tests {
             "only changed attributes: {text}"
         );
         // Attribute names and the map, the changed names, the timestamp and the text. The bytes
-        // change a little between test runs.
-        assert!(allocs.blocks <= 12 && allocs.bytes <= 1760, "{allocs:?}");
+        // limit is about 5 % above the measured value, because other targets and Rust versions
+        // can allocate a little more.
+        assert!(allocs.blocks <= 10 && allocs.bytes <= 1469, "{allocs:?}");
     }
 
     #[test]

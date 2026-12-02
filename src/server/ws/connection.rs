@@ -1398,4 +1398,79 @@ mod tests {
         assert_eq!(expected, answer);
         handle.stop(false).await;
     }
+
+    // The `#[proptest]` macro writes paths that the lint finds too long.
+    #[allow(unused_qualifications)]
+    mod props {
+        use super::redact;
+        use proptest::prelude::*;
+        use std::borrow::Cow;
+        use test_strategy::proptest;
+
+        /// Secret keys, JSON marks and other text that messages are made of.
+        const PIECES: &[&str] = &[
+            "\"pin\"",
+            "\"restore_data\"",
+            "\"backup_data\"",
+            "\"value\"",
+            ":\"",
+            "\"pin\":\"",
+            ":",
+            " ",
+            "\"",
+            "\\",
+            "\\\"",
+            "é",
+        ];
+
+        fn piece() -> impl Strategy<Value = String> {
+            prop_oneof![
+                prop::sample::select(PIECES).prop_map(str::to_owned),
+                any::<String>(),
+            ]
+        }
+
+        /// A non-empty PIN, also with characters that JSON escapes, never shows in the trace.
+        /// The rest of the message stays.
+        #[proptest]
+        fn redact_hides_any_pin(
+            #[strategy("(?s).+")] pin: String,
+            #[strategy("[a-z_]{0,12}")] msg: String,
+        ) {
+            let value = serde_json::to_string(&pin).expect("json");
+            let text = format!(r#"{{"msg":"{msg}","msg_data":{{"pin":{value}}}}}"#);
+            let expected = format!(r#"{{"msg":"{msg}","msg_data":{{"pin":"***"}}}}"#);
+            prop_assert_eq!(expected, redact(&text).into_owned());
+        }
+
+        /// With `backup_data` in the message, every `value` string is hidden.
+        #[proptest]
+        fn redact_hides_backup_values(
+            #[strategy("(?s).+")] backup: String,
+            #[strategy("(?s).+")] value: String,
+        ) {
+            let backup = serde_json::to_string(&backup).expect("json");
+            let value = serde_json::to_string(&value).expect("json");
+            let text = format!(r#"{{"backup_data":{backup},"x":{{"value":{value}}}}}"#);
+            prop_assert_eq!(
+                r#"{"backup_data":"***","x":{"value":"***"}}"#,
+                redact(&text).into_owned()
+            );
+        }
+
+        /// Text made of secret keys, colons, quotes, escapes and any text: no panic. This reaches
+        /// keys without a colon, without a quote and without a closing quote.
+        #[proptest]
+        fn redact_never_panics(
+            #[strategy(prop::collection::vec(piece(), 0..12))] pieces: Vec<String>,
+        ) {
+            let _ = redact(&pieces.concat());
+        }
+
+        /// Text without a quote has no secret key and is not copied.
+        #[proptest]
+        fn redact_borrows_without_keys(#[strategy("[^\"]*")] text: String) {
+            prop_assert!(matches!(redact(&text), Cow::Borrowed(_)));
+        }
+    }
 }

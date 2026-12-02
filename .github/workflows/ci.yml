@@ -14,9 +14,13 @@ env:
   # Smaller target directories in the cache. Backtraces still show file and line.
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   lint:
-    name: Format and clippy
+    name: Format, clippy and docs
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -38,8 +42,14 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --all-targets
 
-      - name: Clippy with the allocation tests
-        run: cargo clippy --locked --all-targets --features dhat-heap
+      # The fallback code paths without mDNS publishing.
+      - name: Clippy without default features
+        run: cargo clippy --locked --all-targets --no-default-features
+
+      - name: Docs
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --no-deps --document-private-items
 
   test:
     name: Test (${{ matrix.name }})
@@ -94,35 +104,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run tests
-        run: cargo test --locked --target ${{ matrix.target }}
-
-  alloc:
-    name: Allocation tests
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      # The limits are the counts measured with the minimum Rust version of Cargo.toml. std of
-      # another Rust version can allocate differently.
-      - name: Install Rust
-        shell: bash
-        run: |
-          msrv="$(grep -m1 '^rust-version' Cargo.toml | sed -E 's/rust-version = "(.*)"/\1/')"
-          rustup toolchain install "$msrv" --profile minimal
-          rustup default "$msrv"
-
-      - name: Cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: dhat
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Run allocation tests
-        # Allocations of other tests would count too, so these run alone.
-        run: cargo test --locked --features dhat-heap dhat_ -- --ignored --test-threads=1
+        run: cargo test --locked --no-fail-fast --target ${{ matrix.target }}
 
   remote-sim:
     name: remote-sim checks
@@ -153,7 +135,40 @@ jobs:
         run: cargo clippy --locked --all-targets
 
       - name: Run tests
-        run: cargo test --locked
+        run: cargo test --locked --no-fail-fast
+
+      - name: Docs
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --no-deps --document-private-items
+
+  coverage:
+    name: Coverage
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: |
+          rustup update stable && rustup default stable
+          rustup component add llvm-tools-preview
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+        with:
+          tool: cargo-llvm-cov
+
+      - name: Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # remote-sim has its own workspace and is not part of this run.
+      - name: Coverage
+        run: cargo llvm-cov --locked --summary-only --fail-under-lines 75
 
   msrv:
     name: Minimum Rust version

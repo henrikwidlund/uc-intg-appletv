@@ -1638,6 +1638,7 @@ mod tests {
             let controller = controller("setup-ack");
             let events = connect(&controller, "a").await;
             let data = serde_json::from_value(json!({ "setup_data": {} })).expect("setup");
+            let before = setup_events(&events);
             controller
                 .send(SetupDriverMsg {
                     ws_id: "a".into(),
@@ -1647,7 +1648,7 @@ mod tests {
                 .await
                 .expect("send")
                 .expect("setup started");
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            wait_page(&events, before).await;
             let messages = events.lock().expect("lock");
             let ack = messages
                 .iter()
@@ -1664,17 +1665,7 @@ mod tests {
             let controller = controller("invalid-input");
             let events = connect(&controller, "a").await;
             connect(&controller, "b").await;
-            let data = serde_json::from_value(json!({ "setup_data": {} })).expect("setup");
-            controller
-                .send(SetupDriverMsg {
-                    ws_id: "a".into(),
-                    data,
-                    ack: None,
-                })
-                .await
-                .expect("send")
-                .expect("setup started");
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            start_setup(&controller, &events, "a", false).await;
             assert_eq!(json!("WAIT_USER_ACTION"), last(&events)["state"]);
             assert_eq!(
                 json!("restore_from_backup"),
@@ -1691,23 +1682,25 @@ mod tests {
             );
 
             // Continue without a restore.
+            let before = setup_events(&events);
             controller
                 .send(values("a", &[("restore_from_backup", "false")]))
                 .await
                 .expect("send")
                 .expect("ok");
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            wait_page(&events, before).await;
             assert_eq!(
                 json!("address"),
                 last(&events)["require_user_action"]["input"]["settings"][1]["id"]
             );
 
+            let before = setup_events(&events);
             controller
                 .send(input("a", "no-ip"))
                 .await
                 .expect("send")
                 .expect("ok");
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            wait_page(&events, before).await;
             let event = last(&events);
             assert_eq!(json!("WAIT_USER_ACTION"), event["state"]);
             assert_eq!(json!("INVALID_INPUT"), event["error"]);
@@ -1788,43 +1781,50 @@ mod tests {
                 .count()
         }
 
-        /// Wait for a new setup page after `before` setup events.
-        async fn wait_page(events: &Mutex<Vec<Value>>, before: usize) {
+        /// Wait until `ready` returns true. Checks every 50 ms for at most 5 s, then panics with
+        /// `what`.
+        async fn wait_for(what: &str, mut ready: impl AsyncFnMut() -> bool) {
             for _ in 0..100 {
-                if setup_events(events) > before && last(events)["state"] == "WAIT_USER_ACTION" {
+                if ready().await {
                     return;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            panic!("no new setup page");
+            panic!("{what}");
+        }
+
+        /// Wait for a new setup page after `before` setup events.
+        async fn wait_page(events: &Mutex<Vec<Value>>, before: usize) {
+            wait_for("no new setup page", async || {
+                setup_events(events) > before && last(events)["state"] == "WAIT_USER_ACTION"
+            })
+            .await;
         }
 
         /// Wait for the event that ends the setup and return its data.
         async fn wait_stop(events: &Mutex<Vec<Value>>) -> Value {
-            for _ in 0..100 {
-                let event = last(events);
-                if event["event_type"] == "STOP" {
-                    return event;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            panic!("the setup did not end");
+            let mut event = Value::Null;
+            wait_for("the setup did not end", async || {
+                event = last(events);
+                event["event_type"] == "STOP"
+            })
+            .await;
+            event
         }
 
         /// Wait until the controller keeps the media player, and return its `source_list`.
         async fn source_list(controller: &Addr<Controller>, key: &str) -> Value {
             let id = EntityKind::MediaPlayer.entity_id(key);
-            for _ in 0..100 {
-                if let Some(attrs) = controller
+            let mut list = Value::Null;
+            wait_for("no media player entity", async || {
+                let attrs = controller
                     .send(EntityAttrs(id.clone()))
                     .await
-                    .expect("send")
-                {
-                    return attrs["source_list"].clone();
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            panic!("no media player entity");
+                    .expect("send");
+                attrs.map(|a| list = a["source_list"].clone()).is_some()
+            })
+            .await;
+            list
         }
 
         /// A directory with the name of the temporary file makes each write fail.
@@ -1970,17 +1970,7 @@ mod tests {
             let events = connect(&controller, "a").await;
 
             // A first setup that is aborted keeps the device.
-            let data = serde_json::from_value(json!({ "setup_data": {} })).expect("setup");
-            controller
-                .send(SetupDriverMsg {
-                    ws_id: "a".into(),
-                    data,
-                    ack: None,
-                })
-                .await
-                .expect("send")
-                .expect("setup started");
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            start_setup(&controller, &events, "a", false).await;
             assert_eq!(json!("WAIT_USER_ACTION"), last(&events)["state"]);
             assert_eq!(1, config_len(name));
             controller
@@ -1993,24 +1983,14 @@ mod tests {
             assert_eq!(1, config_len(name));
 
             // A reset keeps the device until a device is paired.
-            let data = serde_json::from_value(json!({ "reconfigure": true, "setup_data": {} }))
-                .expect("setup");
-            controller
-                .send(SetupDriverMsg {
-                    ws_id: "a".into(),
-                    data,
-                    ack: None,
-                })
-                .await
-                .expect("send")
-                .expect("setup started");
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            start_setup(&controller, &events, "a", true).await;
+            let before = setup_events(&events);
             controller
                 .send(values("a", &[("action", "reset"), ("choice", &cfg.key)]))
                 .await
                 .expect("send")
                 .expect("ok");
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            wait_page(&events, before).await;
             assert_eq!(
                 json!("address"),
                 last(&events)["require_user_action"]["input"]["settings"][1]["id"]
@@ -2026,18 +2006,7 @@ mod tests {
             assert_eq!(1, config_len(name));
 
             // The device is still configured.
-            let data = serde_json::from_value(json!({ "reconfigure": true, "setup_data": {} }))
-                .expect("setup");
-            controller
-                .send(SetupDriverMsg {
-                    ws_id: "a".into(),
-                    data,
-                    ack: None,
-                })
-                .await
-                .expect("send")
-                .expect("setup started");
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            start_setup(&controller, &events, "a", true).await;
             assert_eq!(
                 json!(cfg.key),
                 last(&events)["require_user_action"]["input"]["settings"][0]["field"]["dropdown"]["value"]
@@ -2470,13 +2439,10 @@ mod tests {
             let state = || controller.send(MachineState);
             assert_eq!(State::RequireSetup, state().await.expect("send"));
             drop(hold);
-            for _ in 0..100 {
-                if has_device(&controller, &cfg.key).await {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            assert!(has_device(&controller, &cfg.key).await, "restored");
+            wait_for("not restored", async || {
+                has_device(&controller, &cfg.key).await
+            })
+            .await;
             assert_eq!(State::Running, state().await.expect("send"));
             // The aborted flow sends no end event.
             tokio::time::sleep(Duration::from_millis(300)).await;
@@ -2512,35 +2478,27 @@ mod tests {
         async fn invalid_restore_data_is_rejected_without_echo() {
             let controller = controller("restore");
             let events = connect(&controller, "a").await;
-            let data = serde_json::from_value(json!({ "setup_data": {} })).expect("setup");
-            controller
-                .send(SetupDriverMsg {
-                    ws_id: "a".into(),
-                    data,
-                    ack: None,
-                })
-                .await
-                .expect("send")
-                .expect("setup started");
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            start_setup(&controller, &events, "a", false).await;
 
+            let before = setup_events(&events);
             controller
                 .send(values("a", &[("restore_from_backup", "true")]))
                 .await
                 .expect("send")
                 .expect("ok");
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            wait_page(&events, before).await;
             assert_eq!(
                 json!("restore_data"),
                 last(&events)["require_user_action"]["input"]["settings"][1]["id"]
             );
 
+            let before = setup_events(&events);
             controller
                 .send(values("a", &[("restore_data", "secret-not-a-backup")]))
                 .await
                 .expect("send")
                 .expect("ok");
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            wait_page(&events, before).await;
             let event = last(&events);
             assert_eq!(json!("INVALID_INPUT"), event["error"]);
             assert!(!event.to_string().contains("secret-not-a-backup"));
@@ -2548,6 +2506,53 @@ mod tests {
                 json!("restore_data"),
                 event["require_user_action"]["input"]["settings"][1]["id"]
             );
+        }
+    }
+
+    // The `#[proptest]` macro writes paths that the lint finds too long.
+    #[allow(unused_qualifications)]
+    mod props {
+        use super::super::{parse_address, parse_bool};
+        use proptest::prelude::*;
+        use std::collections::HashMap;
+        use std::net::IpAddr;
+        use test_strategy::proptest;
+
+        /// An address with white space around it is read.
+        #[proptest]
+        fn address_round_trip(ip: IpAddr, #[strategy("\\s{0,3}")] pad: String) {
+            let text = format!("{pad}{ip}{pad}");
+            prop_assert_eq!(Ok(Some(ip)), parse_address(Some(&text)));
+        }
+
+        /// Any text: an address, nothing, or an error. No panic.
+        #[proptest]
+        fn address_matches_std(text: String) {
+            let trimmed = text.trim();
+            let expected = if trimmed.is_empty() {
+                Some(None)
+            } else {
+                trimmed.parse::<IpAddr>().ok().map(Some)
+            };
+            prop_assert_eq!(expected, parse_address(Some(&text)).ok());
+        }
+
+        /// `true`, texts close to it, and `false`.
+        const BOOLS: &[&str] = &["true", "True", " true", "false"];
+
+        /// Only `true` is true. A missing value gives the default.
+        #[proptest]
+        fn bool_only_true(
+            #[strategy(prop_oneof![
+                prop::sample::select(BOOLS).prop_map(str::to_owned),
+                any::<String>(),
+            ])]
+            value: String,
+            default: bool,
+        ) {
+            let values = HashMap::from([("k".to_owned(), value.clone())]);
+            prop_assert_eq!(value == "true", parse_bool(&values, "k", default));
+            prop_assert_eq!(default, parse_bool(&values, "other", default));
         }
     }
 }

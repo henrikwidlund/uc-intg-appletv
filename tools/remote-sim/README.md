@@ -160,4 +160,6 @@ an Apple TV. Run the same checks after you change the tool:
 cargo fmt --all --check --manifest-path tools/remote-sim/Cargo.toml
 cargo clippy --locked --all-targets --manifest-path tools/remote-sim/Cargo.toml -- -D warnings
 cargo test --locked --manifest-path tools/remote-sim/Cargo.toml
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --document-private-items \
+  --manifest-path tools/remote-sim/Cargo.toml
 ```

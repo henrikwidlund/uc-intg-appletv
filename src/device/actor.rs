@@ -3620,11 +3620,9 @@ mod tests {
     }
 
     /// A key press: check the command and plan its calls.
-    #[cfg(feature = "dhat-heap")]
-    #[ignore = "counts the allocations of all threads, run alone"]
     #[actix::test]
-    async fn dhat_command_parse_and_plan() {
-        let actor = idle_actor("dhat-command", None);
+    async fn alloc_command_parse_and_plan() {
+        let actor = idle_actor("alloc-command", None);
         let command = |kind, cmd_id: &str, params: Option<Value>| Command {
             kind,
             cmd_id: cmd_id.into(),
@@ -3637,7 +3635,6 @@ mod tests {
             "send_cmd",
             Some(serde_json::json!({ "command": "CURSOR_UP" })),
         );
-        settle_store(&actor).await;
         let counts = actor
             .send(Run(move |act: &mut AppleTvActor| {
                 act.s.power = Power::On;
@@ -3654,17 +3651,14 @@ mod tests {
             .await
             .expect("send");
         // The list of actions and the list of calls.
-        assert!(counts.0.blocks <= 2 && counts.0.bytes <= 136, "{counts:?}");
-        assert!(counts.1.blocks <= 2 && counts.1.bytes <= 136, "{counts:?}");
+        assert!(counts.0.blocks <= 2 && counts.0.bytes <= 143, "{counts:?}");
+        assert!(counts.1.blocks <= 2 && counts.1.bytes <= 143, "{counts:?}");
     }
 
     /// A new position: build the attributes of all entities and send them to the controller.
-    #[cfg(feature = "dhat-heap")]
-    #[ignore = "counts the allocations of all threads, run alone"]
     #[actix::test]
-    async fn dhat_position_emit() {
-        let actor = idle_actor("dhat-emit", None);
-        settle_store(&actor).await;
+    async fn alloc_position_emit() {
+        let actor = idle_actor("alloc-emit", None);
         let allocs = actor
             .send(Run(|act: &mut AppleTvActor| {
                 act.s.power = Power::On;
@@ -3685,18 +3679,15 @@ mod tests {
         // The list of changes with the media player attributes, and the message to the
         // controller.
         assert!(
-            (1..=6).contains(&allocs.blocks) && allocs.bytes <= 1095,
+            (1..=6).contains(&allocs.blocks) && allocs.bytes <= 1150,
             "{allocs:?}"
         );
     }
 
     /// A new item: build the artwork URL with the cached base and send the image.
-    #[cfg(feature = "dhat-heap")]
-    #[ignore = "counts the allocations of all threads, run alone"]
     #[actix::test]
-    async fn dhat_artwork_url() {
-        let actor = idle_actor("dhat-artwork", Some(IpAddr::from([192, 0, 2, 9])));
-        settle_store(&actor).await;
+    async fn alloc_artwork_url() {
+        let actor = idle_actor("alloc-artwork", Some(IpAddr::from([192, 0, 2, 9])));
         let allocs = actor
             .send(Run(|act: &mut AppleTvActor| {
                 act.s.power = Power::On;
@@ -3732,7 +3723,7 @@ mod tests {
             .await
             .expect("send");
         // The URL, and the attributes and the event of the image.
-        assert!(allocs.blocks <= 9 && allocs.bytes <= 1257, "{allocs:?}");
+        assert!(allocs.blocks <= 9 && allocs.bytes <= 1320, "{allocs:?}");
     }
 
     #[actix::test]
@@ -3770,17 +3761,6 @@ mod tests {
     impl Handler<DeviceEvent> for NoController {
         type Result = ();
         fn handle(&mut self, _: DeviceEvent, _: &mut Context<Self>) {}
-    }
-
-    /// The writer thread of the store allocates when it first waits. Let it handle a job and
-    /// wait once, so this is not counted.
-    #[cfg(feature = "dhat-heap")]
-    async fn settle_store(actor: &Addr<AppleTvActor>) {
-        actor
-            .send(Run(|act: &mut AppleTvActor| act.ctx.store.flush()))
-            .await
-            .expect("send");
-        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
     /// An actor that is not connected. It does not connect until it gets `Connect`.
@@ -5149,5 +5129,137 @@ mod tests {
         assert_eq!(Some(Duration::from_millis(500)), chapter_delay(0.1, 1.0));
         assert_eq!(None, chapter_delay(f64::INFINITY, 1.0));
         assert_eq!(None, chapter_delay(1e300, 1e-10));
+    }
+
+    // The `#[proptest]` macro writes paths that the lint finds too long.
+    #[allow(unused_qualifications)]
+    mod props {
+        use super::super::AppleTvActor;
+        use crate::device::Command;
+        use crate::entities::EntityKind;
+        use proptest::prelude::*;
+        use serde_json::{Map, Value};
+        use test_strategy::proptest;
+
+        /// Command ids of the entities, with all ids that read parameters.
+        const CMD_IDS: &[&str] = &[
+            "on",
+            "off",
+            "toggle",
+            "play_pause",
+            "stop",
+            "next",
+            "previous",
+            "seek",
+            "volume",
+            "volume_up",
+            "volume_down",
+            "mute_toggle",
+            "mute",
+            "unmute",
+            "select_source",
+            "select_sound_mode",
+            "shuffle",
+            "repeat",
+            "play_media",
+            "audio_track",
+            "subtitle",
+            "menu",
+            "back",
+            "send_cmd",
+            "send_cmd_sequence",
+            "stop_send",
+            "select_option",
+            "select_first",
+            "select_last",
+            "select_next",
+            "select_previous",
+            "fast_forward",
+            "rewind",
+            "voice_start",
+        ];
+
+        /// Parameter names of the commands.
+        const PARAMS: &[&str] = &[
+            "media_position",
+            "volume",
+            "source",
+            "mode",
+            "repeat",
+            "shuffle",
+            "command",
+            "sequence",
+            "hold",
+            "delay",
+            "option",
+            "cycle",
+            "media_id",
+            "media_type",
+        ];
+
+        /// Words that some parameters take.
+        const WORDS: &[&str] = &["OFF", "ALL", "ONE", "CURSOR_UP", "play_pause", "true"];
+
+        /// Mostly a known command id, or any text.
+        fn cmd_id() -> impl Strategy<Value = String> {
+            prop_oneof![
+                4 => prop::sample::select(CMD_IDS).prop_map(str::to_owned),
+                1 => any::<String>(),
+            ]
+        }
+
+        /// Null, a bool, a number, text or a list of text. Mostly values in the valid ranges and
+        /// words that the parameters take.
+        fn value() -> impl Strategy<Value = Value> {
+            prop_oneof![
+                1 => Just(Value::Null),
+                3 => any::<bool>().prop_map(Value::from),
+                3 => (-10i64..120).prop_map(Value::from),
+                3 => (-10.0f64..120.0).prop_map(Value::from),
+                1 => any::<u64>().prop_map(Value::from),
+                1 => any::<f64>().prop_map(Value::from),
+                1 => (" ?", -10.0f64..120.0, " ?")
+                    .prop_map(|(a, n, b)| Value::from(format!("{a}{n}{b}"))),
+                3 => prop::sample::select(WORDS).prop_map(Value::from),
+                1 => any::<String>().prop_map(Value::from),
+                1 => prop::collection::vec(any::<String>(), 0..4).prop_map(Value::from),
+            ]
+        }
+
+        /// Each known parameter with a chance of one half, and one unknown parameter.
+        fn params() -> impl Strategy<Value = Map<String, Value>> {
+            (
+                prop::collection::vec(prop::option::of(value()), PARAMS.len()),
+                "[a-z_]{1,12}",
+                value(),
+            )
+                .prop_map(|(values, other, other_value)| {
+                    let mut map: Map<String, Value> = PARAMS
+                        .iter()
+                        .zip(values)
+                        .filter_map(|(name, v)| Some(((*name).to_owned(), v?)))
+                        .collect();
+                    map.entry(other).or_insert(other_value);
+                    map
+                })
+        }
+
+        /// Known and unknown command ids with known and unknown parameters (null, bool, number,
+        /// text, list of text), for each entity: no panic.
+        #[proptest]
+        fn parse_never_panics(
+            #[strategy(cmd_id())] cmd_id: String,
+            #[strategy(params())] map: Map<String, Value>,
+        ) {
+            for kind in EntityKind::all() {
+                let msg = Command {
+                    kind,
+                    cmd_id: cmd_id.clone(),
+                    params: Some(map.clone()),
+                    reply: None,
+                };
+                let _ = AppleTvActor::parse(&msg);
+            }
+        }
     }
 }

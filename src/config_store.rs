@@ -854,4 +854,91 @@ pub(crate) mod tests {
 
         fs::remove_dir_all(&dir).expect("cleanup");
     }
+
+    // The `#[proptest]` macro writes paths that the lint finds too long.
+    #[allow(unused_qualifications)]
+    mod props {
+        use super::super::{DeviceConfig, backup_json, device_key, parse_backup};
+        use super::device;
+        use proptest::prelude::*;
+        use std::collections::BTreeSet;
+        use test_strategy::proptest;
+
+        /// An AirPlay id like `AA:BB:CC:DD:EE:FF`, or any other id.
+        fn id() -> impl Strategy<Value = String> {
+            prop_oneof![
+                any::<[u8; 6]>().prop_map(|m| m.map(|b| format!("{b:02X}")).join(":")),
+                "(?s).{1,40}",
+            ]
+        }
+
+        fn keys(list: &[DeviceConfig]) -> BTreeSet<&str> {
+            list.iter().map(|d| d.key.as_str()).collect()
+        }
+
+        /// A backup gives back its devices.
+        #[proptest]
+        fn backup_round_trip(
+            #[strategy(prop::collection::btree_set(id(), 1..4))] ids: BTreeSet<String>,
+            name: String,
+        ) {
+            let devices: Vec<_> = ids
+                .into_iter()
+                .map(|id| {
+                    let mut d = device();
+                    d.key = device_key(&id);
+                    d.id = id;
+                    d.name.clone_from(&name);
+                    d
+                })
+                .collect();
+            let mut refs: Vec<_> = devices.iter().collect();
+            let text = backup_json(&mut refs).expect("backup");
+            let parsed = parse_backup(&text).expect("parse");
+            prop_assert_eq!(keys(&devices), keys(&parsed));
+            for d in &parsed {
+                prop_assert!(devices.contains(d));
+            }
+        }
+
+        #[proptest]
+        fn parse_backup_never_panics(text: String) {
+            let _ = parse_backup(&text);
+        }
+
+        /// A backup that is cut or changed at one place: no panic.
+        #[proptest]
+        fn changed_backup_never_panics(at: prop::sample::Index, byte: u8) {
+            let d = device();
+            let text = backup_json(&mut [&d]).expect("backup");
+            let at = at.index(text.len());
+            let _ = parse_backup(&text[..text.floor_char_boundary(at)]);
+            let mut changed = text.into_bytes();
+            changed[at] = byte;
+            if let Ok(changed) = String::from_utf8(changed) {
+                let _ = parse_backup(&changed);
+            }
+        }
+
+        /// A backup with another version, no devices, a wrong key or a key twice is refused.
+        #[test]
+        fn bad_backup_is_refused() {
+            let d = device();
+            let text = backup_json(&mut [&d]).expect("backup");
+            let good: serde_json::Value = serde_json::from_str(&text).expect("json");
+            for fault in 0..4 {
+                let mut v = good.clone();
+                match fault {
+                    0 => v["version"] = u8::MAX.into(),
+                    1 => v["devices"] = serde_json::json!([]),
+                    2 => v["devices"][0]["key"] = "000000000000".into(),
+                    _ => {
+                        let first = v["devices"][0].clone();
+                        v["devices"].as_array_mut().expect("list").push(first);
+                    }
+                }
+                assert!(parse_backup(&v.to_string()).is_none(), "fault {fault}");
+            }
+        }
+    }
 }
