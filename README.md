@@ -318,8 +318,9 @@ CI also measures the test coverage with
 `cargo llvm-cov --locked --summary-only --ignore-filename-regex '(test_support|test_util|tests)\.rs'`.
 CI fails below 75 % line coverage.
 
-The `sensitive-logs` feature adds trace logs with the full Apple TV messages. They can hold text
-input and account names: use it only for tests, never in a release.
+The `sensitive-logs` feature adds trace logs with the full Apple TV messages, and debug logs with
+the fields of MRP messages during Siri. They can hold text input and account names: use it only
+for tests, never in a release.
 
 The allocation tests (`alloc_…`) run with the other tests. They count only the allocations of the
 calling thread. To add one, measure with `util::alloc_count::measure`. Set the blocks limit to the

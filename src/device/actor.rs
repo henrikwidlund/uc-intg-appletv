@@ -235,16 +235,6 @@ trait IntoSpan: Future + Sized {
 
 impl<F: Future> IntoSpan for F {}
 
-/// Close `tv` in the background, inside `span`.
-fn close_later(tv: AppleTv, span: tracing::Span) {
-    actix::spawn(
-        async move {
-            let _ = tv.close().await;
-        }
-        .instrument(span),
-    );
-}
-
 /// Log span of one Apple TV. Debug level: it costs very little while debug logs are off. Make a
 /// new one for each piece of work, so that it follows the debug log setting.
 fn device_span(name: &str) -> tracing::Span {
@@ -553,9 +543,7 @@ impl AppleTvActor {
                     "[{}] result of an old connect attempt ignored",
                     act.cfg.name
                 );
-                if let Ok(Connected { tv, .. }) = result {
-                    close_later(tv, device_span(&act.cfg.name));
-                }
+                // Dropping the handle closes it in the background.
                 return;
             }
             match result {
@@ -567,9 +555,8 @@ impl AppleTvActor {
                     }
                     act.on_connected(tv, Link::New { via, join }, start, ctx);
                 }
-                Ok(Connected { tv, .. }) => {
-                    close_later(tv, device_span(&act.cfg.name));
-                }
+                // Dropping the handle closes it in the background.
+                Ok(Connected { .. }) => {}
                 Err(ConnectError::Failed(e)) if pairing_not_valid(&e) => {
                     act.endpoints = None;
                     warn!(
@@ -975,9 +962,9 @@ impl AppleTvActor {
         {
             ctx.cancel_future(handle);
         }
-        if let Some(tv) = self.tv.take() {
-            close_later(tv, device_span(&self.cfg.name));
-        }
+        // Dropping the handle closes the connection in the background, after running requests
+        // that hold a clone end.
+        self.tv = None;
     }
 
     /// Cancel the timers of a handle that is replaced. The reconnect, chapter and screen timers
@@ -1228,9 +1215,7 @@ impl AppleTvActor {
                 });
             }
             if act.generation != generation {
-                if let Ok(Some(tv)) = result {
-                    close_later(tv, device_span(&act.cfg.name));
-                }
+                // Dropping the handle closes it in the background.
                 return;
             }
             act.missing_running = false;
