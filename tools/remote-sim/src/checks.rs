@@ -2182,13 +2182,16 @@ fn plural(n: usize) -> &'static str {
     if n == 1 { "" } else { "s" }
 }
 
-/// Read a URL of the driver. Returns the status line and the headers.
+/// Read a URL of the driver. Returns the status line with the headers, and the body size in
+/// bytes.
 async fn http_get(url: &str) -> Result<(String, usize), Fail> {
     let rest = url
         .strip_prefix("http://")
         .ok_or_else(|| Fail::new(format!("not an http URL: {url}")))?;
     let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
-    let mut stream = TcpStream::connect(host).await?;
+    let mut stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(host))
+        .await
+        .map_err(|_| Fail::new("no connect in 5 s"))??;
     stream
         .write_all(format!("GET /{path} HTTP/1.0\r\nHost: {host}\r\n\r\n").as_bytes())
         .await?;
@@ -4964,7 +4967,7 @@ pub async fn log(ctx: &mut Ctx) -> Check {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::driver::log::test_line as line;
+    use crate::driver::log::{code_part, test_line as line};
 
     fn log_of(raw: &str) -> DriverLog {
         DriverLog::from_raw(raw)
@@ -5389,17 +5392,28 @@ mod tests {
         ));
     }
 
-    /// The part of `src` before its `#[cfg(test)]` tests module.
-    fn code_part(src: &str) -> &str {
-        const CFG: &str = "\n#[cfg(test)]\n";
-        src.match_indices(CFG)
-            .find(|&(at, _)| {
-                src[at + CFG.len()..]
-                    .lines()
-                    .next()
-                    .is_some_and(|l| l.ends_with("mod tests {"))
-            })
-            .map_or(src, |(at, _)| &src[..at])
+    /// The [`CLOSED`] protocol names are the `Debug` output of `ratv::Protocol`. The driver and
+    /// remote-sim use the same ratv, so the names here are the names in the driver log.
+    #[test]
+    fn closed_protocol_names_are_the_ratv_debug_names() {
+        use ratv::Protocol;
+        let [_, companion, mrp] = CLOSED;
+        for (closed, protocol) in [(companion, Protocol::Companion), (mrp, Protocol::Mrp)] {
+            assert_eq!(
+                Some(format!("{protocol:?}").as_str()),
+                closed.strip_suffix(" closed"),
+                "{closed:?}"
+            );
+        }
+        let ratv_dep = |cargo: &'static str| cargo.lines().find(|l| l.starts_with("ratv = "));
+        let driver = ratv_dep(include_str!("../../../Cargo.toml"));
+        let sim = ratv_dep(include_str!("../Cargo.toml"));
+        assert!(driver.is_some(), "no ratv in the driver Cargo.toml");
+        assert!(sim.is_some(), "no ratv in the remote-sim Cargo.toml");
+        assert_eq!(
+            driver, sim,
+            "the driver and remote-sim have different ratv lines"
+        );
     }
 
     /// Each text that the checks look for in driver lines is in a code line of the driver source.

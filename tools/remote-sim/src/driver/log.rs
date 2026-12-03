@@ -226,6 +226,43 @@ pub fn test_line(message: &str) -> String {
     format!("[2026-11-28T10:00:00.000Z INFO  uc_intg_appletv::device::actor] {message}\n")
 }
 
+/// The part of `src` before the first `#[cfg(test)]` line after a newline that is right
+/// before an inline module (`mod name {`, with any visibility). A `mod name;` file module
+/// does not count.
+#[cfg(test)]
+pub fn code_part(src: &str) -> &str {
+    const CFG_TEST: &str = "\n#[cfg(test)]\n";
+    src.match_indices(CFG_TEST)
+        .find(|&(at, _)| {
+            src[at + CFG_TEST.len()..]
+                .lines()
+                .next()
+                .is_some_and(is_inline_mod)
+        })
+        .map_or(src, |(at, _)| &src[..at])
+}
+
+/// Whether `line` starts an inline module: `mod name {` after optional spaces and an optional
+/// `pub` or `pub(...)`.
+#[cfg(test)]
+fn is_inline_mod(line: &str) -> bool {
+    let line = line.trim_start();
+    let item = match line.strip_prefix("pub") {
+        Some(rest) => match rest.strip_prefix('(') {
+            Some(scope) => scope.split_once(')').map_or("", |(_, item)| item),
+            None => rest,
+        },
+        None => line,
+    };
+    item.trim_start()
+        .strip_prefix("mod ")
+        .and_then(|rest| rest.strip_suffix('{'))
+        .map(str::trim)
+        .is_some_and(|name| {
+            !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_')
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -409,6 +446,40 @@ mod tests {
     }
 
     #[test]
+    fn code_part_ends_at_the_first_inline_test_module() {
+        let code = "fn a() {}";
+        for module in [
+            "mod tests {",
+            "mod page_tests {",
+            "pub mod tests {",
+            "pub(crate) mod foo_tests {",
+            "pub(in crate::device) mod tests {",
+            "    mod tests {",
+            "    pub mod tests {",
+        ] {
+            let src = format!("{code}\n#[cfg(test)]\n{module}\n    fn t() {{}}\n}}\n");
+            assert_eq!(code, code_part(&src), "{module}");
+        }
+        for before in [
+            "fn a() {}\n#[cfg(test)]\nfn helper() {}",
+            "fn a() {}\n#[cfg(test)]\nmod test_util;\nfn b() {}",
+        ] {
+            let src = format!("{before}\n#[cfg(test)]\nmod tests {{\n}}\n");
+            assert_eq!(before, code_part(&src), "{before:?}");
+        }
+        for src in [
+            "fn a() {}\n#[cfg(test)]\nmod tests;\n",
+            "fn a() {}\n#[cfg(test)]\npub(crate) mod tests;\n",
+            "fn a() {}\n#[cfg(test)]\nmodule_tests {\n",
+            "fn a() {}\n#[cfg(test)]\n",
+            "fn a() {}",
+            "",
+        ] {
+            assert_eq!(src, code_part(src), "{src:?}");
+        }
+    }
+
+    #[test]
     fn test_line_matches_the_driver_layout() {
         let line = line("x");
         let parsed = parse_line(line.trim_end()).expect("a log line");
@@ -417,7 +488,7 @@ mod tests {
             (parsed.level, parsed.target, parsed.message)
         );
         assert!(line.starts_with("[2026-11-28T10:00:00.000Z INFO  "));
-        let src = include_str!("../../../../src/logging.rs");
+        let src = code_part(include_str!("../../../../src/logging.rs"));
         assert!(src.contains(r#""{}[{:.3} {} {}] ","#), "line start");
         for level in ["ERROR", "WARN ", "INFO ", "DEBUG", "TRACE"] {
             let name = level.trim_end();
