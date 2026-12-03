@@ -12,7 +12,7 @@ use crate::controller::handler::AbortDriverSetup;
 use crate::controller::{Controller, SendWsMessage, operation_mode, response_text};
 use crate::device::{DeviceCache, SiriModeChanged, discovery, pairing_not_valid};
 use crate::entities::EntityKind;
-use crate::errors::{NOT_SENT, ServiceError, not_read};
+use crate::errors::{NOT_SENT, ServiceError};
 use crate::logging;
 use actix::{ActorFutureExt, AsyncContext, Context, Handler, Message, WrapFuture};
 use log::{debug, error, info, warn};
@@ -1412,7 +1412,7 @@ fn setup_span(ws_id: &str) -> tracing::Span {
 }
 
 fn log_pairing_failure(ws_id: &str, e: &ratv::Error) {
-    if not_read(e) {
+    if e.is_not_reading() {
         warn!("[{ws_id}] pairing failed: {NOT_SENT} ({e})");
     } else {
         warn!("[{ws_id}] pairing failed: {e}");
@@ -1426,7 +1426,7 @@ fn setup_error(e: &ratv::Error) -> IntegrationSetupError {
         ratv::Error::Hap(_) => IntegrationSetupError::AuthorizationError,
         ratv::Error::Timeout | ratv::Error::NoAnswer(_) => IntegrationSetupError::Timeout,
         // Not sent: like the `ServiceUnavailable` of a command, which has no setup error code.
-        e if not_read(e) => IntegrationSetupError::Other,
+        e if e.is_not_reading() => IntegrationSetupError::Other,
         ratv::Error::Io(_) | ratv::Error::NoEndpoints => IntegrationSetupError::ConnectionRefused,
         _ => IntegrationSetupError::Other,
     }
@@ -1465,7 +1465,7 @@ mod tests {
             skipped: Vec::new(),
             source: Box::new(ratv::Error::SendTimeout("x")),
         };
-        assert!(not_read(&step), "same cause as setup_error");
+        assert!(step.is_not_reading(), "same cause as setup_error");
         assert_eq!(IntegrationSetupError::Other, setup_error(&step));
     }
 

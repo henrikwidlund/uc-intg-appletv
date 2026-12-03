@@ -1661,7 +1661,7 @@ impl AppleTvActor {
     /// connection sends now playing again.
     fn check_no_player(&mut self, ctx: &mut Context<Self>) {
         let flags = self.log_media_flags("at the connect");
-        if flags.is_some_and(|f| f.0 == 0) {
+        if flags.is_some_and(ratv::companion::MediaControlFlags::is_empty) {
             debug!(
                 "[{}] no player at the connect, checking for the Home Screen",
                 self.cfg.name
@@ -1688,7 +1688,7 @@ impl AppleTvActor {
         self.tv
             .as_ref()
             .and_then(AppleTv::media_controls)
-            .is_some_and(|f| f.0 != 0)
+            .is_some_and(|f| !f.is_empty())
     }
 
     /// An app has media controls again: show now playing.

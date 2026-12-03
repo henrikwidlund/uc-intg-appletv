@@ -8,7 +8,7 @@
 //! connection of the driver.
 
 use crate::Fail;
-use ratv::companion::{App, AttentionState};
+use ratv::companion::{App, AttentionState, MediaControlFlags};
 use ratv::discovery::{MDNS_PORT, ScanOptions, scan};
 use ratv::mrp::{Command, NowPlaying, PlaybackState, RepeatMode, ShuffleMode, Volume};
 use ratv::{AppleTv, ClientOptions, Credentials, Endpoints, ExposeSecret, PairOptions, Protocol};
@@ -232,7 +232,9 @@ impl Oracle {
     /// driver then clears an old paused item. False if Companion does not say. The media control
     /// flags and the playback state both come over Companion, so this needs no MRP.
     pub fn home_screen(&self) -> bool {
-        self.tv.media_controls().is_some_and(|f| f.0 == 0)
+        self.tv
+            .media_controls()
+            .is_some_and(MediaControlFlags::is_empty)
             && self.tv.now_playing().borrow().state != Some(PlaybackState::Playing)
     }
 

@@ -12,14 +12,6 @@ use std::io::ErrorKind;
 /// Text for a request that was not sent because the Apple TV does not read.
 pub const NOT_SENT: &str = "Apple TV does not read, not sent";
 
-/// The Apple TV does not read: the request was not queued, or was removed from the queue.
-pub const fn not_read(e: &ratv::Error) -> bool {
-    matches!(
-        e.root_cause(),
-        ratv::Error::SendTimeout(_) | ratv::Error::QueueFull
-    )
-}
-
 /// The network of this computer is down. False when only the Apple TV cannot be reached, so a
 /// scan can still find it at a new address. [`ratv::Error::is_network_down`] is true for both.
 pub fn network_down(e: &ratv::Error) -> bool {
@@ -34,7 +26,7 @@ pub fn network_down(e: &ratv::Error) -> bool {
 
 /// No answer, or the Apple TV does not read. Counts toward a reconnect.
 pub fn timed_out(e: &ratv::Error) -> bool {
-    e.is_timeout() || not_read(e)
+    e.is_timeout() || e.is_not_reading()
 }
 
 /// Name of a command in a user text.
@@ -140,7 +132,7 @@ impl From<ratv::Error> for ServiceError {
         match e {
             ratv::Error::NotConnected(p) => Self::ServiceUnavailable(format!("{p} not connected")),
             e if e.is_closed() => Self::NotConnected,
-            e if not_read(&e) => Self::ServiceUnavailable(NOT_SENT.into()),
+            e if e.is_not_reading() => Self::ServiceUnavailable(NOT_SENT.into()),
             e if e.is_timeout() => Self::Timeout,
             // The app's command list lacks the command. For a rate: lacks the rate, or there is
             // no list. Nothing was sent.
@@ -190,21 +182,21 @@ mod tests {
             step,
         ];
         for e in &not_read_errors {
-            assert!(not_read(e) && timed_out(e), "{e}");
+            assert!(e.is_not_reading() && timed_out(e), "{e}");
         }
         for e in [
             ratv::Error::Timeout,
             ratv::Error::NoAnswer("x"),
             io(ErrorKind::TimedOut),
         ] {
-            assert!(!not_read(&e) && timed_out(&e), "{e}");
+            assert!(!e.is_not_reading() && timed_out(&e), "{e}");
         }
         for e in [
             ratv::Error::Closed,
             ratv::Error::Disconnected,
             ratv::Error::NotConnected(ratv::Protocol::Mrp),
         ] {
-            assert!(!not_read(&e) && !timed_out(&e), "{e}");
+            assert!(!e.is_not_reading() && !timed_out(&e), "{e}");
         }
     }
 

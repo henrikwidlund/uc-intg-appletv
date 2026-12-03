@@ -271,7 +271,7 @@ impl Snapshot {
         update!(d, Dirty::METADATA, self.is_live, np.is_live);
         update!(d, Dirty::METADATA, self.audio_format, np.audio_format);
         // Live content can report a duration of 0.
-        let duration = np.duration.filter(|d| *d > 0.0);
+        let duration = np.known_duration();
         update!(
             d,
             Dirty::POSITION | Dirty::DURATION,
@@ -390,7 +390,7 @@ impl Snapshot {
             self.app_name = None;
             d |= Dirty::APP;
         }
-        let duration = np.duration.filter(|d| *d > 0.0);
+        let duration = np.known_duration();
         if new_item || duration.is_some() {
             update!(
                 d,
