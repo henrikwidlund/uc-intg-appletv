@@ -11,10 +11,12 @@ on:
     branches: [main]
     types: [opened, synchronize, reopened]
 
-# Prevent concurrent runs of this workflow for open pull requests.
+# A push to a pull request cancels the running build of that pull request.
+# A running build for main or a tag is not cancelled. A waiting build for main is replaced by a
+# newer one.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -45,7 +47,17 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # Full history, for the check that the tag commit is on main.
+          fetch-depth: 0
           persist-credentials: false
+
+      # Only a commit on main can be released.
+      - name: Check that the tag commit is on main
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::The tag commit is not on main"
+            exit 1
+          fi
 
       # The section of CHANGELOG.md with the version of the tag, without the heading.
       - name: Release notes
@@ -78,6 +90,9 @@ jobs:
     # The changelog job runs only for tags. Without it, the build runs too.
     if: ${{ !failure() && !cancelled() }}
     runs-on: ubuntu-24.04
+    env:
+      # The pushed tag on tag runs, else empty. build.rs uses it as the version when it is set.
+      UC_VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -86,10 +101,15 @@ jobs:
           fetch-depth: 200
           persist-credentials: false
 
-      - name: Fetch all tags to determine version
+      - name: Set the version
+        # Tag runs use the pushed tag. Other runs fetch all tags and use git describe.
         run: |
-          git fetch origin +refs/tags/*:refs/tags/*
-          VERSION=$(git describe --match "v[0-9]*" --tags HEAD --always)
+          if [ -n "$UC_VERSION" ]; then
+            VERSION="$UC_VERSION"
+          else
+            git fetch origin +refs/tags/*:refs/tags/*
+            VERSION=$(git describe --match "v[0-9]*" --tags HEAD --always)
+          fi
           echo "VERSION=$VERSION" >> $GITHUB_ENV
           echo "ARTIFACT_NAME=${{ env.ARTIFACT_PREFIX }}-$VERSION-aarch64" >> $GITHUB_ENV
           # build.rs puts the date in the driver metadata.
@@ -144,7 +164,7 @@ jobs:
             resources/driver.json > $GITHUB_WORKSPACE/artifacts/driver.json
           cp LICENSE $GITHUB_WORKSPACE/artifacts/
           echo "$VERSION" > $GITHUB_WORKSPACE/artifacts/version.txt
-          tar czvf $GITHUB_WORKSPACE/${{ env.ARTIFACT_NAME }}.tar.gz -C $GITHUB_WORKSPACE/artifacts .
+          tar czvf "$GITHUB_WORKSPACE/$ARTIFACT_NAME.tar.gz" -C "$GITHUB_WORKSPACE/artifacts" .
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -197,11 +217,14 @@ jobs:
             target: aarch64-pc-windows-msvc
             bin_ext: .exe
     runs-on: ${{ matrix.runner }}
+    env:
+      # The pushed tag on tag runs, else empty. build.rs uses it as the version when it is set.
+      UC_VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # The version in the binary comes from git describe.
+          # On runs that are not tag runs, the version in the binary comes from git describe.
           fetch-depth: 0
           persist-credentials: false
 
@@ -253,18 +276,43 @@ jobs:
           path: |
             uc-intg-appletv-${{ matrix.os }}-${{ matrix.arch }}.tar.gz
             uc-intg-appletv-${{ matrix.os }}-${{ matrix.arch }}.zip
-          if-no-files-found: ignore
+          if-no-files-found: error
           retention-days: 3
+
+  attest:
+    name: Attest build provenance
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, native]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      # For the Sigstore signing certificate.
+      id-token: write
+      attestations: write
+    steps:
+      # The same artifacts that the release job publishes, without the release notes.
+      - name: Download build artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          pattern: ${{ env.APP_NAME }}-*
+          merge-multiple: true
+
+      - name: Attest build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.zip
 
   release:
     name: GitHub release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [changelog, build, native]
+    # Runs after the attest job, so each released file has an attestation.
+    needs: [changelog, build, native, attest]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
-      id-token: write
-      attestations: write
     steps:
       - name: Download build artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -276,19 +324,12 @@ jobs:
           ls -lah
 
       - name: Create release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           # Tags with a suffix, for example v0.1.0-beta.1, are pre-releases.
           prerelease: ${{ contains(github.ref_name, '-') }}
           # From the changelog job. It replaces text that was typed in the GitHub release page.
           body_path: release-notes.md
           files: |
-            *.tar.gz
-            *.zip
-
-      - name: Attest build provenance
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-path: |
             *.tar.gz
             *.zip

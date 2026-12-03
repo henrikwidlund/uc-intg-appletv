@@ -10,12 +10,11 @@ docs/
 .idea/
 test-results/
 driver.log
-config.json
-config.json.before-link-test
-config.json.old-*
+**/config.json*
+**/*.json.tmp
 settings.json
 cache_*.json
 .manual-test-setup
 .config-backup-*/
-remote-sim-credentials
+**/remote-sim-credentials
 UCR3_logs*

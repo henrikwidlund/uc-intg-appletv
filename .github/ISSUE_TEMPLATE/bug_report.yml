@@ -92,6 +92,8 @@ body:
       label: Additional context and logs
       description: |
         Add any other context about the problem. Attach logs from when the issue happens.
+        First turn on the Debug log option in the setup of the integration, then make the issue happen again.
+        See https://github.com/henrikwidlund/uc-intg-appletv#debug-log.
         Logs are in the Remote UI under Settings/Development/Logs.
         Download the logs for Core and for the integration with Debug level.
 

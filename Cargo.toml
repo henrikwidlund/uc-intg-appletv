@@ -84,7 +84,7 @@ unimplemented = "warn"
 unreachable = "warn"
 exit = "warn"
 unwrap_used = "warn"
-# Conflicts with the `unreachable_pub` lint.
+# `pub(crate)` in private modules is allowed. `macro_rules!` macros need it for `use` re-exports.
 redundant_pub_crate = "allow"
 # `mul_add` is slow on CPUs without FMA.
 suboptimal_flops = "allow"

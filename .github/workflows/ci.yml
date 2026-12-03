@@ -181,7 +181,7 @@ jobs:
 
       # remote-sim has its own workspace and is not part of this run.
       - name: Coverage
-        run: cargo llvm-cov --locked --summary-only --ignore-filename-regex '(test_support|test_util|tests)\.rs' --fail-under-lines 75
+        run: cargo llvm-cov --locked --all-features --summary-only --ignore-filename-regex '(test_support|test_util|tests)\.rs' --fail-under-lines 75
 
   msrv:
     name: Minimum Rust version

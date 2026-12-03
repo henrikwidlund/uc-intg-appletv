@@ -10,9 +10,9 @@ flowchart LR
     subgraph driver["uc-intg-appletv"]
         ws["WebSocket server<br/>server/ws"]
         mdns["mDNS publish<br/>server/mdns.rs"]
-        art["Artwork files<br/>server/artwork.rs"]
+        art["Artwork in memory<br/>server/artwork.rs"]
         ctrl["Controller actor<br/>controller/*<br/>sessions, operation mode,<br/>setup, entity state cache"]
-        store[("config.json<br/>config_store.rs")]
+        store[("config.json, settings.json,<br/>cache_*.json<br/>config_store.rs")]
         dev["AppleTvActor<br/>one per Apple TV<br/>device/actor.rs"]
         disc["Discovery<br/>device/discovery.rs"]
     end
@@ -24,11 +24,12 @@ flowchart LR
     remote -- "GET /artwork/{device}/{file}" --> art
     ws <--> ctrl
     ctrl <--> store
+    dev -- "save cache" --> store
     ctrl -- "Connect, Disconnect,<br/>Command, UpdateConfig" --> dev
     dev -- "DeviceEvent:<br/>Changes, Status, Config" --> ctrl
     ctrl -- "setup scan" --> disc
     dev -- "find address" --> disc
-    dev -- "image files" --> art
+    dev -- "images" --> art
     dev <--> ratv
     ratv <--> atv
 ```
@@ -39,6 +40,12 @@ flowchart LR
   leaves.
 - Device actors push changed attributes. The controller compares them with its cache and sends
   `entity_change` events to the Remotes that subscribed to the entity and are not in standby.
+- `config.json` holds the devices and pairing keys, `settings.json` the setup options. A
+  `cache_<device>.json` file per device holds the app list and the audio outputs.
+- `config_store` writes the files on one background thread, so the actors do not wait for the
+  disk. `logging` turns the debug log on and off from the setup. `RUST_LOG` overrides it.
+- The artwork route serves images that have no URL. They are kept in memory only.
+- `tools/remote-sim` runs the driver against a simulated Remote for tests.
 
 ## Operation mode
 
@@ -68,8 +75,8 @@ stateDiagram-v2
 ```
 
 After an abort or a failed setup, the controller sends `ConfigurationAvailable` again when
-devices are configured, so the mode goes back to `Running`. When the setup timer ends, the setup
-ends with `SetupError`.
+devices are configured, so the mode goes back to `Running`. When the setup timer ends
+(`UC_SETUP_TIMEOUT`, default 3600 s, 0 turns it off), the setup ends with `SetupError`.
 
 ## Setup pages
 
@@ -132,8 +139,10 @@ stateDiagram-v2
     AuthError --> Disconnected: new pairing, address or ids while not wanted
 ```
 
-- Reconnect timer: 2 s times the number of tries since the last `Connect` or the last
-  connection that stayed up for 60 s, at most 30 s. It runs only while the device is wanted.
+- Reconnect timer: 2 s times the number of tries, at most 30 s. The count starts again at a
+  `Connect` or a command that comes while the device is disconnected, at a new pairing, address
+  or ids, and after a connection that stayed up for 60 s. The timer runs only while the device
+  is wanted.
 - `Connected` can have only one protocol open. The actor tries to connect the missing protocol
   again and keeps the status.
 - With the MRP join, Companion connects first and the status becomes `Connected`. MRP connects

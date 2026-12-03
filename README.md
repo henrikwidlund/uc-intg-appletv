@@ -13,8 +13,10 @@ Contents:
 - [Compared to the built-in Apple TV integration](#compared-to-the-built-in-apple-tv-integration)
 - [Requirements](#requirements)
 - [Install on the Remote](#install-on-the-remote)
+  - [Update](#update)
 - [Setup options](#setup-options)
 - [Run on a computer](#run-on-a-computer)
+  - [Docker](#docker)
 - [Known limits](#known-limits)
 - [Troubleshooting](#troubleshooting)
 - [Debug log](#debug-log)
@@ -24,6 +26,8 @@ Contents:
   - [Log format](#log-format)
   - [systemd journal](#systemd-journal)
 - [Build](#build)
+  - [Development](#development)
+  - [Device tests](#device-tests)
 - [Links](#links)
 - [Credits](#credits)
 - [License](#license)
@@ -154,18 +158,22 @@ The driver reads these environment variables:
 | `RUST_LOG`                 | `info`              | Log level, for example `info,uc_intg_appletv=debug`.                       |
 
 `config.json` contains the pairing keys. On Linux and macOS, only the owner can read it.
-The folder also holds `settings.json` (debug log and Siri protocol), the cache files and the
-`artwork` folder. A `config.json` that cannot be read is moved to `config.json.bad-<time>`.
+The folder also holds `settings.json` (debug log and Siri protocol) and the cache files. Artwork
+is kept in memory only. A `config.json` that cannot be read is moved to `config.json.bad-<time>`.
 A `settings.json` that cannot be read gives the default settings; the next save writes a new file
 over it, if it can.
 
 ### Docker
+
+Tags publish the image `henrikwidlund/uc-intg-appletv` on Docker Hub, for amd64 and arm64.
 
 ```shell
 docker run -d --name uc-intg-appletv --network host \
   -v uc-intg-appletv:/data henrikwidlund/uc-intg-appletv
 ```
 
+- The configuration is in `/data`. Keep `UC_CONFIG_HOME` at `/data`.
+- The port is 9090. Set `UC_INTEGRATION_HTTP_PORT` to change it.
 - The image runs as user `65532`. A named volume works as it is. For a folder on the host, give
   that user write access.
 - `--network host` lets the driver find the Apple TV and announce itself with mDNS. It works on
@@ -288,35 +296,55 @@ driver). Then each log entry starts with a priority prefix such as `<7>`:
 
 ## Build
 
+Needs Rust 1.100 or later.
+
 ```shell
 cargo build --release
 ```
 
+On an arm64 Linux host, set `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=cc` for a plain
+`cargo build`: `.cargo/config.toml` sets the linker of the Remote toolchain for that target.
+The build still uses `target-cpu=cortex-a55` from that file.
+
 The release build for the Remote uses the [UCR2 toolchain](https://github.com/unfoldedcircle/ucr2-toolchain).
-See `.github/workflows/build.yml`. A tag like `v1.2.3` creates a GitHub release with the archive.
+See `.github/workflows/build.yml`. A tag like `v1.2.3` creates a GitHub release with the archive
+for the Remote and binaries for Linux, macOS and Windows, for amd64 and arm64.
 A tag with `-`, like `v1.2.3-beta.1`, creates a pre-release.
 The tag needs a section for its version, without the `v`, in `CHANGELOG.md`. Without it, the
 build and the GitHub release stop. Docker images are still pushed.
+The commit of the tag must be on `main`. If it is not, nothing is released and no Docker image is
+pushed.
+
+The version comes from the git tag. `UC_VERSION` replaces it, for a build without git data, for
+example in Docker. `UC_RELEASE_DATE` (`YYYY-MM-DD`) sets the release date; the release builds set
+it to the build date. Without it, the date of `resources/driver.json` is used.
 
 ### Development
 
 How the driver works: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ```shell
+rustup component add llvm-tools-preview
+cargo install cargo-llvm-cov cargo-audit cargo-deny
 cargo fmt --all --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo clippy --locked --all-targets --no-default-features -- -D warnings
 cargo clippy --locked --all-targets --features sensitive-logs -- -D warnings
-cargo test --locked
+cargo test --locked --no-fail-fast
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --document-private-items
+cargo fmt --all --check --manifest-path tools/remote-sim/Cargo.toml
+cargo clippy --locked --all-targets --manifest-path tools/remote-sim/Cargo.toml -- -D warnings
+cargo test --locked --manifest-path tools/remote-sim/Cargo.toml --no-fail-fast
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --document-private-items --manifest-path tools/remote-sim/Cargo.toml
+cargo llvm-cov --locked --all-features --summary-only --ignore-filename-regex '(test_support|test_util|tests)\.rs' --fail-under-lines 75
 cargo deny check
 cargo deny --manifest-path tools/remote-sim/Cargo.toml check
+cargo audit
+cargo audit --file tools/remote-sim/Cargo.lock
 ```
 
-CI also measures the test coverage with
-[cargo-llvm-cov](https://github.com/taiki-e/cargo-llvm-cov):
-`cargo llvm-cov --locked --summary-only --ignore-filename-regex '(test_support|test_util|tests)\.rs'`.
-CI fails below 75 % line coverage.
+These are the checks of CI. CI also runs the tests on the computer targets of the release and
+`cargo check` with the minimum Rust version (`rust-version` in `Cargo.toml`).
 
 The `sensitive-logs` feature adds trace logs with the full Apple TV messages, and debug logs with
 the fields of MRP messages during Siri. They can hold text input and account names: use it only
@@ -336,9 +364,10 @@ as a `Duration` limit in real time given to the code under test that the test do
 reach. A test without real IO in its time checks uses paused tokio time (`tokio::time::pause()` or
 `start_paused = true`). With paused time, each poll of the helpers moves the clock, so timers of the
 code under test can fire during the wait. Such a wait uses `until_async_within` with a bound below
-each timer that can give the same state; the other helpers fail (best effort) when paused time moved
-faster than real time in the wait. A fixed `sleep` in a test step (not a delay of a fake or of the
-code under test) is only used (a) to order steps where nothing depends on an async result, or, with
+each timer that can give the same state; the other helpers fail when paused time moved faster
+than real time in the wait (not when a poll takes more than `POLL` of real time). A fixed `sleep`
+in a test step (not a delay of a fake or of the code under test) is only used (a) to order steps
+where nothing depends on an async result, or, with
 paused time, to let all ready tasks run first, (b) to give time for a check that nothing more
 happens, after the wait for the positive part, (c) as a time that the test checks or gives to the
 code, (d) where no state shows the end of a step: then the test checks less when that end comes

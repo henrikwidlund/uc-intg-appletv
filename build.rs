@@ -28,7 +28,7 @@ fn main() -> Result<()> {
 
     built::write_built_file().expect("Failed to acquire build-time information");
 
-    // Write additional git info to built.rs file to supplement what built crate provides
+    // Write git info to `git_built.rs`, next to the file of the `built` crate.
     write_git_info(git_version, git_dirty, release_date);
 
     Ok(())

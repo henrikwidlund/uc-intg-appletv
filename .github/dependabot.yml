@@ -1,19 +1,20 @@
 version: 2
 updates:
-  - package-ecosystem: "cargo"
-    directory: "/"
-    schedule:
-      interval: "daily"
-    cooldown:
-      default-days: 14
-
   # The test tool has its own Cargo.lock.
   - package-ecosystem: "cargo"
-    directory: "/tools/remote-sim"
+    directories:
+      - "/"
+      - "/tools/remote-sim"
     schedule:
       interval: "daily"
     cooldown:
       default-days: 14
+    # One pull request for a crate that is in both lock files.
+    groups:
+      cargo:
+        patterns:
+          - "*"
+        group-by: dependency-name
 
   - package-ecosystem: "github-actions"
     directory: "/"

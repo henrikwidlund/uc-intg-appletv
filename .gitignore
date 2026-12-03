@@ -3,11 +3,13 @@
 /test-results/
 /.manual-test-setup
 /.config-backup-*/
-/config.json.before-link-test
-/config.json
 /settings.json
-/config.json.old-*
 /cache_*.json
+*.json.tmp
 /driver.log
 /tools/remote-sim/target
-/remote-sim-credentials
+.idea/
+UCR3_logs*
+# Files with pairing keys are ignored in every folder.
+config.json*
+remote-sim-credentials

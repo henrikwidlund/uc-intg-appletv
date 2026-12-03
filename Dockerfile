@@ -1,5 +1,3 @@
-# syntax=docker/dockerfile:1
-
 FROM rust:1.100.0-alpine3.24@sha256:8d0e82abfdf9a38071e07cabc5afba4ddbe077631a80e4e742a760c38beadc33 AS build
 RUN apk add --no-cache musl-dev
 WORKDIR /src
@@ -7,7 +5,7 @@ WORKDIR /src
 # matters for the Remote build.
 ENV CARGO_PROFILE_RELEASE_LTO=thin \
     CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
-# Build the dependencies first. This layer is cached until Cargo.toml, Cargo.lock or build.rs change.
+# Build the dependencies first. A local build caches this layer until Cargo.toml, Cargo.lock or build.rs change.
 COPY Cargo.toml Cargo.lock build.rs ./
 RUN mkdir src && echo 'fn main() {}' > src/main.rs && \
     cargo build --release --locked

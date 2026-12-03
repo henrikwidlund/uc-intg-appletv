@@ -3,11 +3,11 @@ This template is based on https://github.com/dotnet/runtime/blob/main/CONTRIBUTI
 
 # Contributing to `uc-intg-appletv`
 
-You can contribute with issues and PRs. Filing an issue for a problem you find is a great way to contribute. Code contributions are welcome.
+You can contribute with issues and PRs. File an issue for a problem you find. Code contributions are welcome.
 
 Please follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 
-## Contribution "Bar"
+## What is merged
 
 Maintainers merge changes that improve the project.
 
@@ -51,14 +51,23 @@ Describe breaking changes in the PR and explain why they are needed.
 5. Add tests for your change, if applicable.
 6. Run the checks from [Development](README.md#development):
     ```
+    rustup component add llvm-tools-preview
+    cargo install cargo-llvm-cov cargo-audit cargo-deny
     cargo fmt --all --check
     cargo clippy --locked --all-targets -- -D warnings
     cargo clippy --locked --all-targets --no-default-features -- -D warnings
     cargo clippy --locked --all-targets --features sensitive-logs -- -D warnings
-    cargo test --locked
+    cargo test --locked --no-fail-fast
     RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --document-private-items
+    cargo fmt --all --check --manifest-path tools/remote-sim/Cargo.toml
+    cargo clippy --locked --all-targets --manifest-path tools/remote-sim/Cargo.toml -- -D warnings
+    cargo test --locked --manifest-path tools/remote-sim/Cargo.toml --no-fail-fast
+    RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --document-private-items --manifest-path tools/remote-sim/Cargo.toml
+    cargo llvm-cov --locked --all-features --summary-only --ignore-filename-regex '(test_support|test_util|tests)\.rs' --fail-under-lines 75
     cargo deny check
     cargo deny --manifest-path tools/remote-sim/Cargo.toml check
+    cargo audit
+    cargo audit --file tools/remote-sim/Cargo.lock
     ```
     - All checks must pass.
     - Add the changes for users to `CHANGELOG.md` under `[Unreleased]`: one short line each, in

@@ -1,6 +1,7 @@
 name: Security audit
 on:
   push:
+    branches: [main]
     paths:
       - '**/Cargo.toml'
       - '**/Cargo.lock'
@@ -26,29 +27,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Cache cargo-bin
-        id: cache-dependencies
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Install cargo-audit and cargo-deny
+        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
         with:
-          path: |
-            ~/.cargo/bin
-          key: ${{ runner.os }}-cargo-bin
-
-      - name: Install cargo audit
-        shell: bash
-        run: |
-          if [[ ! -x "$(command -v cargo-audit)" ]]; then
-            echo "cargo-audit not found, installing it with cargo"
-            cargo install --force cargo-audit
-          fi;
-
-      - name: Install cargo deny
-        shell: bash
-        run: |
-          if [[ ! -x "$(command -v cargo-deny)" ]]; then
-            echo "cargo-deny not found, installing it with cargo"
-            cargo install --force cargo-deny
-          fi;
+          tool: cargo-audit,cargo-deny
 
       # Each check runs even if one before it fails, so all results show.
       - run: cargo audit

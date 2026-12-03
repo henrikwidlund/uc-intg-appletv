@@ -2,21 +2,52 @@ name: Docker
 
 on:
   push:
-    tags: ['v*.*.*']
+    tags:
+      - v[0-9]+.[0-9]+.[0-9]+*
   pull_request:
     branches: [main]
 
-# Cancel running builds of the same pull request or tag.
+# A push to a pull request cancels the running build of that pull request.
+# Runs for tags are not cancelled.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
 
 env:
   REGISTRY: docker.io
   IMAGE_NAME: henrikwidlund/uc-intg-appletv
 
 jobs:
+  check:
+    name: Check that the tag commit is on main
+    # Only a commit on main gets an image.
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Full history, for the check below.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check that the tag commit is on main
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::The tag commit is not on main"
+            exit 1
+          fi
+
   build:
+    # The check job is skipped for builds that are not tags. A skipped job does not stop this
+    # one, a failed one does.
+    needs: [check]
+    if: ${{ !failure() && !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
@@ -64,6 +95,7 @@ jobs:
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
+          # No layer cache: the Rust caches of the other workflows fill the cache of the repository.
           context: .
           platforms: ${{ matrix.platform }}
           # The attestation of the merged image is made in the merge job.
