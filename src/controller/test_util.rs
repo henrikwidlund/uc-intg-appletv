@@ -9,6 +9,7 @@ use crate::configuration::{HeartbeatSettings, Settings};
 use crate::controller::{Controller, NewR2Session, SendWsMessage};
 use crate::device::AppleTvActor;
 use crate::server::ArtworkStore;
+use crate::test_support::until;
 use actix::{Actor, Addr, Context, Handler, Message};
 use serde_json::{Value, json};
 use std::ops::Deref;
@@ -86,13 +87,7 @@ impl Handler<FlushStore> for Controller {
 
 /// Wait until the actor has stopped, then until the store has done all queued file jobs.
 pub(crate) async fn wait_stopped(controller: &Addr<Controller>, actor: &Addr<AppleTvActor>) {
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while actor.connected() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("actor stopped");
+    until("the actor to stop", || !actor.connected()).await;
     controller.send(FlushStore).await.expect("send");
 }
 

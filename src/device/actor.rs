@@ -3444,6 +3444,7 @@ mod tests {
     use crate::config_store::ConfigStore;
     use crate::entities::SensorKind;
     use crate::server::ArtworkStore;
+    use crate::test_support::until_async_within;
     use std::sync::Mutex;
     use std::sync::atomic::AtomicU8;
 
@@ -3849,6 +3850,7 @@ mod tests {
                         std::future::pending::<()>().await;
                     };
                     self.timers.missing = Some(ctx.spawn(task.into_actor(self)));
+                    // Own limit: the retry window does not end in the test.
                     self.missing_network_end = Some(Instant::now() + LONG);
                 }
                 Slot::FirstState => {
@@ -4247,6 +4249,7 @@ mod tests {
             .await
             .unwrap();
         actor.send(Step::ScheduleMissing).await.unwrap();
+        // Part of the time check: the first tick at 1 s comes while the try runs.
         tokio::time::sleep(Duration::from_millis(1500)).await;
         assert_eq!(0, missing_step().await.unwrap(), "try still runs");
         actor
@@ -4254,10 +4257,13 @@ mod tests {
             .await
             .unwrap();
         // The tick at 2 s uses up step 0. The next wait is 2 s.
+        // Part of the time check: 2.5 s, after the tick at 2 s.
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(1, missing_step().await.unwrap());
+        // Part of the time check: 3.5 s, before the tick at 4 s.
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(1, missing_step().await.unwrap());
+        // Part of the time check: 4.5 s, after the tick at 4 s.
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(2, missing_step().await.unwrap());
     }
@@ -4283,6 +4289,7 @@ mod tests {
         tokio::time::pause();
         let actor = idle_actor("missing-step-wait", None);
         actor.send(Step::ScheduleMissing).await.unwrap();
+        // Part of the time check: the first tick at 1 s comes in the disconnect wait.
         tokio::time::sleep(Duration::from_millis(1500)).await;
         let step = actor.send(Run(|act: &mut AppleTvActor| act.missing_step));
         assert_eq!(0, step.await.unwrap(), "no step used without want");
@@ -4290,6 +4297,7 @@ mod tests {
             .send(Run(|act: &mut AppleTvActor| act.want = true))
             .await
             .unwrap();
+        // Part of the time check: 2.5 s, after the tick at 2 s.
         tokio::time::sleep(Duration::from_secs(1)).await;
         let step = actor.send(Run(|act: &mut AppleTvActor| act.missing_step));
         assert_eq!(1, step.await.unwrap());
@@ -4334,6 +4342,7 @@ mod tests {
     /// Without `want` it is not sent again and frees the lock.
     #[actix::test]
     async fn unsent_command_keeps_lock_until_it_is_dropped() {
+        tokio::time::pause();
         let actor = idle_actor("send-again", None);
         let free = || {
             actor.send(Run(|act: &mut AppleTvActor| {
@@ -4363,18 +4372,25 @@ mod tests {
             }))
             .await
             .unwrap();
+        // Part of the time check: the command waits `SEND_AGAIN_DELAY` to be sent again.
         tokio::time::sleep(SEND_AGAIN_DELAY / 2).await;
         assert!(
             !free().await.unwrap(),
             "lock held while waiting to send again"
         );
-        tokio::time::sleep(SEND_AGAIN_DELAY * 2).await;
-        assert!(free().await.unwrap(), "lock released");
+        until_async_within(
+            "the released lock",
+            SEND_AGAIN_DELAY,
+            async || free().await.unwrap(),
+            |&free| free,
+        )
+        .await;
     }
 
     /// A command that waits for the connect is not sent after a `Disconnect`, also not again.
     #[actix::test]
     async fn command_before_disconnect_is_not_sent() {
+        tokio::time::pause();
         let actor = idle_actor("disconnect-skip", None);
         actor
             .send(Run(|act: &mut AppleTvActor| {
@@ -4395,6 +4411,7 @@ mod tests {
             status_and_want(&actor).await,
             "closed at once"
         );
+        // Part of the time check: a sent command would hold the lock for `SEND_AGAIN_DELAY`.
         tokio::time::sleep(SEND_AGAIN_DELAY / 4).await;
         let free = actor
             .send(Run(|act: &mut AppleTvActor| {
@@ -4409,11 +4426,13 @@ mod tests {
     /// the lock when it comes, so the `Disconnect` waits for it and the command runs.
     #[actix::test]
     async fn command_in_the_same_run_as_disconnect_runs() {
+        tokio::time::pause();
         let actor = idle_actor("disconnect-same-run", None);
         actor
             .send(Run(|act: &mut AppleTvActor| {
                 act.want = true;
                 act.set_status(DeviceStatus::Connected);
+                // Own limit: the deadline of the MRP join does not come in the test.
                 act.mrp_join
                     .send_replace(Some(tokio::time::Instant::now() + LONG));
             }))
@@ -4426,6 +4445,7 @@ mod tests {
         );
         actor.do_send(cmd);
         actor.do_send(Disconnect);
+        // Time for a close that must not come while the command holds the lock.
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(
             (DeviceStatus::Connected, false),
@@ -4436,6 +4456,7 @@ mod tests {
             .send(Run(|act: &mut AppleTvActor| act.end_mrp_join()))
             .await
             .unwrap();
+        // Part of the time check: the failed command holds the lock for `SEND_AGAIN_DELAY`.
         tokio::time::sleep(SEND_AGAIN_DELAY / 4).await;
         let (free, status) = actor
             .send(Run(|act: &mut AppleTvActor| {
@@ -4447,22 +4468,27 @@ mod tests {
         assert!(!free, "the command ran");
         assert_eq!(DeviceStatus::Connected, status);
         // The resend is not sent, then the wait closes.
-        tokio::time::sleep(SEND_AGAIN_DELAY * 2).await;
-        assert_eq!(
-            (DeviceStatus::Disconnected, false),
-            status_and_want(&actor).await
-        );
+        until_async_within(
+            "the close after the wait",
+            SEND_AGAIN_DELAY,
+            async || status_and_want(&actor).await,
+            |&state| state == (DeviceStatus::Disconnected, false),
+        )
+        .await;
     }
 
     /// A running command that failed is sent again after a `Disconnect` and a `Connect` in the
     /// wait.
     #[actix::test]
     async fn running_command_is_sent_again_after_disconnect_and_connect() {
+        // The connect at the end is the only IO. Paused time keeps the order of the steps.
+        tokio::time::pause();
         let actor = idle_actor("disconnect-resend", None);
         actor
             .send(Run(|act: &mut AppleTvActor| {
                 act.want = true;
                 act.set_status(DeviceStatus::Connected);
+                // Own limit: the deadline of the MRP join does not come in the test.
                 act.mrp_join
                     .send_replace(Some(tokio::time::Instant::now() + LONG));
             }))
@@ -4481,6 +4507,7 @@ mod tests {
             .send(Run(|act: &mut AppleTvActor| act.end_mrp_join()))
             .await
             .unwrap();
+        // Part of the time check: the failed command waits `SEND_AGAIN_DELAY` to be sent again.
         tokio::time::sleep(SEND_AGAIN_DELAY / 4).await;
         // Like a lost connection.
         let attempt = actor
@@ -4490,19 +4517,31 @@ mod tests {
             }))
             .await
             .unwrap();
-        tokio::time::sleep(SEND_AGAIN_DELAY).await;
-        let now = actor.send(Run(|act: &mut AppleTvActor| act.attempt));
-        assert!(now.await.unwrap() > attempt, "the second try connects");
+        until_async_within(
+            "the connect of the second try",
+            SEND_AGAIN_DELAY,
+            async || {
+                actor
+                    .send(Run(|act: &mut AppleTvActor| act.attempt))
+                    .await
+                    .unwrap()
+            },
+            |&now| now > attempt,
+        )
+        .await;
     }
 
     /// A command that waited for the lock runs once it has it: after a `Disconnect` and a
     /// `Connect` in the wait, it is sent again.
     #[actix::test]
     async fn waiting_command_runs_once_it_has_the_lock() {
+        // The connect at the end is the only IO. Paused time keeps the order of the steps.
+        tokio::time::pause();
         let actor = idle_actor("disconnect-waited", None);
         let guard = connected_with_running_command(&actor).await;
         actor
             .send(Run(|act: &mut AppleTvActor| {
+                // Own limit: the deadline of the MRP join does not come in the test.
                 act.mrp_join
                     .send_replace(Some(tokio::time::Instant::now() + LONG));
             }))
@@ -4520,6 +4559,7 @@ mod tests {
             .send(Run(|act: &mut AppleTvActor| act.end_mrp_join()))
             .await
             .unwrap();
+        // Part of the time check: the failed command waits `SEND_AGAIN_DELAY` to be sent again.
         tokio::time::sleep(SEND_AGAIN_DELAY / 4).await;
         actor.send(Disconnect).await.unwrap();
         actor.send(Connect).await.unwrap();
@@ -4531,15 +4571,25 @@ mod tests {
             }))
             .await
             .unwrap();
-        tokio::time::sleep(SEND_AGAIN_DELAY).await;
-        let now = actor.send(Run(|act: &mut AppleTvActor| act.attempt));
-        assert!(now.await.unwrap() > attempt, "the second try connects");
+        until_async_within(
+            "the connect of the second try",
+            SEND_AGAIN_DELAY,
+            async || {
+                actor
+                    .send(Run(|act: &mut AppleTvActor| act.attempt))
+                    .await
+                    .unwrap()
+            },
+            |&now| now > attempt,
+        )
+        .await;
     }
 
     /// A command during a connect does not count as running: a `Disconnect` closes at once, and
     /// the command is not sent after the next connect.
     #[actix::test]
     async fn command_during_connect_is_not_sent_after_disconnect_and_connect() {
+        tokio::time::pause();
         let actor = idle_actor("disconnect-reconnect", None);
         let connecting = || {
             Run(|act: &mut AppleTvActor| {
@@ -4562,6 +4612,7 @@ mod tests {
             }))
             .await
             .unwrap();
+        // Part of the time check: a sent command would hold the lock for `SEND_AGAIN_DELAY`.
         tokio::time::sleep(SEND_AGAIN_DELAY / 4).await;
         let free = actor.send(Run(|act: &mut AppleTvActor| {
             act.cmd_lock.clone().try_lock_owned().is_ok()
@@ -4576,6 +4627,7 @@ mod tests {
         let guard = connected_with_running_command(&actor).await;
         actor
             .send(Run(|act: &mut AppleTvActor| {
+                // Own limit: the deadline of the MRP join does not come in the test.
                 act.mrp_join
                     .send_replace(Some(tokio::time::Instant::now() + LONG));
             }))
@@ -4623,20 +4675,24 @@ mod tests {
 
     #[actix::test]
     async fn disconnect_waits_for_the_running_command() {
+        tokio::time::pause();
         let actor = idle_actor("disconnect-wait", None);
         let guard = connected_with_running_command(&actor).await;
         actor.send(Disconnect).await.unwrap();
+        // Time for a close that must not come while the command runs.
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(
             (DeviceStatus::Connected, false),
             status_and_want(&actor).await
         );
         drop(guard);
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert_eq!(
-            (DeviceStatus::Disconnected, false),
-            status_and_want(&actor).await
-        );
+        until_async_within(
+            "the close after the command",
+            DISCONNECT_WAIT / 4,
+            async || status_and_want(&actor).await,
+            |&state| state == (DeviceStatus::Disconnected, false),
+        )
+        .await;
     }
 
     #[actix::test]
@@ -4645,8 +4701,10 @@ mod tests {
         let actor = idle_actor("disconnect-limit", None);
         let _guard = connected_with_running_command(&actor).await;
         actor.send(Disconnect).await.unwrap();
+        // Part of the time check: just before the end of `DISCONNECT_WAIT`.
         tokio::time::sleep(DISCONNECT_WAIT.saturating_sub(Duration::from_millis(10))).await;
         assert_eq!(DeviceStatus::Connected, status_and_want(&actor).await.0);
+        // Part of the time check: just after the end of `DISCONNECT_WAIT`.
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(DeviceStatus::Disconnected, status_and_want(&actor).await.0);
     }
@@ -4654,6 +4712,7 @@ mod tests {
     /// A command queued before `Disconnect` gets the lock first, but is not sent.
     #[actix::test]
     async fn queued_command_does_not_delay_the_disconnect() {
+        tokio::time::pause();
         let actor = idle_actor("disconnect-queued", None);
         let guard = connected_with_running_command(&actor).await;
         // A join that has ended its wait lets the command go on to the lock.
@@ -4669,10 +4728,12 @@ mod tests {
             serde_json::json!({ "command": "CURSOR_UP" }),
         );
         actor.send(cmd).await.unwrap().expect("accepted");
+        // Only orders the steps: with paused time, the command waits for the lock before the
+        // `Disconnect`.
         tokio::time::sleep(Duration::from_millis(10)).await;
         actor.send(Disconnect).await.unwrap();
         drop(guard);
-        // A command that runs keeps the lock for `SEND_AGAIN_DELAY`.
+        // Part of the time check: a command that runs keeps the lock for `SEND_AGAIN_DELAY`.
         tokio::time::sleep(SEND_AGAIN_DELAY / 4).await;
         assert_eq!(
             (DeviceStatus::Disconnected, false),
@@ -4683,6 +4744,7 @@ mod tests {
     /// A loss during the `Disconnect` wait is the disconnect: the entities keep their state.
     #[actix::test]
     async fn loss_during_the_disconnect_wait_keeps_the_state() {
+        tokio::time::pause();
         let actor = idle_actor("disconnect-loss", None);
         let guard = connected_with_running_command(&actor).await;
         let connected = || {
@@ -4715,6 +4777,7 @@ mod tests {
             "a loss during the wait"
         );
         drop(guard);
+        // Time for a change at the end of the wait that must not come.
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(
             (true, DeviceStatus::Disconnected),
@@ -4730,23 +4793,28 @@ mod tests {
         let actor = idle_actor("disconnect-twice", None);
         let _guard = connected_with_running_command(&actor).await;
         actor.send(Disconnect).await.unwrap();
+        // Part of the time check: the second `Disconnect` comes in the wait of the first one.
         tokio::time::sleep(DISCONNECT_WAIT / 2).await;
         actor.send(Connect).await.unwrap();
         actor.send(Disconnect).await.unwrap();
-        // The wait of the first `Disconnect` has ended.
+        // Part of the time check: the wait of the first `Disconnect` has ended, the second one
+        // runs.
         tokio::time::sleep(DISCONNECT_WAIT / 2 + Duration::from_millis(10)).await;
         assert_eq!(DeviceStatus::Connected, status_and_want(&actor).await.0);
+        // Part of the time check: the wait of the second `Disconnect` has ended.
         tokio::time::sleep(DISCONNECT_WAIT / 2).await;
         assert_eq!(DeviceStatus::Disconnected, status_and_want(&actor).await.0);
     }
 
     #[actix::test]
     async fn connect_during_the_disconnect_wait_keeps_the_connection() {
+        tokio::time::pause();
         let actor = idle_actor("disconnect-connect", None);
         let guard = connected_with_running_command(&actor).await;
         actor.send(Disconnect).await.unwrap();
         actor.send(Connect).await.unwrap();
         drop(guard);
+        // Time for a close at the end of the wait that must not come.
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(
             (DeviceStatus::Connected, true),
@@ -4769,6 +4837,8 @@ mod tests {
         assert_eq!((DeviceStatus::Connected, true), stale);
         actor.send(Connect).await.unwrap();
         drop(guard);
+        // Time for a close at the end of the wait that must not come. Real time: the connect
+        // does IO in this wait, and with paused time its timers could fire early.
         tokio::time::sleep(Duration::from_millis(20)).await;
         let after = actor
             .send(Run(|act: &mut AppleTvActor| {
@@ -4782,6 +4852,7 @@ mod tests {
 
     #[actix::test]
     async fn config_change_during_the_disconnect_wait_closes_after_it() {
+        tokio::time::pause();
         let actor = idle_actor("disconnect-config-close", None);
         let guard = connected_with_running_command(&actor).await;
         actor.send(Disconnect).await.unwrap();
@@ -4789,18 +4860,25 @@ mod tests {
         cfg.address = Some("192.0.2.7".parse().expect("ip"));
         actor.send(UpdateConfig(cfg)).await.unwrap();
         drop(guard);
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        let after = actor
-            .send(Run(|act: &mut AppleTvActor| {
-                (act.status, act.want, act.stale_config)
-            }))
-            .await
-            .unwrap();
-        assert_eq!((DeviceStatus::Disconnected, false, false), after);
+        until_async_within(
+            "the close after the wait",
+            DISCONNECT_WAIT / 4,
+            async || {
+                actor
+                    .send(Run(|act: &mut AppleTvActor| {
+                        (act.status, act.want, act.stale_config)
+                    }))
+                    .await
+                    .unwrap()
+            },
+            |&after| after == (DeviceStatus::Disconnected, false, false),
+        )
+        .await;
     }
 
     #[actix::test]
     async fn command_during_the_disconnect_wait_keeps_the_connection() {
+        tokio::time::pause();
         let actor = idle_actor("disconnect-command", None);
         let guard = connected_with_running_command(&actor).await;
         actor.send(Disconnect).await.unwrap();
@@ -4812,6 +4890,7 @@ mod tests {
         // Without a real connection the command itself fails.
         let _ = actor.send(cmd).await.unwrap();
         drop(guard);
+        // Time for a close at the end of the wait that must not come.
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(
             (DeviceStatus::Connected, true),
@@ -4874,9 +4953,11 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn stopped_waits_for_a_new_stop() {
         let tx = watch::Sender::new(0u64);
+        // Own limit: the time in which no stop must come. With paused time, a stop that comes
+        // is seen before this time.
         let wait =
             |epoch| tokio::time::timeout(Duration::from_millis(50), stopped(tx.subscribe(), epoch));
         assert!(wait(Some(0)).await.is_err(), "no stop yet");
@@ -5017,6 +5098,7 @@ mod tests {
         settle().await;
         assert!(task.is_finished(), "connected with both protocols");
 
+        // Own limit: the deadline of the MRP join does not come in the test.
         join.send_replace(Some(TokioInstant::now() + LONG));
         let task = spawn(JoinWait::Deadline);
         settle().await;
@@ -5026,19 +5108,23 @@ mod tests {
         assert!(task.is_finished(), "MRP joined");
 
         // A stalled join holds commands until one end time, not a full wait per command.
+        // Own limit: the end time of the join that the test checks.
         let until = TokioInstant::now() + MRP_JOIN_WAIT;
         join.send_replace(Some(until));
         let first = spawn(JoinWait::Deadline);
+        // Part of the time check: the second command comes in the wait of the first one.
         tokio::time::sleep(MRP_JOIN_WAIT / 2).await;
         let second = spawn(JoinWait::Deadline);
         settle().await;
         assert!(!first.is_finished() && !second.is_finished());
+        // Part of the time check: the end time of the join.
         tokio::time::sleep_until(until).await;
         settle().await;
         assert!(first.is_finished() && second.is_finished(), "same end time");
 
         // Siri over MRP waits for the end of the join, past the end time.
         let full = spawn(JoinWait::Full);
+        // Part of the time check: past the end time of the join.
         tokio::time::sleep(MRP_JOIN_WAIT).await;
         settle().await;
         assert!(!full.is_finished(), "Siri over MRP waits for the join");
@@ -5049,9 +5135,11 @@ mod tests {
         // A join that does not end holds Siri over MRP at most `CONNECT_WAIT`.
         join.send_replace(Some(TokioInstant::now()));
         let full = spawn(JoinWait::Full);
+        // Part of the time check: just before the end of `CONNECT_WAIT`.
         tokio::time::sleep(CONNECT_WAIT.saturating_sub(Duration::from_millis(1))).await;
         settle().await;
         assert!(!full.is_finished());
+        // Part of the time check: the end of `CONNECT_WAIT`.
         tokio::time::sleep(Duration::from_millis(1)).await;
         settle().await;
         assert!(full.is_finished(), "capped by CONNECT_WAIT");

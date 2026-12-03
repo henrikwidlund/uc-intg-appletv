@@ -327,6 +327,31 @@ measured value and the bytes limit about 5 % above it, because other targets and
 allocate a little more. Each run of the measured code must do the work of one real event: when it
 changes state that later runs read, change its input in each run.
 
+A test that waits until something happens uses `test_support::until` (or `until_with`,
+`until_async`, `until_async_within`) in `src/test_support.rs`. These helpers use `WAIT_LIMIT` as the
+time limit, because a loaded CI machine with coverage can be many times slower than a local run.
+`WAIT_LIMIT` is also used in `timeout(WAIT_LIMIT, ..)`, in `set_read_timeout(Some(WAIT_LIMIT))`, and
+as a `Duration` limit in real time given to the code under test that the test does not expect it to
+reach. A test without real IO in its time checks uses paused tokio time (`tokio::time::pause()` or
+`start_paused = true`). With paused time, each poll of the helpers moves the clock, so timers of the
+code under test can fire during the wait. Such a wait uses `until_async_within` with a bound below
+each timer that can give the same state; the other helpers fail (best effort) when paused time moved
+faster than real time in the wait. A fixed `sleep` in a test step (not a delay of a fake or of the
+code under test) is only used (a) to order steps where nothing depends on an async result, or, with
+paused time, to let all ready tasks run first, (b) to give time for a check that nothing more
+happens, after the wait for the positive part, (c) as a time that the test checks or gives to the
+code, (d) where no state shows the end of a step: then the test checks less when that end comes
+late, or (e) as the poll step of a wait-until loop. A comment on the line of the sleep or on the 3
+lines above it starts with the label of the class and a reason: (a) `// Only orders the steps:`, (b)
+`// Time for ... that must not come`, (c) `// Part of the time check:`, (d) `// No state shows this
+end:`, (e) `// Poll step:`, and `// Fake delay:` for a delay of a fake or of the code under test. A
+sleep in a loop with its own limit can use the `// Own limit:` comment. A deadline, a limit in
+paused time and any other limit in a `timeout`, a read timeout or an `elapsed() >` check outside an
+`assert` (a limit that the test checks, a time given to the code under test, or a limit of a fake)
+has its own value and a `// Own limit: <reason>` comment on the line or on the 3 lines above it. The
+test `waits_use_the_wait_limit` checks the forms that it can find and the labels of the sleeps (not
+whether the class is right), see `src/wait_limit_tests.rs`.
+
 Add the changes for users to `CHANGELOG.md`. A release uses the section of its version as release
 notes.
 

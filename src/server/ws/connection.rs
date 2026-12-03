@@ -945,6 +945,7 @@ mod tests {
     #[test]
     fn invalid_window_starts_at_the_first_invalid_message() {
         let mut invalid = InvalidMessages::new();
+        // Own limit: a time given to the code under test, after the start of the window.
         let first = std::time::Instant::now() + std::time::Duration::from_secs(50);
         assert!(!invalid.add(first));
         let later = first + std::time::Duration::from_secs(15);
@@ -1028,9 +1029,9 @@ mod tests {
 
     /// A WebSocket client over a plain TCP stream, for the close handshake.
     mod raw {
+        use crate::test_support::WAIT_LIMIT;
         use std::io::{Read, Write};
         use std::net::{Shutdown, SocketAddr, TcpStream};
-        use std::time::Duration;
 
         const UPGRADE: &[u8] = b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n\
             Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
@@ -1044,8 +1045,7 @@ mod tests {
         /// request, then end the write side before the response is read.
         pub fn connect_with(addr: SocketAddr, frames: Option<&[u8]>) -> TcpStream {
             let mut s = TcpStream::connect(addr).expect("connect");
-            s.set_read_timeout(Some(Duration::from_secs(5)))
-                .expect("timeout");
+            s.set_read_timeout(Some(WAIT_LIMIT)).expect("timeout");
             if let Some(frames) = frames {
                 s.write_all(&[UPGRADE, frames].concat()).expect("write");
                 s.shutdown(Shutdown::Write).expect("shutdown");
@@ -1102,6 +1102,7 @@ mod tests {
     async fn remote_connection_address_is_stored() {
         use crate::controller::test_util::RemoteIp;
         use crate::server::{Authentication, save_local_address, ws_index};
+        use crate::test_support::until_async;
         use actix_web::{App, HttpServer, web};
 
         let addr = controller("ws-local-ip");
@@ -1129,15 +1130,12 @@ mod tests {
         let client = tokio::task::spawn_blocking(move || raw::connect(server_addr))
             .await
             .expect("client");
-        let mut stored = None;
-        // Up to 5 s, like the read timeout of the raw client.
-        for _ in 0..250 {
-            stored = addr.send(RemoteIp).await.expect("send");
-            if stored.is_some() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
+        let stored = until_async(
+            "the stored address",
+            async || addr.send(RemoteIp).await.expect("send"),
+            Option::is_some,
+        )
+        .await;
         assert_eq!(Some(server_addr.ip()), stored);
         drop(client);
         handle.stop(false).await;

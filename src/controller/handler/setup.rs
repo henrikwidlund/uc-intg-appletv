@@ -1524,6 +1524,7 @@ mod tests {
         use crate::controller::{Controller, R2RequestMsg, R2SessionDisconnect};
         use crate::device::DeviceEvent;
         use crate::entities::EntityKind;
+        use crate::test_support::{until_async, until_with};
         use actix::{Addr, AsyncContext, Context, Handler, Message, MessageResult, WrapFuture};
         use ratv::Endpoints;
         use serde_json::{Value, json};
@@ -1773,50 +1774,41 @@ mod tests {
                 .count()
         }
 
-        /// Wait until `ready` returns true. Checks every 50 ms for at most 5 s, then panics with
-        /// `what`.
-        async fn wait_for(what: &str, mut ready: impl AsyncFnMut() -> bool) {
-            for _ in 0..100 {
-                if ready().await {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            panic!("{what}");
-        }
-
         /// Wait for a new setup page after `before` setup events.
         async fn wait_page(events: &Mutex<Vec<Value>>, before: usize) {
-            wait_for("no new setup page", async || {
-                setup_events(events) > before && last(events)["state"] == "WAIT_USER_ACTION"
-            })
+            until_with(
+                "a new setup page",
+                || setup_events(events) > before && last(events)["state"] == "WAIT_USER_ACTION",
+                || format!("last setup event: {}", last(events)),
+            )
             .await;
         }
 
         /// Wait for the event that ends the setup and return its data.
         async fn wait_stop(events: &Mutex<Vec<Value>>) -> Value {
-            let mut event = Value::Null;
-            wait_for("the setup did not end", async || {
-                event = last(events);
-                event["event_type"] == "STOP"
-            })
-            .await;
-            event
+            until_async(
+                "the end of the setup",
+                async || last(events),
+                |event| event["event_type"] == "STOP",
+            )
+            .await
         }
 
         /// Wait until the controller keeps the media player, and return its `source_list`.
         async fn source_list(controller: &Addr<Controller>, key: &str) -> Value {
             let id = EntityKind::MediaPlayer.entity_id(key);
-            let mut list = Value::Null;
-            wait_for("no media player entity", async || {
-                let attrs = controller
-                    .send(EntityAttrs(id.clone()))
-                    .await
-                    .expect("send");
-                attrs.map(|a| list = a["source_list"].clone()).is_some()
-            })
+            let attrs = until_async(
+                "a media player entity",
+                async || {
+                    controller
+                        .send(EntityAttrs(id.clone()))
+                        .await
+                        .expect("send")
+                },
+                Option::is_some,
+            )
             .await;
-            list
+            attrs.expect("media player")["source_list"].clone()
         }
 
         /// A directory with the name of the temporary file makes each write fail.
@@ -2431,12 +2423,14 @@ mod tests {
             let state = || controller.send(MachineState);
             assert_eq!(State::RequireSetup, state().await.expect("send"));
             drop(hold);
-            wait_for("not restored", async || {
-                has_device(&controller, &cfg.key).await
-            })
+            until_async(
+                "the restored device",
+                async || has_device(&controller, &cfg.key).await,
+                |&has| has,
+            )
             .await;
             assert_eq!(State::Running, state().await.expect("send"));
-            // The aborted flow sends no end event.
+            // Time for an end event that must not come: the aborted flow sends none.
             tokio::time::sleep(Duration::from_millis(300)).await;
             assert_eq!(0, stop_events(&events));
             assert_eq!(1, config_len(name));
