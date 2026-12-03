@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use uc_api::EntityType;
 use uc_api::intg::AvailableIntgEntity;
 
-/// Maximum length of an entity id.
+/// Longest entity id that this driver makes. A rule of this driver, not a limit of the Remote.
 #[cfg(test)]
 pub const MAX_ENTITY_ID_LEN: usize = 36;
 

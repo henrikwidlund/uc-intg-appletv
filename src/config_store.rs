@@ -175,7 +175,7 @@ pub struct DriverSettings {
 #[repr(u8)]
 pub enum SiriMode {
     /// Companion, as the iPhone remote sends it. MRP if Companion is not connected.
-    /// Also loads the removed test modes.
+    /// Also loads the names `mrp_paced` and `mrp_paced_delay` of older settings files.
     #[default]
     #[serde(alias = "mrp_paced", alias = "mrp_paced_delay")]
     Auto,

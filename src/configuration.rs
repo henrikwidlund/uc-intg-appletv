@@ -28,7 +28,8 @@ const ENV_HTTP_PORT: &str = "UC_INTEGRATION_HTTP_PORT";
 pub const ENV_DISABLE_MDNS_PUBLISH: &str = "UC_DISABLE_MDNS_PUBLISH";
 /// Environment variable for Integration-API tracing of text messages: `all`, `in` or `out`.
 ///
-/// **Attention:** only for debugging. Messages can contain PINs and personal data.
+/// **Attention:** only for debugging. Messages can contain personal data. PINs and backups are
+/// hidden.
 pub const ENV_API_MSG_TRACING: &str = "UC_API_MSG_TRACING";
 /// Environment variable for the client name shown on the Apple TV.
 const ENV_CLIENT_NAME: &str = "UC_CLIENT_NAME";

@@ -85,23 +85,11 @@ pub fn attributes(
 /// Option names of a select.
 pub fn options(s: &Snapshot, kind: SelectKind) -> Vec<Cow<'_, str>> {
     match kind {
-        SelectKind::App => s
-            .apps
-            .iter()
-            .map(|a| Cow::Borrowed(a.name.as_str()))
-            .collect(),
-        SelectKind::AudioOutput => s
-            .output_combos
-            .iter()
-            .map(|c| Cow::Borrowed(c.name.as_str()))
-            .collect(),
+        SelectKind::App => app_names(s),
+        SelectKind::AudioOutput => output_names(s),
         SelectKind::AudioLanguage => language_names(&s.audio_languages),
         SelectKind::Subtitles => subtitle_names(s),
-        SelectKind::Account => s
-            .accounts
-            .iter()
-            .map(|a| Cow::Borrowed(a.name.as_str()))
-            .collect(),
+        SelectKind::Account => unique(raw_account_names(s)),
         SelectKind::Chapter => unique(chapter_names(s)),
         SelectKind::UpNext => unique(s.up_next.iter().map(queue_item_name)),
         SelectKind::PlaybackSpeed => s
@@ -117,10 +105,8 @@ pub fn options(s: &Snapshot, kind: SelectKind) -> Vec<Cow<'_, str>> {
 /// Current option of a select.
 pub fn current(s: &Snapshot, kind: SelectKind, now: f64) -> Option<Cow<'_, str>> {
     match kind {
-        SelectKind::App => current_app(s).map(Cow::Borrowed),
-        SelectKind::AudioOutput => s
-            .current_output_combo()
-            .map(|i| Cow::Borrowed(s.output_combos[i].name.as_str())),
+        SelectKind::App => current_app(s),
+        SelectKind::AudioOutput => current_output(s),
         SelectKind::AudioLanguage => {
             current_language(&s.audio_languages, s.audio_language.as_ref())
         }
@@ -128,21 +114,33 @@ pub fn current(s: &Snapshot, kind: SelectKind, now: f64) -> Option<Cow<'_, str>>
             if s.subtitle_languages.is_empty() {
                 return None;
             }
-            match subtitle_state(
+            // Index in the options, which start with "Off".
+            let i = match subtitle_state(
                 &s.subtitle_languages,
                 s.subtitle_language.as_ref(),
                 s.captions_enabled,
             ) {
-                Some(SubtitleState::Auto) => Some(Cow::Borrowed(SUBTITLES_AUTO)),
-                Some(SubtitleState::Track(i)) => {
-                    nth_unique(raw_language_names(&s.subtitle_languages), i)
-                        .or(Some(Cow::Borrowed(SUBTITLES_OFF)))
+                Some(SubtitleState::Auto) => {
+                    let Some(i) = s
+                        .subtitle_languages
+                        .iter()
+                        .position(LanguageOption::is_auto)
+                    else {
+                        return Some(Cow::Borrowed(SUBTITLES_AUTO));
+                    };
+                    i + 1
                 }
+                Some(SubtitleState::Track(i)) => i + 1,
                 // Off, or on with a track that is not known.
-                Some(SubtitleState::Off) | None => Some(Cow::Borrowed(SUBTITLES_OFF)),
-            }
+                Some(SubtitleState::Off) | None => return Some(Cow::Borrowed(SUBTITLES_OFF)),
+            };
+            nth_unique(raw_subtitle_names(s), i).or(Some(Cow::Borrowed(SUBTITLES_OFF)))
         }
-        SelectKind::Account => s.current_account.as_deref().map(Cow::Borrowed),
+        SelectKind::Account => {
+            let id = s.current_account.as_deref()?;
+            let i = s.accounts.iter().position(|a| a.id == id)?;
+            nth_unique(raw_account_names(s), i)
+        }
         SelectKind::Chapter => nth_unique(chapter_names(s), s.current_chapter(now)?),
         // Up Next has no current item.
         SelectKind::UpNext => None,
@@ -225,13 +223,50 @@ pub fn resolve(
     index.ok_or_else(|| ServiceError::BadRequest("Invalid option".into()))
 }
 
+/// Names of the installed apps, in the order of the app list. Names are made unique.
+pub fn app_names(s: &Snapshot) -> Vec<Cow<'_, str>> {
+    unique(raw_app_names(s))
+}
+
+/// Name of the app at index `i`, as in [`app_names`].
+pub fn app_name(s: &Snapshot, i: usize) -> Option<Cow<'_, str>> {
+    nth_unique(raw_app_names(s), i)
+}
+
+/// App names before they are made unique.
+fn raw_app_names(s: &Snapshot) -> impl Iterator<Item = Cow<'_, str>> + Clone {
+    s.apps.iter().map(|a| Cow::Borrowed(a.name.as_str()))
+}
+
+/// Account names before they are made unique.
+fn raw_account_names(s: &Snapshot) -> impl Iterator<Item = Cow<'_, str>> + Clone {
+    s.accounts.iter().map(|a| Cow::Borrowed(a.name.as_str()))
+}
+
+/// Names of the output combinations, in their order. Names are made unique.
+pub fn output_names(s: &Snapshot) -> Vec<Cow<'_, str>> {
+    unique(raw_output_names(s))
+}
+
+/// Name of the current output combination, as in [`output_names`].
+pub fn current_output(s: &Snapshot) -> Option<Cow<'_, str>> {
+    nth_unique(raw_output_names(s), s.current_output_combo()?)
+}
+
+/// Output names before they are made unique.
+fn raw_output_names(s: &Snapshot) -> impl Iterator<Item = Cow<'_, str>> + Clone {
+    s.output_combos
+        .iter()
+        .map(|c| Cow::Borrowed(c.name.as_str()))
+}
+
 /// Display names of language options. Names are made unique.
 pub fn language_names(options: &[LanguageOption]) -> Vec<Cow<'_, str>> {
     unique(raw_language_names(options))
 }
 
 /// Language names before they are made unique.
-fn raw_language_names(options: &[LanguageOption]) -> impl Iterator<Item = Cow<'_, str>> {
+fn raw_language_names(options: &[LanguageOption]) -> impl Iterator<Item = Cow<'_, str>> + Clone {
     options.iter().enumerate().map(|(i, o)| {
         o.display_name
             .as_deref()
@@ -241,7 +276,7 @@ fn raw_language_names(options: &[LanguageOption]) -> impl Iterator<Item = Cow<'_
 }
 
 /// Chapter names before they are made unique.
-fn chapter_names(s: &Snapshot) -> impl Iterator<Item = Cow<'_, str>> {
+fn chapter_names(s: &Snapshot) -> impl Iterator<Item = Cow<'_, str>> + Clone {
     s.chapters.iter().enumerate().map(|(i, c)| {
         c.title
             .as_deref()
@@ -249,19 +284,24 @@ fn chapter_names(s: &Snapshot) -> impl Iterator<Item = Cow<'_, str>> {
     })
 }
 
-/// "Off", then the subtitles. The Auto option is named "Auto" instead of its tag.
+/// "Off", then the subtitles. Names are made unique.
 fn subtitle_names(s: &Snapshot) -> Vec<Cow<'_, str>> {
-    let mut names = language_names(&s.subtitle_languages);
-    if names.is_empty() {
-        return names;
-    }
-    for (name, o) in names.iter_mut().zip(&s.subtitle_languages) {
-        if o.is_auto() {
-            *name = Cow::Borrowed(SUBTITLES_AUTO);
-        }
-    }
-    names.insert(0, Cow::Borrowed(SUBTITLES_OFF));
-    names
+    unique(raw_subtitle_names(s))
+}
+
+/// Subtitle names before they are made unique. "Off" comes first if there are subtitles. The
+/// Auto option is named "Auto" instead of its tag.
+fn raw_subtitle_names(s: &Snapshot) -> impl Iterator<Item = Cow<'_, str>> + Clone {
+    let tracks = &s.subtitle_languages;
+    let off = (!tracks.is_empty()).then_some(Cow::Borrowed(SUBTITLES_OFF));
+    off.into_iter()
+        .chain(raw_language_names(tracks).zip(tracks).map(|(name, o)| {
+            if o.is_auto() {
+                Cow::Borrowed(SUBTITLES_AUTO)
+            } else {
+                name
+            }
+        }))
 }
 
 fn current_language<'a>(
@@ -309,14 +349,19 @@ fn unique<'a>(names: impl Iterator<Item = Cow<'a, str>>) -> Vec<Cow<'a, str>> {
     out
 }
 
-/// Name at index `i` of [`unique`]. Only the names up to `i` are built.
-fn nth_unique<'a>(names: impl Iterator<Item = Cow<'a, str>>, i: usize) -> Option<Cow<'a, str>> {
-    let mut names = unique(names.take(i.saturating_add(1)));
-    if names.len() == i.saturating_add(1) {
-        names.pop()
-    } else {
-        None
+/// Name at index `i` of [`unique`]. Only the names up to `i` are built, and only if the name can
+/// differ from its form in `names`.
+fn nth_unique<'a>(
+    names: impl Iterator<Item = Cow<'a, str>> + Clone,
+    i: usize,
+) -> Option<Cow<'a, str>> {
+    let name = names.clone().nth(i)?;
+    // `unique` changes a name only if a name before it is equal. A name that it made ends
+    // with ")".
+    if !name.ends_with(')') && !names.clone().take(i).any(|n| n == name) {
+        return Some(name);
     }
+    unique(names.take(i.saturating_add(1))).pop()
 }
 
 #[cfg(test)]
@@ -385,6 +430,149 @@ mod tests {
             );
         }
         assert_eq!(None, nth_unique(names.into_iter().map(Cow::Borrowed), 4));
+        // A name can be equal to a name that `unique` made.
+        let names = ["A", "A", "A (2)", "B"];
+        let all = unique(names.into_iter().map(Cow::Borrowed));
+        assert_eq!(opts(&["A", "A (2)", "A (2) (2)", "B"]), all);
+        for (i, name) in all.iter().enumerate() {
+            assert_eq!(
+                Some(name),
+                nth_unique(names.into_iter().map(Cow::Borrowed), i).as_ref()
+            );
+        }
+    }
+
+    #[test]
+    fn made_name_before_equal_names() {
+        let names = ["A (2)", "A", "A"];
+        let all = unique(names.into_iter().map(Cow::Borrowed));
+        assert_eq!(opts(&["A (2)", "A", "A (3)"]), all);
+        for (i, name) in all.iter().enumerate() {
+            assert_eq!(
+                Some(name),
+                nth_unique(names.into_iter().map(Cow::Borrowed), i).as_ref()
+            );
+        }
+    }
+
+    // The `#[proptest]` macro writes paths that the lint finds too long.
+    #[allow(unused_qualifications)]
+    mod props {
+        use super::super::{nth_unique, unique};
+        use proptest::prelude::*;
+        use std::borrow::Cow;
+        use test_strategy::proptest;
+
+        /// Names that are equal to each other or to names that `unique` makes.
+        const NAMES: &[&str] = &["A", "A (2)", "A (2) (2)", "B", "", ")"];
+
+        /// `unique` keeps the length and gives no equal names, and `nth_unique` gives the same
+        /// name for each index.
+        #[proptest]
+        fn unique_names(
+            #[strategy(prop::collection::vec(prop::sample::select(NAMES), 0..8))] names: Vec<
+                &'static str,
+            >,
+        ) {
+            let raw = || names.iter().map(|n| Cow::Borrowed(*n));
+            let all = unique(raw());
+            prop_assert_eq!(names.len(), all.len());
+            for (i, name) in all.iter().enumerate() {
+                prop_assert!(!all[..i].contains(name), "{:?}", all);
+                prop_assert_eq!(Some(name.clone()), nth_unique(raw(), i));
+            }
+            prop_assert_eq!(None, nth_unique(raw(), names.len()));
+        }
+    }
+
+    #[test]
+    fn equal_account_names_are_made_unique() {
+        use crate::device::state::AccountInfo;
+        let account = |id: &str, name: &str| AccountInfo {
+            id: id.into(),
+            name: name.into(),
+        };
+        let mut s = Snapshot::default();
+        s.set_accounts(vec![
+            account("1", "Sam"),
+            account("2", "Kim"),
+            account("3", "Sam"),
+        ]);
+        assert_eq!(
+            opts(&["Sam", "Kim", "Sam (2)"]),
+            options(&s, SelectKind::Account)
+        );
+        assert_eq!(None, current(&s, SelectKind::Account, 0.0));
+        for (id, name) in [("1", "Sam"), ("3", "Sam (2)"), ("2", "Kim")] {
+            s.current_account = Some(id.into());
+            assert_eq!(
+                Some(Cow::Borrowed(name)),
+                current(&s, SelectKind::Account, 0.0)
+            );
+        }
+        // An account that is not in the list any more.
+        s.current_account = Some("4".into());
+        assert_eq!(None, current(&s, SelectKind::Account, 0.0));
+    }
+
+    #[test]
+    fn equal_app_and_output_names_are_made_unique() {
+        use crate::device::state::AppInfo;
+        let app = |id: &str, name: &str| AppInfo {
+            bundle_id: id.into(),
+            name: name.into(),
+        };
+        let mut s = Snapshot {
+            name: "Den".into(),
+            own_output_uid: Some("ATV".into()),
+            ..Snapshot::default()
+        };
+        s.set_apps(vec![app("b", "TV"), app("a", "TV"), app("c", "Music")]);
+        s.set_airplay_devices(vec![
+            ("K2".into(), "Kitchen".into()),
+            ("K1".into(), "Kitchen".into()),
+        ]);
+        assert_eq!(
+            opts(&["Music", "TV", "TV (2)"]),
+            options(&s, SelectKind::App)
+        );
+        let outputs = opts(&[
+            "Den",
+            "Den, Kitchen",
+            "Den, Kitchen (2)",
+            "Den, Kitchen, Kitchen",
+        ]);
+        assert_eq!(outputs, options(&s, SelectKind::AudioOutput));
+
+        // The app list is sorted by name, then by bundle id.
+        s.app = Some("a".into());
+        assert_eq!(Some(Cow::Borrowed("TV")), current(&s, SelectKind::App, 0.0));
+        s.app = Some("b".into());
+        assert_eq!(
+            Some(Cow::Borrowed("TV (2)")),
+            current(&s, SelectKind::App, 0.0)
+        );
+        // The name from now playing is the name in the list without the number.
+        s.app_name = Some("TV".into());
+        assert_eq!(
+            Some(Cow::Borrowed("TV (2)")),
+            current(&s, SelectKind::App, 0.0)
+        );
+        s.launched_app = Some("a".into());
+        assert_eq!(Some(Cow::Borrowed("TV")), current(&s, SelectKind::App, 0.0));
+
+        let output = |uid: &str| {
+            let mut o = ratv::mrp::OutputDevice::default();
+            o.uid = uid.into();
+            o
+        };
+        let mut v = ratv::mrp::Volume::default();
+        v.outputs = vec![output("ATV"), output("K2")];
+        s.update_volume(&v);
+        assert_eq!(
+            Some(Cow::Borrowed("Den, Kitchen (2)")),
+            current(&s, SelectKind::AudioOutput, 0.0)
+        );
     }
 
     #[test]
@@ -541,6 +729,42 @@ mod tests {
         );
         assert_eq!(
             Some(Cow::Borrowed("en")),
+            current(&s, SelectKind::Subtitles, 0.0)
+        );
+    }
+
+    #[test]
+    fn subtitles_named_off_or_auto_are_made_unique() {
+        let option = |tag: &str, name: Option<&str>| LanguageOption {
+            display_name: name.map(Into::into),
+            language_tag: Some(tag.into()),
+            identifier: Some(tag.into()),
+            ..LanguageOption::default()
+        };
+        let off = option("en", Some("Off"));
+        let auto = option("__AUTO__", None);
+        let named_auto = option("de", Some("Auto"));
+        let mut s = Snapshot {
+            subtitle_languages: vec![off.clone(), auto.clone(), named_auto.clone()],
+            subtitle_language: Some(off),
+            ..Snapshot::default()
+        };
+        assert_eq!(
+            opts(&["Off", "Off (2)", "Auto", "Auto (2)"]),
+            options(&s, SelectKind::Subtitles)
+        );
+        assert_eq!(
+            Some(Cow::Borrowed("Off (2)")),
+            current(&s, SelectKind::Subtitles, 0.0)
+        );
+        s.subtitle_language = Some(auto);
+        assert_eq!(
+            Some(Cow::Borrowed("Auto")),
+            current(&s, SelectKind::Subtitles, 0.0)
+        );
+        s.subtitle_language = Some(named_auto);
+        assert_eq!(
+            Some(Cow::Borrowed("Auto (2)")),
             current(&s, SelectKind::Subtitles, 0.0)
         );
     }

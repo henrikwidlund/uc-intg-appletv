@@ -228,8 +228,8 @@ impl WsConn {
                         break;
                     }
                     // Also ends the loop if the session was closed.
-                    if !matches!(timeout(SEND_TIMEOUT, session.ping(b"")).await, Ok(Ok(()))) {
-                        info!("[{}] Closing connection: Remote does not read", self.id);
+                    if let Some(why) = not_sent(&timeout(SEND_TIMEOUT, session.ping(b"")).await) {
+                        info!("[{}] Closing connection: {why}", self.id);
                         close(session, None).await;
                         break;
                     }
@@ -307,8 +307,9 @@ impl WsConn {
                 Ok(())
             }
             AggregatedMessage::Ping(bytes) => {
-                if timeout(SEND_TIMEOUT, session.pong(&bytes)).await.is_err() {
-                    info!("[{}] Closing connection: Remote does not read", self.id);
+                // Also ends the connection if the session was closed.
+                if let Some(why) = not_sent(&timeout(SEND_TIMEOUT, session.pong(&bytes)).await) {
+                    info!("[{}] Closing connection: {why}", self.id);
                     return Err(None);
                 }
                 Ok(())
@@ -461,7 +462,8 @@ impl WsConn {
                     // error event to the Remote.
                     if !supported(&cfg) {
                         self.voice.rejected = true;
-                        self.audio.do_send(R2AudioChunkMsg::end(begin.session_id));
+                        self.audio
+                            .do_send(R2AudioChunkMsg::end(self.id.clone(), begin.session_id));
                         warn!(
                             "[{}] Unsupported audio format, voice session {} ended: {cfg:?}",
                             self.id, begin.session_id
@@ -494,6 +496,7 @@ impl WsConn {
                 self.voice.bytes += data.samples.len() as u64;
                 // No reply needed: the read loop does not wait for the controller.
                 self.audio.do_send(R2AudioChunkMsg {
+                    ws_id: self.id.clone(),
                     session_id: data.session_id,
                     data: data.samples,
                 });
@@ -507,7 +510,8 @@ impl WsConn {
                 log_voice_end(&self.id, end.session_id, count);
                 // Also sent for a rejected session: the first end marker can come before the
                 // controller knows the session.
-                self.audio.do_send(R2AudioChunkMsg::end(end.session_id));
+                self.audio
+                    .do_send(R2AudioChunkMsg::end(self.id.clone(), end.session_id));
             }
         }
     }
@@ -567,14 +571,24 @@ fn route(msg: &WsMessage) -> Route<'_> {
     }
 }
 
+/// Why a ping or pong was not sent, for the log: the session is closed, or the send did not end
+/// in time. `None` if it was sent.
+const fn not_sent<E, T>(result: &Result<Result<(), E>, T>) -> Option<&'static str> {
+    match result {
+        Ok(Ok(())) => None,
+        Ok(Err(_)) => Some("session is closed"),
+        Err(_) => Some("Remote does not read"),
+    }
+}
+
 /// Error response for a message that `WsMessage` cannot parse. Only a request with a readable id
 /// gets one.
 fn invalid_message_response(id: &str, text: &str, e: &serde_json::Error) -> Option<WsMessage> {
     match serde_json::from_str(text) {
         Ok(RequestId {
-            kind: Some("req"),
+            kind,
             id: Some(req_id),
-        }) => {
+        }) if kind.as_deref() == Some("req") => {
             let e = ServiceError::BadRequest(format!("Invalid message: {e}"));
             Some(service_error_to_ws_message(id, req_id, e))
         }
@@ -584,9 +598,8 @@ fn invalid_message_response(id: &str, text: &str, e: &serde_json::Error) -> Opti
 
 /// The fields of a request that are needed for an error response.
 #[derive(serde::Deserialize)]
-struct RequestId<'a> {
-    #[serde(borrow)]
-    kind: Option<&'a str>,
+struct RequestId {
+    kind: Option<String>,
     id: Option<u32>,
 }
 
@@ -797,6 +810,7 @@ mod tests {
     impl Handler<R2AudioChunkMsg> for AudioProbe {
         type Result = ();
         fn handle(&mut self, msg: R2AudioChunkMsg, _: &mut Self::Context) {
+            assert_eq!("test", &*msg.ws_id, "id of the connection");
             self.0.push((msg.session_id, msg.data.len()));
         }
     }
@@ -913,6 +927,9 @@ mod tests {
         assert_eq!(5, resp["req_id"]);
         assert_eq!(400, resp["code"]);
         assert_eq!("BAD_REQUEST", resp["msg_data"]["code"]);
+        // An escaped kind is read too.
+        let resp = response(r#"{"kind":"r\u0065q","id":6,"cat":"x"}"#).expect("escaped");
+        assert_eq!(6, resp["req_id"]);
         assert!(response(r#"{"kind":"event","id":5,"cat":"x"}"#).is_none());
         assert!(response(r#"{"kind":"req","cat":"x"}"#).is_none());
         assert!(response("{not json").is_none());
@@ -960,9 +977,9 @@ mod tests {
         // `cat` is not a valid event category, so `WsMessage` cannot parse it.
         let text = r#"{"kind":"req","id":5,"msg":"get_version","cat":"x"}"#;
         assert!(serde_json::from_str::<WsMessage>(text).is_err());
-        let id: RequestId<'_> = serde_json::from_str(text).expect("id");
-        assert_eq!((Some("req"), Some(5)), (id.kind, id.id));
-        assert!(serde_json::from_str::<RequestId<'_>>("{not json").is_err());
+        let id: RequestId = serde_json::from_str(text).expect("id");
+        assert_eq!((Some("req"), Some(5)), (id.kind.as_deref(), id.id));
+        assert!(serde_json::from_str::<RequestId>("{not json").is_err());
     }
 
     #[test]
@@ -1097,16 +1114,15 @@ mod tests {
         }
     }
 
-    /// The local address of the Remote connection reaches the controller.
-    #[actix::test]
-    async fn remote_connection_address_is_stored() {
-        use crate::controller::test_util::RemoteIp;
+    /// Start the WebSocket server on a free local port, as the driver does. Returns its address
+    /// and handle.
+    fn start_server(
+        controller: actix::Addr<crate::controller::Controller>,
+    ) -> (std::net::SocketAddr, actix_web::dev::ServerHandle) {
         use crate::server::{Authentication, save_local_address, ws_index};
-        use crate::test_support::until_async;
         use actix_web::{App, HttpServer, web};
 
-        let addr = controller("ws-local-ip");
-        let controller = web::Data::new(addr.clone());
+        let controller = web::Data::new(controller);
         let heartbeat = web::Data::new(HeartbeatSettings::default());
         let metadata = serde_json::from_value(serde_json::json!({})).expect("metadata");
         let auth = web::Data::new(Authentication::new(&metadata));
@@ -1122,10 +1138,21 @@ mod tests {
         .disable_signals()
         .bind(("127.0.0.1", 0))
         .expect("bind");
-        let server_addr = server.addrs()[0];
+        let addr = server.addrs()[0];
         let server = server.run();
         let handle = server.handle();
         actix_web::rt::spawn(server);
+        (addr, handle)
+    }
+
+    /// The local address of the Remote connection reaches the controller.
+    #[actix::test]
+    async fn remote_connection_address_is_stored() {
+        use crate::controller::test_util::RemoteIp;
+        use crate::test_support::until_async;
+
+        let addr = controller("ws-local-ip");
+        let (server_addr, handle) = start_server(addr.clone());
 
         let client = tokio::task::spawn_blocking(move || raw::connect(server_addr))
             .await
@@ -1170,28 +1197,7 @@ mod tests {
 
     #[actix::test]
     async fn invalid_messages_get_errors_and_close_the_connection() {
-        use crate::server::{Authentication, ws_index};
-        use actix_web::{App, HttpServer, web};
-
-        let controller = web::Data::new(controller("ws-invalid"));
-        let heartbeat = web::Data::new(HeartbeatSettings::default());
-        let metadata = serde_json::from_value(serde_json::json!({})).expect("metadata");
-        let auth = web::Data::new(Authentication::new(&metadata));
-        let server = HttpServer::new(move || {
-            App::new()
-                .app_data(heartbeat.clone())
-                .app_data(auth.clone())
-                .app_data(controller.clone())
-                .service(ws_index)
-        })
-        .workers(1)
-        .disable_signals()
-        .bind(("127.0.0.1", 0))
-        .expect("bind");
-        let addr = server.addrs()[0];
-        let server = server.run();
-        let handle = server.handle();
-        actix_web::rt::spawn(server);
+        let (addr, handle) = start_server(controller("ws-invalid"));
 
         let (answers, close) = tokio::task::spawn_blocking(move || {
             let mut s = raw::connect(addr);
@@ -1265,28 +1271,7 @@ mod tests {
     /// normal close path gives the same answer.
     #[actix::test]
     async fn close_frame_before_end_of_connection_is_read() {
-        use crate::server::{Authentication, ws_index};
-        use actix_web::{App, HttpServer, web};
-
-        let controller = web::Data::new(controller("ws-close-end"));
-        let heartbeat = web::Data::new(HeartbeatSettings::default());
-        let metadata = serde_json::from_value(serde_json::json!({})).expect("metadata");
-        let auth = web::Data::new(Authentication::new(&metadata));
-        let server = HttpServer::new(move || {
-            App::new()
-                .app_data(heartbeat.clone())
-                .app_data(auth.clone())
-                .app_data(controller.clone())
-                .service(ws_index)
-        })
-        .workers(1)
-        .disable_signals()
-        .bind(("127.0.0.1", 0))
-        .expect("bind");
-        let addr = server.addrs()[0];
-        let server = server.run();
-        let handle = server.handle();
-        actix_web::rt::spawn(server);
+        let (addr, handle) = start_server(controller("ws-close-end"));
 
         let close = tokio::task::spawn_blocking(move || {
             let mut payload = 4001u16.to_be_bytes().to_vec();
@@ -1354,28 +1339,7 @@ mod tests {
 
     #[actix::test]
     async fn close_is_answered_with_the_same_code_and_reason() {
-        use crate::server::{Authentication, ws_index};
-        use actix_web::{App, HttpServer, web};
-
-        let controller = web::Data::new(controller("ws-close"));
-        let heartbeat = web::Data::new(HeartbeatSettings::default());
-        let metadata = serde_json::from_value(serde_json::json!({})).expect("metadata");
-        let auth = web::Data::new(Authentication::new(&metadata));
-        let server = HttpServer::new(move || {
-            App::new()
-                .app_data(heartbeat.clone())
-                .app_data(auth.clone())
-                .app_data(controller.clone())
-                .service(ws_index)
-        })
-        .workers(1)
-        .disable_signals()
-        .bind(("127.0.0.1", 0))
-        .expect("bind");
-        let addr = server.addrs()[0];
-        let server = server.run();
-        let handle = server.handle();
-        actix_web::rt::spawn(server);
+        let (addr, handle) = start_server(controller("ws-close"));
 
         let answer = tokio::task::spawn_blocking(move || {
             let mut s = raw::connect(addr);

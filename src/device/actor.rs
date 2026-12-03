@@ -141,11 +141,26 @@ enum Link {
     },
     /// From `connect_missing`. `added` names the new protocols for the log. With
     /// `keep_companion`, Companion is the same as in the handle before, so its requests and
-    /// events go on.
+    /// events go on. With `keep_mrp`, MRP is the same, so a running artwork fetch goes on.
     Missing {
         added: &'static str,
         keep_companion: bool,
+        keep_mrp: bool,
     },
+}
+
+/// An artwork fetch over MRP: the state when it started.
+struct ArtworkFetch {
+    /// Value of [`AppleTvActor::mrp_gen`].
+    mrp_gen: u64,
+    /// Value of [`AppleTvActor::artwork_seq`].
+    seq: u64,
+    id: Option<String>,
+    /// Item sequence.
+    item: u32,
+    item_key: u64,
+    /// The item has a key, so the image cache can be used for it.
+    keyed: bool,
 }
 
 /// Receivers that a command waits on while a connect or the MRP join runs.
@@ -155,6 +170,8 @@ struct ConnectWait {
 }
 
 struct SiriSession {
+    /// The Remote connection that started it. Each Remote counts its own session ids.
+    ws_id: Arc<str>,
     session_id: u32,
     audio: mpsc::Sender<Bytes>,
     /// Shared with the future that runs the session.
@@ -168,9 +185,63 @@ struct SiriSession {
 struct SiriFlags {
     /// Set when a newer session replaces this one.
     replaced: AtomicBool,
+    /// Set by the session future after its wait for the connect, when a [`Disconnect`] or a
+    /// reconnect for a new configuration came in the wait. The connection can then be another
+    /// one than the session was started for. See [`AppleTvActor::disconnects`].
+    closed: AtomicBool,
     /// Set when the end marker came before any audio. Siri is then not started.
     aborted: AtomicBool,
 }
+
+impl SiriFlags {
+    /// Why a session that has not started Siri must not start it. `None` if it may start. The
+    /// session future asks only this, after each wait before the start.
+    fn no_start(&self) -> Option<NoStart> {
+        if self.closed.load(Ordering::Relaxed) {
+            Some(NoStart::Closed)
+        } else if self.replaced.load(Ordering::Relaxed) {
+            Some(NoStart::Replaced)
+        } else if self.aborted.load(Ordering::Relaxed) {
+            Some(NoStart::NoAudio)
+        } else {
+            None
+        }
+    }
+}
+
+/// Why a Siri session does not start Siri, see [`SiriFlags::no_start`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoStart {
+    Closed,
+    Replaced,
+    NoAudio,
+}
+
+impl NoStart {
+    /// The number of audio chunks sent, as the session future returns it. No chunks gives the
+    /// "no audio" error, `None` means that Siri was not started.
+    const fn chunks(self) -> Option<u32> {
+        match self {
+            Self::Closed | Self::Replaced => None,
+            Self::NoAudio => Some(0),
+        }
+    }
+}
+
+/// Why the actor lets go of its Siri session, see [`AppleTvActor::drop_siri`].
+#[derive(Clone, Copy)]
+enum SiriDrop {
+    /// A newer session takes its place. A session that waits does not start Siri.
+    Replaced,
+    /// The end marker of the audio came, the session ended, the connection closed or the actor
+    /// stops. A session that waits for the connect can still start Siri and send the audio in
+    /// its queue, see [`SiriFlags::closed`] for when it does not.
+    Done,
+}
+
+/// Text of the error event for a Siri session that did not start Siri, because a disconnect or a
+/// reconnect for a new configuration came while it waited for the connect.
+const SIRI_CLOSED: &str = "The connection to the Apple TV closed before Siri started.";
 
 impl SiriSession {
     /// Notes a chunk from the Remote. An end marker before any audio aborts the session.
@@ -255,7 +326,8 @@ fn replace_handle(
 #[allow(clippy::struct_excessive_bools)]
 pub struct AppleTvActor {
     cfg: DeviceConfig,
-    /// Incremented on each configuration change.
+    /// Incremented by each [`UpdateConfig`]. Device values that a connect or scan from before
+    /// found are not stored.
     cfg_version: u64,
     key: Arc<str>,
     ctx: Arc<DeviceContext>,
@@ -277,8 +349,9 @@ pub struct AppleTvActor {
     connected_at: Option<Instant>,
     /// Incremented on each connect and disconnect. Results of older connections are ignored.
     generation: u64,
-    /// Incremented by each [`Disconnect`]. A command from before is not sent, unless it runs (see
-    /// [`Start::running`]).
+    /// Incremented by each [`Disconnect`] and by each reconnect for a new configuration. A command
+    /// from before is not sent, unless it runs (see [`Start::running`]). A voice start from
+    /// before that waits for the connect does not start Siri.
     disconnects: u64,
     /// Set when the address, pairing or device ids change during the wait of a [`Disconnect`].
     /// A connect or command in the wait then connects again with them.
@@ -286,6 +359,9 @@ pub struct AppleTvActor {
     /// Incremented when Companion connects or closes. Results of older Companion requests are
     /// ignored. A handle from `connect_missing` that keeps Companion keeps this value.
     companion_gen: u64,
+    /// Incremented when MRP connects or closes. The result of an artwork fetch from before is
+    /// ignored. A handle from `connect_missing` that keeps MRP keeps this value.
+    mrp_gen: u64,
     /// Set while MRP connects after a connect with Companion only. Holds the end of the
     /// command wait for it, see [`MRP_JOIN_WAIT`].
     mrp_join: watch::Sender<Option<tokio::time::Instant>>,
@@ -377,6 +453,7 @@ impl AppleTvActor {
             disconnects: 0,
             stale_config: false,
             companion_gen: 0,
+            mrp_gen: 0,
             mrp_join: watch::Sender::new(None),
             artwork_after_mrp: false,
             np: None,
@@ -558,13 +635,11 @@ impl AppleTvActor {
                 // Dropping the handle closes it in the background.
                 Ok(Connected { .. }) => {}
                 Err(ConnectError::Failed(e)) if pairing_not_valid(&e) => {
-                    act.endpoints = None;
                     warn!(
                         "[{}] pairing is not valid anymore, pair again: {e}",
                         act.cfg.name
                     );
-                    act.lost_connection(ctx);
-                    act.set_status(DeviceStatus::AuthError);
+                    act.pairing_failed(ctx);
                 }
                 Err(ConnectError::Failed(e)) if e.is_network_down() && act.network_retry(ctx) => {
                     debug!("[{}] network not ready: {e}", act.cfg.name);
@@ -582,11 +657,23 @@ impl AppleTvActor {
                             }
                         }
                     }
-                    act.lost_connection(ctx);
-                    act.schedule_reconnect(ctx);
+                    act.connect_failed(ctx);
                 }
             }
         }));
+    }
+
+    /// A connect failed because the pairing is not valid. No connect is tried again by itself.
+    fn pairing_failed(&mut self, ctx: &mut Context<Self>) {
+        self.endpoints = None;
+        self.lost_connection(ctx);
+        self.set_status(DeviceStatus::AuthError);
+    }
+
+    /// A connect failed for another reason. It is tried again later.
+    fn connect_failed(&mut self, ctx: &mut Context<Self>) {
+        self.lost_connection(ctx);
+        self.schedule_reconnect(ctx);
     }
 
     /// Log the new handle. Returns the endpoints for the MRP join and `keep_companion`.
@@ -609,6 +696,7 @@ impl AppleTvActor {
             Link::Missing {
                 added,
                 keep_companion,
+                ..
             } => {
                 info!("[{}] {added} connected in {ms} ms", self.cfg.name);
                 (None, keep_companion)
@@ -616,11 +704,22 @@ impl AppleTvActor {
         }
     }
 
+    /// Count a new handle and return the new [`Self::generation`]. `mrp_open` tells if MRP is open
+    /// in it. An MRP connection that is not the one of the handle before gets a new
+    /// [`Self::mrp_gen`].
+    const fn count_handle(&mut self, link: Link, mrp_open: bool) -> u64 {
+        self.generation += 1;
+        let keep_mrp = matches!(link, Link::Missing { keep_mrp: true, .. });
+        if mrp_open && !keep_mrp {
+            self.mrp_gen += 1;
+        }
+        self.generation
+    }
+
     /// Use a new handle. `start` is the start of the connect. While MRP joins, the MRP state
     /// stays as it is.
     fn on_connected(&mut self, tv: AppleTv, link: Link, start: Instant, ctx: &mut Context<Self>) {
-        self.generation += 1;
-        let generation = self.generation;
+        let generation = self.count_handle(link, tv.is_open(Protocol::Mrp));
         let now = Instant::now();
         let (join, keep_companion) = self.log_link(link, (now - start).as_millis());
         let join_mrp = join.is_some();
@@ -837,6 +936,8 @@ impl AppleTvActor {
     fn clear_protocol_state(&mut self, protocol: Protocol) -> Dirty {
         match protocol {
             Protocol::Mrp => {
+                // Results of requests to the closed client are not used.
+                self.mrp_gen += 1;
                 self.expected_mute = None;
                 // A running fast forward or rewind would block the retry of MRP.
                 self.seek = None;
@@ -902,6 +1003,7 @@ impl AppleTvActor {
     fn close(&mut self, ctx: &mut Context<Self>) {
         self.generation += 1;
         self.companion_gen += 1;
+        self.mrp_gen += 1;
         self.attempt += 1;
         // A connection that drops at once keeps the reconnect delay growing.
         if self
@@ -914,7 +1016,7 @@ impl AppleTvActor {
         self.np = None;
         self.volume = None;
         self.seek = None;
-        self.siri = None;
+        self.drop_siri(SiriDrop::Done);
         if self.home_since.take().is_some() {
             debug!(
                 "[{}] Home Screen clear ended: connection closed",
@@ -1129,15 +1231,27 @@ impl AppleTvActor {
     fn want_again(&mut self, ctx: &mut Context<Self>) {
         self.want = true;
         if self.stale_config {
-            info!("[{}] configuration changed, reconnecting", self.cfg.name);
-            self.lost_connection(ctx);
-            self.attempts = 0;
-            self.connect(ctx);
+            self.reconnect_for_config(ctx);
             return;
         }
         if self.timers.missing.is_some() {
             self.retry_missing(ctx);
         }
+    }
+
+    /// Connect again after a change of address, pairing or device ids. A command from before the
+    /// change that does not run yet is not sent (see [`Start::running`]). A voice start from
+    /// before that waits for the connect does not start Siri (see [`SiriFlags::closed`]). A
+    /// reconnect timer from before is stopped.
+    fn reconnect_for_config(&mut self, ctx: &mut Context<Self>) {
+        info!("[{}] configuration changed, reconnecting", self.cfg.name);
+        self.disconnects = self.disconnects.wrapping_add(1);
+        if let Some(handle) = self.timers.reconnect.take() {
+            ctx.cancel_future(handle);
+        }
+        self.lost_connection(ctx);
+        self.attempts = 0;
+        self.connect(ctx);
     }
 
     /// Connect the missing protocols: first at the known endpoints, then after a scan if the
@@ -1321,6 +1435,7 @@ impl AppleTvActor {
         let open = |tv: Option<&AppleTv>, p| tv.is_some_and(|tv| tv.is_open(p));
         let old = self.tv.as_ref();
         let keep_companion = open(old, Protocol::Companion) && open(Some(&tv), Protocol::Companion);
+        let keep_mrp = open(old, Protocol::Mrp) && open(Some(&tv), Protocol::Mrp);
         let added = match (
             !open(old, Protocol::Companion) && open(Some(&tv), Protocol::Companion),
             !open(old, Protocol::Mrp) && open(Some(&tv), Protocol::Mrp),
@@ -1339,6 +1454,7 @@ impl AppleTvActor {
         let link = Link::Missing {
             added,
             keep_companion,
+            keep_mrp,
         };
         self.on_connected(tv, link, start, ctx);
         // The connection did not drop, so the time for the reconnect delay stays.
@@ -1691,68 +1807,88 @@ impl AppleTvActor {
             return self.wait_for_mrp_artwork(keyed, item, item_key);
         }
         debug!("[{}] fetching artwork {id:?}", self.cfg.name);
-        let generation = self.generation;
+        let fetch = ArtworkFetch {
+            mrp_gen: self.mrp_gen,
+            seq,
+            id,
+            item,
+            item_key,
+            keyed,
+        };
         // The Apple TV scales the image.
         ctx.spawn(
             async move { tv.artwork(ARTWORK_SIZE, 0).await }
                 .into_span(self)
                 .map(move |result, act, _| {
-                    if act.generation != generation || act.artwork_seq != seq {
-                        return;
-                    }
-                    match result {
-                        Ok(Some(art)) => {
-                            // Without an artwork id, the image data gives a stable file name.
-                            let id = id.unwrap_or_else(|| format!("{:016x}", fnv1a(&art.data)));
-                            let dirty = act.save_artwork(
-                                &id,
-                                art.mime_type.as_deref(),
-                                art.data,
-                                (item, item_key),
-                            );
-                            act.emit(dirty);
-                        }
-                        // Some apps drop the image of the same item. Keep it until the item
-                        // changes.
-                        Ok(None) if act.s.artwork_item == item && act.s.artwork_url.is_some() => {
-                            debug!(
-                                "[{}] no artwork, keeping the image of this item",
-                                act.cfg.name
-                            );
-                        }
-                        Ok(None) if act.s.keep_artwork(item) => {
-                            debug!(
-                                "[{}] no artwork, keeping the image of the short item before {:?}",
-                                act.cfg.name, act.s.prev_item_lasted
-                            );
-                            act.s.artwork_item = item;
-                            act.s.artwork_kept = true;
-                            if let Some(name) = act.shown_file.clone() {
-                                act.item_art.remember(item_key, name);
-                            }
-                        }
-                        Ok(None) => {
-                            if keyed
-                                && let Some(name) = act.cached_art(item_key)
-                                && act.show_file(name, item)
-                            {
-                                debug!("[{}] no artwork, using the cached image", act.cfg.name);
-                                return;
-                            }
-                            debug!(
-                                "[{}] no artwork for this item, item before lasted {:?}",
-                                act.cfg.name, act.s.prev_item_lasted
-                            );
-                            act.shown_file = None;
-                            if act.s.clear_artwork_url().any(Dirty::ARTWORK) {
-                                act.emit(Dirty::ARTWORK);
-                            }
-                        }
-                        Err(e) => warn!("[{}] artwork failed: {e}", act.cfg.name),
-                    }
+                    act.artwork_fetched(fetch, result.map(|a| a.map(|a| (a.data, a.mime_type))));
                 }),
         );
         Dirty::NONE
+    }
+
+    /// Use the result of an artwork fetch: the image data and its MIME type. Not used if MRP
+    /// connected again or a newer artwork update came after the start of the fetch. A new handle
+    /// that keeps the MRP connection does not stop it.
+    fn artwork_fetched(
+        &mut self,
+        fetch: ArtworkFetch,
+        result: Result<Option<(Bytes, Option<String>)>, ratv::Error>,
+    ) {
+        let ArtworkFetch {
+            mrp_gen,
+            seq,
+            id,
+            item,
+            item_key,
+            keyed,
+        } = fetch;
+        if self.mrp_gen != mrp_gen || self.artwork_seq != seq {
+            return;
+        }
+        match result {
+            Ok(Some((data, mime_type))) => {
+                // Without an artwork id, the image data gives a stable file name.
+                let id = id.unwrap_or_else(|| format!("{:016x}", fnv1a(&data)));
+                let dirty = self.save_artwork(&id, mime_type.as_deref(), data, (item, item_key));
+                self.emit(dirty);
+            }
+            // Some apps drop the image of the same item. Keep it until the item changes.
+            Ok(None) if self.s.artwork_item == item && self.s.artwork_url.is_some() => {
+                debug!(
+                    "[{}] no artwork, keeping the image of this item",
+                    self.cfg.name
+                );
+            }
+            Ok(None) if self.s.keep_artwork(item) => {
+                debug!(
+                    "[{}] no artwork, keeping the image of the short item before {:?}",
+                    self.cfg.name, self.s.prev_item_lasted
+                );
+                self.s.artwork_item = item;
+                self.s.artwork_kept = true;
+                if let Some(name) = self.shown_file.clone() {
+                    self.item_art.remember(item_key, name);
+                }
+            }
+            Ok(None) => {
+                if keyed
+                    && let Some(name) = self.cached_art(item_key)
+                    && self.show_file(name, item)
+                {
+                    debug!("[{}] no artwork, using the cached image", self.cfg.name);
+                    return;
+                }
+                debug!(
+                    "[{}] no artwork for this item, item before lasted {:?}",
+                    self.cfg.name, self.s.prev_item_lasted
+                );
+                self.shown_file = None;
+                if self.s.clear_artwork_url().any(Dirty::ARTWORK) {
+                    self.emit(Dirty::ARTWORK);
+                }
+            }
+            Err(e) => warn!("[{}] artwork failed: {e}", self.cfg.name),
+        }
     }
 
     /// Fetch the artwork when MRP connects. Until then, show the image seen before for this
@@ -2060,14 +2196,23 @@ impl AppleTvActor {
         Ok(calls)
     }
 
-    /// Assistant event for the end of a Siri session. See [`siri_event`].
+    /// Assistant event for the end of a Siri session with `flags`. See [`siri_event`]. A session
+    /// that did not start Siri for [`NoStart::Closed`] gets the [`SIRI_CLOSED`] error.
     fn siri_end_event(
         &self,
         entity_id: String,
         session_id: u32,
         chunks: Result<Option<u32>, ratv::Error>,
-        replaced: bool,
+        flags: &SiriFlags,
     ) -> AssistantEvent {
+        if flags.no_start() == Some(NoStart::Closed) && matches!(chunks, Ok(None)) {
+            info!(
+                "[{}] Siri session {session_id} not started: connection closed",
+                self.cfg.name
+            );
+            return siri_unavailable(entity_id, session_id, SIRI_CLOSED);
+        }
+        let replaced = flags.replaced.load(Ordering::Relaxed);
         let text = auth_error_text(self.status, &chunks);
         let mut event = siri_event(&self.cfg.name, entity_id, session_id, chunks, replaced);
         if let Some(text) = text
@@ -2078,18 +2223,33 @@ impl AppleTvActor {
         event
     }
 
+    /// Let go of the Siri session. Every path that ends or replaces the session calls this. A
+    /// replaced session is told so. Its audio queue closes when the returned session is dropped.
+    fn drop_siri(&mut self, why: SiriDrop) -> Option<SiriSession> {
+        let siri = self.siri.take()?;
+        match why {
+            SiriDrop::Replaced => siri.flags.replaced.store(true, Ordering::Relaxed),
+            SiriDrop::Done => {}
+        }
+        Some(siri)
+    }
+
     /// Replaces the Siri session. Returns its audio queue and flags.
-    fn new_siri_session(&mut self, session_id: u32) -> (mpsc::Receiver<Bytes>, Arc<SiriFlags>) {
-        if let Some(old) = self.siri.take() {
+    fn new_siri_session(
+        &mut self,
+        ws_id: Arc<str>,
+        session_id: u32,
+    ) -> (mpsc::Receiver<Bytes>, Arc<SiriFlags>) {
+        if let Some(old) = self.drop_siri(SiriDrop::Replaced) {
             info!(
                 "[{}] Siri session {} replaced by {session_id}",
                 self.cfg.name, old.session_id
             );
-            old.flags.replaced.store(true, Ordering::Relaxed);
         }
         let (audio, rx) = mpsc::channel::<Bytes>(SIRI_QUEUE);
         let flags = Arc::new(SiriFlags::default());
         self.siri = Some(SiriSession {
+            ws_id,
             session_id,
             audio,
             flags: flags.clone(),
@@ -2098,17 +2258,23 @@ impl AppleTvActor {
         (rx, flags)
     }
 
-    /// Starts a Siri session.
+    /// Starts a Siri session for the Remote connection `remote`. Without a valid `session_id`
+    /// or without `remote`, no connect starts.
     fn voice_start(
         &mut self,
         params: Option<&Map<String, Value>>,
+        remote: Option<&Arc<str>>,
         ctx: &mut Context<Self>,
     ) -> Result<(), ServiceError> {
-        let session_id = params
-            .and_then(|p| p.get("session_id"))
-            .and_then(Value::as_u64)
-            .and_then(|v| u32::try_from(v).ok())
-            .ok_or_else(|| ServiceError::BadRequest("Missing parameter: session_id".into()))?;
+        let session_id = voice_session_id(params)?;
+        // The assistant events go to this Remote.
+        let ws_id = remote.cloned().ok_or_else(|| {
+            ServiceError::InternalServerError("Voice command without a Remote".into())
+        })?;
+        self.connect_for_command(ctx);
+        // As for entity commands: after a `Disconnect` or a reconnect for a new configuration,
+        // the session does not start Siri.
+        let disconnects = self.disconnects;
         // The voice button can wake the Remote. Siri then starts when the connect has ended.
         let connecting = self.running_connect();
         if connecting.is_none() {
@@ -2119,7 +2285,7 @@ impl AppleTvActor {
                 ));
             }
         }
-        let (mut rx, flags) = self.new_siri_session(session_id);
+        let (mut rx, flags) = self.new_siri_session(ws_id.clone(), session_id);
 
         let mode = self.ctx.siri_mode();
         debug!(
@@ -2130,32 +2296,34 @@ impl AppleTvActor {
         let entity_id = EntityKind::VoiceAssistant.entity_id(&self.key);
         let controller = self.controller.clone();
         let ready_id = entity_id.clone();
+        let ready_ws = ws_id.clone();
         let lock = self.siri_lock.clone();
         let ended = flags.clone();
         // Returns the number of audio chunks sent to the Apple TV.
-        let fut = move |tv: Option<AppleTv>| async move {
+        let fut = move |tv: Option<AppleTv>, closed: bool| async move {
+            flags.closed.store(closed, Ordering::Relaxed);
+            // Closed, replaced or ended without audio during the wait for the connect.
+            if let Some(no) = flags.no_start() {
+                return Ok(no.chunks());
+            }
             // The error of ratv `start_siri` when no protocol is open.
             let tv = tv.ok_or(ratv::Error::NotConnected(Protocol::Companion))?;
-            // Ended without audio: do not start Siri. No chunks gives the "no audio" error.
-            if flags.aborted.load(Ordering::Relaxed) {
-                return Ok(Some(0));
-            }
             // ratv allows one session. The session before ends after its audio is sent.
             let _active = tokio::time::timeout(SIRI_WAIT, lock.lock_owned())
                 .await
                 .map_err(|_| ratv::Error::SiriActive)?;
-            // Replaced while it waited: do not start it.
-            if flags.replaced.load(Ordering::Relaxed) {
-                return Ok(None);
-            }
-            if flags.aborted.load(Ordering::Relaxed) {
-                return Ok(Some(0));
+            // The same during the wait for the session before.
+            if let Some(no) = flags.no_start() {
+                return Ok(no.chunks());
             }
             let mut siri = start_siri(&tv, mode).await?;
-            controller.do_send(DeviceEvent::Assistant(AssistantEvent::Ready {
-                entity_id: ready_id,
-                session_id,
-            }));
+            controller.do_send(DeviceEvent::Assistant {
+                ws_id: ready_ws,
+                event: AssistantEvent::Ready {
+                    entity_id: ready_id,
+                    session_id,
+                },
+            });
             let mut pcm = Vec::new();
             let mut chunks = 0_u32;
             loop {
@@ -2189,28 +2357,40 @@ impl AppleTvActor {
         } else {
             JoinWait::Deadline
         };
-        let start = connect_ended(connecting, join_wait)
-            .into_actor(self)
-            .then(move |(), act, _| fut(act.tv.clone()).into_span(act));
+        let start =
+            connect_ended(connecting, join_wait)
+                .into_actor(self)
+                .then(move |(), act, _| {
+                    fut(act.tv.clone(), act.disconnects != disconnects).into_span(act)
+                });
         ctx.spawn(start.map(move |result, act, _| {
             // Compare the session, not the id: the Remote can use the same id again.
             let current = act.siri.as_ref().map(|s| &s.flags);
             if current.is_some_and(|r| Arc::ptr_eq(r, &ended)) {
-                act.siri = None;
+                act.drop_siri(SiriDrop::Done);
             } else if act
                 .siri
                 .as_ref()
-                .is_some_and(|s| s.session_id == session_id)
+                .is_some_and(|s| s.session_id == session_id && s.ws_id == ws_id)
             {
-                // The new session with this id sends the end event.
+                // The new session of this Remote with this id sends the end event.
                 return;
             }
-            let replaced = ended.replaced.load(Ordering::Relaxed);
-            let event = act.siri_end_event(entity_id, session_id, result, replaced);
-            act.controller.do_send(DeviceEvent::Assistant(event));
+            let event = act.siri_end_event(entity_id, session_id, result, &ended);
+            act.controller
+                .do_send(DeviceEvent::Assistant { ws_id, event });
         }));
         Ok(())
     }
+}
+
+/// The `session_id` parameter of a voice command.
+fn voice_session_id(params: Option<&Map<String, Value>>) -> Result<u32, ServiceError> {
+    params
+        .and_then(|p| p.get("session_id"))
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| ServiceError::BadRequest("Missing parameter: session_id".into()))
 }
 
 /// Why a connect failed.
@@ -2586,14 +2766,16 @@ impl Actor for AppleTvActor {
 
     fn stopped(&mut self, ctx: &mut Self::Context) {
         // The session future is dropped with the actor, so end the session here.
-        if let Some(siri) = self.siri.take() {
+        if let Some(siri) = self.drop_siri(SiriDrop::Done) {
             let entity_id = EntityKind::VoiceAssistant.entity_id(&self.key);
-            self.controller
-                .do_send(DeviceEvent::Assistant(siri_unavailable(
+            self.controller.do_send(DeviceEvent::Assistant {
+                event: siri_unavailable(
                     entity_id,
                     siri.session_id,
                     "The Apple TV was removed or changed.",
-                )));
+                ),
+                ws_id: siri.ws_id,
+            });
         }
         self.close(ctx);
         self.ctx.artwork.remove(&self.key);
@@ -2818,10 +3000,7 @@ impl Handler<UpdateConfig> for AppleTvActor {
             self.endpoints = None;
         }
         if reconnect && self.want {
-            info!("[{}] configuration changed, reconnecting", self.cfg.name);
-            self.lost_connection(ctx);
-            self.attempts = 0;
-            self.connect(ctx);
+            self.reconnect_for_config(ctx);
         } else if reconnect && self.status == DeviceStatus::Connected {
             // During the wait of a `Disconnect`. The running command is sent first, unless a
             // connect or command comes in the wait.
@@ -2840,7 +3019,7 @@ impl Handler<Command> for AppleTvActor {
 
     fn handle(&mut self, mut msg: Command, ctx: &mut Self::Context) -> Self::Result {
         let reply = msg.reply.take();
-        let result = self.command(msg, ctx);
+        let result = self.command(msg, reply.as_ref().map(|r| &r.ws_id), ctx);
         // The futures that the command spawned run only after `handle` returns, so this comes
         // before any event of the command. The controller handles both in order.
         if result.is_ok()
@@ -2853,29 +3032,30 @@ impl Handler<Command> for AppleTvActor {
 }
 
 impl AppleTvActor {
-    /// Checks and starts an entity command. Most commands run in the background.
-    fn command(&mut self, msg: Command, ctx: &mut Context<Self>) -> Result<(), ServiceError> {
-        // `stop_send`, invalid parameters and unlisted shuffle or repeat are answered before a
-        // connect starts.
+    /// Checks and starts an entity command. Most commands run in the background. `remote` is the
+    /// Remote connection of a voice command.
+    fn command(
+        &mut self,
+        msg: Command,
+        remote: Option<&Arc<str>>,
+        ctx: &mut Context<Self>,
+    ) -> Result<(), ServiceError> {
+        // `stop_send`, invalid parameters, unlisted shuffle or repeat and unknown voice commands
+        // are answered before a connect starts.
         if msg.kind == EntityKind::Remote && msg.cmd_id == IntgRemoteCommand::StopSend.as_ref() {
             self.stop.send_modify(|n| *n = n.wrapping_add(1));
             debug!("[{}] stop_send: commands stopped", self.cfg.name);
             return Ok(());
         }
-        let run = if msg.kind == EntityKind::VoiceAssistant {
-            None
-        } else {
-            let run = Self::parse(&msg)?;
-            self.refuse_unlisted(&run)?;
-            Some(run)
-        };
-        self.connect_for_command(ctx);
-        let Some(run) = run else {
+        if msg.kind == EntityKind::VoiceAssistant {
             return match msg.cmd_id.as_str() {
-                "voice_start" => self.voice_start(msg.params.as_ref(), ctx),
+                "voice_start" => self.voice_start(msg.params.as_ref(), remote, ctx),
                 _ => Err(ServiceError::NotSupported(msg.cmd_id)),
             };
-        };
+        }
+        let run = Self::parse(&msg)?;
+        self.refuse_unlisted(&run)?;
+        self.connect_for_command(ctx);
         // `stop_send` stops only long remote runs, so a single press is never lost.
         let epoch = (msg.kind == EntityKind::Remote && run.is_long()).then(|| *self.stop.borrow());
         let start = Start {
@@ -2965,7 +3145,8 @@ impl AppleTvActor {
                 act.waiting_cmds -= 1;
             }
             // A `Disconnect` after the command waits for it if it runs (see `Start::running`).
-            // Other commands from before a `Disconnect` are not sent.
+            // Other commands from before a `Disconnect` or a reconnect for a new configuration
+            // are not sent.
             let check = Start {
                 running: at_once && act.status == DeviceStatus::Connected,
                 ..start
@@ -3062,7 +3243,8 @@ impl AppleTvActor {
                     .into_actor(act)
                     .then(move |(), act, _| {
                         match act.skip_reason(start) {
-                            // The user asked for the stop or the disconnect, so it is no failure.
+                            // The user asked for the stop, the disconnect or the new
+                            // configuration, so it is no failure.
                             Some(reason @ (Skip::Stopped | Skip::Disconnect)) => {
                                 info!("[{}] {} not sent: {reason}", act.cfg.name, msg.cmd_id);
                                 return fut::ready(()).boxed_local();
@@ -3117,7 +3299,8 @@ struct RunEnd {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Skip {
     Stopped,
-    /// A [`Disconnect`] came after the command, and the command is not [`Start::running`].
+    /// A [`Disconnect`] or a reconnect for a new configuration came after the command, and the
+    /// command is not [`Start::running`].
     Disconnect,
     TooLate,
 }
@@ -3126,7 +3309,7 @@ impl std::fmt::Display for Skip {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Stopped => "stopped by stop_send",
-            Self::Disconnect => "device not wanted",
+            Self::Disconnect => "disconnect or new configuration",
             Self::TooLate => "waited too long",
         })
     }
@@ -3210,7 +3393,7 @@ impl Expect {
         for call in calls {
             match call {
                 // The current account is not reported by the Apple TV, so it is set after a switch.
-                Call::SwitchAccount(_, name) => e.account = Some(name.clone()),
+                Call::SwitchAccount(id) => e.account = Some(id.clone()),
                 // The app in front is not reported either.
                 Call::LaunchApp(id) => e.launched = Some(id.clone()),
                 Call::Mute(m) => e.mute = Some(*m),
@@ -3325,8 +3508,8 @@ impl AppleTvActor {
                     let first_error = result.err().filter(|_| send_again);
                     return RunEnd { first_error, guard };
                 }
-                if let Some(name) = account {
-                    act.s.current_account = Some(name);
+                if let Some(id) = account {
+                    act.s.current_account = Some(id);
                     act.emit(Dirty::ACCOUNTS);
                 }
                 if let Some(id) = launched {
@@ -3362,9 +3545,9 @@ impl Handler<AudioChunk> for AppleTvActor {
             );
             return;
         };
-        if siri.session_id != msg.session_id {
+        if siri.session_id != msg.session_id || siri.ws_id != msg.ws_id {
             debug!(
-                "[{}] audio for old session {}",
+                "[{}] audio for another session {}",
                 self.cfg.name, msg.session_id
             );
             return;
@@ -3376,7 +3559,7 @@ impl Handler<AudioChunk> for AppleTvActor {
         }
         if end {
             // Dropping the sender also ends the session if the end marker was dropped.
-            self.siri = None;
+            self.drop_siri(SiriDrop::Done);
         }
     }
 }
@@ -3627,17 +3810,11 @@ mod tests {
     #[actix::test]
     async fn alloc_command_parse_and_plan() {
         let actor = idle_actor("alloc-command", None);
-        let command = |kind, cmd_id: &str, params: Option<Value>| Command {
-            kind,
-            cmd_id: cmd_id.into(),
-            params: params.map(|p| p.as_object().cloned().expect("object")),
-            reply: None,
-        };
-        let play = command(EntityKind::MediaPlayer, "play_pause", None);
+        let play = command(EntityKind::MediaPlayer, "play_pause", Value::Null);
         let key = command(
             EntityKind::Remote,
             "send_cmd",
-            Some(serde_json::json!({ "command": "CURSOR_UP" })),
+            serde_json::json!({ "command": "CURSOR_UP" }),
         );
         let counts = actor
             .send(Run(move |act: &mut AppleTvActor| {
@@ -3767,8 +3944,53 @@ mod tests {
         fn handle(&mut self, _: DeviceEvent, _: &mut Context<Self>) {}
     }
 
+    /// Keeps the assistant events: the Remote connection, and the error text or the kind of the
+    /// event.
+    #[derive(Default)]
+    struct AssistantEvents(Vec<(String, String)>);
+
+    impl Actor for AssistantEvents {
+        type Context = Context<Self>;
+    }
+
+    impl Handler<DeviceEvent> for AssistantEvents {
+        type Result = ();
+        fn handle(&mut self, msg: DeviceEvent, _: &mut Context<Self>) {
+            if let DeviceEvent::Assistant { ws_id, event } = msg {
+                let text = match event {
+                    AssistantEvent::Error { data, .. } => data.message,
+                    AssistantEvent::Ready { .. } => "ready".into(),
+                    AssistantEvent::Finished { .. } => "finished".into(),
+                    _ => "other".into(),
+                };
+                self.0.push((ws_id.to_string(), text));
+            }
+        }
+    }
+
+    /// Returns the events so far.
+    #[derive(Message)]
+    #[rtype(result = "Vec<(String, String)>")]
+    struct Events;
+
+    impl Handler<Events> for AssistantEvents {
+        type Result = MessageResult<Events>;
+        fn handle(&mut self, _: Events, _: &mut Context<Self>) -> Self::Result {
+            MessageResult(self.0.clone())
+        }
+    }
+
     /// An actor that is not connected. It does not connect until it gets `Connect`.
     fn idle_actor(name: &str, http_address: Option<IpAddr>) -> Addr<AppleTvActor> {
+        idle_actor_with(name, http_address, NoController.start().recipient())
+    }
+
+    /// [`idle_actor`] that sends its events to `controller`.
+    fn idle_actor_with(
+        name: &str,
+        http_address: Option<IpAddr>,
+        controller: Recipient<DeviceEvent>,
+    ) -> Addr<AppleTvActor> {
         let dir = std::env::temp_dir().join(format!(
             "uc-intg-appletv-actor-{name}-{}",
             std::process::id()
@@ -3789,7 +4011,7 @@ mod tests {
             cfg,
             DeviceCache::default(),
             ctx,
-            NoController.start().recipient(),
+            controller,
         )
         .start()
     }
@@ -3809,6 +4031,7 @@ mod tests {
         NowPlaying,
         Missing,
         FirstState,
+        Reconnect,
     }
 
     /// Keeps a task that does not end in a slot. The flag is set when the task is stopped.
@@ -3845,6 +4068,13 @@ mod tests {
                     };
                     self.timers.first_state = Some(ctx.spawn(task.into_actor(self)));
                 }
+                Slot::Reconnect => {
+                    let task = async move {
+                        let _flag = flag;
+                        std::future::pending::<()>().await;
+                    };
+                    self.timers.reconnect = Some(ctx.spawn(task.into_actor(self)));
+                }
             }
         }
     }
@@ -3865,6 +4095,9 @@ mod tests {
         /// Ends the first state wait of the generation before the current one.
         FirstStateDoneOld,
         FirstStateDone,
+        CommandTimedOut,
+        PairingFailed,
+        ConnectFailed,
         Nothing,
     }
 
@@ -3885,6 +4118,9 @@ mod tests {
                     self.first_state_done(self.generation.wrapping_sub(1), true, ctx);
                 }
                 Step::FirstStateDone => self.first_state_done(self.generation, true, ctx),
+                Step::CommandTimedOut => self.command_timed_out(ctx),
+                Step::PairingFailed => self.pairing_failed(ctx),
+                Step::ConnectFailed => self.connect_failed(ctx),
                 Step::Nothing => {}
             }
             self.missing_network_end.is_some()
@@ -4069,6 +4305,54 @@ mod tests {
         assert_eq!((Dirty::NONE, Some("http://this".into())), shown);
     }
 
+    /// Companion joins during an artwork fetch: the new handle keeps MRP, so the image is used.
+    /// After a new MRP connection the result of an older fetch is not used.
+    #[actix::test]
+    async fn artwork_fetch_goes_on_when_companion_joins() {
+        let actor = idle_actor("art-join", Some(IpAddr::from([127, 0, 0, 1])));
+        let (joined, reconnected) = actor
+            .send(Run(|act: &mut AppleTvActor| {
+                let fetch = |act: &AppleTvActor| ArtworkFetch {
+                    mrp_gen: act.mrp_gen,
+                    seq: act.artwork_seq,
+                    id: Some("art".into()),
+                    item: act.s.item_seq,
+                    item_key: act.s.item_key(),
+                    keyed: true,
+                };
+                let image = || Ok(Some((Bytes::from_static(b"png"), Some("image/png".into()))));
+                act.s.title = Some("Movie".into());
+                act.s.item_seq = 2;
+                let running = fetch(act);
+                let generation = act.generation;
+                let link = Link::Missing {
+                    added: "Companion",
+                    keep_companion: false,
+                    keep_mrp: true,
+                };
+                assert_eq!(generation + 1, act.count_handle(link, true));
+                act.artwork_fetched(running, image());
+                let joined = act.s.artwork_url.take();
+
+                let running = fetch(act);
+                let link = Link::New {
+                    via: "test",
+                    join: None,
+                };
+                act.count_handle(link, true);
+                act.artwork_fetched(running, image());
+                (joined, act.s.artwork_url.clone())
+            }))
+            .await
+            .expect("send");
+        let joined = joined.expect("image used");
+        assert!(
+            joined.starts_with("http://127.0.0.1:0/artwork/"),
+            "{joined}"
+        );
+        assert_eq!(None, reconnected, "older MRP connection");
+    }
+
     #[actix::test]
     async fn cached_image_without_url_clears_the_older_image() {
         let actor = idle_actor("art-no-url", None);
@@ -4143,6 +4427,281 @@ mod tests {
         assert!(timer && !retry.load(Ordering::Relaxed), "timer kept");
     }
 
+    /// Only [`MAX_COMMAND_TIMEOUTS`] timeouts in [`COMMAND_TIMEOUT_WINDOW`] close the connection.
+    #[actix::test]
+    async fn command_timeouts_reconnect_only_within_the_window() {
+        let actor = idle_actor("command-timeouts", None);
+        let count = async || {
+            actor
+                .send(Run(|act: &mut AppleTvActor| act.command_timeouts.len()))
+                .await
+                .unwrap()
+        };
+        let _ = step(&actor, Step::CommandTimedOut).await;
+        let _ = step(&actor, Step::CommandTimedOut).await;
+        assert_eq!(2, count().await, "below the limit");
+        // The oldest timeout is out of the window.
+        actor
+            .send(Run(|act: &mut AppleTvActor| {
+                let now = Instant::now();
+                let old = now
+                    .checked_sub(COMMAND_TIMEOUT_WINDOW + Duration::from_secs(1))
+                    .expect("time before the window");
+                act.command_timeouts = VecDeque::from([old, now]);
+            }))
+            .await
+            .unwrap();
+        let _ = step(&actor, Step::CommandTimedOut).await;
+        assert_eq!(MAX_COMMAND_TIMEOUTS, count().await, "no reconnect");
+        let generation = actor
+            .send(Run(|act: &mut AppleTvActor| act.generation))
+            .await
+            .unwrap();
+        let _ = step(&actor, Step::CommandTimedOut).await;
+        let after = actor
+            .send(Run(|act: &mut AppleTvActor| {
+                (act.command_timeouts.len(), act.generation)
+            }))
+            .await
+            .unwrap();
+        assert_eq!((0, generation + 1), after, "closed and cleared");
+    }
+
+    /// Audio of another Remote with the same session id is not taken, and its end marker does
+    /// not end the session.
+    #[actix::test]
+    async fn siri_audio_of_another_remote_is_not_taken() {
+        let actor = idle_actor("siri-two-remotes", None);
+        let _queue = actor
+            .send(Run(|act: &mut AppleTvActor| {
+                act.new_siri_session("a".into(), 5)
+            }))
+            .await
+            .unwrap();
+        let chunk = |ws_id: &str, data: &'static [u8]| AudioChunk {
+            ws_id: ws_id.into(),
+            session_id: 5,
+            data: Bytes::from_static(data),
+        };
+        let got_audio = || {
+            actor.send(Run(|act: &mut AppleTvActor| {
+                act.siri.as_ref().map(|s| s.got_audio)
+            }))
+        };
+        actor.send(chunk("b", b"pcm")).await.unwrap();
+        actor.send(chunk("b", b"")).await.unwrap();
+        assert_eq!(Some(false), got_audio().await.unwrap(), "other Remote");
+        actor.send(chunk("a", b"pcm")).await.unwrap();
+        assert_eq!(Some(true), got_audio().await.unwrap());
+        actor.send(chunk("a", b"")).await.unwrap();
+        assert_eq!(None, got_audio().await.unwrap(), "ended");
+    }
+
+    /// An actor with a running connect, and a voice start of Remote "a" that waits for it. The
+    /// result of the connect itself is not used: the test ends the connect.
+    async fn waiting_voice_start(name: &str) -> (Addr<AppleTvActor>, Addr<AssistantEvents>) {
+        let events = AssistantEvents::default().start();
+        let actor = idle_actor_with(name, None, events.clone().recipient());
+        let mut cmd = command(
+            EntityKind::VoiceAssistant,
+            "voice_start",
+            serde_json::json!({ "session_id": 5 }),
+        );
+        cmd.reply = Some(crate::device::Reply {
+            ws_id: "a".into(),
+            req_id: 1,
+        });
+        actor.send(cmd).await.unwrap().expect("accepted");
+        let connecting = actor
+            .send(Run(|act: &mut AppleTvActor| {
+                act.attempt += 1;
+                (act.status, act.want, act.siri.is_some())
+            }))
+            .await
+            .unwrap();
+        assert_eq!((DeviceStatus::Connecting, true, true), connecting);
+        (actor, events)
+    }
+
+    /// The one assistant event of the session.
+    async fn one_event(events: &Addr<AssistantEvents>) -> (String, String) {
+        let mut all = crate::test_support::until_async(
+            "the end event of the session",
+            async || events.send(Events).await.unwrap(),
+            |all| !all.is_empty(),
+        )
+        .await;
+        assert_eq!(1, all.len(), "{all:?}");
+        all.remove(0)
+    }
+
+    /// A new configuration with another address.
+    fn new_address() -> UpdateConfig {
+        let mut cfg = crate::config_store::tests::device();
+        cfg.address = Some("192.0.2.7".parse().expect("ip"));
+        UpdateConfig(cfg)
+    }
+
+    /// A voice start waits for the connect, and the connect fails: the session goes on to the
+    /// start of Siri, which needs a connection.
+    #[actix::test]
+    async fn waiting_voice_start_goes_on_when_the_connect_ends() {
+        let (actor, events) = waiting_voice_start("siri-connect-end").await;
+        let _ = step(&actor, Step::ConnectFailed).await;
+        let event = one_event(&events).await;
+        assert_eq!(("a".into(), "Apple TV is not connected".into()), event);
+    }
+
+    #[actix::test]
+    async fn waiting_voice_start_tells_to_pair_when_the_pairing_fails() {
+        let (actor, events) = waiting_voice_start("siri-pairing").await;
+        let _ = step(&actor, Step::PairingFailed).await;
+        assert_eq!(
+            ("a".into(), PAIRING_INVALID.into()),
+            one_event(&events).await
+        );
+    }
+
+    /// A new configuration closes the connection: Siri is not started on the next one, and the
+    /// Remote of the session gets an error.
+    #[actix::test]
+    async fn waiting_voice_start_ends_at_a_config_reconnect() {
+        let (actor, events) = waiting_voice_start("siri-config").await;
+        actor.send(new_address()).await.unwrap();
+        // The connect with the new configuration ends.
+        let _ = step(&actor, Step::ConnectFailed).await;
+        assert_eq!(("a".into(), SIRI_CLOSED.into()), one_event(&events).await);
+    }
+
+    /// The same when all audio came before the new configuration: the actor has let go of the
+    /// session, and its future still waits.
+    #[actix::test]
+    async fn waiting_voice_start_with_all_audio_ends_at_a_config_reconnect() {
+        let (actor, events) = waiting_voice_start("siri-config-audio").await;
+        for data in [&b"pcm!"[..], b""] {
+            let chunk = AudioChunk {
+                ws_id: "a".into(),
+                session_id: 5,
+                data: Bytes::from_static(data),
+            };
+            actor.send(chunk).await.unwrap();
+        }
+        let dropped = actor.send(Run(|act: &mut AppleTvActor| act.siri.is_none()));
+        assert!(dropped.await.unwrap(), "all audio came");
+        actor.send(new_address()).await.unwrap();
+        let _ = step(&actor, Step::ConnectFailed).await;
+        assert_eq!(("a".into(), SIRI_CLOSED.into()), one_event(&events).await);
+    }
+
+    #[actix::test]
+    async fn waiting_voice_start_ends_at_a_disconnect() {
+        let (actor, events) = waiting_voice_start("siri-disconnect").await;
+        actor.send(Disconnect).await.unwrap();
+        assert_eq!(("a".into(), SIRI_CLOSED.into()), one_event(&events).await);
+        assert_eq!(
+            (DeviceStatus::Disconnected, false),
+            status_and_want(&actor).await
+        );
+    }
+
+    /// A `Disconnect` and a `Connect` in one mailbox run: the new connect is not the one that
+    /// the session waited for.
+    #[actix::test]
+    async fn waiting_voice_start_ends_at_a_disconnect_and_connect() {
+        let (actor, events) = waiting_voice_start("siri-disconnect-connect").await;
+        actor.do_send(Disconnect);
+        actor.do_send(Connect);
+        let _ = step(&actor, Step::ConnectFailed).await;
+        assert_eq!(("a".into(), SIRI_CLOSED.into()), one_event(&events).await);
+    }
+
+    /// What `no_start` gives for a session dropped with `Done`, a closed one, a replaced one and
+    /// one that ended without audio.
+    #[actix::test]
+    async fn dropped_siri_session_tells_if_it_may_start() {
+        let actor = idle_actor("siri-drop", None);
+        let reasons = actor
+            .send(Run(|act: &mut AppleTvActor| {
+                let session = |act: &mut AppleTvActor| act.new_siri_session("a".into(), 1).1;
+                let done = session(act);
+                act.drop_siri(SiriDrop::Done);
+                // The session future sets this after its wait for the connect.
+                let closed = session(act);
+                closed.closed.store(true, Ordering::Relaxed);
+                let replaced = session(act);
+                let aborted = session(act);
+                act.siri.as_mut().expect("session").note_chunk(true);
+                let active = [done, closed, replaced, aborted].map(|f| f.no_start());
+                (active, act.siri.is_some())
+            }))
+            .await
+            .unwrap();
+        let expected = [
+            None,
+            Some(NoStart::Closed),
+            Some(NoStart::Replaced),
+            Some(NoStart::NoAudio),
+        ];
+        assert_eq!((expected, true), reasons);
+    }
+
+    /// A `voice_start` that fails its checks leaves the running session as it is.
+    #[actix::test]
+    async fn failed_voice_start_keeps_the_running_session() {
+        let actor = idle_actor("siri-failed-start", None);
+        let (_queue, flags) = actor
+            .send(Run(|act: &mut AppleTvActor| {
+                // No connect starts in this state, so the start fails. The test sets the state
+                // by hand, because it cannot hold a connection.
+                act.status = DeviceStatus::AuthError;
+                act.new_siri_session("a".into(), 5)
+            }))
+            .await
+            .unwrap();
+        let mut cmd = command(
+            EntityKind::VoiceAssistant,
+            "voice_start",
+            serde_json::json!({ "session_id": 5 }),
+        );
+        cmd.reply = Some(crate::device::Reply {
+            ws_id: "a".into(),
+            req_id: 1,
+        });
+        assert!(actor.send(cmd).await.unwrap().is_err());
+        let kept = actor
+            .send(Run(move |act: &mut AppleTvActor| {
+                let same = act
+                    .siri
+                    .as_ref()
+                    .is_some_and(|s| Arc::ptr_eq(&s.flags, &flags));
+                same && !flags.replaced.load(Ordering::Relaxed)
+            }))
+            .await
+            .unwrap();
+        assert!(kept);
+    }
+
+    /// A voice command with an invalid parameter, an unknown name or no Remote starts no connect.
+    #[actix::test]
+    async fn invalid_voice_command_does_not_connect() {
+        let actor = idle_actor("voice-invalid", None);
+        for cmd_id in ["voice_start", "voice_end"] {
+            let cmd = command(EntityKind::VoiceAssistant, cmd_id, Value::Null);
+            assert!(actor.send(cmd).await.unwrap().is_err(), "{cmd_id}");
+        }
+        // No Remote to send the assistant events to.
+        let params = serde_json::json!({ "session_id": 1 });
+        let cmd = command(EntityKind::VoiceAssistant, "voice_start", params);
+        assert!(matches!(
+            actor.send(cmd).await.unwrap(),
+            Err(ServiceError::InternalServerError(_))
+        ));
+        assert_eq!(
+            (DeviceStatus::Disconnected, false),
+            status_and_want(&actor).await
+        );
+    }
+
     #[actix::test]
     async fn stop_missing_ends_the_retries() {
         let actor = idle_actor("stop-missing", None);
@@ -4185,6 +4744,7 @@ mod tests {
     #[test]
     fn end_before_audio_aborts_siri() {
         let session = |got_audio| SiriSession {
+            ws_id: "a".into(),
             session_id: 1,
             audio: mpsc::channel(1).0,
             flags: Arc::default(),
@@ -4833,6 +5393,45 @@ mod tests {
             .unwrap();
         // The shown status stays Connecting also when the network is not reachable.
         assert_eq!((DeviceStatus::Connecting, true, false), after);
+    }
+
+    /// A reconnect for a new configuration skips the commands from before and stops the reconnect
+    /// timer from before.
+    #[actix::test]
+    async fn config_reconnect_skips_older_commands_and_stops_the_timer() {
+        let actor = idle_actor("config-reconnect", None);
+        let disconnects = || actor.send(Run(|act: &mut AppleTvActor| act.disconnects));
+        actor
+            .send(Run(|act: &mut AppleTvActor| act.want = true))
+            .await
+            .unwrap();
+        let timer = task(&actor, Slot::Reconnect).await;
+        let before = disconnects().await.unwrap();
+        // A command from before the change that waits, and one that runs.
+        let waiting = Start {
+            queued: Instant::now(),
+            epoch: None,
+            disconnects: before,
+            again: false,
+            running: false,
+        };
+        let running = Start {
+            running: true,
+            ..waiting
+        };
+        let mut cfg = crate::config_store::tests::device();
+        cfg.address = Some("192.0.2.7".parse().expect("ip"));
+        actor.send(UpdateConfig(cfg)).await.unwrap();
+        let _ = step(&actor, Step::Nothing).await;
+        assert_eq!(before + 1, disconnects().await.unwrap(), "older commands");
+        let reasons = actor
+            .send(Run(move |act: &mut AppleTvActor| {
+                (act.skip_reason(waiting), act.skip_reason(running))
+            }))
+            .await
+            .unwrap();
+        assert_eq!((Some(Skip::Disconnect), None), reasons);
+        assert!(timer.load(Ordering::Relaxed), "older timer stopped");
     }
 
     #[actix::test]

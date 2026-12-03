@@ -101,7 +101,7 @@ impl From<AttentionState> for Power {
     fn from(state: AttentionState) -> Self {
         match state {
             AttentionState::Asleep => Self::Off,
-            AttentionState::Awake | AttentionState::Idle | AttentionState::Screensaver => Self::On,
+            s if s.is_on() => Self::On,
             _ => Self::Unknown,
         }
     }
@@ -213,7 +213,7 @@ pub struct Snapshot {
     /// Installed apps, sorted by name (see [`cmp_names`]), then by bundle id.
     pub apps: Vec<AppInfo>,
     pub accounts: Vec<AccountInfo>,
-    /// Last account chosen through the driver. The Apple TV does not report it.
+    /// Id of the last account chosen through the driver. The Apple TV does not report it.
     pub current_account: Option<String>,
     /// Bundle id of the app opened through the driver. Shown until another app plays media.
     pub launched_app: Option<String>,

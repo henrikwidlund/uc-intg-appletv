@@ -94,17 +94,24 @@ fn entity_change_text<T: Serialize>(data: T) -> Option<ByteString> {
     event_text("entity_change", EventCategory::Entity, data)
 }
 
-/// A voice command failed: forget the voice session.
+/// A `voice_start` failed: undo its voice session entry.
 #[derive(Message)]
 #[rtype(result = "()")]
-struct EndVoiceSession(u32);
+struct EndVoiceSession(StartedVoiceSession);
 
-/// An active voice session.
+/// The voice session entry that a `voice_start` made.
+pub(super) struct StartedVoiceSession {
+    /// The Remote connection and its session id.
+    id: (Arc<str>, u32),
+    /// Device key of the session that had this id before. That session is still active on its
+    /// device if the `voice_start` fails.
+    before: Option<Arc<str>>,
+}
+
+/// An active voice session. The Remote that started it gets the assistant events.
 pub(super) struct VoiceSession {
     /// Device key.
     pub key: Arc<str>,
-    /// The Remote that started it. It gets the assistant events.
-    pub ws_id: Arc<str>,
 }
 
 /// One configured Apple TV.
@@ -436,7 +443,6 @@ impl Controller {
     pub(super) fn entity_command(
         &mut self,
         msg: R2RequestMsg,
-        _resp_msg: &'static str,
         ctx: &Context<Self>,
     ) -> ResponseFuture<Result<Option<WsMessage>, ServiceError>> {
         let req_id = msg.req_id;
@@ -486,8 +492,8 @@ impl Controller {
                 .await
                 .unwrap_or_else(|e| Err(ServiceError::from_device_mailbox(e)));
             if let Err(e) = result {
-                if let Some(session_id) = voice_session {
-                    controller.do_send(EndVoiceSession(session_id));
+                if let Some(session) = voice_session {
+                    controller.do_send(EndVoiceSession(session));
                 }
                 return Err(e);
             }
@@ -774,23 +780,23 @@ impl Handler<DeviceEvent> for Controller {
             DeviceEvent::Accepted(Reply { ws_id, req_id }) => {
                 self.send_r2_response(&ws_id, SendWsMessage::Msg(command_sent(req_id)));
             }
-            DeviceEvent::Assistant(event) => {
+            DeviceEvent::Assistant { ws_id, event } => {
                 let session_id = assistant_session_id(&event);
                 let last = matches!(
                     event,
                     AssistantEvent::Finished { .. } | AssistantEvent::Error { .. }
                 );
-                let ws_id = if last {
-                    self.voice_sessions.remove(&session_id).map(|v| v.ws_id)
+                let id = (ws_id, session_id);
+                let known = if last {
+                    self.voice_sessions.remove(&id).is_some()
                 } else {
-                    self.voice_sessions
-                        .get(&session_id)
-                        .map(|v| v.ws_id.clone())
+                    self.voice_sessions.contains_key(&id)
                 };
-                let session = ws_id.as_ref().and_then(|w| self.sessions.get_key_value(w));
+                let session = known.then(|| self.sessions.get_key_value(&id.0)).flatten();
                 let Some((ws_id, session)) = session.filter(|(_, s)| !s.standby) else {
                     debug!(
-                        "assistant_event of voice session {session_id} not sent: no voice session or no awake Remote"
+                        "[{}] assistant_event of voice session {session_id} not sent: no voice session or no awake Remote",
+                        id.0
                     );
                     return;
                 };
@@ -806,21 +812,24 @@ impl Handler<R2AudioChunkMsg> for Controller {
     type Result = ();
 
     fn handle(&mut self, msg: R2AudioChunkMsg, _: &mut Self::Context) {
+        let id = (msg.ws_id, msg.session_id);
         let device = self
             .voice_sessions
-            .get(&msg.session_id)
+            .get(&id)
             .and_then(|v| self.devices.get(&v.key));
+        let (ws_id, session_id) = id;
         let Some(device) = device else {
             // An end marker can come again after the session has ended.
             if msg.data.is_empty() {
-                debug!("End of unknown voice session {}", msg.session_id);
+                debug!("[{ws_id}] End of unknown voice session {session_id}");
             } else {
-                warn!("Audio for unknown voice session {}", msg.session_id);
+                warn!("[{ws_id}] Audio for unknown voice session {session_id}");
             }
             return;
         };
         device.addr.do_send(AudioChunk {
-            session_id: msg.session_id,
+            ws_id,
+            session_id,
             data: msg.data,
         });
     }
@@ -830,19 +839,31 @@ impl Handler<EndVoiceSession> for Controller {
     type Result = ();
 
     fn handle(&mut self, msg: EndVoiceSession, _: &mut Self::Context) {
-        self.voice_sessions.remove(&msg.0);
+        let StartedVoiceSession { id, before } = msg.0;
+        match before {
+            None => {
+                self.voice_sessions.remove(&id);
+            }
+            // The session before goes on, unless it ended since the `voice_start`.
+            Some(key) => {
+                if let Some(session) = self.voice_sessions.get_mut(&id) {
+                    session.key = key;
+                }
+            }
+        }
     }
 }
 
 impl Controller {
-    /// Remember the device of a voice session, for the audio chunks, and the Remote that
-    /// started it. Returns the session id.
+    /// For a `voice_start`: remember the device of the voice session, for the audio chunks, and
+    /// the Remote that started it. Other voice commands make no session. Returns the entry, to
+    /// undo it if the command fails.
     pub(super) fn voice_session(
         &mut self,
         command: &EntityCommand,
         ws_id: &Arc<str>,
-    ) -> Option<u32> {
-        if command.entity_type != EntityType::VoiceAssistant {
+    ) -> Option<StartedVoiceSession> {
+        if command.entity_type != EntityType::VoiceAssistant || command.cmd_id != "voice_start" {
             return None;
         }
         let session_id = command
@@ -855,14 +876,12 @@ impl Controller {
             (session_id, EntityKind::parse(&command.entity_id))
             && let Some((key, _)) = self.devices.get_key_value(key)
         {
-            self.voice_sessions.insert(
-                session_id,
-                VoiceSession {
-                    key: key.clone(),
-                    ws_id: ws_id.clone(),
-                },
-            );
-            return Some(session_id);
+            let id = (ws_id.clone(), session_id);
+            let before = self
+                .voice_sessions
+                .insert(id.clone(), VoiceSession { key: key.clone() })
+                .map(|v| v.key);
+            return Some(StartedVoiceSession { id, before });
         }
         None
     }

@@ -35,6 +35,10 @@ it. Releases up to `v0.0.2-pre12` have their notes only on GitHub.
 - The connection to the Remote did not always close cleanly.
 - Play/pause in the screensaver did not always resume a paused video.
 - Play/pause pressed more than once in the screensaver sometimes went back a screen.
+- Subtitle tracks named "Off" or "Auto" could not be selected.
+- Apps, AirPlay outputs or accounts with the same name could not all be selected. The later ones
+  get a number after the name.
+- Voice sessions of two Remotes at the same time could get mixed up.
 
 ### Security
 

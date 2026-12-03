@@ -4,11 +4,12 @@
 //! Media player entity.
 
 use crate::device::state::{Dirty, Power, Snapshot};
-use crate::entities::SelectKind;
+use crate::entities::{SelectKind, select};
 use crate::errors::ServiceError;
 use ratv::Key;
 use ratv::mrp::{MediaSubType, MediaType, PlaybackState, RepeatMode, ShuffleMode};
 use serde_json::{Map, Value, json};
+use std::borrow::Cow;
 use std::str::FromStr;
 use std::time::Duration;
 use uc_api::intg::AvailableIntgEntity;
@@ -165,18 +166,14 @@ pub fn attributes(s: &Snapshot, dirty: Dirty, now: f64, out: &mut Map<String, Va
         set(out, Attr::MediaImageUrl, url.unwrap_or("").into());
     }
     if dirty.any(Dirty::APPS | Dirty::CONNECTION) {
-        let list: Vec<&str> = s.apps.iter().map(|a| a.name.as_str()).collect();
-        set(out, Attr::SourceList, json!(list));
+        set(out, Attr::SourceList, json!(select::app_names(s)));
     }
     if dirty.any(Dirty::APPS | Dirty::APP | Dirty::CONNECTION) {
-        set(out, Attr::Source, current_app(s).unwrap_or("").into());
+        set(out, Attr::Source, current_app(s).unwrap_or_default().into());
     }
     if dirty.any(Dirty::OUTPUTS | Dirty::CONNECTION) {
-        let list: Vec<&str> = s.output_combos.iter().map(|c| c.name.as_str()).collect();
-        set(out, Attr::SoundModeList, json!(list));
-        let current = s
-            .current_output_combo()
-            .map_or("", |i| s.output_combos[i].name.as_str());
+        set(out, Attr::SoundModeList, json!(select::output_names(s)));
+        let current = select::current_output(s).unwrap_or_default();
         set(out, Attr::SoundMode, current.into());
     }
     if dirty.any(Dirty::SHUFFLE_REPEAT | Dirty::CONNECTION) {
@@ -264,18 +261,26 @@ fn title(s: &Snapshot) -> Option<&str> {
         .or(s.title.as_deref())
 }
 
-/// Name of the app in the foreground.
-pub fn current_app(s: &Snapshot) -> Option<&str> {
-    let name = |bundle_id: &str| {
-        s.apps
+/// Name of the app in the foreground. For an app in the app list it is the name in
+/// [`select::app_names`], so apps with equal names differ.
+pub fn current_app(s: &Snapshot) -> Option<Cow<'_, str>> {
+    let listed = |bundle_id: &str, name: Option<&str>| {
+        let i = s
+            .apps
             .iter()
-            .find(|a| a.bundle_id == bundle_id)
-            .map(|a| a.name.as_str())
+            .position(|a| a.bundle_id == bundle_id && name.is_none_or(|n| a.name == n))?;
+        select::app_name(s, i)
     };
     if let Some(launched) = s.launched_app.as_deref() {
-        return name(launched);
+        return listed(launched, None);
     }
-    s.app_name.as_deref().or_else(|| name(s.app.as_deref()?))
+    let app = s.app.as_deref();
+    let Some(name) = s.app_name.as_deref() else {
+        return listed(app?, None);
+    };
+    // The name that the device sent, unless the list has the app with this name.
+    app.and_then(|id| listed(id, Some(name)))
+        .or(Some(Cow::Borrowed(name)))
 }
 
 fn media_type(s: &Snapshot) -> Option<MediaContentType> {
@@ -455,7 +460,7 @@ pub fn command(cmd_id: &str, params: Option<&Map<String, Value>>) -> Result<Acti
         Cmd::CursorRight => Action::Press(Key::Right),
         Cmd::CursorEnter => Action::Press(Key::Select),
         Cmd::Home => Action::Press(Key::Home),
-        // Control Center, as in the Python driver.
+        // The Menu key opens Control Center.
         Cmd::Menu => Action::ControlCenter,
         Cmd::ContextMenu => Action::ContextMenu,
         Cmd::Guide => Action::Press(Key::Guide),
@@ -569,18 +574,18 @@ mod tests {
             launched_app: Some("nrk".into()),
             ..Snapshot::default()
         };
-        assert_eq!(Some("NRK TV"), current_app(&s));
+        assert_eq!(Some("NRK TV"), current_app(&s).as_deref());
 
         // Pause in the same app: the launched app stays.
         let mut np = ratv::mrp::NowPlaying::default();
         np.app = Some("music".into());
         s.update_now_playing(&np);
-        assert_eq!(Some("NRK TV"), current_app(&s));
+        assert_eq!(Some("NRK TV"), current_app(&s).as_deref());
 
         np.app = Some("nrk".into());
         s.update_now_playing(&np);
         assert_eq!(None, s.launched_app);
-        assert_eq!(Some("NRK TV"), current_app(&s));
+        assert_eq!(Some("NRK TV"), current_app(&s).as_deref());
     }
 
     #[test]

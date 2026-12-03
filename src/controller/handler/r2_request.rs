@@ -163,11 +163,18 @@ impl Handler<R2RequestMsg> for Controller {
             }
             R2Request::SubscribeEvents => {
                 let ws_id = msg.ws_id.clone();
-                match entity_ids(msg.msg_data) {
-                    Ok(ids) => self.subscribe(&ws_id, ids),
+                let ids = match entity_ids(msg.msg_data) {
+                    Ok(ids) => ids,
                     Err(e) => return_fut_err!(e.into()),
+                };
+                // Sent from here, so that the answer comes before the states that the
+                // subscription sends.
+                match response_text(req_id, resp_msg, Value::Null) {
+                    Ok(text) => self.send_r2_response(&ws_id, SendWsMessage::Text(text)),
+                    Err(e) => return_fut_err!(e),
                 }
-                return_fut_ok!(Some(WsMessage::response(req_id, resp_msg, Value::Null)));
+                self.subscribe(&ws_id, ids);
+                return_fut_ok!(None);
             }
             R2Request::UnsubscribeEvents => {
                 let ws_id = msg.ws_id.clone();
@@ -177,7 +184,7 @@ impl Handler<R2RequestMsg> for Controller {
                 }
                 return_fut_ok!(Some(WsMessage::response(req_id, resp_msg, Value::Null)));
             }
-            R2Request::EntityCommand => self.entity_command(msg, resp_msg, ctx),
+            R2Request::EntityCommand => self.entity_command(msg, ctx),
             R2Request::BrowseMedia => self.browse_media(msg, resp_msg),
             R2Request::SearchMedia => {
                 return_fut_err!(ServiceError::NotSupported("search_media".into()))

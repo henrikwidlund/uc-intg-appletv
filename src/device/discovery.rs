@@ -55,8 +55,8 @@ async fn scan_address(options: &ScanOptions, ip: IpAddr) -> Result<Vec<Device>, 
 
 /// Find a configured Apple TV.
 ///
-/// Asks the last known address first, then the whole network unless the address was entered
-/// by the user and the device answered there.
+/// Asks the last known address first. If the device does not answer there, scans the whole
+/// network.
 pub async fn find(cfg: &DeviceConfig) -> Result<Option<Device>, ratv::Error> {
     if let Some(ip) = cfg.address {
         let mut options = ScanOptions::default();

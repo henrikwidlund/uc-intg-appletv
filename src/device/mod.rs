@@ -126,7 +126,11 @@ pub enum DeviceEvent {
         key: Arc<str>,
         status: DeviceStatus,
     },
-    Assistant(AssistantEvent),
+    /// For the Remote connection `ws_id`, which started the voice session.
+    Assistant {
+        ws_id: Arc<str>,
+        event: AssistantEvent,
+    },
     /// A command with a [`Reply`] started. Sent before the events of the command.
     Accepted(Reply),
 }
@@ -202,6 +206,9 @@ pub struct Browse {
 #[derive(Debug, Message)]
 #[rtype(result = "()")]
 pub struct AudioChunk {
+    /// The Remote connection that sends the audio.
+    pub ws_id: Arc<str>,
+    /// Session id of that Remote.
     pub session_id: u32,
     pub data: Bytes,
 }

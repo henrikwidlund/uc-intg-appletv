@@ -92,7 +92,9 @@ pub struct R2EventMsg {
 #[derive(Message)]
 #[rtype(result = "()")]
 pub struct R2AudioChunkMsg {
-    /// Remote audio session id.
+    /// The Remote connection that sent it.
+    pub ws_id: Arc<str>,
+    /// Audio session id. Each Remote counts its own.
     pub session_id: u32,
     /// PCM samples: 16 bit signed, little endian, mono.
     pub data: Bytes,
@@ -100,8 +102,9 @@ pub struct R2AudioChunkMsg {
 
 impl R2AudioChunkMsg {
     /// End of the audio stream.
-    pub const fn end(session_id: u32) -> Self {
+    pub const fn end(ws_id: Arc<str>, session_id: u32) -> Self {
         Self {
+            ws_id,
             session_id,
             data: Bytes::new(),
         }

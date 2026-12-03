@@ -175,8 +175,9 @@ pub struct Controller {
     devices: HashMap<Arc<str>, Device>,
     /// Last sent attributes by entity id.
     entities: HashMap<String, serde_json::Map<String, serde_json::Value>>,
-    /// Device and Remote of each active voice session.
-    voice_sessions: HashMap<u32, VoiceSession>,
+    /// Device of each active voice session, by Remote connection and its session id. Each
+    /// Remote counts its own session ids.
+    voice_sessions: HashMap<(Arc<str>, u32), VoiceSession>,
 }
 
 impl Controller {
@@ -447,7 +448,7 @@ mod tests {
         use crate::config_store::tests::device;
         use crate::controller::devices::{Device, VoiceSession};
         use crate::controller::test_util::{TestRemote, connect, controller, settle};
-        use crate::controller::{Controller, R2EventMsg, R2RequestMsg};
+        use crate::controller::{Controller, R2EventMsg, R2RequestMsg, R2SessionDisconnect};
         use crate::device::{AppleTvActor, DeviceEvent, DeviceStatus, Reply};
         use crate::entities::EntityKind;
         use crate::errors::ServiceError;
@@ -640,13 +641,8 @@ mod tests {
         impl Handler<AddVoiceSession> for Controller {
             type Result = ();
             fn handle(&mut self, msg: AddVoiceSession, _: &mut Context<Self>) {
-                self.voice_sessions.insert(
-                    msg.0,
-                    VoiceSession {
-                        key: msg.2,
-                        ws_id: msg.1.into(),
-                    },
-                );
+                self.voice_sessions
+                    .insert((msg.1.into(), msg.0), VoiceSession { key: msg.2 });
             }
         }
 
@@ -668,25 +664,192 @@ mod tests {
             controller.do_send(AddVoiceSession(6, "a", key.clone()));
             controller.do_send(RemoveDevice(key.clone()));
             // The stopping actor ends the session.
-            controller.do_send(DeviceEvent::Assistant(AssistantEvent::Finished {
-                entity_id: EntityKind::VoiceAssistant.entity_id(&key),
-                session_id: 6,
-            }));
+            controller.do_send(DeviceEvent::Assistant {
+                ws_id: "a".into(),
+                event: AssistantEvent::Finished {
+                    entity_id: EntityKind::VoiceAssistant.entity_id(&key),
+                    session_id: 6,
+                },
+            });
             settle(&controller, &[&a]).await;
             assert!(position(&a, |m| m["msg"] == "assistant_event").is_some());
-            assert!(!controller.send(HasVoiceSession(6)).await.expect("send"));
+            assert!(!has_voice_session(&controller, "a", 6).await);
         }
 
-        /// Returns `true` if the controller knows the voice session.
+        /// Returns `true` if the controller knows the voice session of Remote `.0` with id `.1`.
         #[derive(Message)]
         #[rtype(result = "bool")]
-        struct HasVoiceSession(u32);
+        struct HasVoiceSession(&'static str, u32);
 
         impl Handler<HasVoiceSession> for Controller {
             type Result = bool;
             fn handle(&mut self, msg: HasVoiceSession, _: &mut Context<Self>) -> bool {
-                self.voice_sessions.contains_key(&msg.0)
+                self.voice_sessions.contains_key(&(msg.0.into(), msg.1))
             }
+        }
+
+        /// Device key of the voice session of Remote `.0` with id `.1`. The audio of the session
+        /// goes to this device.
+        #[derive(Message)]
+        #[rtype(result = "Option<Arc<str>>")]
+        struct VoiceSessionDevice(&'static str, u32);
+
+        impl Handler<VoiceSessionDevice> for Controller {
+            type Result = Option<Arc<str>>;
+            fn handle(&mut self, msg: VoiceSessionDevice, _: &mut Context<Self>) -> Self::Result {
+                self.voice_sessions
+                    .get(&(msg.0.into(), msg.1))
+                    .map(|v| v.key.clone())
+            }
+        }
+
+        /// A voice command of Remote "a" with session id 9, for a device that does not answer.
+        async fn failing_voice_command(controller: &Addr<Controller>, key: &str, cmd_id: &str) {
+            let result = controller
+                .send(R2RequestMsg {
+                    ws_id: "a".into(),
+                    req_id: 3,
+                    request: R2Request::EntityCommand,
+                    msg_data: Some(json!({
+                        "entity_type": "voice_assistant",
+                        "entity_id": EntityKind::VoiceAssistant.entity_id(key),
+                        "cmd_id": cmd_id,
+                        "params": { "session_id": 9 },
+                    })),
+                })
+                .await
+                .expect("send");
+            assert!(result.is_err(), "{cmd_id}");
+        }
+
+        /// A failed voice command with the id of an active session leaves that session as it
+        /// is: its audio still goes to its device and its events to its Remote.
+        #[actix::test]
+        async fn failed_voice_command_keeps_the_active_session() {
+            let (controller, key, a) = single("voice-keep").await;
+            let device = || controller.send(VoiceSessionDevice("a", 9));
+            // A session on this device, then one on another device.
+            for active in [key.clone(), Arc::from("other")] {
+                controller.do_send(AddVoiceSession(9, "a", active.clone()));
+                for cmd_id in ["voice_end", "voice_start"] {
+                    failing_voice_command(&controller, &key, cmd_id).await;
+                    settle(&controller, &[&a]).await;
+                    assert_eq!(
+                        Some(active.clone()),
+                        device().await.expect("send"),
+                        "{cmd_id}"
+                    );
+                }
+            }
+            controller.do_send(DeviceEvent::Assistant {
+                ws_id: "a".into(),
+                event: AssistantEvent::Finished {
+                    entity_id: "voice_assistant.other".into(),
+                    session_id: 9,
+                },
+            });
+            settle(&controller, &[&a]).await;
+            assert_eq!(1, assistant_events(&a).len());
+            assert_eq!(None, device().await.expect("send"));
+
+            // Without an active session, a failed command leaves no session.
+            for cmd_id in ["voice_end", "voice_start"] {
+                failing_voice_command(&controller, &key, cmd_id).await;
+                settle(&controller, &[&a]).await;
+                assert_eq!(None, device().await.expect("send"), "{cmd_id}");
+            }
+        }
+
+        async fn has_voice_session(
+            controller: &Addr<Controller>,
+            ws_id: &'static str,
+            session_id: u32,
+        ) -> bool {
+            controller
+                .send(HasVoiceSession(ws_id, session_id))
+                .await
+                .expect("send")
+        }
+
+        fn assistant_events(remote: &TestRemote) -> Vec<Value> {
+            remote
+                .lock()
+                .expect("lock")
+                .iter()
+                .filter(|m| m["msg"] == "assistant_event")
+                .map(|m| m["msg_data"].clone())
+                .collect()
+        }
+
+        /// Two Remotes use the same voice session id for two devices: each session has its own
+        /// events, end and cleanup.
+        #[actix::test]
+        async fn equal_voice_session_ids_of_two_remotes_stay_apart() {
+            let (controller, key, a) = single("voice-two-remotes").await;
+            let b = connect(&controller, "b").await;
+            controller.do_send(AddVoiceSession(9, "a", "x".into()));
+            controller.do_send(AddVoiceSession(9, "b", "y".into()));
+            let event = |ws_id: &str, entity_id: &str, last: bool| {
+                let (entity_id, session_id) = (entity_id.into(), 9);
+                let event = if last {
+                    AssistantEvent::Finished {
+                        entity_id,
+                        session_id,
+                    }
+                } else {
+                    AssistantEvent::Ready {
+                        entity_id,
+                        session_id,
+                    }
+                };
+                DeviceEvent::Assistant {
+                    ws_id: ws_id.into(),
+                    event,
+                }
+            };
+            controller.do_send(event("b", "voice_assistant.y", false));
+            controller.do_send(event("a", "voice_assistant.x", false));
+            controller.do_send(event("b", "voice_assistant.y", true));
+            settle(&controller, &[&a, &b]).await;
+            assert_eq!(
+                vec![json!({ "type": "ready", "entity_id": "voice_assistant.x", "session_id": 9 })],
+                assistant_events(&a)
+            );
+            assert_eq!(
+                vec![
+                    json!({ "type": "ready", "entity_id": "voice_assistant.y", "session_id": 9 }),
+                    json!({ "type": "finished", "entity_id": "voice_assistant.y", "session_id": 9 }),
+                ],
+                assistant_events(&b)
+            );
+            assert!(has_voice_session(&controller, "a", 9).await, "not ended");
+            assert!(!has_voice_session(&controller, "b", 9).await);
+
+            // A failed `voice_start` of one Remote ends only its own session.
+            let start = controller.send(R2RequestMsg {
+                ws_id: "b".into(),
+                req_id: 3,
+                request: R2Request::EntityCommand,
+                msg_data: Some(json!({
+                    "entity_type": "voice_assistant",
+                    "entity_id": EntityKind::VoiceAssistant.entity_id(&key),
+                    "cmd_id": "voice_start",
+                    "params": { "session_id": 9 },
+                })),
+            });
+            assert!(start.await.expect("send").is_err(), "stopped device");
+            settle(&controller, &[&a, &b]).await;
+            assert!(has_voice_session(&controller, "a", 9).await);
+            assert!(!has_voice_session(&controller, "b", 9).await);
+
+            // A Remote that disconnects takes only its own sessions with it.
+            controller.do_send(AddVoiceSession(9, "b", "y".into()));
+            controller
+                .send(R2SessionDisconnect { id: "a".into() })
+                .await
+                .expect("send");
+            assert!(!has_voice_session(&controller, "a", 9).await);
+            assert!(has_voice_session(&controller, "b", 9).await);
         }
 
         #[actix::test]
@@ -716,7 +879,7 @@ mod tests {
             );
             settle(&controller, &[&a]).await;
             assert_eq!(before, a.lock().expect("lock").len(), "no message");
-            assert!(!controller.send(HasVoiceSession(9)).await.expect("send"));
+            assert!(!has_voice_session(&controller, "a", 9).await);
         }
 
         #[actix::test]
@@ -730,10 +893,13 @@ mod tests {
                 ws_id: "a".into(),
                 req_id: 7,
             }));
-            controller.do_send(DeviceEvent::Assistant(AssistantEvent::Finished {
-                entity_id: "voice_assistant.x".into(),
-                session_id: 1,
-            }));
+            controller.do_send(DeviceEvent::Assistant {
+                ws_id: "a".into(),
+                event: AssistantEvent::Finished {
+                    entity_id: "voice_assistant.x".into(),
+                    session_id: 1,
+                },
+            });
             settle(&controller, &[&a]).await;
             let reply = position(&a, |m| m["req_id"] == 7 && m["code"] == 200);
             let event = position(&a, |m| m["msg"] == "assistant_event");
@@ -750,17 +916,18 @@ mod tests {
             event(&controller, "c", R2Event::EnterStandby).await;
             controller.do_send(AddVoiceSession(2, "a", "x".into()));
             controller.do_send(AddVoiceSession(3, "c", "x".into()));
-            let finished = |session_id| {
-                DeviceEvent::Assistant(AssistantEvent::Finished {
+            let finished = |ws_id: &str, session_id| DeviceEvent::Assistant {
+                ws_id: ws_id.into(),
+                event: AssistantEvent::Finished {
                     entity_id: "voice_assistant.x".into(),
                     session_id,
-                })
+                },
             };
-            controller.do_send(finished(2));
-            controller.do_send(finished(3));
+            controller.do_send(finished("a", 2));
+            controller.do_send(finished("c", 3));
             // Unknown, or ended by the event before.
-            controller.do_send(finished(4));
-            controller.do_send(finished(2));
+            controller.do_send(finished("a", 4));
+            controller.do_send(finished("a", 2));
             settle(&controller, &[&a, &b, &c]).await;
             let events = |r: &TestRemote| -> Vec<Value> {
                 r.lock()
@@ -772,7 +939,7 @@ mod tests {
             };
             assert!(events(&c).is_empty(), "in standby");
             assert!(events(&b).is_empty(), "not its session");
-            assert!(!controller.send(HasVoiceSession(3)).await.expect("send"));
+            assert!(!has_voice_session(&controller, "c", 3).await);
             let a = events(&a);
             assert_eq!(1, a.len());
             assert_eq!("event", a[0]["kind"]);
@@ -795,7 +962,8 @@ mod tests {
             assert!(
                 request(&controller, "a", R2Request::SubscribeEvents)
                     .await
-                    .is_some()
+                    .is_none(),
+                "the controller sends the response itself"
             );
 
             let response = controller.send(R2RequestMsg {
@@ -973,6 +1141,43 @@ mod tests {
             settle(&controller, &[&a]).await;
             assert_eq!(1, changes(&a, &remote).len());
             assert_eq!(1, changes(&a, &player).len());
+        }
+
+        #[actix::test]
+        async fn subscribe_response_comes_before_the_changed_states() {
+            let (controller, key, a) = single("subscribe-order").await;
+            let player = EntityKind::MediaPlayer.entity_id(&key);
+            let remote = EntityKind::Remote.entity_id(&key);
+            request(&controller, "a", R2Request::GetEntityStates).await;
+            subscribe(&controller, "a", &player).await;
+            controller
+                .send(change_of(&key, EntityKind::Remote, "ON"))
+                .await
+                .expect("send");
+            let response = controller
+                .send(R2RequestMsg {
+                    ws_id: "a".into(),
+                    req_id: 9,
+                    request: R2Request::SubscribeEvents,
+                    msg_data: Some(json!({ "entity_ids": [remote] })),
+                })
+                .await
+                .expect("send")
+                .expect("ok");
+            assert!(
+                response.is_none(),
+                "the controller sends the response itself"
+            );
+            settle(&controller, &[&a]).await;
+            let resp = position(&a, |m| m["kind"] == "resp" && m["req_id"] == 9).expect("response");
+            let change = position(&a, |m| {
+                m["msg"] == "entity_change" && m["msg_data"]["entity_id"] == remote.as_str()
+            })
+            .expect("event");
+            assert!(
+                resp < change,
+                "response {resp} must come before the event {change}"
+            );
         }
 
         #[actix::test]

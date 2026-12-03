@@ -64,8 +64,8 @@ pub enum Call {
     PreviousChapter,
     Like,
     Dislike,
-    /// Account id and name.
-    SwitchAccount(String, String),
+    /// Account id.
+    SwitchAccount(String),
     PlaybackRate(f32),
     Sleep(Duration),
 }
@@ -147,18 +147,18 @@ impl Planner<'_> {
             Action::AppSwitcher => Call::AppSwitcher,
             Action::ContextMenu => Call::ContextMenu,
             Action::ControlCenter => Call::ControlCenter,
+            // The names are the unique names of the lists, so the index tells which entry.
             Action::SelectSource(name) => {
-                let app =
-                    s.apps.iter().find(|a| a.name == *name).ok_or_else(|| {
-                        ServiceError::BadRequest(format!("Unknown source: {name}"))
-                    })?;
-                Call::LaunchApp(app.bundle_id.clone())
+                let i = select::app_names(s)
+                    .iter()
+                    .position(|n| *n == *name)
+                    .ok_or_else(|| ServiceError::BadRequest(format!("Unknown source: {name}")))?;
+                Call::LaunchApp(s.apps[i].bundle_id.clone())
             }
             Action::SelectSoundMode(name) => {
-                let i = s
-                    .output_combos
+                let i = select::output_names(s)
                     .iter()
-                    .position(|c| c.name == *name)
+                    .position(|n| *n == *name)
                     .ok_or_else(|| {
                         ServiceError::BadRequest(format!("Unknown sound mode: {name}"))
                     })?;
@@ -222,29 +222,21 @@ impl Planner<'_> {
         if begin.is_none() && !action.ends_seek() {
             return;
         }
-        let active = self.seek.take();
         // The end actions send their own call. Also end the other one if it is active.
         let own = match action {
             Action::FastForwardEnd => Some(Seek::FastForward),
             Action::RewindEnd => Some(Seek::Rewind),
             _ => None,
         };
-        if own.is_some() {
-            match active {
-                Some(seek) if Some(seek) != own => out.push(match seek {
-                    Seek::FastForward => Call::EndFastForward,
-                    Seek::Rewind => Call::EndRewind,
-                }),
-                _ => {}
-            }
-            return;
-        }
-        match active {
-            Some(seek) if Some(seek) != begin => out.push(match seek {
+        // A begin of the active one does not end it.
+        let keep = own.or(begin);
+        if let Some(seek) = self.seek.take()
+            && Some(seek) != keep
+        {
+            out.push(match seek {
                 Seek::FastForward => Call::EndFastForward,
                 Seek::Rewind => Call::EndRewind,
-            }),
-            _ => {}
+            });
         }
     }
 
@@ -260,10 +252,7 @@ impl Planner<'_> {
             SelectKind::AudioLanguage => Call::EnableLanguage(s.audio_languages[i].clone()),
             SelectKind::Subtitles if i == 0 => Call::DisableSubtitles,
             SelectKind::Subtitles => Call::EnableLanguage(s.subtitle_languages[i - 1].clone()),
-            SelectKind::Account => {
-                let a = &s.accounts[i];
-                Call::SwitchAccount(a.id.clone(), a.name.clone())
-            }
+            SelectKind::Account => Call::SwitchAccount(s.accounts[i].id.clone()),
             SelectKind::Chapter => {
                 let start = s.chapters[i]
                     .start
@@ -402,7 +391,7 @@ impl Call {
             | Self::DisableSubtitles
             | Self::Like
             | Self::Dislike
-            | Self::SwitchAccount(..)
+            | Self::SwitchAccount(_)
             | Self::PlaybackRate(_) => true,
             Self::Volume(_, others) => others.is_empty(),
             _ => false,
@@ -497,7 +486,7 @@ pub async fn exec(tv: &AppleTv, call: Call) -> Result<(), ratv::Error> {
         Call::PreviousChapter => tv.previous_chapter().await,
         Call::Like => tv.set_liked(true).await,
         Call::Dislike => tv.set_disliked(true).await,
-        Call::SwitchAccount(id, _) => tv.switch_account(&id).await,
+        Call::SwitchAccount(id) => tv.switch_account(&id).await,
         Call::PlaybackRate(r) => tv.set_playback_rate(r).await,
         Call::Sleep(d) => {
             tokio::time::sleep(d).await;
@@ -523,6 +512,58 @@ mod tests {
             p.plan(a, &mut out).expect("plan");
         }
         out
+    }
+
+    #[test]
+    fn equal_names_select_their_own_entry() {
+        let app = |id: &str| AppInfo {
+            bundle_id: id.into(),
+            name: "TV".into(),
+        };
+        let mut s = Snapshot {
+            name: "Den".into(),
+            own_output_uid: Some("ATV".into()),
+            ..Snapshot::default()
+        };
+        s.set_apps(vec![app("a"), app("b")]);
+        s.set_airplay_devices(vec![
+            ("K1".into(), "Kitchen".into()),
+            ("K2".into(), "Kitchen".into()),
+        ]);
+        let account = |id: &str| crate::device::state::AccountInfo {
+            id: id.into(),
+            name: "Sam".into(),
+        };
+        s.set_accounts(vec![account("1"), account("2")]);
+        let option = |kind, name: &str| Action::Select(kind, SelectOp::Option(name.into()));
+        let calls = plan(
+            &s,
+            &mut None,
+            &[
+                Action::SelectSource("TV".into()),
+                Action::SelectSource("TV (2)".into()),
+                option(SelectKind::App, "TV (2)"),
+                Action::SelectSoundMode("Den, Kitchen".into()),
+                Action::SelectSoundMode("Den, Kitchen (2)".into()),
+                option(SelectKind::AudioOutput, "Den, Kitchen (2)"),
+                option(SelectKind::Account, "Sam"),
+                option(SelectKind::Account, "Sam (2)"),
+            ],
+        );
+        let outputs = |uid: &str| Call::SetOutputs(vec!["ATV".into(), uid.into()]);
+        assert_eq!(
+            vec![
+                Call::LaunchApp("a".into()),
+                Call::LaunchApp("b".into()),
+                Call::LaunchApp("b".into()),
+                outputs("K1"),
+                outputs("K2"),
+                outputs("K2"),
+                Call::SwitchAccount("1".into()),
+                Call::SwitchAccount("2".into()),
+            ],
+            calls
+        );
     }
 
     #[test]
