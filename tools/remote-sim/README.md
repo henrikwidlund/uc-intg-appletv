@@ -6,12 +6,15 @@ repository.
 
 It uses two pairings:
 
-- The driver pairing in `config.json`. `pair-driver` makes this file: it runs the setup of the
-  driver and asks for the PIN. An old file is kept as `config.json.old-<time>`.
-- A second connection with its own pairing. It reads the values of the Apple TV to compare them
-  with the driver. `pair` pairs it.
+- The driver pairing in `config.json`, or in the file of `--config <path>`. `pair-driver` makes
+  this file: it runs the setup of the driver and asks for the PIN. An old file is kept as
+  `<file>.old-<time>`.
+- A second connection with its own pairing in `remote-sim-credentials`, or in the file of
+  `--credentials <path>`. It reads the values of the Apple TV to compare them with the driver.
+  `pair` pairs it.
 
-Each pairing command adds a paired device on the Apple TV.
+Each pairing command adds a paired device on the Apple TV. A run uses the same `--config` and
+`--credentials` as the pairing commands.
 
 ```shell
 cargo build --manifest-path tools/remote-sim/Cargo.toml
@@ -34,9 +37,6 @@ Before each run and before `pair-driver`, remote-sim builds the driver with
 
 Before the run, start a movie with chapters and more than one audio or subtitle language in the
 Apple TV app.
-
-CI checks the format of the tool, runs clippy and runs its unit tests, but not the checks
-against an Apple TV.
 
 ## Checks
 
@@ -61,8 +61,8 @@ Some checks in detail:
   it presses BACK once.
 - `wake_home` pauses the video and presses Home. Then it checks that the driver shows no old item
   after a wake onto the Home Screen.
-- `siri_wake` tests Siri at wake in the _Auto_ mode. Siri over MRP does not work on tvOS 27 and
-  later.
+- `siri_wake` tests Siri at wake in the _Auto_ mode. Siri over MRP gave no answer on tvOS 27.2.1
+  in tests, so the check does not use it.
 - `siri_direct` sends the same audio to Siri through ratv directly, without the driver. This
   compares Siri with and without the driver.
 - `third_party` asks you to open YouTube and start a video. It checks that the driver shows its app
@@ -91,6 +91,14 @@ Some checks in detail:
   and `third_party` skip, and the other checks add a note to the result and compare less. Other
   errors fail the check. `power`, `siri_wake` and `siri_direct` do not open the second connection
   again: they need its Companion connection, which stays open in standby.
+- While MRP of the second connection is closed, a check does not compare the playback state, the
+  rate, now playing and the volume with it. The result then has the note "the second connection
+  has no MRP".
+- `volume` sends only volume_down, one time, so it cannot raise the volume. The driver must show
+  a lower volume within 5 s. The volume stays one step lower after the run. volume_up is not
+  tested. It skips without a command if the driver shows no volume control or the volume is 0.
+- A full connect of the driver means that Companion and MRP are open. A connect with one
+  protocol does not count.
 - `atv_restart` asks you to restart the Apple TV and measures the reconnect. It runs only with
   `--only atv_restart`.
 
@@ -128,8 +136,8 @@ The time of a step includes the time you need to answer.
 
 ## Choose checks
 
-- `--only a,b` and `--skip a,b` choose the checks. Both can be given more than once. Unknown step
-  names are refused.
+- `--only a,b` and `--skip a,b` choose the checks. Both can be given more than once. Spaces
+  around a name are ignored. Unknown step names are refused.
 - For example, `--only quick_wake` runs the quick standby and wake test, and `--skip debug_log`
   leaves out the driver restarts of `debug_log`.
 - `--only` also runs `setup`, `entities` and `states`, because the other checks need them. At the
@@ -139,9 +147,51 @@ The time of a step includes the time you need to answer.
 - `--no-power` skips the `power` check. `restore_power` still turns the Apple TV off at the end if
   it was off at the start. To keep the Apple TV on, add `--skip restore_power`.
 
+## Stop a run with Ctrl-C
+
+- The first Ctrl-C stops the check that runs, at the point where it waits, and no other check
+  starts. The tool says so on the terminal. The end steps `restore_power` and `log` still run,
+  unless `--skip` names them.
+- On macOS and Linux the driver has its own process group, so Ctrl-C goes only to the tool, not to
+  the driver. The tool stops the driver on each path.
+- Before the end steps, the tool gets the driver ready. If a Siri check has a voice session open,
+  it sends the end of the session first, so the driver releases Siri. Then it stops the driver,
+  writes back the `config.json` that it read after the `states` step, starts the driver again and
+  connects a new Remote, because the stopped check can leave the driver stopped or with another
+  configuration.
+- A stop before the end of `states` keeps `config.json` as it is. `restore_power` then does
+  nothing if the stop came before `states` read the power.
+- The report gets a `STOP` line for the stopped check, the summary ends with "stopped by Ctrl-C",
+  the results file is written and the exit code is 130.
+- The end steps only turn the Apple TV off if it was off at the start. An Apple TV that the
+  stopped check turned off stays off. What the stopped check changed is not set back, for
+  example the power, the playback, the playback speed, the app in front or a Siri answer on the
+  TV. Check these by hand. If the TV stays dimmed after a stopped Siri check, press Siri on a
+  remote, then Back twice.
+- A second Ctrl-C, or a first Ctrl-C while the end steps run, ends the tool at once: the driver
+  is stopped and the Apple TV may not be set back. Check the power by hand. The results file is
+  written with the checks until then, a `STOP` line for the check that ran, and a summary that
+  starts with "NOT COMPLETE" and names the signal. The exit code is 130.
+- SIGTERM, SIGHUP (for example a closed terminal) and SIGQUIT (Ctrl-\) end the tool at once in
+  the same way, with exit code 143, 129 or 131.
+- From the start of the driver until the first check, and in `pair-driver`, a Ctrl-C, SIGTERM,
+  SIGHUP or SIGQUIT stops the driver and ends the tool with the same exit codes. No results file
+  is written then. In `pair-driver` the tool names the files: the pairing file can be the old or
+  the new one, and after an accepted PIN the new pairing can be only in `<config>.tmp` or in the
+  `config.json` of the driver folder. During the driver build and in `pair`, no driver runs and
+  Ctrl-C ends the tool at once.
+- A Ctrl-C, SIGTERM, SIGHUP or SIGQUIT after the last step does not stop the end of the run: the
+  driver is stopped, the results file is written and the exit code is the code of the signal.
+  If the signal comes before the second connection is closed, the tool does not wait for that
+  close. If it comes before the driver is stopped, the summary names the signal, for example
+  "Ctrl-C after the last step". A signal while the results file is written is ignored.
+- A signal that the tool cannot take, for example SIGKILL, leaves the driver running. Stop it by
+  hand: it keeps the port.
+
 ## Results and log
 
-The results are saved to `test-results/remote-sim-results-<time>.md`.
+The results are saved to `test-results/remote-sim-results-<time>.md` in the root of the
+repository. If the file cannot be written, the tool prints the error.
 
 `RUST_LOG` is added to the driver log filter, and its values win, for example
 `RUST_LOG=ratv::mrp=trace`. The checks read debug lines of the driver, so a `RUST_LOG` must keep
@@ -162,13 +212,13 @@ error, and writes no `sim.log`.
 
 ## Checks of the tool
 
-CI checks the format of the tool, runs clippy and runs its unit tests, but not the checks against
-an Apple TV. Run the same checks after you change the tool:
+CI checks the format of the tool, runs clippy, runs its unit tests and builds its docs, but does
+not run the checks against an Apple TV. Run the same checks after you change the tool:
 
 ```shell
 cargo fmt --all --check --manifest-path tools/remote-sim/Cargo.toml
 cargo clippy --locked --all-targets --manifest-path tools/remote-sim/Cargo.toml -- -D warnings
-cargo test --locked --manifest-path tools/remote-sim/Cargo.toml
+cargo test --locked --no-fail-fast --manifest-path tools/remote-sim/Cargo.toml
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --document-private-items \
   --manifest-path tools/remote-sim/Cargo.toml
 ```

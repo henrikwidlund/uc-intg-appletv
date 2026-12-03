@@ -1,7 +1,14 @@
 // Copyright (c) 2026 Henrik Widlund
 // SPDX-License-Identifier: MPL-2.0
 
-//! The driver as a child process. mDNS is off, so the driver needs no root rights.
+//! The driver as a child process. It listens on 127.0.0.1 only and does not publish itself with
+//! mDNS.
+//!
+//! On unix the child has its own process group, so a Ctrl-C on the terminal goes only to this
+//! tool. The tool must stop the child on every path: [`Driver::stop`] before a process exit, and
+//! the kill when the [`Driver`] is dropped, also when a panic unwinds. The tool takes SIGINT,
+//! SIGTERM, SIGHUP and SIGQUIT and stops the child. A signal that it cannot take, for example
+//! SIGKILL, leaves the child running.
 
 pub mod log;
 
@@ -79,21 +86,10 @@ impl Driver {
             .into_std()
             .await;
         self.log_start = self.log_len();
-        let mut command = Command::new(&self.bin);
-        command
-            .env("UC_CONFIG_HOME", &self.dir)
-            .env("UC_INTEGRATION_INTERFACE", "127.0.0.1")
-            .env("UC_INTEGRATION_HTTP_PORT", self.port.to_string())
-            .env("UC_DISABLE_MDNS_PUBLISH", "true");
-        match rust_log {
-            RustLog::Set => command.env("RUST_LOG", log_filter()),
-            RustLog::Unset => command.env_remove("RUST_LOG"),
-        };
-        let child = command
-            .stdin(Stdio::null())
+        let child = self
+            .command(rust_log)
             .stdout(log.try_clone()?)
             .stderr(log)
-            .kill_on_drop(true)
             .spawn()
             .map_err(|e| Fail::new(format!("cannot start {}: {e}", self.bin.display())))?;
         self.child = Some(child);
@@ -107,7 +103,7 @@ impl Driver {
             {
                 return Err(Fail::new(format!("the driver ended at start: {status}")));
             }
-            if TcpStream::connect(("127.0.0.1", self.port)).await.is_ok() {
+            if listens(self.port).await {
                 return Ok(());
             }
             if Instant::now() > deadline {
@@ -117,10 +113,36 @@ impl Driver {
         }
     }
 
+    /// The command that starts the driver, without its output. The child has no input, is
+    /// killed when it is dropped and, on unix, has its own process group.
+    fn command(&self, rust_log: RustLog) -> Command {
+        let mut command = Command::new(&self.bin);
+        command
+            .env("UC_CONFIG_HOME", &self.dir)
+            .env("UC_INTEGRATION_INTERFACE", "127.0.0.1")
+            .env("UC_INTEGRATION_HTTP_PORT", self.port.to_string())
+            .env("UC_DISABLE_MDNS_PUBLISH", "true");
+        match rust_log {
+            RustLog::Set => command.env(
+                "RUST_LOG",
+                log_filter(std::env::var("RUST_LOG").ok().as_deref()),
+            ),
+            RustLog::Unset => command.env_remove("RUST_LOG"),
+        };
+        command.stdin(Stdio::null()).kill_on_drop(true);
+        #[cfg(unix)]
+        command.process_group(0);
+        command
+    }
+
+    /// Kill the driver process and wait until it ended. Does nothing without one.
     pub async fn stop(&mut self) {
-        if let Some(mut child) = self.child.take() {
+        // The child stays in `self.child` until the kill is done: if this future is dropped
+        // while it waits, the next `stop` waits for the end of the same process.
+        if let Some(child) = self.child.as_mut() {
             let _ = child.kill().await;
         }
+        self.child = None;
     }
 
     pub fn alive(&mut self) -> bool {
@@ -161,20 +183,31 @@ impl Driver {
     }
 }
 
-/// Log filter of the driver. Checks read its info and debug lines. A `RUST_LOG` of the caller
-/// is added after the default, for example `ratv::mrp=trace`. A level in it for the same target,
-/// or a global level, replaces the one in the default.
-fn log_filter() -> String {
+/// Log filter of the driver. Checks read its info and debug lines. `caller` is the `RUST_LOG`
+/// of the caller. It is added after the default, for example `ratv::mrp=trace`. A level in it for
+/// the same target, or a global level, replaces the one in the default.
+fn log_filter(caller: Option<&str>) -> String {
     const DEFAULT: &str = "info,uc_intg_appletv=debug";
-    match std::env::var("RUST_LOG") {
-        Ok(caller) if !caller.is_empty() => format!("{DEFAULT},{caller}"),
+    match caller {
+        Some(caller) if !caller.is_empty() => format!("{DEFAULT},{caller}"),
         _ => DEFAULT.to_owned(),
+    }
+}
+
+/// True if a process listens on `port` on 127.0.0.1. A connect that the system gives `port` as
+/// its own port connects to itself without a listener: that does not count.
+async fn listens(port: u16) -> bool {
+    match TcpStream::connect(("127.0.0.1", port)).await {
+        Ok(stream) => stream
+            .local_addr()
+            .map_or(true, |local| local.port() != port),
+        Err(_) => false,
     }
 }
 
 /// Fails if a process listens on `port` on 127.0.0.1.
 pub async fn check_port_free(port: u16) -> Result<(), Fail> {
-    if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+    if listens(port).await {
         return Err(Fail::new(format!(
             "port {port} is used by another process. Stop it or use --port"
         )));
@@ -182,12 +215,19 @@ pub async fn check_port_free(port: u16) -> Result<(), Fail> {
     Ok(())
 }
 
+/// Held by each test that opens a port or starts a process. A process that starts while another
+/// test opens a socket can get a copy of the socket, and then the port stays in use after the
+/// test closed it.
+#[cfg(test)]
+pub static TEST_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[tokio::test]
     async fn a_used_port_is_not_taken_for_a_started_driver() {
+        let _serial = TEST_SERIAL.lock().await;
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .expect("bind");
@@ -212,6 +252,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_free_port_passes_and_a_missing_binary_fails() {
+        let _serial = TEST_SERIAL.lock().await;
         let port = free_port().await;
         assert!(check_port_free(port).await.is_ok());
         let dir = std::env::temp_dir().join(format!("remote-sim-bin-test-{}", std::process::id()));
@@ -229,9 +270,87 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The process group and the state of the process `pid` from `ps`. `None` if there is no such
+    /// process.
+    #[cfg(unix)]
+    fn ps(pid: u32) -> Option<(String, String)> {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "pgid=,stat=", "-p", &pid.to_string()])
+            .output()
+            .expect("ps");
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut words = text.split_whitespace();
+        Some((words.next()?.to_owned(), words.next()?.to_owned()))
+    }
+
+    /// True if the process `pid` is gone, or ended and waits for its parent.
+    #[cfg(unix)]
+    fn ended(pid: u32) -> bool {
+        ps(pid).is_none_or(|(_, state)| state.starts_with('Z'))
+    }
+
+    /// A child of the driver command of a program that runs until it is killed.
+    #[cfg(unix)]
+    fn endless_child(name: &str) -> (Driver, Child) {
+        let dir = std::env::temp_dir().join(format!("remote-sim-{name}-{}", std::process::id()));
+        let driver = Driver::new(Path::new("/usr/bin/yes"), &dir, 0);
+        let child = driver
+            .command(RustLog::Unset)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start yes");
+        (driver, child)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_child_has_its_own_process_group_and_stop_ends_it() {
+        let _serial = TEST_SERIAL.lock().await;
+        let (mut driver, child) = endless_child("group-test");
+        let pid = child.id().expect("pid");
+        driver.child = Some(child);
+        let (group, _) = ps(pid).expect("the child runs");
+        let (own, _) = ps(std::process::id()).expect("this process");
+        assert_eq!(pid.to_string(), group, "the child leads its own group");
+        assert_ne!(own, group, "not the group of this process");
+        assert!(driver.alive());
+        driver.stop().await;
+        assert!(driver.child.is_none());
+        assert!(ps(pid).is_none(), "stop waits for the end of the child");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dropped_driver_kills_the_child() {
+        let _serial = TEST_SERIAL.lock().await;
+        let (mut driver, child) = endless_child("drop-test");
+        let pid = child.id().expect("pid");
+        driver.child = Some(child);
+        assert!(!ended(pid));
+        drop(driver);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ended(pid) {
+            assert!(Instant::now() < deadline, "the child still runs");
+            sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[test]
+    fn caller_filter_is_added_after_the_default() {
+        let default = "info,uc_intg_appletv=debug";
+        assert_eq!(default, log_filter(None));
+        assert_eq!(default, log_filter(Some("")));
+        assert_eq!(
+            format!("{default},ratv::mrp=trace"),
+            log_filter(Some("ratv::mrp=trace"))
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn a_driver_that_ends_at_start_fails() {
+        let _serial = TEST_SERIAL.lock().await;
         let port = free_port().await;
         let dir = std::env::temp_dir().join(format!("remote-sim-end-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("test folder");

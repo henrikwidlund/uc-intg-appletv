@@ -92,15 +92,32 @@ pub async fn pair(address: IpAddr, file: &Path) -> Result<(), Fail> {
     Ok(())
 }
 
-/// Write a file that only the owner can read.
+/// Write a file that only the owner can read and write. On unix a new file is made with mode
+/// 600, and a file that is there gets mode 600 before the text is written.
 pub fn write_private(file: &Path, text: &str) -> Result<(), Fail> {
     use std::io::Write;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(file)?.write_all(text.as_bytes())?;
+    let mut file = options.open(file)?;
+    #[cfg(unix)]
+    file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    file.write_all(text.as_bytes())?;
     Ok(())
+}
+
+/// True if `state` shows that an item plays: playing, paused, interrupted or seeking.
+pub const fn plays(state: Option<PlaybackState>) -> bool {
+    matches!(
+        state,
+        Some(
+            PlaybackState::Playing
+                | PlaybackState::Paused
+                | PlaybackState::Interrupted
+                | PlaybackState::Seeking
+        )
+    )
 }
 
 impl Oracle {
@@ -154,54 +171,6 @@ impl Oracle {
         self.tv.last_power_state()
     }
 
-    pub fn now_playing(&self) -> NowPlaying {
-        self.tv.now_playing().borrow().clone()
-    }
-
-    /// Playback state, without a copy of now playing.
-    pub fn playback_state(&self) -> Option<PlaybackState> {
-        self.tv.now_playing().borrow().state
-    }
-
-    /// Playback rate, without a copy of now playing.
-    pub fn rate(&self) -> Option<f32> {
-        self.tv.now_playing().borrow().rate
-    }
-
-    /// Set the playback rate on the Apple TV, like the speed menu of the player.
-    pub async fn set_rate(&self, rate: f32) -> Result<(), ratv::Error> {
-        self.tv.set_playback_rate(rate).await
-    }
-
-    /// True if ratv sends `rate`: the app lists it and has the rate command enabled.
-    pub fn accepts_rate(&self, rate: f32) -> bool {
-        self.tv.now_playing().borrow().accepts_rate(rate)
-    }
-
-    /// Normal playback speeds that the app lists. Empty if the app lists no normal speed other
-    /// than 1.0.
-    pub fn playback_speeds(&self) -> Vec<f32> {
-        self.tv.now_playing().borrow().playback_speeds()
-    }
-
-    /// Whether the app lists `command`, `None` without a command list. Without a copy of now
-    /// playing.
-    pub fn listed(&self, command: Command) -> Option<bool> {
-        self.tv.now_playing().borrow().listed(command)
-    }
-
-    /// Shuffle and repeat modes, without a copy of now playing.
-    pub fn shuffle_repeat(&self) -> Modes {
-        let rx = self.tv.now_playing();
-        let np = rx.borrow();
-        (np.shuffle, np.repeat)
-    }
-
-    /// All rates that the app lists for the rate command, also scan rates.
-    pub fn supported_rates(&self) -> Vec<f32> {
-        self.tv.now_playing().borrow().supported_rates.clone()
-    }
-
     /// Send speech to Siri over this connection, not through the driver, like the `remote`
     /// example of ratv: Companion if it is open, else MRP. One chunk of 100 ms every 100 ms.
     /// Returns the protocol and the number of samples pushed to ratv (ratv may still hold up to
@@ -249,24 +218,102 @@ impl Oracle {
         self.tv.is_open(Protocol::Mrp)
     }
 
-    /// What the current item lacks for `need`. `None` if it has all of it. Needs MRP.
-    pub fn missing(&self, need: Content) -> Option<String> {
-        if !self.tv.is_open(Protocol::Mrp) {
-            return Some(NO_ORACLE_MRP.into());
-        }
-        let rx = self.tv.now_playing();
+    /// The values that need MRP. `None` while the MRP connection is closed.
+    pub fn mrp(&self) -> Option<MrpView<'_>> {
+        self.has_mrp().then_some(MrpView(self))
+    }
+
+    /// The media control flags from Companion. `None` if Companion does not say.
+    pub fn media_flags(&self) -> Option<u32> {
+        self.tv.media_controls().map(|f| f.0)
+    }
+
+    /// True if the Apple TV shows the Home Screen (no app shows a player) and nothing plays. The
+    /// driver then clears an old paused item. False if Companion does not say. The media control
+    /// flags and the playback state both come over Companion, so this needs no MRP.
+    pub fn home_screen(&self) -> bool {
+        self.tv.media_controls().is_some_and(|f| f.0 == 0)
+            && self.tv.now_playing().borrow().state != Some(PlaybackState::Playing)
+    }
+
+    /// Name of the app with this bundle id.
+    pub fn app_name(&self, bundle_id: &str) -> Option<&str> {
+        self.apps
+            .iter()
+            .find(|a| a.bundle_id == bundle_id)
+            .map(|a| a.name.as_str())
+    }
+}
+
+/// The values of the second connection that need its MRP connection: now playing with the
+/// playback state, the rate, the app, the item and the command list, and the volume. ratv gives
+/// some of them over Companion too, but with fewer fields, and it keeps the last volume after MRP
+/// closes. Only [`Oracle::mrp`] makes a view, and only while MRP is open, so a check cannot read
+/// these values without a look at MRP. A view is for one read: get a new one after a wait.
+#[derive(Clone, Copy)]
+pub struct MrpView<'a>(&'a Oracle);
+
+impl<'a> MrpView<'a> {
+    /// The second connection of this view, for the values that do not need MRP.
+    pub const fn oracle(self) -> &'a Oracle {
+        self.0
+    }
+
+    /// A copy of now playing.
+    pub fn now_playing(self) -> NowPlaying {
+        self.0.tv.now_playing().borrow().clone()
+    }
+
+    /// Playback state, without a copy of now playing.
+    pub fn playback_state(self) -> Option<PlaybackState> {
+        self.0.tv.now_playing().borrow().state
+    }
+
+    /// Playback rate, without a copy of now playing.
+    pub fn rate(self) -> Option<f32> {
+        self.0.tv.now_playing().borrow().rate
+    }
+
+    /// Set the playback rate on the Apple TV, like the speed menu of the player.
+    pub async fn set_rate(self, rate: f32) -> Result<(), ratv::Error> {
+        self.0.tv.set_playback_rate(rate).await
+    }
+
+    /// True if ratv sends `rate`: the app lists it and has the rate command enabled.
+    pub fn accepts_rate(self, rate: f32) -> bool {
+        self.0.tv.now_playing().borrow().accepts_rate(rate)
+    }
+
+    /// Normal playback speeds that the app lists. Empty if the app lists no normal speed other
+    /// than 1.0.
+    pub fn playback_speeds(self) -> Vec<f32> {
+        self.0.tv.now_playing().borrow().playback_speeds()
+    }
+
+    /// Whether the app lists `command`, `None` without a command list. Without a copy of now
+    /// playing.
+    pub fn listed(self, command: Command) -> Option<bool> {
+        self.0.tv.now_playing().borrow().listed(command)
+    }
+
+    /// Shuffle and repeat modes, without a copy of now playing.
+    pub fn shuffle_repeat(self) -> Modes {
+        let rx = self.0.tv.now_playing();
+        let np = rx.borrow();
+        (np.shuffle, np.repeat)
+    }
+
+    /// All rates that the app lists for the rate command, also scan rates.
+    pub fn supported_rates(self) -> Vec<f32> {
+        self.0.tv.now_playing().borrow().supported_rates.clone()
+    }
+
+    /// What the current item lacks for `need`. `None` if it has all of it.
+    pub fn missing(self, need: Content) -> Option<String> {
+        let rx = self.0.tv.now_playing();
         let np = rx.borrow();
         let mut out = Vec::new();
-        let plays = matches!(
-            np.state,
-            Some(
-                PlaybackState::Playing
-                    | PlaybackState::Paused
-                    | PlaybackState::Interrupted
-                    | PlaybackState::Seeking
-            )
-        );
-        if !plays {
+        if !plays(np.state) {
             out.push("nothing plays");
         }
         let item = np.title.as_deref().is_some_and(|t| !t.is_empty());
@@ -305,17 +352,14 @@ impl Oracle {
     }
 
     /// True if now playing has an item: item metadata, an artwork id, an artwork URL or image
-    /// data. `None` without now playing or without MRP: Companion alone can have no title while
-    /// an item plays. It does not copy now playing. The artwork rule of the driver uses fewer
-    /// fields: it has no radio station, content id, artwork URL or image data.
-    pub fn has_item(&self) -> Option<bool> {
-        if !self.tv.is_open(Protocol::Mrp) {
-            return None;
-        }
-        let rx = self.tv.now_playing();
+    /// data. It needs MRP: Companion alone can have no title while an item plays. It does not
+    /// copy now playing. The artwork rule of the driver uses fewer fields: it has no radio
+    /// station, content id, artwork URL or image data.
+    pub fn has_item(self) -> bool {
+        let rx = self.0.tv.now_playing();
         let np = rx.borrow();
         let text = |v: &Option<String>| v.as_deref().is_some_and(|t| !t.is_empty());
-        let item = [
+        [
             &np.title,
             &np.subtitle,
             &np.artist,
@@ -328,101 +372,69 @@ impl Oracle {
         .any(text)
             || np.artwork_id.is_some()
             || np.artwork_url.is_some()
-            || np.artwork_data.is_some();
-        Some(item)
+            || np.artwork_data.is_some()
     }
 
-    /// Number of audio and subtitle languages. It does not copy now playing. `None` without
-    /// MRP: Companion has no languages.
-    pub fn language_counts(&self) -> Option<(usize, usize)> {
-        if !self.tv.is_open(Protocol::Mrp) {
-            return None;
-        }
-        let rx = self.tv.now_playing();
+    /// Number of audio and subtitle languages. It does not copy now playing. It needs MRP:
+    /// Companion has no languages.
+    pub fn language_counts(self) -> (usize, usize) {
+        let rx = self.0.tv.now_playing();
         let np = rx.borrow();
-        Some((np.audio_languages.len(), np.subtitle_languages.len()))
+        (np.audio_languages.len(), np.subtitle_languages.len())
     }
 
     /// True if the Apple TV sets the live flag. This is only the device flag, not the rule of
     /// the `is_live` sensor of the driver.
-    pub fn is_live(&self) -> bool {
-        self.tv.now_playing().borrow().is_live == Some(true)
+    pub fn is_live(self) -> bool {
+        self.0.tv.now_playing().borrow().is_live == Some(true)
     }
 
     /// What plays now, for example `'Downsizing' (TV)`. `None` if nothing plays.
-    pub fn now_text(&self) -> Option<String> {
-        let rx = self.tv.now_playing();
+    pub fn now_text(self) -> Option<String> {
+        let rx = self.0.tv.now_playing();
         let np = rx.borrow();
-        let plays = matches!(
-            np.state,
-            Some(
-                PlaybackState::Playing
-                    | PlaybackState::Paused
-                    | PlaybackState::Interrupted
-                    | PlaybackState::Seeking
-            )
-        );
-        if !plays {
+        if !plays(np.state) {
             return None;
         }
         let title = match np.title.as_deref().filter(|t| !t.is_empty()) {
             Some(t) => format!("'{t}'"),
             None => "an item without a title".to_owned(),
         };
-        Some(match np.app.as_deref().and_then(|b| self.app_name(b)) {
+        Some(match np.app.as_deref().and_then(|b| self.0.app_name(b)) {
             Some(app) => format!("{title} ({app})"),
             None => title,
         })
     }
 
-    /// The media control flags from Companion. `None` if Companion does not say.
-    pub fn media_flags(&self) -> Option<u32> {
-        self.tv.media_controls().map(|f| f.0)
-    }
-
-    /// True if the Apple TV shows the Home Screen (no app shows a player) and nothing plays. The
-    /// driver then clears an old paused item. False if Companion does not say.
-    pub fn home_screen(&self) -> bool {
-        self.tv.media_controls().is_some_and(|f| f.0 == 0)
-            && self.playback_state() != Some(PlaybackState::Playing)
-    }
-
     /// Name of the app that plays now, with the state Playing. A paused item can be an old
     /// item of another app, for example Music after the TV app stopped. Without a copy.
-    pub fn active_app(&self) -> Option<&str> {
-        let rx = self.tv.now_playing();
+    pub fn active_app(self) -> Option<&'a str> {
+        let rx = self.0.tv.now_playing();
         let np = rx.borrow();
         if np.state != Some(PlaybackState::Playing) {
             return None;
         }
-        self.app_name(np.app.as_deref()?)
+        self.0.app_name(np.app.as_deref()?)
     }
 
     /// Name of the app that plays, without a copy of now playing.
-    pub fn playing_app(&self) -> Option<&str> {
-        let rx = self.tv.now_playing();
+    pub fn playing_app(self) -> Option<&'a str> {
+        let rx = self.0.tv.now_playing();
         let np = rx.borrow();
-        self.app_name(np.app.as_deref()?)
+        self.0.app_name(np.app.as_deref()?)
     }
 
     /// App of now playing: its name, or the bundle id when the app list does not have it.
-    pub fn app_text(&self) -> Option<String> {
-        let rx = self.tv.now_playing();
+    pub fn app_text(self) -> Option<String> {
+        let rx = self.0.tv.now_playing();
         let np = rx.borrow();
         let id = np.app.as_deref()?;
-        Some(self.app_name(id).unwrap_or(id).to_owned())
+        Some(self.0.app_name(id).unwrap_or(id).to_owned())
     }
 
-    pub fn volume(&self) -> Option<Volume> {
-        self.tv.volume().map(|rx| rx.borrow().clone())
-    }
-
-    /// Name of the app with this bundle id.
-    pub fn app_name(&self, bundle_id: &str) -> Option<&str> {
-        self.apps
-            .iter()
-            .find(|a| a.bundle_id == bundle_id)
-            .map(|a| a.name.as_str())
+    /// Volume and mute state. After MRP closes, ratv keeps the last value.
+    pub fn volume(self) -> Option<Volume> {
+        self.0.tv.volume().map(|rx| rx.borrow().clone())
     }
 }
 
@@ -431,5 +443,37 @@ fn ensure_protocols(tv: &AppleTv) -> Result<(), Fail> {
         (true, true) => Ok(()),
         (false, _) => Err(Fail::new("the second connection has no Companion")),
         (_, false) => Err(Fail::new(NO_ORACLE_MRP)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn write_private_sets_mode_600_also_for_a_file_that_is_there() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("remote-sim-private-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("test folder");
+        let mode = |file: &Path| {
+            std::fs::metadata(file)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        let new = dir.join("new");
+        assert!(write_private(&new, "a").is_ok());
+        assert_eq!(0o600, mode(&new));
+        let old = dir.join("old");
+        std::fs::write(&old, "long old text").expect("write");
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o644)).expect("mode");
+        assert_eq!(0o644, mode(&old));
+        assert!(write_private(&old, "b").is_ok());
+        assert_eq!(0o600, mode(&old));
+        assert_eq!("b", std::fs::read_to_string(&old).expect("read"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

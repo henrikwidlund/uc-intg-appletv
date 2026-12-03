@@ -411,6 +411,13 @@ impl Client {
         Ok(())
     }
 
+    /// Forget the setup events that are not read yet. Returns how many there were.
+    pub fn clear_setup(&mut self) -> usize {
+        let count = self.setup.len();
+        self.setup.clear();
+        count
+    }
+
     /// The next `driver_setup_change` event.
     pub async fn next_setup(&mut self, secs: u64) -> Result<Value, Fail> {
         let deadline = Instant::now() + Duration::from_secs(secs);

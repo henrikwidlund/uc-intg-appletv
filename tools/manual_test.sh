@@ -26,7 +26,7 @@ set -u
 
 cd "$(dirname "$0")/.." || exit 1
 
-mkdir -p test-results
+mkdir -p test-results || exit 1
 RESULTS="$PWD/test-results/manual-test-results-$(date +%Y%m%d-%H%M%S).md"
 BIN="$PWD/target/release/uc-intg-appletv"
 DRIVER_PID=""
@@ -93,7 +93,8 @@ start_driver() {
         return
     fi
     stop_driver
-    UC_CONFIG_HOME="$CONFIG_DIR" RUST_LOG="${RUST_LOG:-$DRIVER_LOG_LEVEL}" "$BIN" >>"$LOG" 2>&1 &
+    # A RUST_LOG of the caller is added after the default, so its values win.
+    UC_CONFIG_HOME="$CONFIG_DIR" RUST_LOG="$DRIVER_LOG_LEVEL${RUST_LOG:+,$RUST_LOG}" "$BIN" >>"$LOG" 2>&1 &
     DRIVER_PID=$!
     sleep 1
     if kill -0 "$DRIVER_PID" 2>/dev/null; then
@@ -113,8 +114,12 @@ fake_ids() {
     else
         stop_driver
     fi
-    cp "$CONFIG_DIR/config.json" "$CONFIG_DIR/config.json.before-link-test"
-    python3 -I - "$CONFIG_DIR/config.json" <<'PY'
+    if ! cp "$CONFIG_DIR/config.json" "$CONFIG_DIR/config.json.before-link-test"; then
+        echo "Stored ids not replaced: no backup of config.json."
+        start_driver
+        return
+    fi
+    if ! python3 -I - "$CONFIG_DIR/config.json" <<'PY'
 import json, sys
 path = sys.argv[1]
 with open(path) as f:
@@ -125,7 +130,11 @@ for d in devices:
 with open(path, "w") as f:
     json.dump(devices, f, indent=2)
 PY
-    echo "Stored ids replaced. Backup: $CONFIG_DIR/config.json.before-link-test"
+    then
+        echo "Stored ids not replaced. Backup: $CONFIG_DIR/config.json.before-link-test"
+    else
+        echo "Stored ids replaced. Backup: $CONFIG_DIR/config.json.before-link-test"
+    fi
     start_driver
 }
 
@@ -231,9 +240,11 @@ read -r -p "Audio setup (for example HDMI with CEC, HDMI without CEC, AirPlay sp
 audio="${answer:-${audio:-unknown}}"
 printf '%s\n' "$atv" "$remote" "$audio" >"$SETUP_FILE"
 
+# The ratv rev that the driver builds with, from Cargo.lock.
+ratv_rev=$(awk '/^name = "ratv"$/ { f = 1 } f && /^$/ { exit } f && /^source/ { sub(/.*#/, ""); sub(/"$/, ""); print; exit }' Cargo.lock 2>/dev/null)
 save "# Manual test $(date '+%Y-%m-%d %H:%M')" "" \
     "- Driver: $(git describe --always --dirty 2>/dev/null || echo unknown)" \
-    "- ratv: $(git -C ../ratv describe --always --dirty 2>/dev/null || echo unknown)" \
+    "- ratv: ${ratv_rev:-unknown}" \
     "- Apple TV: $atv" \
     "- Remote: $remote" \
     "- Audio: $audio"

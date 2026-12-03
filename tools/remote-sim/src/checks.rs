@@ -7,9 +7,9 @@
 //! directly with Siri through the driver. `tools/manual_test.sh` has the steps that are not
 //! checked here yet.
 
-use crate::driver::log::{DriverLog, RawLog, driver_log, has_any, log_after};
+use crate::driver::log::{DriverLog, LogTail, RawLog, driver_log, has_any, log_after};
 use crate::driver::{Driver, LogMark, RustLog};
-use crate::oracle::{Content, Modes, NO_ORACLE_MRP, Oracle};
+use crate::oracle::{Content, Modes, MrpView, NO_ORACLE_MRP, Oracle, plays};
 use crate::ws::{Client, field_ids, field_value};
 use crate::{Check, Ctx, Fail};
 use actix_ws_client::WebSocketConfig;
@@ -86,7 +86,8 @@ const SIMPLE_COMMANDS: [&str; 20] = [
 /// Bundle id of Settings. It is on every Apple TV and plays nothing.
 const SETTINGS: &str = "com.apple.TVSettings";
 
-/// Longest entity id that the Remote accepts.
+/// Longest entity id that this driver uses. It is a rule of the driver (`MAX_ENTITY_ID_LEN` in
+/// `src/entities/mod.rs`), not a limit of the Remote.
 const MAX_ENTITY_ID_LEN: usize = 36;
 
 fn strings(v: &Value) -> Vec<String> {
@@ -188,7 +189,8 @@ fn closed_lines(driver: &Driver, mark: LogMark) -> String {
 /// Wait up to `secs` until a driver line after `mark` has `pattern` in its message.
 async fn wait_log(ctx: &mut Ctx, mark: LogMark, pattern: &str, secs: u64) -> Result<(), Fail> {
     let deadline = Instant::now() + Duration::from_secs(secs);
-    while !driver_log(&ctx.driver, mark).contains(pattern) {
+    let mut tail = LogTail::new(mark);
+    while !tail.read(&ctx.driver).contains(pattern) {
         ensure!(
             Instant::now() < deadline,
             "no driver log line with '{pattern}' in {secs} s"
@@ -205,15 +207,12 @@ fn oracle(ctx: &Ctx) -> Result<&Oracle, Fail> {
         .ok_or_else(|| Fail::skip("no second connection to compare with"))
 }
 
-/// The oracle with an open MRP connection, or a skip. The command list, shuffle, repeat and the
-/// rate come only over MRP, so read them through this.
-fn oracle_mrp(ctx: &Ctx) -> Result<&Oracle, Fail> {
-    let oracle = oracle(ctx)?;
-    if oracle.has_mrp() {
-        Ok(oracle)
-    } else {
-        Err(Fail::skip(NO_ORACLE_MRP))
-    }
+/// The MRP values of the second connection, or a skip without it or without its MRP. For a
+/// check that cannot go on without MRP: it sets a value over MRP, or its whole result needs the
+/// command list, shuffle, repeat or the rate. A check that goes on and only leaves out one
+/// compare uses [`compare_oracle`].
+fn oracle_mrp(ctx: &Ctx) -> Result<MrpView<'_>, Fail> {
+    oracle(ctx)?.mrp().ok_or_else(|| Fail::skip(NO_ORACLE_MRP))
 }
 
 /// Open the second connection again if its MRP or Companion is closed, for example after the
@@ -274,25 +273,44 @@ async fn start_setup(ctx: &mut Ctx, reconfigure: bool) -> Result<Value, Fail> {
     ctx.client.next_page(10).await
 }
 
+/// Abort the setup flow like a user on the Remote, then read events for 500 ms. Setup events
+/// from before the abort are dropped.
 async fn abort(ctx: &mut Ctx) -> Result<(), Fail> {
+    ctx.client.clear_setup();
     ctx.client
         .send(json!({
             "kind": "event",
             "msg": "abort_driver_setup",
             "cat": "DEVICE",
-            "msg_data": { "error": "USER_ABORT" },
+            // `IntegrationSetupError::Aborted` of uc_api.
+            "msg_data": { "error": "ABORTED" },
         }))
         .await?;
     ctx.client.listen_ms(500).await
 }
 
-/// Invalid input on the first setup pages shows the page again.
-pub async fn setup_input(ctx: &mut Ctx) -> Check {
+/// [`abort`] for a setup flow that waits for user input. Fails if a setup event comes in the
+/// 500 ms after the abort: the driver sends none.
+async fn abort_open_setup(ctx: &mut Ctx) -> Result<(), Fail> {
+    abort(ctx).await?;
+    let events = ctx.client.clear_setup();
+    ensure!(events == 0, "{events} setup events after the abort");
+    Ok(())
+}
+
+/// Start a first setup and check that the first page asks for a restore from a backup.
+async fn start_first_setup(ctx: &mut Ctx) -> Result<(), Fail> {
     let page = start_setup(ctx, false).await?;
     ensure!(
         field_ids(&page).contains(&"restore_from_backup".to_owned()),
         "first page: {page}"
     );
+    Ok(())
+}
+
+/// Invalid input on the first setup pages shows the page again.
+pub async fn setup_input(ctx: &mut Ctx) -> Check {
+    start_first_setup(ctx).await?;
     ctx.client
         .answer(json!({ "restore_from_backup": "false" }))
         .await?;
@@ -309,18 +327,14 @@ pub async fn setup_input(ctx: &mut Ctx) -> Check {
         field_ids(&again).contains(&"address".to_owned()),
         "no discover page after a bad address: {again}"
     );
-    abort(ctx).await?;
+    abort_open_setup(ctx).await?;
     Ok("bad address refused, setup aborted".into())
 }
 
 /// Pair the driver with the Apple TV at `--address` through the setup flow. The PIN is read
 /// from the terminal.
 pub async fn pair_driver(ctx: &mut Ctx) -> Check {
-    let page = start_setup(ctx, false).await?;
-    ensure!(
-        field_ids(&page).contains(&"restore_from_backup".to_owned()),
-        "first page: {page}"
-    );
+    start_first_setup(ctx).await?;
     ctx.client
         .answer(json!({ "restore_from_backup": "false" }))
         .await?;
@@ -343,7 +357,7 @@ pub async fn pair_driver(ctx: &mut Ctx) -> Check {
         field_ids(&page).contains(&"pin".to_owned()),
         "PIN page: {page}"
     );
-    println!("Type the PIN shown on the Apple TV and press Enter:");
+    crate::out("Type the PIN shown on the Apple TV and press Enter:");
     let pin = read_pin(ctx).await?;
     ctx.client.answer(json!({ "pin": pin })).await?;
     ctx.client.setup_done(30).await?;
@@ -410,6 +424,18 @@ enum Answer {
     NoTerminal,
 }
 
+impl Answer {
+    /// Why an [`Ask::Action`] is not done after this answer. `no_input` is the text for
+    /// [`Answer::NoInput`].
+    const fn not_done(self, no_input: &'static str) -> &'static str {
+        match self {
+            Self::NoInput => no_input,
+            Self::NoTerminal => NO_TERMINAL,
+            Self::Skip | Self::Done | Self::Yes | Self::No => "the owner skipped",
+        }
+    }
+}
+
 /// Kind of question to the owner.
 #[derive(Clone, Copy)]
 enum Ask {
@@ -453,8 +479,8 @@ async fn ask_hint(
     let keys = keys_text(kind);
     drop_typed_lines(ctx);
     match hint {
-        Some(hint) => println!("\n  >>> {text}\n  {hint}\n  {keys}"),
-        None => println!("\n  >>> {text}\n  {keys}"),
+        Some(hint) => crate::out(&format!("\n  >>> {text}\n  {hint}\n  {keys}")),
+        None => crate::out(&format!("\n  >>> {text}\n  {keys}")),
     }
     let answer = loop {
         let Some(line) = read_line(ctx).await? else {
@@ -462,7 +488,7 @@ async fn ask_hint(
         };
         match parse_answer(kind, &line) {
             Some(answer) => break answer,
-            None => println!("  Unknown answer. {keys}"),
+            None => crate::out(&format!("  Unknown answer. {keys}")),
         }
     };
     ctx.answers.push(format!("{text:?}: {answer:?}"));
@@ -504,12 +530,74 @@ fn has_mrp(ctx: &Ctx) -> bool {
     ctx.oracle.as_ref().is_some_and(Oracle::has_mrp)
 }
 
-/// What the second connection says is missing for `need`. `None` without it or its MRP.
-fn content_missing(ctx: &Ctx, need: Content) -> Option<String> {
-    ctx.oracle
-        .as_ref()
-        .filter(|o| o.has_mrp())
-        .and_then(|o| o.missing(need))
+/// Whether a helper compared a value with the second connection. The caller must use it: a
+/// result text can claim a value of the Apple TV only after [`Seen::Yes`].
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Seen {
+    /// The second connection showed the value.
+    Yes,
+    /// Nothing was compared: there is no second connection, or its MRP is closed. See
+    /// [`compare_oracle`].
+    NotCompared,
+}
+
+impl Seen {
+    /// For a caller whose result text does not claim this compare. A compare that was left out
+    /// because MRP is closed is in the note of the step result, see [`compare_oracle`].
+    const fn note_only(self) {}
+
+    /// `NotCompared` if this or `other` is.
+    const fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Yes, Self::Yes) => Self::Yes,
+            _ => Self::NotCompared,
+        }
+    }
+}
+
+/// The second connection for one compare of the playback state, the rate, now playing or the
+/// volume, in a check that goes on without the compare. `None` without it or without its MRP:
+/// these values are complete only over MRP, and the volume keeps its last value after MRP
+/// closes. A compare that is left out, because MRP is closed, adds a note to the step result.
+/// A check that cannot go on without MRP uses [`oracle_mrp`], which skips. The MRP values can
+/// be read only through an [`MrpView`], made by [`Oracle::mrp`]; these two are the usual way to
+/// get one.
+fn compare_oracle(ctx: &Ctx) -> Option<MrpView<'_>> {
+    let view = ctx.oracle.as_ref()?.mrp();
+    if view.is_none() {
+        ctx.no_mrp_compare.set(true);
+    }
+    view
+}
+
+/// What the second connection says about the content that a check needs.
+#[derive(Debug, PartialEq, Eq)]
+enum Shown {
+    /// MRP shows the content.
+    There,
+    /// MRP shows that this is missing.
+    Missing(String),
+    /// There is no second connection, or its MRP is closed.
+    NotKnown,
+}
+
+impl Shown {
+    /// From what is missing: `None` without a view of the MRP values, `Some(None)` if nothing
+    /// is missing.
+    fn of(missing: Option<Option<String>>) -> Self {
+        match missing {
+            None => Self::NotKnown,
+            Some(None) => Self::There,
+            Some(Some(missing)) => Self::Missing(missing),
+        }
+    }
+}
+
+/// What the second connection says about `need`. A closed MRP adds the note of
+/// [`compare_oracle`] to the step result.
+fn content_shown(ctx: &Ctx, need: Content) -> Shown {
+    Shown::of(compare_oracle(ctx).map(|o| o.missing(need)))
 }
 
 /// True if stdin is a terminal, so the owner can answer.
@@ -518,14 +606,14 @@ pub fn terminal() -> bool {
     std::io::stdin().is_terminal()
 }
 
-/// Wait up to `secs` until the second connection reports `need`. Returns what is still
-/// missing.
-async fn wait_content(ctx: &mut Ctx, need: Content, secs: u64) -> Result<Option<String>, Fail> {
+/// Wait up to `secs` until the second connection reports `need`. Returns what it shows at the
+/// end. It returns at once when the content is there or MRP is closed.
+async fn wait_content(ctx: &mut Ctx, need: Content, secs: u64) -> Result<Shown, Fail> {
     let deadline = Instant::now() + Duration::from_secs(secs);
     loop {
-        let missing = content_missing(ctx, need);
-        if missing.is_none() || Instant::now() >= deadline {
-            return Ok(missing);
+        let shown = content_shown(ctx, need);
+        if !matches!(shown, Shown::Missing(_)) || Instant::now() >= deadline {
+            return Ok(shown);
         }
         ctx.client.listen_ms(500).await?;
     }
@@ -534,7 +622,7 @@ async fn wait_content(ctx: &mut Ctx, need: Content, secs: u64) -> Result<Option<
 /// Remember the content as not started, with `reason`. Keeps the least content.
 fn decline(ctx: &mut Ctx, need: Content, reason: String) {
     // Nothing plays or no title: no content can be checked without the owner.
-    let need = if content_missing(ctx, Content::Playing).is_some() {
+    let need = if matches!(content_shown(ctx, Content::Playing), Shown::Missing(_)) {
         Content::Playing
     } else {
         need
@@ -551,7 +639,8 @@ fn decline(ctx: &mut Ctx, need: Content, reason: String) {
 /// [`reopen_oracle`]. If that skips, it adds a note to the step result and goes on with what is
 /// open.
 /// Without the second connection or its MRP, only the driver state counts, at once, see
-/// [`need_playback`].
+/// [`need_playback`]. The same holds when MRP closes while the check waits for the content or
+/// for the owner.
 async fn need_content(ctx: &mut Ctx, need: Content, seen: PlaybackSeen) -> Result<(), Fail> {
     if ctx.oracle.is_some()
         && let Err(e) = reopen_oracle(ctx).await
@@ -565,8 +654,10 @@ async fn need_content(ctx: &mut Ctx, need: Content, seen: PlaybackSeen) -> Resul
     if !has_mrp(ctx) {
         return need_playback(ctx, seen);
     }
-    let Some(mut missing) = content_missing(ctx, need) else {
-        return content_found(ctx, need, seen).await;
+    let mut missing = match content_shown(ctx, need) {
+        Shown::There => return content_found(ctx, need, seen).await,
+        Shown::NotKnown => return need_playback(ctx, seen),
+        Shown::Missing(missing) => missing,
     };
     // Content that was not started before: do not ask again.
     if let Some((_, reason)) = ctx.declined.as_ref().filter(|(d, _)| *d <= need) {
@@ -575,13 +666,14 @@ async fn need_content(ctx: &mut Ctx, need: Content, seen: PlaybackSeen) -> Resul
     // Nothing plays or the item has no title, for example after Settings came to the front:
     // open the app that played.
     if let Some(app) = ctx.played_app.clone()
-        && content_missing(ctx, Content::Playing).is_some()
+        && matches!(content_shown(ctx, Content::Playing), Shown::Missing(_))
         && has_value(ctx, &ctx.mp(), "source_list", &app)
     {
         mp_command(ctx, "select_source", json!({ "source": app })).await?;
         match wait_content(ctx, need, 10).await? {
-            None => return content_found(ctx, need, seen).await,
-            Some(still) => missing = still,
+            Shown::There => return content_found(ctx, need, seen).await,
+            Shown::NotKnown => return need_playback(ctx, seen),
+            Shown::Missing(still) => missing = still,
         }
     }
     if !terminal() {
@@ -600,19 +692,16 @@ async fn need_content(ctx: &mut Ctx, need: Content, seen: PlaybackSeen) -> Resul
         let text = content_prompt(ctx, need, &missing);
         let answer = ask(ctx, keys, &text).await?;
         if answer != Answer::Done {
-            let why = match answer {
-                Answer::NoInput => "not started (no input)",
-                Answer::NoTerminal => NO_TERMINAL,
-                Answer::Skip | Answer::Done | Answer::Yes | Answer::No => "the owner skipped",
-            };
+            let why = answer.not_done("not started (no input)");
             let reason = format!("{why}: {}: {missing}", need.text());
             decline(ctx, need, reason.clone());
             return Err(Fail::skip(reason));
         }
         // Time for the new item to load.
         match wait_content(ctx, need, 5).await? {
-            None => return content_found(ctx, need, seen).await,
-            Some(still) => missing = still,
+            Shown::There => return content_found(ctx, need, seen).await,
+            Shown::NotKnown => return need_playback(ctx, seen),
+            Shown::Missing(still) => missing = still,
         }
         keys = Ask::Action {
             done: "check again",
@@ -624,33 +713,43 @@ async fn need_content(ctx: &mut Ctx, need: Content, seen: PlaybackSeen) -> Resul
 /// Prompt for missing content: what plays now, what is missing, and what to open.
 fn content_prompt(ctx: &Ctx, need: Content, missing: &str) -> String {
     let start = "in the Apple TV app, start it and wait until it plays.";
-    match ctx.oracle.as_ref().and_then(Oracle::now_text) {
-        Some(now) => format!(
+    match compare_oracle(ctx).map(MrpView::now_text) {
+        Some(Some(now)) => format!(
             "Now playing: {now}. It is not {}: {missing}. {} {start}",
             need.text(),
             need.open()
         ),
-        None => format!("Nothing plays. Open {} {start}", need.text()),
+        Some(None) => format!("Nothing plays. Open {} {start}", need.text()),
+        None => format!(
+            "It is not known what plays: {NO_ORACLE_MRP}. Open {} {start}",
+            need.text()
+        ),
     }
 }
 
-/// MRP of the second connection shows the content: remember its app, then wait for the driver,
-/// see [`driver_plays`].
+/// For the moment right after MRP of the second connection showed the content
+/// ([`Shown::There`]): remember its app, then wait for the driver, see [`driver_plays`].
 async fn content_found(ctx: &mut Ctx, need: Content, seen: PlaybackSeen) -> Result<(), Fail> {
     // Only an item that plays: a paused item can be an old item of another app. A paused movie
     // counts: chapters and languages rule out such an old item.
-    let app = ctx.oracle.as_ref().and_then(|o| {
+    let app = ctx.oracle.as_ref().and_then(Oracle::mrp).and_then(|o| {
         o.active_app()
             .or_else(|| (need == Content::Movie).then(|| o.playing_app()).flatten())
     });
     if let Some(app) = app {
         ctx.played_app = Some(app.to_owned());
     }
-    driver_plays(ctx, seen).await.map_err(|_| {
-        Fail::skip(format!(
-            "the Apple TV plays, the driver shows {} after 10 s",
-            mp_state(ctx)
-        ))
+    // Only the skip of `need_playback` gets this text: another error, for example a closed
+    // WebSocket, stays as it is.
+    driver_plays(ctx, seen).await.map_err(|e| {
+        if e.skip {
+            Fail::skip(format!(
+                "the second connection showed the content, the driver shows {} after 10 s",
+                mp_state(ctx)
+            ))
+        } else {
+            e
+        }
     })
 }
 
@@ -675,11 +774,7 @@ fn backup_text(ctx: &Ctx) -> Result<String, Fail> {
 /// First setup with the pairing of `--config`, through a restore.
 pub async fn setup_restore(ctx: &mut Ctx) -> Check {
     let backup = backup_text(ctx)?;
-    let page = start_setup(ctx, false).await?;
-    ensure!(
-        field_ids(&page).contains(&"restore_from_backup".to_owned()),
-        "first page: {page}"
-    );
+    start_first_setup(ctx).await?;
     ctx.client
         .answer(json!({ "debug_log": "true", "restore_from_backup": "true" }))
         .await?;
@@ -692,7 +787,11 @@ pub async fn setup_restore(ctx: &mut Ctx) -> Check {
     ctx.client
         .answer(json!({ "restore_data": "not a backup" }))
         .await?;
-    ctx.client.next_page(10).await?;
+    let again = ctx.client.next_page(10).await?;
+    ensure!(
+        field_ids(&again).contains(&"restore_data".to_owned()),
+        "no restore page after a wrong text: {again}"
+    );
     ctx.client.answer(json!({ "restore_data": backup })).await?;
     ctx.client.setup_done(20).await?;
     Ok("restored the pairing of the configuration file".into())
@@ -771,7 +870,8 @@ pub async fn states(ctx: &mut Ctx) -> Check {
             ctx.played_app = ctx
                 .oracle
                 .as_ref()
-                .and_then(Oracle::active_app)
+                .and_then(Oracle::mrp)
+                .and_then(MrpView::active_app)
                 .map(str::to_owned);
             driver_kept(ctx, mark)?;
             ensure!(
@@ -787,8 +887,10 @@ pub async fn states(ctx: &mut Ctx) -> Check {
 
 // ---------------------------------------------------------------- values
 
-/// Compare the driver values with the second connection. Returns the differences.
-async fn mismatches(ctx: &Ctx) -> Result<Vec<String>, Fail> {
+/// Compare the driver values with the second connection. Returns the differences, and
+/// [`Seen::NotCompared`] if the volume and now playing were left out because its MRP is closed:
+/// then only the power, the app list and the selects were compared.
+async fn mismatches(ctx: &Ctx) -> Result<(Vec<String>, Seen), Fail> {
     let oracle = oracle(ctx)?;
     let c = &ctx.client;
     let mp = ctx.mp();
@@ -800,10 +902,15 @@ async fn mismatches(ctx: &Ctx) -> Result<Vec<String>, Fail> {
         out.push(format!("state {state}, Apple TV awake {awake}"));
     }
 
-    volume_mismatches(ctx, oracle, &mut out);
-    if awake {
-        now_playing_mismatches(ctx, oracle, &mut out);
-    }
+    let seen = if let Some(oracle) = compare_oracle(ctx) {
+        volume_mismatches(ctx, oracle, &mut out);
+        if awake {
+            now_playing_mismatches(ctx, oracle, &mut out);
+        }
+        Seen::Yes
+    } else {
+        Seen::NotCompared
+    };
 
     let source = c.text(&mp, "source");
     for (entity, attr) in [
@@ -837,11 +944,11 @@ async fn mismatches(ctx: &Ctx) -> Result<Vec<String>, Fail> {
             out.push(format!("{id}: {current:?} is not an option"));
         }
     }
-    Ok(out)
+    Ok((out, seen))
 }
 
 /// Compare the volume values.
-fn volume_mismatches(ctx: &Ctx, oracle: &Oracle, out: &mut Vec<String>) {
+fn volume_mismatches(ctx: &Ctx, oracle: MrpView<'_>, out: &mut Vec<String>) {
     let c = &ctx.client;
     let mp = ctx.mp();
     let Some(volume) = oracle.volume() else {
@@ -874,10 +981,10 @@ fn volume_mismatches(ctx: &Ctx, oracle: &Oracle, out: &mut Vec<String>) {
 
 /// Compare the title and the app that plays. On the Home Screen with nothing playing, the driver
 /// clears an old paused item: an empty title or source is then accepted.
-fn now_playing_mismatches(ctx: &Ctx, oracle: &Oracle, out: &mut Vec<String>) {
+fn now_playing_mismatches(ctx: &Ctx, oracle: MrpView<'_>, out: &mut Vec<String>) {
     let c = &ctx.client;
     let mp = ctx.mp();
-    let home = oracle.home_screen();
+    let home = oracle.oracle().home_screen();
     let np = oracle.now_playing();
     let shown = c.text(&mp, "media_title");
     // Like the driver: an episode shows its own title, not the show name.
@@ -892,7 +999,7 @@ fn now_playing_mismatches(ctx: &Ctx, oracle: &Oracle, out: &mut Vec<String>) {
     {
         out.push(format!("media_title {shown:?}, Apple TV {title:?}"));
     }
-    if let Some(name) = np.app.as_deref().and_then(|b| oracle.app_name(b)) {
+    if let Some(name) = np.app.as_deref().and_then(|b| oracle.oracle().app_name(b)) {
         let source = c.text(&mp, "source");
         if source != name && !(home && cleared(c.attr(&mp, "source"))) {
             out.push(format!("source {source:?}, Apple TV {name:?}"));
@@ -900,13 +1007,14 @@ fn now_playing_mismatches(ctx: &Ctx, oracle: &Oracle, out: &mut Vec<String>) {
     }
 }
 
-/// Wait until the driver shows the values of the Apple TV.
-async fn verify(ctx: &mut Ctx, secs: u64) -> Result<(), Fail> {
+/// Wait until the driver shows the values of the Apple TV. Returns what [`mismatches`] compared
+/// in the read that showed no difference.
+async fn verify(ctx: &mut Ctx, secs: u64) -> Result<Seen, Fail> {
     let deadline = Instant::now() + Duration::from_secs(secs);
     loop {
-        let diff = mismatches(ctx).await?;
+        let (diff, seen) = mismatches(ctx).await?;
         if diff.is_empty() {
-            return Ok(());
+            return Ok(seen);
         }
         if Instant::now() >= deadline {
             return Err(Fail::new(diff.join("; ")));
@@ -918,7 +1026,7 @@ async fn verify(ctx: &mut Ctx, secs: u64) -> Result<(), Fail> {
 pub async fn values(ctx: &mut Ctx) -> Check {
     oracle(ctx)?;
     // Companion and MRP state comes at different times: compare after it settles.
-    verify(ctx, 5).await?;
+    verify(ctx, 5).await?.note_only();
     let mp = ctx.mp();
     let empty: Vec<&str> = SENSORS
         .iter()
@@ -988,7 +1096,7 @@ pub async fn standby(ctx: &mut Ctx) -> Check {
     let after = wait_available(ctx, 5).await?;
     let mut nothing = "";
     if ctx.oracle.is_some() {
-        verify(ctx, 5).await?;
+        verify(ctx, 5).await?.note_only();
         // `verify` does not see an old title when the Apple TV has none, and accepts the old
         // title on the Home Screen. The driver clears both after a new connection.
         let oracle = ctx.oracle.as_ref();
@@ -1010,7 +1118,7 @@ pub async fn standby(ctx: &mut Ctx) -> Check {
                 ctx.client.listen_ms(200).await?;
             }
             nothing = ", Home Screen and no old item is shown";
-        } else if oracle.and_then(Oracle::has_item) == Some(false) {
+        } else if compare_oracle(ctx).map(MrpView::has_item) == Some(false) {
             no_old_item(ctx).await?;
             nothing = ", nothing plays and no old item is shown";
         }
@@ -1093,9 +1201,9 @@ const CONNECTED_IN: &str = "] connected in ";
 /// Part of the driver log line when Companion connects first and MRP comes next.
 const MRP_NEXT: &str = ", MRP next";
 
-/// Parts of the one driver log line of a new connect: both protocols in one go, or Companion
-/// first with MRP next. A protocol that is added later logs `<protocol> connected in` without
-/// them.
+/// Parts of the one driver log line of a new connect: both protocols at the same time, or
+/// Companion first with MRP next. A protocol that is added later logs `<protocol> connected in`
+/// without them.
 const CONNECT_LINES: [&str; 2] = [CONNECTED_IN, MRP_NEXT];
 
 /// Checks the driver lines after the last `exit_standby` of [`quick_wake`]: exactly one connect,
@@ -1158,8 +1266,13 @@ pub async fn quick_wake(ctx: &mut Ctx) -> Check {
     ctx.client.refresh_states().await?;
     let state = wait_available(ctx, 5).await?;
     let values = if ctx.oracle.is_some() {
-        verify(ctx, 5).await?;
-        ", values agree with the second connection"
+        match verify(ctx, 5).await? {
+            Seen::Yes => ", values agree with the second connection",
+            Seen::NotCompared => {
+                ", power and apps agree with the second connection, the volume and now playing \
+                 are not compared"
+            }
+        }
     } else {
         ""
     };
@@ -1195,16 +1308,23 @@ async fn turn_on(ctx: &mut Ctx) -> Result<(), Fail> {
     Ok(())
 }
 
-/// Send `on` if the driver shows OFF and wait until it does not. Returns true if it sent `on`.
+/// True if the media player state `state` shows that the Apple TV is on: a text that is not
+/// OFF, UNAVAILABLE or UNKNOWN.
+fn is_on_state(state: &Value) -> bool {
+    state
+        .as_str()
+        .is_some_and(|s| !matches!(s, "OFF" | "UNAVAILABLE" | "UNKNOWN"))
+}
+
+/// Send `on` if the driver shows OFF and wait until it shows an on state, see [`is_on_state`].
+/// Returns true if it sent `on`.
 async fn driver_on(ctx: &mut Ctx) -> Result<bool, Fail> {
     if mp_state(ctx) != "OFF" {
         return Ok(false);
     }
     mp_command(ctx, "on", json!({})).await?;
     let mp = ctx.mp();
-    ctx.client
-        .wait_attr(&mp, "state", 15, |v| v != "OFF")
-        .await?;
+    ctx.client.wait_attr(&mp, "state", 15, is_on_state).await?;
     Ok(true)
 }
 
@@ -1223,18 +1343,14 @@ pub async fn power(ctx: &mut Ctx) -> Check {
     // that. A command other than power turns the Apple TV on first.
     let start = Instant::now();
     press(ctx, "HOME").await?;
-    ctx.client
-        .wait_attr(&mp, "state", 15, |v| v != "OFF")
-        .await?;
+    ctx.client.wait_attr(&mp, "state", 15, is_on_state).await?;
     let on = start.elapsed().as_millis();
     wait_power(ctx, true, 10).await?;
     mp_command(ctx, "toggle", json!({})).await?;
     ctx.client.wait_text(&mp, "state", 15, "OFF").await?;
     wait_power(ctx, false, 10).await?;
     mp_command(ctx, "toggle", json!({})).await?;
-    ctx.client
-        .wait_attr(&mp, "state", 15, |v| v != "OFF")
-        .await?;
+    ctx.client.wait_attr(&mp, "state", 15, is_on_state).await?;
     wait_power(ctx, true, 10).await?;
     Ok(format!(
         "off after {off} ms, on by HOME after {on} ms, toggle works"
@@ -1398,6 +1514,9 @@ pub async fn app_select(ctx: &mut Ctx) -> Check {
     ))
 }
 
+/// The driver sends volume_down and shows a lower volume. The check sends only volume_down, so
+/// it cannot raise the volume: the volume stays one step lower after the run. volume_up is not
+/// tested.
 pub async fn volume(ctx: &mut Ctx) -> Check {
     turn_on(ctx).await?;
     let mp = ctx.mp();
@@ -1406,7 +1525,8 @@ pub async fn volume(ctx: &mut Ctx) -> Check {
         // Volume keys go to the Apple TV, which drops them without volume control (CEC or a
         // receiver). There is nothing to check.
         return Err(Fail::skip(
-            "no volume control on the Apple TV (CEC or receiver needed)",
+            "the driver shows no volume control: its volume_control sensor is off (CEC or a \
+             receiver is needed)",
         ));
     }
     let before = ctx
@@ -1414,20 +1534,34 @@ pub async fn volume(ctx: &mut Ctx) -> Check {
         .attr(&mp, "volume")
         .and_then(Value::as_f64)
         .ok_or_else(|| Fail::new("no volume"))?;
-    mp_command(ctx, "volume_down", json!({})).await?;
-    ctx.client
-        .wait_attr(&mp, "volume", 5, |v| v.as_f64().is_some_and(|v| v < before))
-        .await?;
-    mp_command(ctx, "volume_up", json!({})).await?;
-    ctx.client
-        .wait_attr(&mp, "volume", 5, |v| {
-            v.as_f64().is_some_and(|v| (v - before).abs() <= 1.0)
-        })
-        .await?;
-    if ctx.oracle.is_some() {
-        verify(ctx, 3).await?;
+    // No command at volume 0: volume_down would change nothing.
+    if before <= 0.0 {
+        return Err(Fail::skip(
+            "the volume is 0, so volume_down changes nothing: set a volume above 0 before the run",
+        ));
     }
-    Ok(format!("volume {before} down and up"))
+    mp_command(ctx, "volume_down", json!({})).await?;
+    let lower = ctx
+        .client
+        .wait_attr(&mp, "volume", 5, |v| v.as_f64().is_some_and(|v| v < before))
+        .await;
+    let end = match lower {
+        Ok(end) => end.as_f64().unwrap_or_default(),
+        Err(e) => {
+            let now = ctx.client.text(&mp, "volume");
+            return Err(Fail::new(format!(
+                "no lower volume after volume_down: start value {before}, now {now}: {}",
+                e.msg
+            )));
+        }
+    };
+    if ctx.oracle.is_some() {
+        verify(ctx, 3).await?.note_only();
+    }
+    Ok(format!(
+        "volume {before} -> {end} after one volume_down. The volume stays one step lower: the \
+         check sends no volume_up"
+    ))
 }
 
 // ---------------------------------------------------------------- playback
@@ -1437,24 +1571,15 @@ pub async fn volume(ctx: &mut Ctx) -> Check {
 enum PlaybackSeen {
     /// Only the driver state counts.
     Driver,
-    /// The driver state, or the second connection when there is one. The driver can clear now
-    /// playing on the Home Screen while the Apple TV still has an item.
+    /// The driver state, or the second connection when there is one with an open MRP
+    /// connection. The driver can clear now playing on the Home Screen while the Apple TV still
+    /// has an item.
     DriverOrOracle,
 }
 
 fn need_playback(ctx: &Ctx, seen: PlaybackSeen) -> Result<(), Fail> {
     let oracle_plays = matches!(seen, PlaybackSeen::DriverOrOracle)
-        && ctx.oracle.as_ref().is_some_and(|o| {
-            matches!(
-                o.playback_state(),
-                Some(
-                    PlaybackState::Playing
-                        | PlaybackState::Paused
-                        | PlaybackState::Interrupted
-                        | PlaybackState::Seeking
-                )
-            )
-        });
+        && compare_oracle(ctx).is_some_and(|o| plays(o.playback_state()));
     if playing(ctx) || oracle_plays {
         Ok(())
     } else {
@@ -1466,32 +1591,36 @@ fn need_playback(ctx: &Ctx, seen: PlaybackSeen) -> Result<(), Fail> {
 }
 
 /// Wait until the second connection reports the playback state. Compared as media player
-/// states, so Paused also accepts Interrupted.
-async fn wait_playback(ctx: &mut Ctx, expected: PlaybackState) -> Result<(), Fail> {
-    let Some(oracle) = ctx.oracle.as_ref() else {
-        return Ok(());
-    };
+/// states, so Paused also accepts Interrupted. Without the second connection or its MRP, also
+/// when MRP closes during the wait, it returns [`Seen::NotCompared`] at once.
+async fn wait_playback(ctx: &mut Ctx, expected: PlaybackState) -> Result<Seen, Fail> {
     let deadline = Instant::now() + Duration::from_secs(5);
-    while entity_state(oracle.playback_state()) != entity_state(Some(expected)) {
+    loop {
+        let Some(oracle) = compare_oracle(ctx) else {
+            return Ok(Seen::NotCompared);
+        };
+        if entity_state(oracle.playback_state()) == entity_state(Some(expected)) {
+            return Ok(Seen::Yes);
+        }
         ensure!(
             Instant::now() < deadline,
             "the Apple TV is not {expected:?} after 5 s"
         );
         ctx.client.listen_ms(200).await?;
     }
-    Ok(())
 }
 
-/// Wait until the second connection reports the playback rate.
-async fn wait_rate(ctx: &mut Ctx, expected: f32) -> Result<(), Fail> {
-    let Some(oracle) = ctx.oracle.as_ref() else {
-        return Ok(());
-    };
+/// Wait until the second connection reports the playback rate. Without the second connection
+/// or its MRP, also when MRP closes during the wait, it returns [`Seen::NotCompared`] at once.
+async fn wait_rate(ctx: &mut Ctx, expected: f32) -> Result<Seen, Fail> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
+        let Some(oracle) = compare_oracle(ctx) else {
+            return Ok(Seen::NotCompared);
+        };
         let rate = oracle.rate();
         if rate.is_some_and(|r| same_rate(r, expected)) {
-            return Ok(());
+            return Ok(Seen::Yes);
         }
         ensure!(
             Instant::now() < deadline,
@@ -1558,7 +1687,7 @@ async fn bring_to_front(ctx: &mut Ctx, standby: bool, app: Option<String>) -> Re
     // Some apps close a paused player when opened: the state stays, the item is gone. Only the
     // second connection tells this apart. An empty title on the driver can also be an app that
     // sends no title, or a driver error that this check must find.
-    if ctx.oracle.as_ref().and_then(Oracle::has_item) == Some(false) {
+    if compare_oracle(ctx).map(MrpView::has_item) == Some(false) {
         wait_item_cleared(ctx, &mp, &app, &title).await?;
     }
     let now = ctx.client.text(&mp, "media_title");
@@ -1571,22 +1700,24 @@ async fn bring_to_front(ctx: &mut Ctx, standby: bool, app: Option<String>) -> Re
     })
 }
 
-/// The app for [`bring_to_front`]: `app`, else the app of now playing, else the source of the
-/// driver. An app that is not in the source list is a skip, or a FAIL when only the Apple TV
-/// names it and the list has entries.
+/// The app for [`bring_to_front`]: `app`, else the app of now playing of the second connection
+/// with MRP, else the source of the driver. An app that is not in the source list is a skip, or
+/// a FAIL when only the Apple TV names it and the list has entries.
 fn front_app(ctx: &Ctx, mp: &str, app: Option<String>) -> Result<String, Fail> {
     let device_app = app.clone().or_else(|| {
-        ctx.oracle
-            .as_ref()
-            .and_then(Oracle::playing_app)
+        compare_oracle(ctx)
+            .and_then(MrpView::playing_app)
             .map(str::to_owned)
     });
     let from_driver = device_app.is_none() || app.is_some();
     let app = device_app.unwrap_or_else(|| ctx.client.text(mp, "source"));
     if app.is_empty() {
-        return Err(Fail::skip(
-            "no app to open: the Apple TV and the driver name no app that plays",
-        ));
+        return Err(Fail::skip(if compare_oracle(ctx).is_some() {
+            "no app to open: the Apple TV and the driver name no app that plays"
+        } else {
+            "no app to open: the driver names no app that plays, and the Apple TV was not \
+             asked: no second connection with MRP"
+        }));
     }
     if has_value(ctx, mp, "source_list", &app) {
         return Ok(app);
@@ -1633,7 +1764,10 @@ async fn wait_front_state(
             // BUFFERING: a scan rate, or the item loads.
             "BUFFERING" => {
                 if Instant::now() >= deadline {
-                    return Err(Fail::skip("Apple TV stays in BUFFERING"));
+                    return Err(Fail::skip(format!(
+                        "the driver stays in BUFFERING, Apple TV: {}",
+                        device_text(compare_oracle(ctx).map(MrpView::playback_state))
+                    )));
                 }
                 if !rate_reset && scan_rate(ctx) {
                     rate_reset = true;
@@ -1653,10 +1787,21 @@ fn front_timeout(
     front_mark: LogMark,
     e: &Fail,
 ) -> Fail {
-    let device = ctx.oracle.as_ref().map(Oracle::playback_state);
+    let device = compare_oracle(ctx).map(MrpView::playback_state);
     let shown = mp_state(ctx);
-    if shown == "BUFFERING" && device.is_none_or(|d| d == Some(PlaybackState::Seeking)) {
-        return Fail::skip("Apple TV stays in BUFFERING");
+    if shown == "BUFFERING" {
+        match device {
+            Some(Some(PlaybackState::Seeking)) => {
+                return Fail::skip("Apple TV stays in BUFFERING");
+            }
+            None => {
+                return Fail::skip(
+                    "the driver stays in BUFFERING, the state of the Apple TV is not known: no \
+                     second connection with MRP",
+                );
+            }
+            Some(_) => {}
+        }
     }
     // The Home Screen clear stays until an app has media controls or now playing changes.
     let paused = device
@@ -1677,9 +1822,8 @@ fn front_timeout(
 
 /// The Apple TV plays at a rate other than 1x, for example while it scans forward.
 fn scan_rate(ctx: &Ctx) -> bool {
-    ctx.oracle
-        .as_ref()
-        .and_then(Oracle::rate)
+    compare_oracle(ctx)
+        .and_then(MrpView::rate)
         .is_some_and(|r| r > 0.0 && !same_rate(r, 1.0))
 }
 
@@ -1700,7 +1844,7 @@ async fn wait_item_cleared(ctx: &mut Ctx, mp: &str, app: &str, title: &str) -> R
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         // The Apple TV can send the item again: then check it as usual.
-        if ctx.oracle.as_ref().and_then(Oracle::has_item) != Some(false) {
+        if compare_oracle(ctx).map(MrpView::has_item) != Some(false) {
             return Ok(());
         }
         let no_title = cleared(ctx.client.attr(mp, "media_title"));
@@ -1736,16 +1880,17 @@ fn entity_state(state: Option<PlaybackState>) -> &'static str {
     }
 }
 
-/// Text for the state of the second connection: `None` when there is no second connection.
+/// Text for the state of the second connection: `None` when there is no second connection or
+/// it has no open MRP connection.
 fn device_text(device: Option<Option<PlaybackState>>) -> String {
     match device {
-        None => "no oracle".into(),
+        None => "not known: no second connection with MRP".into(),
         Some(None) => "oracle reports nothing".into(),
         Some(Some(state)) => format!("{state:?}"),
     }
 }
 
-/// What `wait_agree` accepts without the second connection.
+/// What `wait_agree` accepts without the second connection or without its MRP connection.
 #[derive(Clone, Copy)]
 enum NoOracle {
     /// Any driver state that does not change.
@@ -1792,7 +1937,7 @@ async fn wait_agree(
     let mut agreed: Option<(String, Instant)> = None;
     loop {
         let shown = mp_state(ctx);
-        let device = ctx.oracle.as_ref().map(Oracle::playback_state);
+        let device = compare_oracle(ctx).map(MrpView::playback_state);
         let expected = match device {
             Some(d) => entity_state(d),
             None => match no_oracle {
@@ -1841,26 +1986,30 @@ pub async fn playback(ctx: &mut Ctx) -> Check {
     let mp = ctx.mp();
     mp_command(ctx, "PAUSE", json!({})).await?;
     ctx.client.wait_text(&mp, "state", 5, "PAUSED").await?;
-    wait_playback(ctx, PlaybackState::Paused).await?;
+    wait_playback(ctx, PlaybackState::Paused).await?.note_only();
     ctx.client.listen_ms(TOGGLE_SETTLE_MS).await?;
     mp_command(ctx, "PLAY", json!({})).await?;
     ctx.client.wait_text(&mp, "state", 5, "PLAYING").await?;
-    wait_playback(ctx, PlaybackState::Playing).await?;
+    wait_playback(ctx, PlaybackState::Playing)
+        .await?
+        .note_only();
     ctx.client.listen_ms(TOGGLE_SETTLE_MS).await?;
     mp_command(ctx, "play_pause", json!({})).await?;
     ctx.client.wait_text(&mp, "state", 5, "PAUSED").await?;
-    wait_playback(ctx, PlaybackState::Paused).await?;
+    wait_playback(ctx, PlaybackState::Paused).await?.note_only();
     ctx.client.listen_ms(TOGGLE_SETTLE_MS).await?;
     mp_command(ctx, "play_pause", json!({})).await?;
     ctx.client.wait_text(&mp, "state", 5, "PLAYING").await?;
-    wait_playback(ctx, PlaybackState::Playing).await?;
+    wait_playback(ctx, PlaybackState::Playing)
+        .await?
+        .note_only();
 
     let duration = ctx
         .client
         .attr(&mp, "media_duration")
         .and_then(Value::as_f64)
         .unwrap_or_default();
-    let live = ctx.oracle.as_ref().is_some_and(Oracle::is_live);
+    let live = compare_oracle(ctx).is_some_and(MrpView::is_live);
     if live {
         notes.push("seek not tested: the Apple TV reports live content".into());
     } else if duration <= 0.0 {
@@ -1937,7 +2086,9 @@ pub async fn playback(ctx: &mut Ctx) -> Check {
         "PAUSED" | "BUFFERING" => {
             mp_command(ctx, "PLAY", json!({})).await?;
             let played = match ctx.client.wait_text(&mp, "state", 5, "PLAYING").await {
-                Ok(_) => wait_playback(ctx, PlaybackState::Playing).await,
+                Ok(_) => wait_playback(ctx, PlaybackState::Playing)
+                    .await
+                    .map(Seen::note_only),
                 Err(e) => Err(e),
             };
             played.map_err(|e| Fail::new(format!("PLAY before the speed step: {}", e.msg)))?;
@@ -1988,7 +2139,7 @@ pub async fn playback(ctx: &mut Ctx) -> Check {
             ctx.client
                 .wait_text(&speed, "current_option", 5, &other)
                 .await?;
-            wait_rate(ctx, rate).await?;
+            let seen = wait_rate(ctx, rate).await?;
             // A listed rate above 1x is a playback speed, not a scan: PLAYING, not BUFFERING.
             if rate > 1.0 {
                 let shown = wait_agree(
@@ -2005,7 +2156,7 @@ pub async fn playback(ctx: &mut Ctx) -> Check {
                     "state {shown} at {other}, expected PLAYING"
                 );
             }
-            Ok(())
+            Ok(seen)
         }
         .await;
         // Always go back to 1x, also after an error. The first error is returned.
@@ -2019,15 +2170,19 @@ pub async fn playback(ctx: &mut Ctx) -> Check {
             wait_rate(ctx, 1.0).await
         }
         .await;
-        tried?;
-        reset?;
-        notes.push(format!("speed {other} and back"));
+        let seen = tried?.and(reset?);
+        notes.push(match seen {
+            Seen::Yes => format!("speed {other} and back, the Apple TV shows the rates"),
+            Seen::NotCompared => format!(
+                "speed {other} and back on the driver, the rate of the Apple TV is not compared"
+            ),
+        });
         if rate <= 1.0 {
             notes.push("PLAYING above 1x not tested: no option above 1x".into());
         }
     }
     if ctx.oracle.is_some() {
-        verify(ctx, 3).await?;
+        verify(ctx, 3).await?.note_only();
     }
     Ok(notes.join(", "))
 }
@@ -2090,7 +2245,7 @@ pub async fn languages(ctx: &mut Ctx) -> Check {
         return Err(Fail::skip("subtitles are on Auto and were not swept"));
     }
     if !auto && swept_audio == 0 && subtitles == 0 {
-        let no_item = match ctx.oracle.as_ref().and_then(Oracle::has_item) {
+        let no_item = match compare_oracle(ctx).map(MrpView::has_item) {
             Some(item) => !item,
             None => ctx.client.text(&ctx.mp(), "media_title").is_empty(),
         };
@@ -2151,7 +2306,7 @@ async fn language_counts(ctx: &mut Ctx, subtitles_id: &str) -> Result<(usize, us
     let expected_subtitles = |n: usize| if n == 0 { 0 } else { n + 1 };
     let deadline = Instant::now() + Duration::from_secs(3);
     let (device, audio, shown_subtitles) = loop {
-        let device = ctx.oracle.as_ref().and_then(Oracle::language_counts);
+        let device = compare_oracle(ctx).map(MrpView::language_counts);
         let audio = count(&ctx.client, &audio_id);
         let shown_subtitles = count(&ctx.client, subtitles_id);
         let ok = device.is_none_or(|(a, s)| audio == a && shown_subtitles == expected_subtitles(s));
@@ -2239,12 +2394,18 @@ async fn wait_image(ctx: &mut Ctx, wait: bool) -> Result<String, Fail> {
     }
 }
 
+/// True if MRP of the second connection shows a video with artwork now. False without the
+/// second connection or its MRP.
+fn device_has_artwork(ctx: &Ctx) -> bool {
+    compare_oracle(ctx).is_some_and(|o| o.missing(Content::Video).is_none())
+}
+
 pub async fn artwork(ctx: &mut Ctx) -> Check {
     need_content(ctx, Content::Video, PlaybackSeen::Driver).await?;
     let url = wait_image(ctx, false).await?;
     if url.is_empty() {
         ensure!(
-            !has_mrp(ctx),
+            !device_has_artwork(ctx),
             "the Apple TV has artwork, the driver shows no image after 5 s"
         );
         return Err(Fail::skip("no artwork"));
@@ -2260,19 +2421,62 @@ pub async fn artwork(ctx: &mut Ctx) -> Check {
 
 // ---------------------------------------------------------------- at wake
 
-/// Parts of the driver log lines of a full connect: both protocols in one go, or MRP after
-/// Companion.
-const FULL_CONNECT: [&str; 2] = [CONNECTED_IN, MRP_CONNECTED];
+/// Part of the driver log line of each connect: a new connect, or protocols that are added to
+/// a connection.
+const CONNECTED: &str = " connected in ";
 
-/// Driver log line when MRP is added to a Companion connection.
-const MRP_CONNECTED: &str = "MRP connected in";
+/// Part of the driver log line at WARN for a protocol that is not open after a connect. The
+/// driver logs it right after the connect line.
+const PROTOCOL_MISSING: &str = "] not connected: ";
 
 /// Part of the driver log lines when a protocol does not connect.
 const DID_NOT_CONNECT: &str = "did not connect";
 
-/// True if a driver line of `log` shows a full connect.
+/// True if the driver lines of `log` show a full connect, with Companion and MRP open: the last
+/// connect line is not a Companion connect with MRP next, and no [`PROTOCOL_MISSING`] line comes
+/// after it.
 fn joined(log: &DriverLog) -> bool {
-    log.has_any(&FULL_CONNECT)
+    let mut full = false;
+    for line in log.entries() {
+        if line.message.contains(CONNECTED) {
+            full = !line.message.contains(MRP_NEXT);
+        } else if line.message.contains(PROTOCOL_MISSING) {
+            full = false;
+        }
+    }
+    full
+}
+
+/// Tells when a full connect in the driver log counts. The driver logs a protocol that is not
+/// connected right after the connect line, so a full connect counts when the next read of the
+/// log still shows it.
+#[derive(Default)]
+struct FullConnect {
+    /// The ms of the read that first showed the full connect.
+    seen: Option<u128>,
+}
+
+impl FullConnect {
+    /// Takes the result of [`joined`] for one read of the log. Returns the ms from `start` to
+    /// the first read that showed the full connect, when this read shows it again.
+    fn confirmed(&mut self, joined: bool, start: Instant) -> Option<u128> {
+        match (joined, self.seen) {
+            (true, Some(ms)) => Some(ms),
+            (true, None) => {
+                self.seen = Some(start.elapsed().as_millis());
+                None
+            }
+            (false, _) => {
+                self.seen = None;
+                None
+            }
+        }
+    }
+
+    /// True if one read showed a full connect and the next read must show it again.
+    const fn waits(&self) -> bool {
+        self.seen.is_some()
+    }
 }
 
 /// Send `enter_standby` like a Remote that sleeps. The driver closes its connection to the Apple
@@ -2290,12 +2494,14 @@ async fn wait_joined(
     secs: u64,
 ) -> Result<u128, Fail> {
     let deadline = start + Duration::from_secs(secs);
+    let mut tail = LogTail::new(mark);
+    let mut full = FullConnect::default();
     loop {
-        let log = driver_log(&ctx.driver, mark);
-        if joined(&log) {
-            return Ok(start.elapsed().as_millis());
+        let log = tail.read(&ctx.driver);
+        if let Some(ms) = full.confirmed(joined(log), start) {
+            return Ok(ms);
         }
-        if Instant::now() >= deadline {
+        if !full.waits() && Instant::now() >= deadline {
             let mut msg = format!("no full connect {secs} s after exit_standby");
             for line in log.lines_with(&[DID_NOT_CONNECT]) {
                 msg.push_str(" | ");
@@ -2334,13 +2540,15 @@ fn playback_of(state: &str) -> PlaybackState {
     }
 }
 
-/// Send PLAY or PAUSE until the driver and the Apple TV show `state`.
+/// Send PLAY or PAUSE and wait until the driver shows `state`, and the Apple TV too if the
+/// second connection has MRP.
 async fn set_play_state(ctx: &mut Ctx, state: &str) -> Result<(), Fail> {
     let mp = ctx.mp();
     let cmd = if state == "PLAYING" { "PLAY" } else { "PAUSE" };
     mp_command(ctx, cmd, json!({})).await?;
     ctx.client.wait_text(&mp, "state", 10, state).await?;
-    wait_playback(ctx, playback_of(state)).await
+    wait_playback(ctx, playback_of(state)).await?.note_only();
+    Ok(())
 }
 
 /// Driver log line when play_pause is sent again after a closed connection.
@@ -2424,7 +2632,7 @@ async fn wake_toggle(ctx: &mut Ctx) -> Check {
     ctx.client.refresh_states().await?;
     let mp = ctx.mp();
     ctx.client.wait_text(&mp, "state", 10, toggled).await?;
-    wait_playback(ctx, playback_of(toggled)).await?;
+    wait_playback(ctx, playback_of(toggled)).await?.note_only();
     // A second toggle comes within a short time.
     ctx.client.listen(3).await?;
     let log = driver_log(&ctx.driver, mark);
@@ -2454,7 +2662,7 @@ async fn wake_toggle(ctx: &mut Ctx) -> Check {
         shown == toggled,
         "state {shown} 3 s later, expected {toggled}"
     );
-    if let Some(o) = ctx.oracle.as_ref() {
+    if let Some(o) = compare_oracle(ctx) {
         let device = o.playback_state();
         ensure!(
             entity_state(device) == toggled,
@@ -2477,7 +2685,7 @@ pub async fn screensaver_play(ctx: &mut Ctx) -> Check {
     // The screensaver shows only in the Companion power state, the paused video only over MRP.
     // `need_content` goes on without them.
     reopen_oracle(ctx).await?;
-    if !oracle_mrp(ctx)?.has_companion() {
+    if !oracle_mrp(ctx)?.oracle().has_companion() {
         return Err(Fail::skip(
             "the second connection has no Companion: the screensaver is not seen",
         ));
@@ -2520,7 +2728,9 @@ async fn screensaver_toggle(ctx: &mut Ctx) -> Check {
     let start = Instant::now();
     mp_command(ctx, "play_pause", json!({})).await?;
     ctx.client.wait_text(&mp, "state", 10, "PLAYING").await?;
-    wait_playback(ctx, PlaybackState::Playing).await?;
+    wait_playback(ctx, PlaybackState::Playing)
+        .await?
+        .note_only();
     let took = start.elapsed().as_millis();
     // A second Menu would go back a screen and stop the video: it must still play 3 s later.
     ctx.client.listen(3).await?;
@@ -2538,7 +2748,7 @@ async fn screensaver_toggle(ctx: &mut Ctx) -> Check {
         shown == "PLAYING",
         "state {shown} 3 s later, expected PLAYING"
     );
-    if let Some(o) = ctx.oracle.as_ref() {
+    if let Some(o) = compare_oracle(ctx) {
         let device = o.playback_state();
         ensure!(
             entity_state(device) == "PLAYING",
@@ -2589,7 +2799,7 @@ pub async fn wake_artwork(ctx: &mut Ctx) -> Check {
     let before = wait_image(ctx, false).await?;
     if before.is_empty() {
         ensure!(
-            !has_mrp(ctx),
+            !device_has_artwork(ctx),
             "the Apple TV has artwork, the driver shows no image after 5 s"
         );
         return Err(Fail::skip("no artwork before the standby"));
@@ -2631,20 +2841,25 @@ pub async fn wake_artwork(ctx: &mut Ctx) -> Check {
 }
 
 /// Set the rate on the Apple TV, like the speed menu of the player. If tvOS refuses
-/// (`CommandFailed`) or ignores it, ask the owner to choose it on the TV. A closed second
-/// connection or a rate that the app does not list (ratv does not send it) skips. Other errors
-/// fail. `skip` is the text for the s key of that prompt.
+/// (`CommandFailed`) or ignores it, ask the owner to choose it on the TV. No second connection,
+/// a second connection without MRP or a rate that the app does not list (ratv does not send it)
+/// skips. Other errors fail. `skip` is the text for the s key of that prompt.
 /// Returns how the rate was set.
 async fn set_device_rate(
     ctx: &mut Ctx,
     rate: f32,
     skip: &'static str,
 ) -> Result<&'static str, Fail> {
-    let refused = match oracle(ctx)?.set_rate(rate).await {
+    let refused = match oracle_mrp(ctx)?.set_rate(rate).await {
         Ok(()) => match wait_rate(ctx, rate).await {
-            Ok(()) => return Ok("set by the second connection"),
+            Ok(Seen::Yes) => return Ok("set by the second connection"),
+            Ok(Seen::NotCompared) => {
+                return Err(Fail::skip(format!(
+                    "rate {rate} sent, not seen: {NO_ORACLE_MRP}"
+                )));
+            }
             Err(e) => {
-                let now = ctx.oracle.as_ref().and_then(Oracle::rate);
+                let now = compare_oracle(ctx).and_then(MrpView::rate);
                 match now.filter(|r| !same_rate(*r, 1.0)) {
                     // Another rate, for example a scan: end it with PLAY before the owner acts.
                     Some(other) => {
@@ -2675,10 +2890,13 @@ async fn set_device_rate(
         Answer::NoInput => return Err(Fail::skip(format!("{refused} (no input)"))),
         Answer::Skip | Answer::Yes | Answer::No => return Err(Fail::skip(refused)),
     }
-    wait_rate(ctx, rate)
-        .await
-        .map_err(|e| Fail::skip(format!("{refused}. Set on the TV: {}", e.msg)))?;
-    Ok("set on the TV")
+    match wait_rate(ctx, rate).await {
+        Ok(Seen::Yes) => Ok("set on the TV"),
+        Ok(Seen::NotCompared) => Err(Fail::skip(format!(
+            "{refused}. Set on the TV, not seen: {NO_ORACLE_MRP}"
+        ))),
+        Err(e) => Err(Fail::skip(format!("{refused}. Set on the TV: {}", e.msg))),
+    }
 }
 
 /// Speeds set on the Apple TV: 1.5x shows PLAYING, 2x is shown as information.
@@ -2702,7 +2920,7 @@ pub async fn speed(ctx: &mut Ctx) -> Check {
 /// The rates of [`speed`]. `paused`: send PLAY first.
 async fn speeds(ctx: &mut Ctx, paused: bool) -> Check {
     // ratv sends only rates that the app lists, and only with the rate command enabled.
-    let oracle = oracle(ctx)?;
+    let oracle = oracle_mrp(ctx)?;
     if !oracle.accepts_rate(1.5) {
         return Err(Fail::skip(format!(
             "the app does not accept 1.5x, its speeds: {:?}",
@@ -2729,14 +2947,21 @@ async fn speeds(ctx: &mut Ctx, paused: bool) -> Check {
             "state {shown} at 1.5x, expected PLAYING"
         );
         let mut notes = vec![format!("1.5x PLAYING ({how})")];
-        if !ctx.oracle.as_ref().is_some_and(|o| o.accepts_rate(2.0)) {
-            notes.push("2x not tested: the app does not accept 2x".to_owned());
-            return Ok(notes);
+        match compare_oracle(ctx).map(|o| o.accepts_rate(2.0)) {
+            Some(true) => {}
+            Some(false) => {
+                notes.push("2x not tested: the app does not accept 2x".to_owned());
+                return Ok(notes);
+            }
+            None => {
+                notes.push(format!("2x not tested: {NO_ORACLE_MRP}"));
+                return Ok(notes);
+            }
         }
         match set_device_rate(ctx, 2.0, "skip the 2x test").await {
             Ok(how) => {
                 ctx.client.listen(3).await?;
-                let device = ctx.oracle.as_ref().map(Oracle::playback_state);
+                let device = compare_oracle(ctx).map(MrpView::playback_state);
                 notes.push(format!(
                     "2x: driver {}, Apple TV {} ({how})",
                     mp_state(ctx),
@@ -2752,44 +2977,41 @@ async fn speeds(ctx: &mut Ctx, paused: bool) -> Check {
     // Always go back to 1x, also after an error. The first error is returned. PLAY ends a speed
     // or a scan; ratv sends rate 1.0 only when the app lists other speeds.
     let reset = async {
-        let at_1x = ctx
-            .oracle
-            .as_ref()
-            .and_then(Oracle::rate)
+        // Without MRP the second connection does not see the rate: PLAY is sent, and the note
+        // says that 1x is not checked.
+        let at_1x = compare_oracle(ctx)
+            .and_then(MrpView::rate)
             .is_some_and(|r| same_rate(r, 1.0));
         let mut note = "back to 1x";
         if !at_1x {
             mp_command(ctx, "PLAY", json!({})).await?;
-            if wait_rate(ctx, 1.0).await.is_err() {
-                // Without MRP the second connection does not see the rate.
-                if !has_mrp(ctx) {
-                    note = "1x not checked: the second connection has no MRP";
-                } else {
-                    let rate = ctx.oracle.as_ref().and_then(Oracle::rate);
-                    let rate = rate.map_or_else(|| "unknown".to_owned(), |r| format!("{r}x"));
-                    let text = format!(
-                        "The rate is still {rate} after PLAY. Choose 1x (normal speed) in the \
+            let seen = wait_rate(ctx, 1.0).await;
+            if matches!(seen, Ok(Seen::NotCompared)) {
+                note = "1x not checked: the second connection has no MRP";
+            } else if seen.is_err() {
+                let rate = compare_oracle(ctx).and_then(MrpView::rate);
+                let rate = rate.map_or_else(|| "unknown".to_owned(), |r| format!("{r}x"));
+                let text = format!(
+                    "The rate is still {rate} after PLAY. Choose 1x (normal speed) in the \
                          speed menu of the player on the TV."
-                    );
-                    let keys = Ask::Action {
-                        done: "done",
-                        skip: SKIP_CHECK,
-                    };
-                    let answer = ask(ctx, keys, &text).await?;
-                    if answer != Answer::Done {
-                        let why = match answer {
-                            Answer::NoInput => "not set (no input)",
-                            Answer::NoTerminal => NO_TERMINAL,
-                            Answer::Skip | Answer::Done | Answer::Yes | Answer::No => {
-                                "the owner skipped"
-                            }
-                        };
-                        return Err(Fail::skip(format!("the rate is not 1x, {why}")));
-                    }
-                    // If the owner's change on the TV did not work, it is not a driver fault.
-                    wait_rate(ctx, 1.0)
-                        .await
-                        .map_err(|e| Fail::skip(format!("set 1x on the TV: {}", e.msg)))?;
+                );
+                let keys = Ask::Action {
+                    done: "done",
+                    skip: SKIP_CHECK,
+                };
+                let answer = ask(ctx, keys, &text).await?;
+                if answer != Answer::Done {
+                    let why = answer.not_done("not set (no input)");
+                    return Err(Fail::skip(format!("the rate is not 1x, {why}")));
+                }
+                // If the owner's change on the TV did not work, it is not a driver fault.
+                let seen = wait_rate(ctx, 1.0)
+                    .await
+                    .map_err(|e| Fail::skip(format!("set 1x on the TV: {}", e.msg)))?;
+                if seen == Seen::NotCompared {
+                    return Err(Fail::skip(format!(
+                        "1x set on the TV, not seen: {NO_ORACLE_MRP}"
+                    )));
                 }
             }
         }
@@ -2961,8 +3183,8 @@ async fn refused_mode(ctx: &mut Ctx, name: &'static str) -> Result<String, Fail>
     }
     .await;
     if outcome.is_err() {
-        // Best effort, the first error is returned. The driver refuses the old mode too if the
-        // app does not list the command.
+        // An error of this set back is ignored, the first error is returned. The driver refuses
+        // the old mode too if the app does not list the command.
         let _ = ctx.client.command("media_player", &mp, name, restore).await;
     }
     outcome
@@ -3042,7 +3264,7 @@ async fn unlisted_rate(ctx: &mut Ctx, paused: bool) -> Result<String, Fail> {
     }
     .await;
     if outcome.is_err() {
-        // Best effort, the first error is returned. PLAY ends any rate.
+        // Errors of this set back are ignored, the first error is returned. PLAY ends any rate.
         let _ = mp_command(ctx, "PLAY", json!({})).await;
         let _ = wait_rate(ctx, 1.0).await;
         if paused {
@@ -3084,8 +3306,9 @@ pub async fn home_playing(ctx: &mut Ctx) -> Check {
                     || title != title_before)
         };
         let deadline = Instant::now() + Duration::from_secs(10);
+        let mut tail = LogTail::new(mark);
         let cleared_by_driver = loop {
-            if driver_log(&ctx.driver, mark).contains(HOME_CLEAR) {
+            if tail.read(&ctx.driver).contains(HOME_CLEAR) {
                 break true;
             }
             if left_app(ctx) {
@@ -3098,15 +3321,20 @@ pub async fn home_playing(ctx: &mut Ctx) -> Check {
         };
         if !cleared_by_driver {
             let shown = mp_state(ctx);
-            if let Some(o) = ctx.oracle.as_ref() {
+            let stopped = if let Some(o) = compare_oracle(ctx) {
                 ensure!(
                     o.playback_state() != Some(PlaybackState::Playing),
                     "the Apple TV plays on the Home Screen"
                 );
-            }
+                format!("the Apple TV stopped {app_before} ({title_before:?})")
+            } else {
+                format!(
+                    "the driver left {app_before} ({title_before:?}), the Apple TV is not \
+                     compared"
+                )
+            };
             return Ok(format!(
-                "the Apple TV stopped {app_before} ({title_before:?}) {} ms after HOME, driver \
-                 shows {:?} / {:?}, state {shown}",
+                "{stopped} {} ms after HOME, driver shows {:?} / {:?}, state {shown}",
                 start.elapsed().as_millis(),
                 ctx.client.text(&mp, "source"),
                 ctx.client.text(&mp, "media_title")
@@ -3114,19 +3342,28 @@ pub async fn home_playing(ctx: &mut Ctx) -> Check {
         }
         if !driver_log(&ctx.driver, mark).contains(HOME_CLEAR) {
             // An app that plays audio in the background keeps playing on the Home Screen.
-            let plays = ctx
-                .oracle
-                .as_ref()
+            let plays = compare_oracle(ctx)
                 .is_some_and(|o| o.playback_state() == Some(PlaybackState::Playing));
             if plays {
                 return Err(Fail::skip("the app keeps playing on the Home Screen"));
             }
             if !driver_log(&ctx.driver, mark).contains(SCREEN_CHANGED) {
                 return Err(Fail::skip(
-                    "HOME did not reach the Home Screen: no screen change from the Apple TV",
+                    "HOME did not reach the Home Screen: the driver logged no screen change",
                 ));
             }
-            let device = ctx.oracle.as_ref().map(Oracle::playback_state);
+            // With a second connection whose MRP is closed, it is not known if the app keeps
+            // playing, which would be a skip: so this is a skip too. A run without any second
+            // connection compares nothing with the Apple TV from its start, as the `states`
+            // result says, and a missing Home Screen clear must still show as a failure there.
+            if ctx.oracle.is_some() && !has_mrp(ctx) {
+                return Err(Fail::skip(format!(
+                    "no Home Screen clear in 10 s and the driver still shows {app_before}, \
+                     driver state {}. It is not known if the app keeps playing: {NO_ORACLE_MRP}",
+                    mp_state(ctx)
+                )));
+            }
+            let device = compare_oracle(ctx).map(MrpView::playback_state);
             return Err(Fail::new(format!(
                 "no Home Screen clear in 10 s and the driver still shows {app_before}, driver \
                  state {}, Apple TV {}",
@@ -3153,7 +3390,7 @@ pub async fn home_playing(ctx: &mut Ctx) -> Check {
             shown != "PLAYING",
             "driver state PLAYING on the Home Screen"
         );
-        if let Some(o) = ctx.oracle.as_ref() {
+        if let Some(o) = compare_oracle(ctx) {
             ensure!(
                 o.playback_state() != Some(PlaybackState::Playing),
                 "the Apple TV plays on the Home Screen"
@@ -3257,11 +3494,12 @@ async fn wake_home_steps(ctx: &mut Ctx) -> Check {
     // the item again. The states can show cleared from before the standby, so after a Home Screen
     // check at the connect the log after the wake must also have a clear that did not end.
     let deadline = Instant::now() + Duration::from_secs(5);
+    let mut tail = LogTail::new(mark);
     loop {
         home_screen_or_skip(ctx)?;
         let left = item_left(ctx, &mp);
-        let log = driver_log(&ctx.driver, mark);
-        let ended = clear_ended(&log);
+        let log = tail.read(&ctx.driver);
+        let ended = clear_ended(log);
         let clear_missing = log.contains(NO_PLAYER_CHECK) && (!log.contains(HOME_CLEAR) || ended);
         if left.is_empty() && !clear_missing {
             break;
@@ -3301,7 +3539,7 @@ async fn wake_home_steps(ctx: &mut Ctx) -> Check {
     loop {
         ctx.client.listen_ms(200).await?;
         home_screen_or_skip(ctx)?;
-        let shown_again = clear_ended(&driver_log(&ctx.driver, mark));
+        let shown_again = clear_ended(tail.read(&ctx.driver));
         let left = item_left(ctx, &mp);
         let now = Instant::now();
         if now >= deadline && !shown_again && left.is_empty() {
@@ -3372,18 +3610,23 @@ fn clear_ended(log: &DriverLog) -> bool {
 async fn wait_home(ctx: &mut Ctx, mark: LogMark) -> Result<String, Fail> {
     let start = Instant::now();
     let deadline = start + Duration::from_secs(10);
+    let mut tail = LogTail::new(mark);
     loop {
-        let clear = driver_log(&ctx.driver, mark).contains(HOME_CLEAR);
+        let clear = tail.read(&ctx.driver).contains(HOME_CLEAR);
         if clear || ctx.oracle.as_ref().is_some_and(Oracle::home_screen) {
             break;
         }
         if Instant::now() >= deadline {
-            let plays = ctx
-                .oracle
-                .as_ref()
+            let plays = compare_oracle(ctx)
                 .is_some_and(|o| o.playback_state() == Some(PlaybackState::Playing));
             return Err(Fail::skip(match ctx.oracle.as_ref() {
                 _ if plays => "the app plays on the Home Screen".to_owned(),
+                Some(o) if !o.has_mrp() => format!(
+                    "no Home Screen 10 s after HOME: no clear in the driver log and no Home \
+                     Screen on the second connection (media control flags {}). It is not known \
+                     if the app plays: {NO_ORACLE_MRP}",
+                    flags_text(o)
+                ),
                 Some(o) => format!(
                     "no Home Screen 10 s after HOME: no clear in the driver log and no Home \
                      Screen on the second connection (media control flags {})",
@@ -3400,7 +3643,7 @@ async fn wait_home(ctx: &mut Ctx, mark: LogMark) -> Result<String, Fail> {
     let Some(oracle) = ctx.oracle.as_ref() else {
         return Ok(format!("Home Screen clear {seen} ms after HOME"));
     };
-    match oracle.has_item() {
+    match oracle.mrp().map(MrpView::has_item) {
         Some(true) => Ok(format!(
             "Home Screen {seen} ms after HOME with the paused item"
         )),
@@ -3795,8 +4038,8 @@ fn siri_mode(ctx: &Ctx) -> String {
 }
 
 /// Siri right after `exit_standby` in the Auto mode (Companion on tvOS 27), with the speech and
-/// silence of [`siri_speech`]. MRP Siri does not work on tvOS 27 and later, so the check does not
-/// use it.
+/// silence of [`siri_speech`]. Siri over MRP gave no answer on tvOS 27.2.1 in tests, so the check
+/// does not use it.
 pub async fn siri_wake(ctx: &mut Ctx) -> Check {
     if ctx.oracle.as_ref().and_then(Oracle::siri_enabled) == Some(false) {
         return Err(Fail::skip("Siri is off on the Apple TV"));
@@ -3838,7 +4081,11 @@ async fn siri_session(ctx: &mut Ctx, pcm: &[u8]) -> Check {
     let start = Instant::now();
     // Like a Remote that wakes on the voice key: no wait for the connect.
     let session: u32 = 4711;
-    ctx.client
+    // From here until the end message is sent, a stop of the checks must end the session, see
+    // [`after_stop`]. After an error that returns before the end message, the id stays set.
+    ctx.voice_session = Some(session);
+    let started = ctx
+        .client
         .command_ok(
             "voice_assistant",
             &voice,
@@ -3848,7 +4095,17 @@ async fn siri_session(ctx: &mut Ctx, pcm: &[u8]) -> Check {
                 "audio_cfg": { "channels": 1, "sample_rate": 16000, "sample_format": "I16" },
             }),
         )
-        .await?;
+        .await;
+    if let Err(e) = started {
+        // The driver can hold the session also after an error, for example when its answer came
+        // late. The end message closes it; an error of this send is ignored.
+        let _ = ctx
+            .client
+            .send_binary(voice_message(&Voice::End, session))
+            .await;
+        ctx.voice_session = None;
+        return Err(e);
+    }
     // Like the Remote: the audio starts after the ready event.
     // The driver waits for the connect (up to 10 s), then starts Siri.
     let ready = match next_voice_event(ctx, session, 15).await? {
@@ -3858,6 +4115,7 @@ async fn siri_session(ctx: &mut Ctx, pcm: &[u8]) -> Check {
             ctx.client
                 .send_binary(voice_message(&Voice::End, session))
                 .await?;
+            ctx.voice_session = None;
             return Err(Fail::new(match found {
                 Some(Err(message)) => format!("assistant error before ready: {message}"),
                 Some(Ok(_)) => "assistant_event finished before ready".to_owned(),
@@ -3892,6 +4150,7 @@ async fn siri_session(ctx: &mut Ctx, pcm: &[u8]) -> Check {
     ctx.client
         .send_binary(voice_message(&Voice::End, session))
         .await?;
+    ctx.voice_session = None;
     let audio_end = Instant::now();
     let audio_ms = |bytes: usize| bytes / BYTES_PER_MS;
     let sent_note = if sent < pcm.len() {
@@ -3970,11 +4229,11 @@ async fn siri_result(
     // The voice_end line can come a short time after the end event.
     let end_line = format!("{VOICE_END}{session}): ");
     let deadline = Instant::now() + Duration::from_secs(2);
-    let mut log = driver_log(&ctx.driver, mark);
-    while !log.contains(&end_line) && Instant::now() < deadline {
+    let mut tail = LogTail::new(mark);
+    while !tail.read(&ctx.driver).contains(&end_line) && Instant::now() < deadline {
         ctx.client.listen_ms(100).await?;
-        log = driver_log(&ctx.driver, mark);
     }
+    let log = tail.read(&ctx.driver);
     let failed = log.lines_with(&[SIRI_FAILED]);
     ensure!(failed.is_empty(), "{}", failed.join(" | "));
     if let Err(message) = end {
@@ -4072,7 +4331,7 @@ pub async fn abort_setup(ctx: &mut Ctx) -> Check {
     start_setup(ctx, true).await?;
     // The configured devices keep working during a setup flow.
     press(ctx, "HOME").await?;
-    abort(ctx).await?;
+    abort_open_setup(ctx).await?;
     let state = wait_available(ctx, 10).await?;
     press(ctx, "HOME").await?;
     Ok(format!(
@@ -4161,7 +4420,11 @@ pub async fn backup_restore(ctx: &mut Ctx) -> Check {
     ctx.client
         .answer(json!({ "restore_data": "{\"version\": 1, \"devices\": []}" }))
         .await?;
-    ctx.client.next_page(10).await?;
+    let again = ctx.client.next_page(10).await?;
+    ensure!(
+        field_ids(&again).contains(&"restore_data".to_owned()),
+        "no restore page after a backup without devices: {again}"
+    );
     ctx.client.answer(json!({ "restore_data": backup })).await?;
     ctx.client.setup_done(20).await?;
     let after = entity_ids(ctx).await?;
@@ -4171,7 +4434,82 @@ pub async fn backup_restore(ctx: &mut Ctx) -> Check {
     Ok(format!("backup of {} characters restored", backup.len()))
 }
 
-/// Start the driver again.
+/// The device key and the configuration file of the driver after the base steps, for
+/// [`after_stop`].
+pub struct Good {
+    key: String,
+    config: String,
+}
+
+impl Good {
+    /// Read the state after the base steps. `None` if the configuration file cannot be read.
+    pub async fn read(ctx: &Ctx) -> Option<Self> {
+        let config = tokio::fs::read_to_string(ctx.driver.config_file())
+            .await
+            .ok()?;
+        Some(Self {
+            key: ctx.key.clone(),
+            config,
+        })
+    }
+}
+
+/// Time in ms that the driver gets to end Siri after the end message of [`after_stop`].
+const SIRI_RELEASE_MS: u64 = 1000;
+
+/// The error of `first`, of `second`, or both joined with "; ".
+fn join_errors(first: Result<(), Fail>, second: Result<(), Fail>) -> Result<(), Fail> {
+    match (first, second) {
+        (Ok(()), second) => second,
+        (first, Ok(())) => first,
+        (Err(a), Err(b)) => Err(Fail::new(format!("{}; {}", a.msg, b.msg))),
+    }
+}
+
+/// Get the driver ready for the end steps after the checks were stopped with Ctrl-C. The stopped
+/// check can leave the driver stopped, started without `RUST_LOG`, in a setup flow, in standby,
+/// in a voice session or with a changed configuration file. So an open voice session gets its
+/// end message, which makes the driver release Siri, the driver is stopped, the device key and
+/// the configuration file of [`Ctx::good`] are set back (they are left as they are after a stop
+/// in the base steps), and the driver is started with a new Remote connection. Then it waits
+/// until the media player is available. Apart from the end of Siri, nothing is sent to the Apple
+/// TV here.
+pub async fn after_stop(ctx: &mut Ctx) -> Result<(), Fail> {
+    if let Some(session) = ctx.voice_session.take() {
+        // A stopped check can leave the driver stopped: then the message cannot be sent.
+        let sent = ctx
+            .client
+            .send_binary(voice_message(&Voice::End, session))
+            .await;
+        if sent.is_ok() {
+            let _ = ctx.client.listen_ms(SIRI_RELEASE_MS).await;
+        }
+    }
+    ctx.driver.stop().await;
+    let file = match &ctx.good {
+        Some(good) => {
+            ctx.key.clone_from(&good.key);
+            let path = ctx.driver.config_file();
+            // The file has the credentials: `write_private` sets mode 600.
+            crate::oracle::write_private(&path, &good.config)
+                .map_err(|e| Fail::new(format!("{} not set back: {}", path.display(), e.msg)))
+        }
+        None => Ok(()),
+    };
+    let started = async {
+        restart(ctx).await?;
+        // Without a key, the stop came before the `entities` step.
+        if ctx.key.is_empty() {
+            return Ok(());
+        }
+        subscribe_all(ctx).await?;
+        wait_available(ctx, 30).await.map(drop)
+    }
+    .await;
+    join_errors(file, started)
+}
+
+/// Start the driver again and connect a new Remote.
 async fn restart(ctx: &mut Ctx) -> Result<(), Fail> {
     ctx.driver.start().await?;
     ctx.reconnect().await
@@ -4208,6 +4546,9 @@ pub async fn ws_keepalive(ctx: &mut Ctx) -> Check {
     Ok("5 s with a ping every second".into())
 }
 
+/// Time without messages in [`ws_idle`]. The driver closes after 40 s without a message.
+const IDLE_SECS: u64 = 45;
+
 /// A Remote that sends nothing stays connected: the driver pings every 20 s and closes after 40 s
 /// without a message. The client sends no pings, so only its answers to the driver keep the
 /// connection.
@@ -4217,9 +4558,12 @@ pub async fn ws_idle(ctx: &mut Ctx) -> Check {
         .max_reconnect_attempts(0u32)
         .build()?;
     let mut client = Client::connect_with(ctx.driver.port, config).await?;
-    client.listen(45).await?;
-    ensure!(client.is_connected().await, "not connected after 45 s");
-    Ok("45 s without messages".into())
+    client.listen(IDLE_SECS).await?;
+    ensure!(
+        client.is_connected().await,
+        "not connected after {IDLE_SECS} s"
+    );
+    Ok(format!("{IDLE_SECS} s without messages"))
 }
 
 /// Driver log text before the peer address of a new Remote connection.
@@ -4242,7 +4586,8 @@ pub async fn ws_close(ctx: &mut Ctx) -> Check {
     let mark = ctx.driver.log_len();
     let client = Client::connect(ctx.driver.port).await?;
     // The driver logs lines of a connection with its peer address as `[id]`.
-    let log = driver_log(&ctx.driver, mark);
+    let mut tail = LogTail::new(mark);
+    let log = tail.read(&ctx.driver);
     let Some(id) = log.entries().find_map(|l| {
         l.message
             .split_once(WS_NEW)
@@ -4254,7 +4599,7 @@ pub async fn ws_close(ctx: &mut Ctx) -> Check {
     client.close().await;
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
-        let log = driver_log(&ctx.driver, mark);
+        let log = tail.read(&ctx.driver);
         let lines: Vec<&str> = log
             .entries()
             .map(|l| l.message)
@@ -4298,7 +4643,6 @@ pub async fn ws_driver_restart(ctx: &mut Ctx) -> Check {
     let reason = client.wait_closed(5).await;
     // Start the driver also when the check fails, so the next steps have a driver.
     restart(ctx).await?;
-    ctx.client.forget_states();
     subscribe_all(ctx).await?;
     let result = async {
         let Some(reason) = reason else {
@@ -4359,7 +4703,6 @@ pub async fn driver_restart(ctx: &mut Ctx) -> Check {
     restart(ctx).await?;
     let after = entity_ids(ctx).await?;
     ensure!(after == ids, "entities differ after the restart");
-    ctx.client.forget_states();
     subscribe_all(ctx).await?;
     // The first states come from the cache, before the Apple TV answers.
     let mp = ctx.mp();
@@ -4370,7 +4713,7 @@ pub async fn driver_restart(ctx: &mut Ctx) -> Check {
     let state = wait_available(ctx, 30).await?;
     let took = start.elapsed().as_millis();
     let apps = if before == 0 {
-        "apps not tested: the Apple TV gave no app list".to_owned()
+        "apps not tested: the driver showed no apps before the restart".to_owned()
     } else {
         let after = cached;
         ensure!(
@@ -4385,14 +4728,12 @@ pub async fn driver_restart(ctx: &mut Ctx) -> Check {
     {
         // The second connection can keep an old paused item that a new connection does not
         // get. Compare once more with a new second connection.
-        let old_item = mismatches(ctx).await.is_ok_and(|diff| {
+        let old_item = mismatches(ctx).await.is_ok_and(|(diff, _)| {
             !diff.is_empty()
                 && diff
                     .iter()
                     .all(|d| d.starts_with("source ") || d.starts_with("media_title "))
-        }) && ctx
-            .oracle
-            .as_ref()
+        }) && compare_oracle(ctx)
             .is_some_and(|o| o.playback_state() != Some(PlaybackState::Playing));
         if !old_item {
             return Err(e);
@@ -4406,7 +4747,8 @@ pub async fn driver_restart(ctx: &mut Ctx) -> Check {
         })?;
         verify(ctx, 10)
             .await
-            .map_err(|e| Fail::new(format!("{} (with a new second connection)", e.msg)))?;
+            .map_err(|e| Fail::new(format!("{} (with a new second connection)", e.msg)))?
+            .note_only();
         fresh = ", second connection opened again: it had an old item";
     }
     Ok(format!("state {state} after {took} ms, {apps}{fresh}"))
@@ -4417,7 +4759,6 @@ pub async fn driver_restart(ctx: &mut Ctx) -> Check {
 async fn restart_ready(ctx: &mut Ctx, rust_log: RustLog) -> Result<(), Fail> {
     ctx.driver.launch(rust_log).await?;
     ctx.reconnect().await?;
-    ctx.client.forget_states();
     subscribe_all(ctx).await?;
     wait_available(ctx, 30).await.map(|_| ())
 }
@@ -4669,9 +5010,9 @@ pub async fn broken_config(ctx: &mut Ctx) -> Check {
     for file in bad_files(ctx) {
         let _ = tokio::fs::remove_file(file).await;
     }
-    tokio::fs::write(ctx.driver.config_file(), good).await?;
+    // The file has the credentials: `write_private` sets mode 600.
+    crate::oracle::write_private(&ctx.driver.config_file(), &good)?;
     restart(ctx).await?;
-    ctx.client.forget_states();
     subscribe_all(ctx).await?;
     // The check error is reported before an error of this wait.
     let ready = wait_available(ctx, 30).await;
@@ -4685,11 +5026,7 @@ fn bad_files(ctx: &Ctx) -> Vec<std::path::PathBuf> {
         .into_iter()
         .flatten()
         .filter_map(Result::ok)
-        .filter(|e| {
-            e.file_name()
-                .to_string_lossy()
-                .starts_with("config.json.bad-")
-        })
+        .filter(|e| e.file_name().to_string_lossy().starts_with(BAD_CONFIG))
         .map(|e| e.path())
         .collect()
 }
@@ -4741,22 +5078,24 @@ pub async fn atv_restart(ctx: &mut Ctx) -> Check {
     }
     let start = Instant::now();
     let deadline = start + Duration::from_secs(300);
-    while !driver_log(&ctx.driver, mark).has_any(&CLOSED) {
+    let mut tail = LogTail::new(mark);
+    while !tail.read(&ctx.driver).has_any(&CLOSED) {
         ensure!(Instant::now() < deadline, "no closed line in 300 s");
         ctx.client.listen_ms(200).await?;
     }
     let closed_ms = start.elapsed().as_millis();
+    let mut full = FullConnect::default();
     let joined_ms = loop {
         // Only a connect after the closed line counts.
-        let log = driver_log(&ctx.driver, mark);
-        if log
+        let log = tail.read(&ctx.driver);
+        let joined = log
             .first_with(&CLOSED)
-            .is_some_and(|at| joined(&log.lines_from(at)))
-        {
-            break start.elapsed().as_millis();
+            .is_some_and(|at| joined(&log.lines_from(at)));
+        if let Some(ms) = full.confirmed(joined, start) {
+            break ms;
         }
         ensure!(
-            Instant::now() < deadline,
+            full.waits() || Instant::now() < deadline,
             "closed after {closed_ms} ms, no full connect in 300 s"
         );
         ctx.client.listen_ms(200).await?;
@@ -4798,10 +5137,12 @@ pub async fn third_party(ctx: &mut Ctx) -> Check {
     turn_on(ctx).await?;
     let o = oracle_mrp(ctx)?;
     let youtube = o
+        .oracle()
         .app_name(YOUTUBE)
         .map(str::to_owned)
         .ok_or_else(|| Fail::skip("YouTube is not installed"))?;
     let settings = o
+        .oracle()
         .app_name(SETTINGS)
         .map(str::to_owned)
         .ok_or_else(|| Fail::new("no Settings app"))?;
@@ -4827,7 +5168,8 @@ pub async fn third_party(ctx: &mut Ctx) -> Check {
     // The second connection first: without app and title there, the driver cannot show them.
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        let o = oracle(ctx)?;
+        // App and title of now playing come over MRP: without it the check skips.
+        let o = oracle_mrp(ctx)?;
         if o.active_app() == Some(youtube.as_str()) && o.missing(Content::Playing).is_none() {
             break;
         }
@@ -4852,7 +5194,7 @@ pub async fn third_party(ctx: &mut Ctx) -> Check {
     let title = title.as_str().unwrap_or_default().to_owned();
     mp_command(ctx, "PAUSE", json!({})).await?;
     ctx.client.wait_text(&mp, "state", 5, "PAUSED").await?;
-    wait_playback(ctx, PlaybackState::Paused).await?;
+    wait_playback(ctx, PlaybackState::Paused).await?.note_only();
     // The paused item should stay in now playing. An MRP update must not replace the opened app.
     let opened = Instant::now();
     let end = opened + Duration::from_millis(LAUNCH_WINDOW_MS);
@@ -4876,19 +5218,24 @@ pub async fn third_party(ctx: &mut Ctx) -> Check {
         ctx.client.listen_ms(200).await?;
         if ctx.client.attr(&mp, "source").and_then(Value::as_str) != Some(settings.as_str()) {
             let source = ctx.client.text(&mp, "source");
-            let o = oracle(ctx)?;
-            let now = o.now_text().unwrap_or_else(|| "nothing".into());
-            let app = o.app_text().unwrap_or_else(|| "none".into());
+            let shows = match compare_oracle(ctx) {
+                Some(o) => format!(
+                    "the second connection shows {} (app {})",
+                    o.now_text().unwrap_or_else(|| "nothing".into()),
+                    o.app_text().unwrap_or_else(|| "none".into())
+                ),
+                None => format!("what the Apple TV plays is not known: {NO_ORACLE_MRP}"),
+            };
             return Err(Fail::new(format!(
                 "source changed from {settings} to {source:?} after {} ms with {youtube} \
-                 paused, the second connection shows {now} (app {app})",
+                 paused, {shows}",
                 opened.elapsed().as_millis()
             )));
         }
     }
     // Without the paused item, nothing from YouTube can update now playing in the window, so the
     // check proves less.
-    let item = match oracle(ctx)?.has_item() {
+    let item = match oracle(ctx)?.mrp().map(MrpView::has_item) {
         Some(true) => "the paused item stayed".to_owned(),
         Some(false) => "the paused item is gone".to_owned(),
         None => format!("item unknown: {NO_ORACLE_MRP}"),
@@ -4908,16 +5255,30 @@ pub async fn restore_power(ctx: &mut Ctx) -> Check {
     }
     mp_command(ctx, "off", json!({})).await?;
     ctx.client.wait_text(&ctx.mp(), "state", 15, "OFF").await?;
-    Ok("the Apple TV is off again, like at the start".into())
+    Ok("off sent, the driver shows OFF again, like at the start".into())
 }
 
-/// Start of the name the driver gives a config file it cannot read. The driver logs it at ERROR.
+/// Start of the name the driver gives a config file it cannot read.
 const BAD_CONFIG: &str = "config.json.bad-";
+
+/// Part of the driver line at ERROR when the driver moved a config file it cannot read to a
+/// [`BAD_CONFIG`] file.
+const MOVED_LINE: &str = "The file was moved to";
+
+/// Characters of the secret key that the `log` step searches for. A part of the key is enough
+/// to find it.
+const SECRET_PART_LEN: usize = 24;
+
+/// The first [`SECRET_PART_LEN`] characters of the secret key in credentials text
+/// `ltpk:ltsk:accessory_id:client_id`. `None` if the key part is missing or shorter.
+fn secret_part(credentials: &str) -> Option<&str> {
+    credentials.split(':').nth(1)?.get(..SECRET_PART_LEN)
+}
 
 pub async fn log(ctx: &mut Ctx) -> Check {
     let text = RawLog::whole(&ctx.driver);
     // After a failed setup the driver may have no config, so also use the source file.
-    let mut credentials = Vec::new();
+    let mut secrets = Vec::new();
     for path in [ctx.driver.config_file(), ctx.opt.config.clone()] {
         let text = match tokio::fs::read_to_string(&path).await {
             Ok(text) => text,
@@ -4926,35 +5287,38 @@ pub async fn log(ctx: &mut Ctx) -> Check {
         };
         let config: Value = serde_json::from_str(&text)
             .map_err(|e| Fail::new(format!("{}: {e}", path.display())))?;
-        credentials.extend(
+        secrets.extend(
             config
                 .as_array()
                 .into_iter()
                 .flatten()
-                .filter_map(|d| d["credentials"].as_str().map(str::to_owned)),
+                .filter_map(|d| d["credentials"].as_str().and_then(secret_part))
+                .map(str::to_owned),
         );
     }
     ensure!(
-        !credentials.is_empty(),
-        "no credentials to search for in the log"
+        !secrets.is_empty(),
+        "no secret key to search for in the log"
     );
-    // A part of the secret is enough to find it.
     ensure!(
-        !credentials
-            .iter()
-            .any(|c| c.len() > 24 && text.contains_anywhere(&c[c.len() - 24..])),
-        "the log contains the credentials"
+        !secrets.iter().any(|s| text.contains_anywhere(s)),
+        "the log contains the secret key of the credentials"
     );
-    ensure!(!text.contains_anywhere("panicked"), "the driver panicked");
     // The broken file check causes one ERROR line.
     let errors: Vec<&str> = text
         .level_lines("ERROR")
-        .into_iter()
-        .filter(|l| !l.contains(BAD_CONFIG))
+        .filter(|l| !(l.is_driver() && l.message.contains(MOVED_LINE)))
+        .map(|l| l.line)
         .collect();
-    let warnings = text.level_lines("WARN");
+    let warnings: Vec<&str> = text.level_lines("WARN").map(|l| l.line).collect();
     for line in errors.iter().chain(&warnings) {
-        println!("      {line}");
+        crate::out(&format!("      {line}"));
+    }
+    if let Some(line) = text.panic_line() {
+        return Err(Fail::new(format!(
+            "the driver panicked: {line}; {} ERROR lines in the log",
+            errors.len()
+        )));
     }
     ensure!(errors.is_empty(), "{} ERROR lines in the log", errors.len());
     Ok(format!(
@@ -5081,6 +5445,100 @@ mod tests {
         let mut float = wav(1, 16_000, &[1, 2]);
         float[32..34].copy_from_slice(&3_u16.to_le_bytes());
         assert!(wav_pcm(&float).is_err(), "not PCM");
+    }
+
+    #[test]
+    fn errors_are_joined() {
+        let err = |msg: &str| Err(Fail::new(msg));
+        let msg = |r: Result<(), Fail>| r.map_err(|e| e.msg);
+        assert_eq!(Ok(()), msg(join_errors(Ok(()), Ok(()))));
+        assert_eq!(Err("a".to_owned()), msg(join_errors(err("a"), Ok(()))));
+        assert_eq!(Err("b".to_owned()), msg(join_errors(Ok(()), err("b"))));
+        assert_eq!(Err("a; b".to_owned()), msg(join_errors(err("a"), err("b"))));
+    }
+
+    #[test]
+    fn a_full_connect_counts_at_the_second_read() {
+        let start = Instant::now();
+        let mut full = FullConnect::default();
+        assert_eq!(None, full.confirmed(false, start));
+        assert!(!full.waits());
+        assert_eq!(None, full.confirmed(true, start), "first read");
+        assert!(full.waits());
+        let first = full.seen.expect("time of the first read");
+        assert_eq!(Some(first), full.confirmed(true, start), "second read");
+        // A read between them that shows a protocol as not connected starts again.
+        let mut full = FullConnect::default();
+        assert_eq!(None, full.confirmed(true, start));
+        assert_eq!(None, full.confirmed(false, start));
+        assert!(!full.waits());
+        assert_eq!(None, full.confirmed(true, start));
+        assert!(full.confirmed(true, start).is_some());
+    }
+
+    #[test]
+    fn shown_has_three_states() {
+        assert_eq!(Shown::NotKnown, Shown::of(None));
+        assert_eq!(Shown::There, Shown::of(Some(None)));
+        assert_eq!(
+            Shown::Missing("no title".to_owned()),
+            Shown::of(Some(Some("no title".to_owned())))
+        );
+    }
+
+    #[test]
+    fn seen_and() {
+        assert_eq!(Seen::Yes, Seen::Yes.and(Seen::Yes));
+        assert_eq!(Seen::NotCompared, Seen::Yes.and(Seen::NotCompared));
+        assert_eq!(Seen::NotCompared, Seen::NotCompared.and(Seen::Yes));
+        Seen::Yes.note_only();
+    }
+
+    #[test]
+    fn on_states() {
+        for on in ["ON", "PLAYING", "PAUSED", "STANDBY", "BUFFERING"] {
+            assert!(is_on_state(&json!(on)), "{on}");
+        }
+        for not_on in ["OFF", "UNAVAILABLE", "UNKNOWN"] {
+            assert!(!is_on_state(&json!(not_on)), "{not_on}");
+        }
+        assert!(!is_on_state(&Value::Null), "no state");
+        assert!(!is_on_state(&json!(1)), "not a text");
+    }
+
+    #[test]
+    fn a_partial_connect_is_not_a_full_connect() {
+        let new = line("[ATV] connected in 80 ms (known)");
+        let missing = "[t WARN  uc_intg_appletv::device::actor] [ATV] not connected: now playing\n";
+        assert!(joined_of(&new));
+        assert!(!joined_of(&format!("{new}{missing}")), "one protocol");
+        let first = line("[ATV] Companion connected in 30 ms (known), MRP next");
+        let mrp = line("[ATV] MRP connected in 60 ms");
+        assert!(!joined_of(&first));
+        assert!(joined_of(&format!("{first}{mrp}")));
+        assert!(
+            !joined_of(&format!("{first}{}", line("[ATV] MRP did not connect: x"))),
+            "the MRP join failed"
+        );
+        assert!(
+            !joined_of(&format!("{mrp}{missing}")),
+            "MRP added, Companion still closed"
+        );
+        assert!(
+            joined_of(&format!(
+                "{new}{missing}{}",
+                line("[ATV] Companion connected in 40 ms")
+            )),
+            "the missing protocol is added"
+        );
+        assert!(
+            !joined_of(&format!("{new}{first}")),
+            "a new connect after a full connect"
+        );
+        assert!(
+            joined_of(&format!("{new}[t WARN  ratv] [ATV] not connected: x\n")),
+            "a ratv line does not count"
+        );
     }
 
     #[test]
@@ -5393,7 +5851,7 @@ mod tests {
     }
 
     /// The [`CLOSED`] protocol names are the `Debug` output of `ratv::Protocol`. The driver and
-    /// remote-sim use the same ratv, so the names here are the names in the driver log.
+    /// remote-sim use the same ratv rev, so the names here are the names in the driver log.
     #[test]
     fn closed_protocol_names_are_the_ratv_debug_names() {
         use ratv::Protocol;
@@ -5405,6 +5863,12 @@ mod tests {
                 "{closed:?}"
             );
         }
+    }
+
+    /// The driver and remote-sim use the same ratv rev, so the ratv texts that the checks read
+    /// are the texts in the driver log.
+    #[test]
+    fn driver_and_sim_use_the_same_ratv_rev() {
         // Only the rev must match: the sim can use other ratv features.
         let ratv_rev = |cargo: &'static str| {
             let line = cargo.lines().find(|l| l.starts_with("ratv = "))?;
@@ -5419,6 +5883,24 @@ mod tests {
             driver, sim,
             "the driver and remote-sim use different ratv revs"
         );
+    }
+
+    #[test]
+    fn idle_time_is_longer_than_the_driver_timeout() {
+        let src = code_part(include_str!("../../../src/configuration.rs"));
+        assert!(src.contains("interval: Duration::from_secs(20),"));
+        assert!(src.contains("timeout: Duration::from_secs(40),"));
+        const { assert!(IDLE_SECS > 40) };
+    }
+
+    #[test]
+    fn secret_part_is_the_start_of_the_secret_key() {
+        let ltsk = "b".repeat(64);
+        let credentials = format!("{}:{ltsk}:6163:6364", "a".repeat(64));
+        assert_eq!(Some(&ltsk[..SECRET_PART_LEN]), secret_part(&credentials));
+        assert_eq!(None, secret_part(&"a".repeat(64)), "no key part");
+        assert_eq!(None, secret_part("a:bbbb:c:d"), "short key");
+        assert_eq!(None, secret_part(""));
     }
 
     /// Each text that the checks look for in driver lines is in a code line of the driver source.
@@ -5445,7 +5927,6 @@ mod tests {
         let send_cmd = |t: &str| t.replacen("send_cmd", "{cmd_id}", 1);
         let select = |t: &str| t.replacen("select_option", "{cmd_id}", 1);
         let play_pause = |t: &str| t.replacen("play_pause", "{}", 1);
-        let (protocol, connected) = MRP_CONNECTED.split_once(' ').unwrap();
         let (mode, auto) = SIRI_AUTO.split_once(' ').unwrap();
         let debug_log = DEBUG_ON.strip_suffix(" on").unwrap();
         assert_eq!(Some(debug_log), DEBUG_OFF.strip_suffix(" off"));
@@ -5463,11 +5944,25 @@ mod tests {
             ),
             ("MRP_NEXT", format!("{MRP_NEXT}\""), actor),
             (
-                "MRP_CONNECTED",
-                format!("] {{added}} {connected} {{ms}} ms"),
+                "CONNECTED",
+                format!("\"[{{}}]{CONNECTED}{{ms}} ms ({{via}})\""),
                 actor,
             ),
-            ("MRP_CONNECTED", format!("=> \"{protocol}\","), actor),
+            (
+                "CONNECTED",
+                format!("] Companion{CONNECTED}{{ms}} ms ({{via}}){MRP_NEXT}\""),
+                actor,
+            ),
+            (
+                "CONNECTED",
+                format!("] {{added}}{CONNECTED}{{ms}} ms\""),
+                actor,
+            ),
+            (
+                "PROTOCOL_MISSING",
+                format!("\"[{{}}{PROTOCOL_MISSING}{{}}\","),
+                actor,
+            ),
             (
                 "DID_NOT_CONNECT",
                 format!("{DID_NOT_CONNECT}: {{e}}"),
@@ -5503,6 +5998,11 @@ mod tests {
                 "PLAY_PAUSE_FAILED_ERROR",
                 format!("] {} {{e}}", play_pause(PLAY_PAUSE_FAILED_ERROR)),
                 actor,
+            ),
+            (
+                "NOT_CONNECTED",
+                "] Sending error response for: {error:?}\"".to_owned(),
+                connection,
             ),
             (
                 "NOT_CONNECTED",
@@ -5569,6 +6069,11 @@ mod tests {
                 config_store,
             ),
             ("BAD_CONFIG", "{CONFIG_FILE}.bad-".to_owned(), config_store),
+            (
+                "MOVED_LINE",
+                format!("error!(\"{{msg}}. {MOVED_LINE} {{}}\", bad.display())"),
+                config_store,
+            ),
         ];
         // The protocol names come from the `Debug` output of `ratv::Protocol`.
         texts.extend(CLOSED[1..].iter().map(|t| {

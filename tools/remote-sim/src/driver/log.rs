@@ -20,6 +20,13 @@ pub struct LogLine<'a> {
     pub message: &'a str,
 }
 
+impl LogLine<'_> {
+    /// True for a line of the driver itself, not of ratv or another crate.
+    pub fn is_driver(&self) -> bool {
+        is_driver_target(self.target)
+    }
+}
+
 /// The parts of a log line. `None` for a line without the `[<time> <level> <target>]` start, for
 /// example the second line of a message.
 fn parse_line(line: &str) -> Option<LogLine<'_>> {
@@ -78,6 +85,7 @@ pub struct DriverLog {
 
 impl DriverLog {
     /// The driver lines of `raw`.
+    #[cfg(test)]
     pub fn from_raw(raw: &str) -> Self {
         Self::from_lines(raw.lines().filter(|l| driver_line(l).is_some()))
     }
@@ -149,9 +157,117 @@ impl DriverLog {
     }
 }
 
-/// The driver lines of the driver log after `mark`.
+/// The driver lines of the driver log after `mark`, read one time. A check that reads the log
+/// many times uses a [`LogTail`].
 pub fn driver_log(driver: &Driver, mark: LogMark) -> DriverLog {
-    DriverLog::from_raw(&read_since(driver, mark))
+    let mut tail = LogTail::new(mark);
+    tail.read(driver);
+    tail.into_log()
+}
+
+/// Device and inode number of a file. They change when the file is replaced.
+#[cfg(unix)]
+fn file_id(meta: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
+
+/// Without file numbers, a replaced file is seen only when it is shorter.
+#[cfg(not(unix))]
+fn file_id(_meta: &std::fs::Metadata) -> (u64, u64) {
+    (0, 0)
+}
+
+/// The driver lines of the driver log after a mark, for a check that reads the log many times.
+/// Each [`read`](Self::read) reads only the bytes that are new since the last read. A last line
+/// without a line end is not in the log until its end is in the file. If the file is replaced or
+/// gets shorter, the next read starts at the mark again. If the file cannot be read, the log is
+/// empty.
+pub struct LogTail {
+    mark: LogMark,
+    /// Byte position in the file after the last read.
+    offset: u64,
+    /// [`file_id`] of the file at the last read.
+    file: Option<(u64, u64)>,
+    /// Bytes of a last line without a line end.
+    pending: Vec<u8>,
+    log: DriverLog,
+}
+
+impl LogTail {
+    /// A reader of the driver log after `mark`. It reads nothing before the first
+    /// [`read`](Self::read).
+    pub const fn new(mark: LogMark) -> Self {
+        Self {
+            mark,
+            offset: mark.0,
+            file: None,
+            pending: Vec::new(),
+            log: DriverLog {
+                text: String::new(),
+            },
+        }
+    }
+
+    /// Read the new bytes of the log of `driver`. Returns all driver lines after the mark.
+    pub fn read(&mut self, driver: &Driver) -> &DriverLog {
+        if self.read_new(driver).is_err() {
+            self.reset();
+        }
+        &self.log
+    }
+
+    /// The driver lines that were read. A last line without a line end is added.
+    fn into_log(mut self) -> DriverLog {
+        let rest = std::mem::take(&mut self.pending);
+        self.add_lines(&rest);
+        self.log
+    }
+
+    /// Forget what was read, so the next read starts at the mark.
+    fn reset(&mut self) {
+        self.offset = self.mark.0;
+        self.file = None;
+        self.pending.clear();
+        self.log.text.clear();
+    }
+
+    fn read_new(&mut self, driver: &Driver) -> std::io::Result<()> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = std::fs::File::open(&driver.log)?;
+        let meta = file.metadata()?;
+        let id = file_id(&meta);
+        if meta.len() < self.offset || self.file.is_some_and(|old| old != id) {
+            self.reset();
+        }
+        self.file = Some(id);
+        // Also true for a file that ends before the mark.
+        if meta.len() <= self.offset {
+            return Ok(());
+        }
+        file.seek(SeekFrom::Start(self.offset))?;
+        let read = file.read_to_end(&mut self.pending)?;
+        self.offset += read as u64;
+        if let Some(end) = self.pending.iter().rposition(|&b| b == b'\n') {
+            let mut pending = std::mem::take(&mut self.pending);
+            self.add_lines(&pending[..end]);
+            pending.drain(..=end);
+            self.pending = pending;
+        }
+        Ok(())
+    }
+
+    /// Add the driver lines of `bytes` to the log. Bytes that are not UTF-8 become U+FFFD.
+    fn add_lines(&mut self, bytes: &[u8]) {
+        for line in bytes.split(|&b| b == b'\n') {
+            let line = String::from_utf8_lossy(line);
+            let line = line.strip_suffix('\r').unwrap_or(&line);
+            if driver_line(line).is_some() {
+                self.log.text.push_str(line);
+                self.log.text.push('\n');
+            }
+        }
+    }
 }
 
 /// A part of the driver log with the lines of all crates. Only for the `log` step and for the
@@ -170,17 +286,29 @@ impl RawLog {
     }
 
     /// True if `text` is anywhere in the log, also in a line of another crate or in a line
-    /// without a start. For secrets and panics.
+    /// without a start. For secrets.
     pub fn contains_anywhere(&self, text: &str) -> bool {
         self.0.contains(text)
     }
 
+    /// The panic line and the line after it, which holds the panic message. A panic line has no
+    /// `[<time> <level> <target>]` start, so the raw text is read. Panic text in the message of a
+    /// log line does not count.
+    pub fn panic_line(&self) -> Option<String> {
+        let mut lines = self.0.lines();
+        let line = lines.find(|l| l.starts_with("thread '") && l.contains(" panicked at "))?;
+        Some(match lines.next() {
+            Some(message) => format!("{line} {message}"),
+            None => line.to_owned(),
+        })
+    }
+
     /// The lines with the log level `level`, from all crates.
-    pub fn level_lines(&self, level: &str) -> Vec<&str> {
+    pub fn level_lines<'a>(&'a self, level: &'a str) -> impl Iterator<Item = LogLine<'a>> {
         self.0
             .lines()
-            .filter(|l| parse_line(l).is_some_and(|p| p.level == level))
-            .collect()
+            .filter_map(parse_line)
+            .filter(move |l| l.level == level)
     }
 
     /// Numbers of debug lines of the driver and of ratv. A line starts with
@@ -226,9 +354,10 @@ pub fn test_line(message: &str) -> String {
     format!("[2026-11-28T10:00:00.000Z INFO  uc_intg_appletv::device::actor] {message}\n")
 }
 
-/// The part of `src` before the first `#[cfg(test)]` line after a newline that is right
-/// before an inline module (`mod name {`, with any visibility). A `mod name;` file module
-/// does not count.
+/// The part of `src` before the first inline test module: a `#[cfg(test)]` line with a
+/// `mod <name> {` line right after it, see [`is_inline_mod`]. The `#[cfg(test)]` line starts at
+/// column 0 and the `mod` line has no comment after `{`. A `mod name;` file module does not
+/// count. Source checks use it, so text that is only in test modules does not count.
 #[cfg(test)]
 pub fn code_part(src: &str) -> &str {
     const CFG_TEST: &str = "\n#[cfg(test)]\n";
@@ -400,6 +529,112 @@ mod tests {
     }
 
     #[test]
+    fn log_tail_reads_only_new_bytes() {
+        let driver = test_driver("tail-new");
+        driver.append_test_log(&line("[A] before the mark"));
+        let mut tail = LogTail::new(driver.log_len());
+        assert_eq!("", tail.read(&driver).text, "nothing after the mark");
+        let a = line("[A] a");
+        driver.append_test_log(&format!("{a}[t DEBUG ratv::mrp] x\n"));
+        assert_eq!(a, tail.read(&driver).text);
+        assert_eq!(driver.log_len().0, tail.offset);
+        // A read without new bytes keeps the lines.
+        assert_eq!(a, tail.read(&driver).text);
+        // Bytes before the offset are not read again: a change there is not seen.
+        let len = std::fs::metadata(&driver.log).expect("metadata").len();
+        let changed = line("[A] b");
+        assert_eq!(a.len(), changed.len());
+        let mut bytes = std::fs::read(&driver.log).expect("read");
+        let at = bytes.len() - "[t DEBUG ratv::mrp] x\n".len() - a.len();
+        bytes[at..at + a.len()].copy_from_slice(changed.as_bytes());
+        // Written in place, so the file is the same file with the same length.
+        {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&driver.log)
+                .expect("open");
+            file.write_all(&bytes).expect("write");
+        }
+        assert_eq!(len, std::fs::metadata(&driver.log).expect("metadata").len());
+        let c = line("[A] c");
+        driver.append_test_log(&c);
+        assert_eq!(format!("{a}{c}"), tail.read(&driver).text);
+        assert_eq!(
+            format!("{changed}{c}"),
+            driver_log(&driver, tail.mark).text,
+            "a read from the mark"
+        );
+        let _ = std::fs::remove_dir_all(&driver.dir);
+    }
+
+    #[test]
+    fn log_tail_waits_for_the_end_of_the_last_line() {
+        let driver = test_driver("tail-partial");
+        let a = line("[A] a");
+        let b = line("[A] b");
+        let (start, end) = b.split_at(b.len() - 4);
+        driver.append_test_log(&format!("{a}{start}"));
+        let mut tail = LogTail::new(LogMark::START);
+        assert_eq!(a, tail.read(&driver).text, "no line end yet");
+        assert_eq!(a, tail.read(&driver).text, "no new bytes");
+        assert_eq!(
+            format!("{a}{start}\n"),
+            driver_log(&driver, LogMark::START).text,
+            "one read takes the cut line"
+        );
+        driver.append_test_log(end);
+        assert_eq!(format!("{a}{b}"), tail.read(&driver).text);
+        // A line end that is cut from its `\r`.
+        driver.append_test_log("[t INFO  uc_intg_appletv] c\r");
+        assert_eq!(format!("{a}{b}"), tail.read(&driver).text);
+        driver.append_test_log("\n");
+        assert_eq!(
+            format!("{a}{b}[t INFO  uc_intg_appletv] c\n"),
+            tail.read(&driver).text
+        );
+        let _ = std::fs::remove_dir_all(&driver.dir);
+    }
+
+    #[test]
+    fn log_tail_starts_again_after_a_shorter_or_new_file() {
+        let driver = test_driver("tail-short");
+        let before = line("[A] before the mark");
+        let a = line("[A] a");
+        let b = line("[A] b");
+        driver.append_test_log(&before);
+        let mark = driver.log_len();
+        let mut tail = LogTail::new(mark);
+        driver.append_test_log(&format!("{a}{b}[A] cut"));
+        assert_eq!(format!("{a}{b}"), tail.read(&driver).text);
+        // Shorter, but longer than the mark: read from the mark, as one read does.
+        let c = line("[A] c");
+        std::fs::write(&driver.log, format!("{before}{c}")).expect("write");
+        assert_eq!(c, tail.read(&driver).text);
+        assert_eq!(c, driver_log(&driver, mark).text);
+        // Shorter than the mark.
+        std::fs::write(&driver.log, "x\n").expect("write");
+        assert_eq!("", tail.read(&driver).text);
+        assert_eq!("", driver_log(&driver, mark).text);
+        // Longer again.
+        std::fs::write(&driver.log, format!("{before}{a}{c}")).expect("write");
+        assert_eq!(format!("{a}{c}"), tail.read(&driver).text);
+        // A new file that is longer than the old one.
+        #[cfg(unix)]
+        {
+            let new = driver.dir.join("new.log");
+            std::fs::write(&new, format!("{before}{b}{b}{b}")).expect("write");
+            std::fs::rename(&new, &driver.log).expect("rename");
+            assert_eq!(format!("{b}{b}{b}"), tail.read(&driver).text);
+        }
+        std::fs::remove_file(&driver.log).expect("remove");
+        assert_eq!("", tail.read(&driver).text, "no file");
+        driver.append_test_log(&format!("{before}{a}"));
+        assert_eq!(a, tail.read(&driver).text, "a file again");
+        let _ = std::fs::remove_dir_all(&driver.dir);
+    }
+
+    #[test]
     fn log_levels_come_from_the_line_start() {
         let log = RawLog(
             "[t ERROR uc_intg_appletv] a\n\
@@ -408,12 +643,46 @@ mod tests {
              ERROR at the start\n"
                 .to_owned(),
         );
-        assert_eq!(
-            vec!["[t ERROR uc_intg_appletv] a"],
-            log.level_lines("ERROR")
-        );
-        assert_eq!(vec!["[t WARN  ratv::mrp] b"], log.level_lines("WARN"));
+        let lines = |level| log.level_lines(level).map(|l| l.line).collect::<Vec<_>>();
+        assert_eq!(vec!["[t ERROR uc_intg_appletv] a"], lines("ERROR"));
+        assert_eq!(vec!["[t WARN  ratv::mrp] b"], lines("WARN"));
         assert!(log.contains_anywhere("ERROR at the start"));
+        let driver = |level| {
+            log.level_lines(level)
+                .map(|l| l.is_driver())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(vec![true], driver("ERROR"));
+        assert_eq!(vec![false], driver("WARN"));
+    }
+
+    #[test]
+    fn panic_line_finds_the_panic() {
+        let panic_line = |text: &str| RawLog(text.to_owned()).panic_line();
+        assert_eq!(None, panic_line(""));
+        assert_eq!(None, panic_line(&line("[A] connected")));
+        assert_eq!(
+            None,
+            panic_line(&line("[A] title: Everybody panicked at once")),
+            "Apple TV text"
+        );
+        assert_eq!(
+            None,
+            panic_line(&line("[A] title: thread 'a' panicked at b")),
+            "Apple TV text with the whole panic text"
+        );
+        assert_eq!(
+            Some("thread '<unnamed>' (7) panicked at src/x.rs:1:2: boom".to_owned()),
+            panic_line("thread '<unnamed>' (7) panicked at src/x.rs:1:2:\nboom\n"),
+        );
+        assert_eq!(
+            Some("thread 'main' panicked at src/x.rs:1:2:".to_owned()),
+            panic_line(&format!(
+                "{}thread 'main' panicked at src/x.rs:1:2:",
+                line("[A] a")
+            )),
+            "no message line"
+        );
     }
 
     #[test]
