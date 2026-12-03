@@ -5405,14 +5405,19 @@ mod tests {
                 "{closed:?}"
             );
         }
-        let ratv_dep = |cargo: &'static str| cargo.lines().find(|l| l.starts_with("ratv = "));
-        let driver = ratv_dep(include_str!("../../../Cargo.toml"));
-        let sim = ratv_dep(include_str!("../Cargo.toml"));
-        assert!(driver.is_some(), "no ratv in the driver Cargo.toml");
-        assert!(sim.is_some(), "no ratv in the remote-sim Cargo.toml");
+        // Only the rev must match: the sim can use other ratv features.
+        let ratv_rev = |cargo: &'static str| {
+            let line = cargo.lines().find(|l| l.starts_with("ratv = "))?;
+            let rest = &line[line.find("rev = \"")? + "rev = \"".len()..];
+            Some(&rest[..rest.find('"')?])
+        };
+        let driver = ratv_rev(include_str!("../../../Cargo.toml"));
+        let sim = ratv_rev(include_str!("../Cargo.toml"));
+        assert!(driver.is_some(), "no ratv rev in the driver Cargo.toml");
+        assert!(sim.is_some(), "no ratv rev in the remote-sim Cargo.toml");
         assert_eq!(
             driver, sim,
-            "the driver and remote-sim have different ratv lines"
+            "the driver and remote-sim use different ratv revs"
         );
     }
 

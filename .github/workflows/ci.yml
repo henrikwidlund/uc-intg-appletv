@@ -83,6 +83,9 @@ jobs:
             target: aarch64-pc-windows-msvc
             rustflags: -C target-feature=+crt-static
     runs-on: ${{ matrix.runner }}
+    # A test that hangs fails the job at this limit, not at the 6 hour
+    # default. A normal run takes a few minutes.
+    timeout-minutes: 30
     env:
       # RUSTFLAGS replaces the target flags of .cargo/config.toml: matrix.rustflags repeats them.
       RUSTFLAGS: -D warnings ${{ matrix.rustflags }}
@@ -113,6 +116,9 @@ jobs:
   remote-sim:
     name: remote-sim checks
     runs-on: ubuntu-latest
+    # Runs the remote-sim tests. A test that hangs fails the job at this
+    # limit, not at the 6 hour default.
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: tools/remote-sim
@@ -149,6 +155,9 @@ jobs:
   coverage:
     name: Coverage
     runs-on: ubuntu-latest
+    # Runs the tests. A test that hangs fails the job at this limit, not at
+    # the 6 hour default. Coverage builds are slower, so the limit is higher.
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

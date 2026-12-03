@@ -503,6 +503,10 @@ mod tests {
             cargo.contains(&format!("\nname = \"{package}\"\n")),
             "the target is the crate name"
         );
+        assert!(
+            cargo.contains("\nratv = {"),
+            "the ratv target prefix is a driver dependency"
+        );
     }
 
     #[test]

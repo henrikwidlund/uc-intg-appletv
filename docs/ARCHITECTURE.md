@@ -141,6 +141,10 @@ stateDiagram-v2
   If MRP connects while Companion connects, both are used at once and there is no join.
 - After a requested `Disconnect`, the entities keep their state. After a lost connection, they
   become unavailable.
+- The actor closes a connection by dropping its ratv `AppleTv`. When the last clone is
+  dropped (a running request can hold one), ratv closes the connection cleanly in the
+  background, in at most 1 s, while the tokio runtime runs. At driver exit the runtime
+  stops, so open connections close without a clean close.
 - `AuthError` stays after a `Disconnect`. There is no reconnect until the next `Connect`.
 - While one device is in `AuthError`, the driver device state is `ERROR`.
 
