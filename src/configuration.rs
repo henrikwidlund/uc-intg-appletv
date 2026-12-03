@@ -32,7 +32,7 @@ pub const ENV_DISABLE_MDNS_PUBLISH: &str = "UC_DISABLE_MDNS_PUBLISH";
 /// hidden.
 pub const ENV_API_MSG_TRACING: &str = "UC_API_MSG_TRACING";
 /// Environment variable for the client name shown on the Apple TV.
-const ENV_CLIENT_NAME: &str = "UC_CLIENT_NAME";
+pub const ENV_CLIENT_NAME: &str = "UC_CLIENT_NAME";
 
 const DEF_INTERFACE: &str = "0.0.0.0";
 const DEF_HTTP_PORT: u16 = 9090;
@@ -53,6 +53,9 @@ pub struct Settings {
     pub config_home: PathBuf,
     /// Name shown on the Apple TV for pairing and connections.
     pub client_name: String,
+    /// Control characters were removed from `UC_CLIENT_NAME`. White space at the ends does not
+    /// count.
+    pub client_name_changed: bool,
     /// WebSocket heartbeat settings.
     pub heartbeat: HeartbeatSettings,
 }
@@ -82,13 +85,13 @@ impl Settings {
             .ok()
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(DEF_HTTP_PORT);
-        let client_name = env::var(ENV_CLIENT_NAME)
-            .ok()
-            .filter(|v| !v.trim().is_empty())
+        let env_name = env::var(ENV_CLIENT_NAME).ok();
+        let (client_name, client_name_changed) = env_client_name(env_name.as_deref());
+        let client_name = client_name
             .or_else(|| {
                 hostname::get()
                     .ok()
-                    .map(|n| n.to_string_lossy().into_owned())
+                    .and_then(|n| clean_name(&n.to_string_lossy()))
             })
             .unwrap_or_else(|| "Remote".into());
 
@@ -98,9 +101,33 @@ impl Settings {
             config_home: env::var_os(ENV_CONFIG_HOME)
                 .map_or_else(|| PathBuf::from("."), PathBuf::from),
             client_name,
+            client_name_changed,
             heartbeat: HeartbeatSettings::default(),
         }
     }
+}
+
+/// `name` without control characters and without spaces at the ends. `None` if nothing is left.
+/// ratv does not pair with a name that has a control character.
+fn clean_name(name: &str) -> Option<String> {
+    let name: String = name.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        None
+    } else if trimmed.len() == name.len() {
+        Some(name)
+    } else {
+        Some(trimmed.into())
+    }
+}
+
+/// The clean name from the value of `UC_CLIENT_NAME`, and `true` if cleaning removed control
+/// characters that are not white space at the ends. An empty value gives `None` and `false`.
+fn env_client_name(value: Option<&str>) -> (Option<String>, bool) {
+    let name = value.and_then(clean_name);
+    let given = value.map(str::trim).filter(|v| !v.is_empty());
+    let changed = name.as_deref() != given;
+    (name, changed)
 }
 
 /// Get the driver metadata from the compiled-in `driver.json`.
@@ -140,6 +167,41 @@ pub fn get_driver_metadata() -> Result<IntegrationDriverUpdate, io::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clean_name_drops_control_characters() {
+        for (name, clean) in [
+            ("Living Room", Some("Living Room")),
+            ("  Remote \t", Some("Remote")),
+            ("a\r\nb", Some("ab")),
+            ("a\0b\u{7f}c\u{85}", Some("abc")),
+            ("\u{1f4fa} TV", Some("\u{1f4fa} TV")),
+            ("", None),
+            (" \t\n", None),
+        ] {
+            assert_eq!(clean, clean_name(name).as_deref(), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn env_client_name_flags_removed_control_characters() {
+        for (value, name, changed) in [
+            (None, None, false),
+            (Some(""), None, false),
+            (Some("  "), None, false),
+            (Some("\n"), None, false),
+            (Some("\u{1}"), None, true),
+            (Some("a\tb"), Some("ab"), true),
+            (Some(" a "), Some("a"), false),
+            (Some("a\n"), Some("a"), false),
+            (Some("a \u{1}"), Some("a"), true),
+            (Some("Living Room"), Some("Living Room"), false),
+        ] {
+            let (got, got_changed) = env_client_name(value);
+            assert_eq!(name, got.as_deref(), "{value:?}");
+            assert_eq!(changed, got_changed, "{value:?}");
+        }
+    }
 
     #[test]
     fn driver_metadata_is_valid() {

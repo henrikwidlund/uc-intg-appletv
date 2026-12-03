@@ -153,7 +153,7 @@ The driver reads these environment variables:
 | `UC_INTEGRATION_HTTP_PORT` | `9090`              | WebSocket and artwork port.                                                |
 | `UC_DISABLE_MDNS_PUBLISH`  | `false`             | Do not announce the driver with mDNS.                                      |
 | `UC_SETUP_TIMEOUT`         | `3600`              | Setup timeout in seconds. `0` disables it.                                 |
-| `UC_CLIENT_NAME`           | host name           | Name shown on the Apple TV for the pairing.                                |
+| `UC_CLIENT_NAME`           | host name           | Name shown on the Apple TV for the pairing. Control characters are removed. |
 | `UC_API_MSG_TRACING`       | off                 | Log WebSocket text messages: `all`, `in` or `out`. Needs debug log level.  |
 | `RUST_LOG`                 | `info`              | Log level, for example `info,uc_intg_appletv=debug`.                       |
 

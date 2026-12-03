@@ -117,6 +117,7 @@ pub(crate) fn controller(name: &str) -> Addr<Controller> {
         http_port: 0,
         config_home: dir.clone(),
         client_name: "test".into(),
+        client_name_changed: false,
         heartbeat: HeartbeatSettings::default(),
     };
     let metadata = serde_json::from_value(json!({})).expect("metadata");

@@ -25,6 +25,7 @@ it. Releases up to `v0.0.2-pre12` have their notes only on GitHub.
 - Warnings in the log show which connection they belong to.
 - The setup page says which network the search covers.
 - Lists of devices, apps and AirPlay outputs are sorted without regard to upper and lower case.
+- Control characters are removed from the client name (`UC_CLIENT_NAME`).
 
 ### Fixed
 

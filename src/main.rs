@@ -28,7 +28,7 @@ use crate::server::{ArtworkStore, publish_service};
 use crate::util::bool_from_env;
 use actix::Actor;
 use actix_web::{App, HttpServer, web};
-use log::{error, info};
+use log::{error, info, warn};
 use startup::{APP_VERSION, built_info};
 use std::io;
 use std::net::TcpListener;
@@ -44,6 +44,13 @@ async fn main() -> io::Result<()> {
     info!("Starting {} {APP_VERSION}", built_info::PKG_NAME);
     if let Err(e) = &loaded {
         error!("{e}. Using the default settings");
+    }
+    if settings.client_name_changed {
+        warn!(
+            "{} is not usable as it is. Using the name {:?}",
+            configuration::ENV_CLIENT_NAME,
+            settings.client_name
+        );
     }
     if driver_settings.debug_log && !logging::rust_log_sets_filter() {
         info!("Debug log is on");
