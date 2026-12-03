@@ -27,6 +27,8 @@ env:
   TARGET_ID: aarch64_unknown_linux_gnu
   TARGET_TRIPLE: aarch64-none-linux-gnu
   SDK_URL: https://github.com/unfoldedcircle/ucr2-toolchain/releases/download/v1.0.1/ucr2-aarch64-toolchain-1.0.1-noqt.tar.gz
+  # SHA-256 of the file at SDK_URL. Update it together with SDK_URL.
+  SDK_SHA256: 9307f0006d7dbc49e2ab6a2040f4633cd48318f6a5598cdc3b54af2cf417b7ef
   SDK_NAME: aarch64-buildroot-linux-gnu_sdk-buildroot
   SYSROOT_NAME: aarch64-buildroot-linux-gnu
   # Must match the linker in .cargo/config.toml.
@@ -104,7 +106,10 @@ jobs:
 
       - name: Install the Remote toolchain
         run: |
-          curl -sSfL --proto =https --proto-redir =https --retry 3 "$SDK_URL" | tar -xz
+          curl -sSfL --proto =https --proto-redir =https --retry 3 -o "$RUNNER_TEMP/sdk.tar.gz" "$SDK_URL"
+          echo "$SDK_SHA256  $RUNNER_TEMP/sdk.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/sdk.tar.gz"
+          rm "$RUNNER_TEMP/sdk.tar.gz"
           ./${{ env.SDK_NAME }}/relocate-sdk.sh
           # Remove a symlink that breaks the cargo build. If /usr becomes a real directory, rm fails
           # and shows that the SDK changed.
