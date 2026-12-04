@@ -1115,26 +1115,52 @@ mod tests {
             prop::collection::vec(0..NAMES.len(), 0..=max)
         }
 
-        /// Any lists in the snapshot and any actions: no panic, and a call names only entries
-        /// of the lists.
-        #[proptest]
-        fn plan_uses_only_list_entries(
-            #[strategy(names(4))] apps: Vec<usize>,
-            #[strategy(names(4))] devices: Vec<usize>,
-            #[strategy(names(3))] accounts: Vec<usize>,
-            #[strategy(names(3))] audio: Vec<usize>,
-            #[strategy(names(3))] subtitles: Vec<usize>,
+        /// Input of [`plan_uses_only_list_entries`]. A list of indexes points into [`NAMES`].
+        #[derive(Debug, test_strategy::Arbitrary)]
+        struct Lists {
+            #[strategy(names(4))]
+            apps: Vec<usize>,
+            #[strategy(names(4))]
+            devices: Vec<usize>,
+            #[strategy(names(3))]
+            accounts: Vec<usize>,
+            #[strategy(names(3))]
+            audio: Vec<usize>,
+            #[strategy(names(3))]
+            subtitles: Vec<usize>,
             // The device at each index is in the group. The last one is not on the network.
             grouped: [bool; 5],
             // Each chapter has a start.
-            #[strategy(prop::collection::vec(any::<bool>(), 0..4))] chapters: Vec<bool>,
+            #[strategy(prop::collection::vec(any::<bool>(), 0..4))]
+            chapters: Vec<bool>,
             // Each Up Next item has an id.
-            #[strategy(prop::collection::vec(any::<bool>(), 0..4))] queue: Vec<bool>,
-            #[strategy(prop::collection::vec(prop::sample::select(RATES), 0..3))] rates: Vec<f32>,
+            #[strategy(prop::collection::vec(any::<bool>(), 0..4))]
+            queue: Vec<bool>,
+            #[strategy(prop::collection::vec(prop::sample::select(RATES), 0..3))]
+            rates: Vec<f32>,
             // Own output uid known, off, something plays, a language is on.
             flags: [bool; 4],
-            #[strategy(prop::collection::vec(action(), 0..6))] actions: Vec<Action>,
-        ) {
+            #[strategy(prop::collection::vec(action(), 0..6))]
+            actions: Vec<Action>,
+        }
+
+        /// Any lists in the snapshot and any actions: no panic, and a call names only entries
+        /// of the lists.
+        #[proptest]
+        fn plan_uses_only_list_entries(lists: Lists) {
+            let Lists {
+                apps,
+                devices,
+                accounts,
+                audio,
+                subtitles,
+                grouped,
+                chapters,
+                queue,
+                rates,
+                flags,
+                actions,
+            } = lists;
             let [own, off, plays, language_on] = flags;
             let name = |i: &usize| NAMES[*i].to_owned();
             let language = |(n, i): (usize, &usize)| LanguageOption {

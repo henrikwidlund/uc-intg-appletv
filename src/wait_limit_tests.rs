@@ -221,13 +221,43 @@ impl<'a> TestCode<'a> {
         })
     }
 
+    /// Whether the `taker` call at `pos` is checked in another way or needs no check.
+    fn skips_limit(&self, taker: &str, pos: usize) -> bool {
+        let before = &self.squeezed[..pos];
+        match taker {
+            // The deadline of `timeout_at(Instant::now() + ..)` is checked with `timeout_at(`.
+            "Instant::now()+" => before.ends_with("timeout_at("),
+            "elapsed()>" => {
+                let statement = before.rfind([';', '{', '}']).map_or(0, |i| i + 1);
+                let before = &before[statement..];
+                ["assert!(", "assert_eq!(", "assert_ne!("]
+                    .iter()
+                    .any(|m| before.contains(m))
+            }
+            _ => false,
+        }
+    }
+
+    /// The code that starts at the limit of the `taker` call at `pos`.
+    fn limit_text(&self, taker: &str, pos: usize) -> &str {
+        let limit = &self.squeezed[pos + taker.len()..];
+        match taker {
+            "elapsed()>" => limit.strip_prefix('=').unwrap_or(limit),
+            // `timeout_at(Instant::now() + WAIT_LIMIT, ..)`.
+            "timeout_at(" => limit
+                .split_once("Instant::now()+")
+                .filter(|(head, _)| !head.contains(','))
+                .map_or(limit, |(_, rest)| rest),
+            _ => limit,
+        }
+    }
+
     /// The wrong time limits, as `line: text`:
     /// - a limit that is not one of [`SHARED_LIMITS`] and has no [`OWN_LIMIT`] comment on the
     ///   line or on the 3 lines above it;
     /// - outside [`Kind::Helpers`], a shared limit after a taker that is not in
     ///   [`SHARED_TAKERS`], with a hint at the end.
     fn limit_hits(&self, kind: Kind) -> Vec<String> {
-        let squeezed = self.squeezed.as_str();
         // The limit is the whole argument or operand: `WAIT_LIMIT / 2` is not the shared limit.
         let ends_limit = |rest: &str| {
             rest.is_empty()
@@ -238,34 +268,11 @@ impl<'a> TestCode<'a> {
         let mut found = Vec::new();
         for taker in LIMIT_TAKERS {
             for pos in self.calls(taker) {
-                let line = self.bytes[pos].0 as usize;
-                // The deadline of `timeout_at(Instant::now() + ..)` is checked with `timeout_at(`.
-                if taker == "Instant::now()+" && squeezed[..pos].ends_with("timeout_at(") {
+                if self.skips_limit(taker, pos) {
                     continue;
                 }
-                if taker == "elapsed()>" {
-                    let statement = squeezed[..pos].rfind([';', '{', '}']).map_or(0, |i| i + 1);
-                    let before = &squeezed[statement..pos];
-                    if ["assert!(", "assert_eq!(", "assert_ne!("]
-                        .iter()
-                        .any(|m| before.contains(m))
-                    {
-                        continue;
-                    }
-                }
-                let mut limit = &squeezed[pos + taker.len()..];
-                if taker == "elapsed()>" {
-                    limit = limit.strip_prefix('=').unwrap_or(limit);
-                }
-                if taker == "timeout_at(" {
-                    // `timeout_at(Instant::now() + WAIT_LIMIT, ..)`.
-                    if let Some((_, rest)) = limit
-                        .split_once("Instant::now()+")
-                        .filter(|(head, _)| !head.contains(','))
-                    {
-                        limit = rest;
-                    }
-                }
+                let limit = self.limit_text(taker, pos);
+                let line = self.bytes[pos].0 as usize;
                 let shared = SHARED_LIMITS
                     .iter()
                     .any(|shared| limit.strip_prefix(shared).is_some_and(ends_limit));
