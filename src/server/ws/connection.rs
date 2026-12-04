@@ -16,6 +16,7 @@ use futures::{Stream, StreamExt};
 use log::{Level, debug, error, info, log, warn};
 use prost::Message;
 use std::borrow::Cow;
+use std::fmt;
 use std::io::ErrorKind;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -586,9 +587,9 @@ const fn not_sent<E, T>(result: &Result<Result<(), E>, T>) -> Option<&'static st
 fn invalid_message_response(id: &str, text: &str, e: &serde_json::Error) -> Option<WsMessage> {
     match serde_json::from_str(text) {
         Ok(RequestId {
-            kind,
+            is_req: true,
             id: Some(req_id),
-        }) if kind.as_deref() == Some("req") => {
+        }) => {
             let e = ServiceError::BadRequest(format!("Invalid message: {e}"));
             Some(service_error_to_ws_message(id, req_id, e))
         }
@@ -599,8 +600,30 @@ fn invalid_message_response(id: &str, text: &str, e: &serde_json::Error) -> Opti
 /// The fields of a request that are needed for an error response.
 #[derive(serde::Deserialize)]
 struct RequestId {
-    kind: Option<String>,
+    /// `true` if `kind` is `"req"`. `false` for another string or a missing `kind`.
+    #[serde(default, rename = "kind", deserialize_with = "is_req")]
+    is_req: bool,
     id: Option<u32>,
+}
+
+/// Reads a string and compares it with `"req"`. A string without escapes is not copied. Fails on
+/// a value that is not a string.
+fn is_req<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    struct IsReq;
+
+    impl serde::de::Visitor<'_> for IsReq {
+        type Value = bool;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a string")
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<bool, E> {
+            Ok(v == "req")
+        }
+    }
+
+    deserializer.deserialize_str(IsReq)
 }
 
 /// Logs an outgoing message with the time since the previous one. Secrets are hidden.
@@ -932,6 +955,9 @@ mod tests {
         assert_eq!(6, resp["req_id"]);
         assert!(response(r#"{"kind":"event","id":5,"cat":"x"}"#).is_none());
         assert!(response(r#"{"kind":"req","cat":"x"}"#).is_none());
+        assert!(response(r#"{"id":5,"cat":"x"}"#).is_none());
+        assert!(response(r#"{"kind":5,"id":5,"cat":"x"}"#).is_none());
+        assert!(response(r#"{"kind":null,"id":5,"cat":"x"}"#).is_none());
         assert!(response("{not json").is_none());
     }
 
@@ -978,7 +1004,18 @@ mod tests {
         let text = r#"{"kind":"req","id":5,"msg":"get_version","cat":"x"}"#;
         assert!(serde_json::from_str::<WsMessage>(text).is_err());
         let id: RequestId = serde_json::from_str(text).expect("id");
-        assert_eq!((Some("req"), Some(5)), (id.kind.as_deref(), id.id));
+        assert_eq!((true, Some(5)), (id.is_req, id.id));
+        // An escaped kind is read too.
+        let id: RequestId = serde_json::from_str(r#"{"kind":"r\u0065q"}"#).expect("id");
+        assert_eq!((true, None), (id.is_req, id.id));
+        let id: RequestId = serde_json::from_str(r#"{"kind":"\u0065vent","id":5}"#).expect("id");
+        assert_eq!((false, Some(5)), (id.is_req, id.id));
+        // A missing kind is not a request.
+        let id: RequestId = serde_json::from_str(r#"{"id":5}"#).expect("id");
+        assert_eq!((false, Some(5)), (id.is_req, id.id));
+        // A kind that is not a string is an error.
+        assert!(serde_json::from_str::<RequestId>(r#"{"kind":5,"id":5}"#).is_err());
+        assert!(serde_json::from_str::<RequestId>(r#"{"kind":null,"id":5}"#).is_err());
         assert!(serde_json::from_str::<RequestId>("{not json").is_err());
     }
 
