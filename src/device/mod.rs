@@ -9,6 +9,8 @@ mod commands;
 pub mod discovery;
 pub mod state;
 
+#[cfg(test)]
+pub(crate) use actor::tests::{hold_connect, holds_siri};
 pub use actor::{AppleTvActor, DeviceCache};
 
 use crate::config_store::{ConfigStore, DeviceConfig, SiriMode};
@@ -183,7 +185,8 @@ pub struct Command {
     pub cmd_id: String,
     pub params: Option<Map<String, Value>>,
     /// The request to answer with [`DeviceEvent::Accepted`] when the command started. Set for
-    /// voice assistant commands: the answer must come before their assistant events.
+    /// voice assistant commands: the answer must come before their assistant events. The
+    /// controller can send an error event first when it stops the device.
     pub reply: Option<Reply>,
 }
 

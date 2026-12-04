@@ -40,6 +40,7 @@ it. Releases up to `v0.0.2-pre12` have their notes only on GitHub.
 - Apps, AirPlay outputs or accounts with the same name could not all be selected. The later ones
   get a number after the name.
 - Voice sessions of two Remotes at the same time could get mixed up.
+- A voice session did not always end when its Apple TV was removed or changed.
 
 ### Security
 

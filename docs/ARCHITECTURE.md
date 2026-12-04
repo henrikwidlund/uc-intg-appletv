@@ -182,7 +182,8 @@ sequenceDiagram
 - Shuffle and repeat that the app does not list are refused before the result, while MRP is open,
   now playing is known and no other command waits or runs.
 - Voice commands answer through the controller with `DeviceEvent::Accepted`, so the result comes
-  before the assistant events.
+  before the assistant events. One exception: when the device is removed before the answer, the
+  error event of the voice session can come first.
 
 ## State changes
 

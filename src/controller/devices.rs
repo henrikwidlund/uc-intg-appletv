@@ -21,7 +21,10 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 use uc_api::EntityType;
 use uc_api::intg::ws::BrowseMediaMsgData;
-use uc_api::intg::{AssistantEvent, AvailableIntgEntity, DeviceState, EntityCommand};
+use uc_api::intg::{
+    AssistantError, AssistantErrorCode, AssistantEvent, AvailableIntgEntity, DeviceState,
+    EntityCommand,
+};
 use uc_api::ws::{EventCategory, WsMessage, WsResultMsgData};
 
 /// Attribute that changes with each position update.
@@ -93,6 +96,9 @@ fn event_text<T: Serialize>(msg: &str, cat: EventCategory, data: T) -> Option<By
 fn entity_change_text<T: Serialize>(data: T) -> Option<ByteString> {
     event_text("entity_change", EventCategory::Entity, data)
 }
+
+/// Text of the error event for a voice session of a device that was removed or got a new actor.
+const DEVICE_STOPPED: &str = "The Apple TV was removed or changed.";
 
 /// A `voice_start` failed: undo its voice session entry.
 #[derive(Message)]
@@ -181,11 +187,7 @@ impl Controller {
         .start();
         // Remove first: `insert` keeps the old key, and events are matched by the key instance.
         // The new actor uses the same cache file.
-        if let Some(old) = self.devices.remove(&*key) {
-            old.addr.do_send(Stop {
-                remove_cache: false,
-            });
-        }
+        self.stop_device(&key, false);
         self.devices.insert(
             key,
             Device {
@@ -210,14 +212,49 @@ impl Controller {
     /// handles `Stop`, the cache file stays. It is overwritten when the same device is configured
     /// again.
     pub(super) fn remove_device(&mut self, key: &str) -> Option<DeviceConfig> {
-        let device = self.devices.remove(key)?;
-        device.addr.do_send(Stop { remove_cache: true });
+        let device = self.stop_device(key, true)?;
         self.entities
             .retain(|id, _| EntityKind::parse(id).is_none_or(|(k, _)| k != key));
-        // A voice session stays until the stopping actor sends its last event.
         // The removed device might have had an error.
         self.update_device_state();
         Some(device.cfg)
+    }
+
+    /// Take a device out of `devices`, stop its actor and end its voice sessions. The stopping
+    /// actor sends no end event for them.
+    fn stop_device(&mut self, key: &str, remove_cache: bool) -> Option<Device> {
+        let device = self.devices.remove(key)?;
+        device.addr.do_send(Stop { remove_cache });
+        self.end_voice_sessions(key);
+        Some(device)
+    }
+
+    /// End the voice sessions of the device with this key, when its actor is stopped: a Remote
+    /// that is not in standby gets one error event for each session, and the entry is removed.
+    /// A late event of the stopped actor finds no entry and is not sent. If a `voice_start`
+    /// still waits for its answer, the error event can reach the Remote before that answer.
+    fn end_voice_sessions(&mut self, key: &str) {
+        let ended = self
+            .voice_sessions
+            .extract_if(|_, session| *session.key == *key);
+        for ((ws_id, session_id), _) in ended {
+            // As for the other assistant events: not sent to a Remote in standby.
+            let Some(session) = self.sessions.get(&ws_id).filter(|s| !s.standby) else {
+                debug!("[{ws_id}] end of voice session {session_id} not sent: no awake Remote");
+                continue;
+            };
+            let event = AssistantEvent::Error {
+                entity_id: EntityKind::VoiceAssistant.entity_id(key),
+                session_id,
+                data: AssistantError {
+                    code: AssistantErrorCode::ServiceUnavailable,
+                    message: DEVICE_STOPPED.into(),
+                },
+            };
+            if let Some(text) = event_text("assistant_event", EventCategory::Entity, &event) {
+                Self::send_to_session(&ws_id, session, SendWsMessage::Text(text));
+            }
+        }
     }
 
     /// The configuration of all devices, in no order. The save and backup functions sort it.
@@ -475,7 +512,8 @@ impl Controller {
         let voice_session = self.voice_session(&command, &ws_id);
         let controller = ctx.address();
         // The device answers a voice command through the controller, so the answer comes
-        // before the assistant events of the session.
+        // before the assistant events of the session. One exception: the error event of
+        // `end_voice_sessions`, when the device is stopped before the controller gets the answer.
         let reply = (kind == EntityKind::VoiceAssistant).then_some(Reply { ws_id, req_id });
         let answered = reply.is_some();
         // Queued now, so a `voice_start` reaches the device before the audio that follows it.

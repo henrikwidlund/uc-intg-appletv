@@ -445,14 +445,22 @@ mod tests {
     }
 
     mod flow {
+        use crate::config_store::DeviceConfig;
         use crate::config_store::tests::device;
         use crate::controller::devices::{Device, VoiceSession};
-        use crate::controller::test_util::{TestRemote, connect, controller, settle};
-        use crate::controller::{Controller, R2EventMsg, R2RequestMsg, R2SessionDisconnect};
-        use crate::device::{AppleTvActor, DeviceEvent, DeviceStatus, Reply};
+        use crate::controller::test_util::{
+            DeviceAddr, TestRemote, connect, controller, settle, test_dir, wait_stopped,
+        };
+        use crate::controller::{
+            Controller, R2AudioChunkMsg, R2EventMsg, R2RequestMsg, R2SessionDisconnect,
+        };
+        use crate::device::{
+            AppleTvActor, DeviceCache, DeviceEvent, DeviceStatus, Reply, hold_connect, holds_siri,
+        };
         use crate::entities::EntityKind;
         use crate::errors::ServiceError;
         use actix::{Addr, AsyncContext, Context, Handler, Message};
+        use bytes::Bytes;
         use serde_json::{Map, Value, json};
         use std::sync::{Arc, Mutex};
         use uc_api::intg::AssistantEvent;
@@ -659,11 +667,11 @@ mod tests {
         }
 
         #[actix::test]
-        async fn voice_session_of_a_removed_device_gets_its_last_event() {
+        async fn voice_session_of_a_removed_device_gets_one_end_event() {
             let (controller, key, a) = single("voice-removed").await;
             controller.do_send(AddVoiceSession(6, "a", key.clone()));
             controller.do_send(RemoveDevice(key.clone()));
-            // The stopping actor ends the session.
+            // A late event of the stopping actor is not sent.
             controller.do_send(DeviceEvent::Assistant {
                 ws_id: "a".into(),
                 event: AssistantEvent::Finished {
@@ -672,8 +680,262 @@ mod tests {
                 },
             });
             settle(&controller, &[&a]).await;
-            assert!(position(&a, |m| m["msg"] == "assistant_event").is_some());
+            assert_eq!(vec![(6, "error".to_owned())], assistant_event_types(&a));
             assert!(!has_voice_session(&controller, "a", 6).await);
+        }
+
+        /// Start an actor for a device, like the setup does. An actor with the same key is
+        /// replaced. The actor does not connect until it gets a command.
+        #[derive(Message)]
+        #[rtype(result = "()")]
+        struct StartDevice(DeviceConfig);
+
+        impl Handler<StartDevice> for Controller {
+            type Result = ();
+            fn handle(&mut self, msg: StartDevice, ctx: &mut Context<Self>) {
+                self.add_device(msg.0, DeviceCache::default(), ctx);
+            }
+        }
+
+        /// A controller with Remote "a" and a running actor for [`device`].
+        async fn with_actor(
+            name: &str,
+        ) -> (Addr<Controller>, String, Addr<AppleTvActor>, TestRemote) {
+            let _ = std::fs::remove_dir_all(test_dir(name));
+            let controller = controller(name);
+            let a = connect(&controller, "a").await;
+            let cfg = device();
+            let key = cfg.key.clone();
+            let actor = start_device(&controller, cfg).await;
+            (controller, key, actor, a)
+        }
+
+        /// Run [`StartDevice`] and return the new actor.
+        async fn start_device(
+            controller: &Addr<Controller>,
+            cfg: DeviceConfig,
+        ) -> Addr<AppleTvActor> {
+            let key = cfg.key.clone();
+            controller.send(StartDevice(cfg)).await.expect("send");
+            let actor = controller.send(DeviceAddr(key)).await.expect("send");
+            actor.expect("actor")
+        }
+
+        /// A `voice_start` of Remote "a" for the device, through the controller. The actor
+        /// starts a connect and the session waits for it. The connect does not end in the test.
+        async fn voice_start(
+            controller: &Addr<Controller>,
+            key: &str,
+            actor: &Addr<AppleTvActor>,
+            session_id: u32,
+        ) {
+            let result = controller
+                .send(R2RequestMsg {
+                    ws_id: "a".into(),
+                    req_id: 3,
+                    request: R2Request::EntityCommand,
+                    msg_data: Some(json!({
+                        "entity_type": "voice_assistant",
+                        "entity_id": EntityKind::VoiceAssistant.entity_id(key),
+                        "cmd_id": "voice_start",
+                        "params": { "session_id": session_id },
+                    })),
+                })
+                .await
+                .expect("send");
+            assert!(result.expect("accepted").is_none(), "the device answers");
+            assert!(hold_connect(actor).await, "connecting");
+            assert!(holds_siri(actor).await);
+            assert!(has_voice_session(controller, "a", session_id).await);
+        }
+
+        /// Audio of Remote "a" for the session, through the controller. Empty data ends it.
+        async fn audio(controller: &Addr<Controller>, session_id: u32, data: &'static [u8]) {
+            controller
+                .send(R2AudioChunkMsg {
+                    ws_id: "a".into(),
+                    session_id,
+                    data: Bytes::from_static(data),
+                })
+                .await
+                .expect("send");
+        }
+
+        /// Remove the device, then wait until its actor has stopped and the Remote has all
+        /// messages.
+        async fn remove_and_settle(
+            controller: &Addr<Controller>,
+            key: &str,
+            actor: &Addr<AppleTvActor>,
+            a: &TestRemote,
+        ) {
+            controller
+                .send(RemoveDevice(key.into()))
+                .await
+                .expect("send");
+            wait_stopped(controller, actor).await;
+            settle(controller, &[a]).await;
+        }
+
+        /// Session id and type of each assistant event that the Remote got.
+        fn assistant_event_types(remote: &TestRemote) -> Vec<(u64, String)> {
+            assistant_events(remote)
+                .iter()
+                .map(|e| {
+                    let id = e["session_id"].as_u64().expect("session_id");
+                    (id, e["type"].as_str().expect("type").to_owned())
+                })
+                .collect()
+        }
+
+        /// The session got all its audio, so the actor has let go of it and its future still
+        /// waits. The device is removed: the Remote gets one end event.
+        #[actix::test]
+        async fn removed_device_ends_a_voice_session_that_got_all_audio() {
+            let name = "voice-remove-done";
+            let (controller, key, actor, a) = with_actor(name).await;
+            voice_start(&controller, &key, &actor, 5).await;
+            audio(&controller, 5, b"pcm!").await;
+            audio(&controller, 5, b"").await;
+            assert!(!holds_siri(&actor).await, "all audio came");
+            assert!(has_voice_session(&controller, "a", 5).await, "not ended");
+            assert_eq!(Vec::<(u64, String)>::new(), assistant_event_types(&a));
+
+            remove_and_settle(&controller, &key, &actor, &a).await;
+            let events = assistant_events(&a);
+            assert_eq!(1, events.len(), "{events:?}");
+            assert_eq!("error", events[0]["type"]);
+            assert_eq!(5, events[0]["session_id"]);
+            assert_eq!(
+                EntityKind::VoiceAssistant.entity_id(&key),
+                events[0]["entity_id"]
+            );
+            assert_eq!(
+                "The Apple TV was removed or changed.",
+                events[0]["data"]["message"]
+            );
+            assert!(!has_voice_session(&controller, "a", 5).await);
+            let _ = std::fs::remove_dir_all(test_dir(name));
+        }
+
+        /// A second session replaced the first one, and the future of the first one still
+        /// waits. The device is removed: each session gets one end event.
+        #[actix::test]
+        async fn removed_device_ends_a_replaced_voice_session_and_the_new_one() {
+            let name = "voice-remove-replaced";
+            let (controller, key, actor, a) = with_actor(name).await;
+            voice_start(&controller, &key, &actor, 5).await;
+            voice_start(&controller, &key, &actor, 6).await;
+            assert!(has_voice_session(&controller, "a", 5).await, "not ended");
+            assert_eq!(Vec::<(u64, String)>::new(), assistant_event_types(&a));
+
+            remove_and_settle(&controller, &key, &actor, &a).await;
+            let mut ends = assistant_event_types(&a);
+            ends.sort_unstable();
+            assert_eq!(vec![(5, "error".to_owned()), (6, "error".to_owned())], ends);
+            assert!(!has_voice_session(&controller, "a", 5).await);
+            assert!(!has_voice_session(&controller, "a", 6).await);
+            let _ = std::fs::remove_dir_all(test_dir(name));
+        }
+
+        /// The actor still holds the session when it stops: the Remote gets one end event.
+        #[actix::test]
+        async fn removed_device_ends_its_running_voice_session_once() {
+            let name = "voice-remove-running";
+            let (controller, key, actor, a) = with_actor(name).await;
+            voice_start(&controller, &key, &actor, 5).await;
+            audio(&controller, 5, b"pcm!").await;
+            assert!(holds_siri(&actor).await);
+
+            remove_and_settle(&controller, &key, &actor, &a).await;
+            assert_eq!(vec![(5, "error".to_owned())], assistant_event_types(&a));
+            assert!(!has_voice_session(&controller, "a", 5).await);
+            // Audio that comes after the end has no session.
+            audio(&controller, 5, b"").await;
+            settle(&controller, &[&a]).await;
+            assert_eq!(1, assistant_event_types(&a).len());
+            assert!(!has_voice_session(&controller, "a", 5).await);
+            let _ = std::fs::remove_dir_all(test_dir(name));
+        }
+
+        #[actix::test]
+        async fn removed_device_keeps_the_voice_session_of_another_device() {
+            let name = "voice-remove-other";
+            let (controller, key, actor, a) = with_actor(name).await;
+            let other = DeviceConfig {
+                name: "Kitchen".into(),
+                key: "B".into(),
+                ..device()
+            };
+            let other_actor = start_device(&controller, other).await;
+            voice_start(&controller, &key, &actor, 5).await;
+            voice_start(&controller, "B", &other_actor, 6).await;
+
+            remove_and_settle(&controller, &key, &actor, &a).await;
+            assert_eq!(vec![(5, "error".to_owned())], assistant_event_types(&a));
+            assert!(has_voice_session(&controller, "a", 6).await, "other device");
+            assert!(holds_siri(&other_actor).await);
+
+            remove_and_settle(&controller, "B", &other_actor, &a).await;
+            assert_eq!(
+                vec![(5, "error".to_owned()), (6, "error".to_owned())],
+                assistant_event_types(&a)
+            );
+            assert!(!has_voice_session(&controller, "a", 6).await);
+            let _ = std::fs::remove_dir_all(test_dir(name));
+        }
+
+        /// The Remote is in standby when the device is removed: no event is sent, and the
+        /// session is gone.
+        #[actix::test]
+        async fn removed_device_ends_the_voice_session_of_a_remote_in_standby() {
+            let name = "voice-remove-standby";
+            let (controller, key, actor, a) = with_actor(name).await;
+            voice_start(&controller, &key, &actor, 5).await;
+            // Queued right before the remove: the controller handles both before an event of
+            // the device, which gets a `Disconnect` at standby.
+            controller.do_send(R2EventMsg {
+                ws_id: "a".into(),
+                event: R2Event::EnterStandby,
+            });
+            remove_and_settle(&controller, &key, &actor, &a).await;
+            assert_eq!(Vec::<(u64, String)>::new(), assistant_event_types(&a));
+            assert!(!has_voice_session(&controller, "a", 5).await);
+            let _ = std::fs::remove_dir_all(test_dir(name));
+        }
+
+        /// A new actor takes the place of the actor of a device: the session of the old actor
+        /// ends once. A later session with the same id on the new actor stays, and ends once
+        /// when the device is removed.
+        #[actix::test]
+        async fn replaced_actor_ends_only_its_own_voice_sessions() {
+            let name = "voice-replace-actor";
+            let (controller, key, old, a) = with_actor(name).await;
+            voice_start(&controller, &key, &old, 5).await;
+
+            let new = start_device(&controller, device()).await;
+            settle(&controller, &[&a]).await;
+            assert_eq!(vec![(5, "error".to_owned())], assistant_event_types(&a));
+            assert!(!has_voice_session(&controller, "a", 5).await);
+
+            voice_start(&controller, &key, &new, 5).await;
+            wait_stopped(&controller, &old).await;
+            settle(&controller, &[&a]).await;
+            assert_eq!(
+                1,
+                assistant_event_types(&a).len(),
+                "no event for the new session"
+            );
+            assert!(has_voice_session(&controller, "a", 5).await);
+            assert!(holds_siri(&new).await);
+
+            remove_and_settle(&controller, &key, &new, &a).await;
+            assert_eq!(
+                vec![(5, "error".to_owned()), (5, "error".to_owned())],
+                assistant_event_types(&a)
+            );
+            assert!(!has_voice_session(&controller, "a", 5).await);
+            let _ = std::fs::remove_dir_all(test_dir(name));
         }
 
         /// Returns `true` if the controller knows the voice session of Remote `.0` with id `.1`.

@@ -2765,18 +2765,8 @@ impl Actor for AppleTvActor {
     }
 
     fn stopped(&mut self, ctx: &mut Self::Context) {
-        // The session future is dropped with the actor, so end the session here.
-        if let Some(siri) = self.drop_siri(SiriDrop::Done) {
-            let entity_id = EntityKind::VoiceAssistant.entity_id(&self.key);
-            self.controller.do_send(DeviceEvent::Assistant {
-                event: siri_unavailable(
-                    entity_id,
-                    siri.session_id,
-                    "The Apple TV was removed or changed.",
-                ),
-                ws_id: siri.ws_id,
-            });
-        }
+        // The session futures are dropped with the actor and send no end event. The controller
+        // ends the voice sessions of a device when it stops the actor.
         self.close(ctx);
         self.ctx.artwork.remove(&self.key);
         // Messages and spawned futures do not run after this, so no save can follow the delete in
@@ -3607,7 +3597,7 @@ fn http_base(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::config_store::ConfigStore;
     use crate::entities::SensorKind;
@@ -4014,6 +4004,22 @@ mod tests {
             controller,
         )
         .start()
+    }
+
+    /// Makes the actor ignore the result of its running connect, so that a voice start that
+    /// waits for the connect keeps waiting. Returns `true` if the actor is connecting.
+    pub(crate) async fn hold_connect(actor: &Addr<AppleTvActor>) -> bool {
+        let hold = Run(|act: &mut AppleTvActor| {
+            act.attempt += 1;
+            act.status == DeviceStatus::Connecting
+        });
+        actor.send(hold).await.expect("send")
+    }
+
+    /// Returns `true` if the actor holds a Siri session.
+    pub(crate) async fn holds_siri(actor: &Addr<AppleTvActor>) -> bool {
+        let siri = Run(|act: &mut AppleTvActor| act.siri.is_some());
+        actor.send(siri).await.expect("send")
     }
 
     /// Sets the flag when it is dropped.
