@@ -21,7 +21,9 @@ use futures::future::Either;
 use futures::{Stream, StreamExt};
 use log::{Level, debug, info, log_enabled, warn};
 use ratv::companion::{AttentionState, Event};
-use ratv::mrp::{LanguageOption, NowPlaying, PlaybackState, Volume, next_chapter_start, same_rate};
+use ratv::mrp::{
+    ErrorCodes, LanguageOption, NowPlaying, PlaybackState, Volume, next_chapter_start, same_rate,
+};
 use ratv::{AppleTv, ClientOptions, Endpoints, Protocol};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -1887,6 +1889,7 @@ impl AppleTvActor {
                     self.emit(Dirty::ARTWORK);
                 }
             }
+            Err(e) if no_player(&e) => debug!("[{}] no artwork: no app plays", self.cfg.name),
             Err(e) => warn!("[{}] artwork failed: {e}", self.cfg.name),
         }
     }
@@ -2744,6 +2747,12 @@ fn poll_due(last: Option<Instant>) -> bool {
 /// Time until the next chapter, or `None` if it is not a valid duration.
 fn chapter_delay(distance: f64, rate: f64) -> Option<Duration> {
     Duration::try_from_secs_f64((distance / rate).max(0.5)).ok()
+}
+
+/// `true` if the Apple TV answered that no app plays.
+const fn no_player(e: &ratv::Error) -> bool {
+    const NO_PLAYER: i32 = ErrorCodes::CouldNotFindNowPlayingClient as i32;
+    matches!(e.mrp_device_code(), Some(NO_PLAYER))
 }
 
 /// Stream that yields `msg` each time the watch value changes.
@@ -4357,6 +4366,54 @@ pub(super) mod tests {
             "{joined}"
         );
         assert_eq!(None, reconnected, "older MRP connection");
+    }
+
+    /// An MRP device error with `code` (1 to 127), as decoded from an answer of the Apple TV.
+    fn device_error(code: u8) -> ratv::Error {
+        // Field 4 (error code) as varint.
+        let env = ratv::mrp::Envelope::decode(Bytes::copy_from_slice(&[0x20, code]));
+        env.expect("decode").error().expect("device error").into()
+    }
+
+    #[test]
+    fn no_player_is_device_code_35() {
+        assert!(no_player(&device_error(35)));
+        assert!(!no_player(&device_error(6)));
+        assert!(!no_player(&ratv::Error::Closed));
+    }
+
+    /// The answer that no app plays keeps the shown image and its URL, also where an answer
+    /// without image clears both.
+    #[actix::test]
+    async fn no_player_answer_keeps_the_image() {
+        let actor = idle_actor("art-no-player", None);
+        let (kept, cleared) = actor
+            .send(Run(|act: &mut AppleTvActor| {
+                let mut run = |result| {
+                    act.s.artwork_url = Some("http://shown".into());
+                    act.shown_file = Some("art.png".into());
+                    // The image belongs to an older item, and no rule keeps it.
+                    act.s.item_seq = 2;
+                    act.s.artwork_item = 1;
+                    assert_eq!(None, act.s.prev_item_lasted);
+                    let fetch = ArtworkFetch {
+                        mrp_gen: act.mrp_gen,
+                        seq: act.artwork_seq,
+                        id: None,
+                        item: act.s.item_seq,
+                        item_key: act.s.item_key(),
+                        keyed: true,
+                    };
+                    assert_eq!(None, act.cached_art(fetch.item_key));
+                    act.artwork_fetched(fetch, result);
+                    (act.s.artwork_url.clone(), act.shown_file.clone())
+                };
+                (run(Err(device_error(35))), run(Ok(None)))
+            }))
+            .await
+            .expect("send");
+        assert_eq!((Some("http://shown".into()), Some("art.png".into())), kept);
+        assert_eq!((None, None), cleared);
     }
 
     #[actix::test]

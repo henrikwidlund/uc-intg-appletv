@@ -2809,6 +2809,9 @@ async fn leave_screensaver(ctx: &mut Ctx) -> Result<(), Fail> {
 /// Driver log line when the artwork cannot be fetched.
 const ARTWORK_FAILED: &str = "artwork failed";
 
+/// Driver log line when the Apple TV answers the artwork fetch with "no app plays".
+const ARTWORK_NO_PLAYER: &str = "no artwork: no app plays";
+
 /// Driver log line when the artwork waits for MRP.
 const ARTWORK_AT_MRP: &str = "is fetched when MRP connects";
 
@@ -2842,7 +2845,7 @@ pub async fn wake_artwork(ctx: &mut Ctx) -> Check {
     // An artwork error or a new image can come after the first image.
     ctx.client.listen(2).await?;
     let log = driver_log(&ctx.driver, mark);
-    let failed = log.lines_with(&[ARTWORK_FAILED]);
+    let failed = log.lines_with(&[ARTWORK_FAILED, ARTWORK_NO_PLAYER]);
     ensure!(failed.is_empty(), "{}", failed.join(" | "));
     let after = ctx.client.text(&mp, "media_image_url");
     ensure!(!after.is_empty(), "the image went away 2 s after it showed");
@@ -6080,6 +6083,11 @@ mod tests {
                 ("src/errors.rs", include_str!("../../../src/errors.rs")),
             ),
             ("ARTWORK_FAILED", format!("] {ARTWORK_FAILED}: "), actor),
+            (
+                "ARTWORK_NO_PLAYER",
+                format!("] {ARTWORK_NO_PLAYER}\""),
+                actor,
+            ),
             (
                 "ARTWORK_AT_MRP",
                 format!("{{id:?}} {ARTWORK_AT_MRP}\""),
