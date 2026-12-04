@@ -60,7 +60,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The targets are the same as in the release build, see build.yml.
+        # The targets of the release build (see build.yml), without macOS: macOS runners often
+        # wait a long time for a job, and the release build needs them.
         include:
           - name: linux amd64
             runner: ubuntu-latest
@@ -68,12 +69,6 @@ jobs:
           - name: linux arm64
             runner: ubuntu-26.04-arm
             target: aarch64-unknown-linux-musl
-          - name: macos amd64
-            runner: macos-15-intel
-            target: x86_64-apple-darwin
-          - name: macos arm64
-            runner: xcode-27
-            target: aarch64-apple-darwin
           - name: windows amd64
             runner: windows-latest
             target: x86_64-pc-windows-msvc

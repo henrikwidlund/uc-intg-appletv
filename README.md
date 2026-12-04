@@ -360,8 +360,8 @@ cargo audit
 cargo audit --file tools/remote-sim/Cargo.lock
 ```
 
-These are the checks of CI. CI also runs the tests on the computer targets of the release and
-`cargo check` with the minimum Rust version (`rust-version` in `Cargo.toml`).
+These are the checks of CI. CI also runs the tests on the computer targets of the release, except
+macOS, and `cargo check` with the minimum Rust version (`rust-version` in `Cargo.toml`).
 
 The `sensitive-logs` feature adds trace logs with the full Apple TV messages, and debug logs with
 the fields of MRP messages during Siri. They can hold text input and account names: use it only
