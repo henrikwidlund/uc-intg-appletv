@@ -1118,8 +1118,7 @@ pub async fn standby(ctx: &mut Ctx) -> Check {
                 ctx.client.listen_ms(200).await?;
             }
             nothing = ", Home Screen and no old item is shown";
-        } else if compare_oracle(ctx).map(MrpView::has_item) == Some(false) {
-            no_old_item(ctx).await?;
+        } else if no_old_item(ctx).await? {
             nothing = ", nothing plays and no old item is shown";
         }
     }
@@ -1143,15 +1142,20 @@ fn cleared(v: Option<&Value>) -> bool {
     v.is_none_or(|v| v.is_null() || v.as_str() == Some(""))
 }
 
-/// Wait up to 5 s until the driver shows no title and no image, as the Apple TV has no item.
-async fn no_old_item(ctx: &mut Ctx) -> Result<(), Fail> {
+/// Wait up to 5 s until the driver shows no title and no image. Reads the second connection in
+/// each pass. Returns true when the driver cleared both, and false when the Apple TV has an item
+/// or there is no second connection with MRP. Fails after 5 s.
+async fn no_old_item(ctx: &mut Ctx) -> Result<bool, Fail> {
     let mp = ctx.mp();
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
+        if compare_oracle(ctx).map(MrpView::has_item) != Some(false) {
+            return Ok(false);
+        }
         let title = ctx.client.attr(&mp, "media_title");
         let image = ctx.client.attr(&mp, "media_image_url");
         if cleared(title) && cleared(image) {
-            return Ok(());
+            return Ok(true);
         }
         ensure!(
             Instant::now() < deadline,
@@ -1612,7 +1616,8 @@ async fn wait_playback(ctx: &mut Ctx, expected: PlaybackState) -> Result<Seen, F
 
 /// Wait until the second connection reports the playback rate. Without the second connection
 /// or its MRP, also when MRP closes during the wait, it returns [`Seen::NotCompared`] at once.
-async fn wait_rate(ctx: &mut Ctx, expected: f32) -> Result<Seen, Fail> {
+/// [`WaitError::Timeout`] means that the Apple TV did not show the rate in 5 s.
+async fn wait_rate(ctx: &mut Ctx, expected: f32) -> Result<Seen, WaitError> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let Some(oracle) = compare_oracle(ctx) else {
@@ -1622,10 +1627,11 @@ async fn wait_rate(ctx: &mut Ctx, expected: f32) -> Result<Seen, Fail> {
         if rate.is_some_and(|r| same_rate(r, expected)) {
             return Ok(Seen::Yes);
         }
-        ensure!(
-            Instant::now() < deadline,
-            "Apple TV rate {rate:?} after 5 s, expected {expected}"
-        );
+        if Instant::now() >= deadline {
+            return Err(WaitError::Timeout(Fail::new(format!(
+                "Apple TV rate {rate:?} after 5 s, expected {expected}"
+            ))));
+        }
         ctx.client.listen_ms(200).await?;
     }
 }
@@ -1753,8 +1759,8 @@ async fn wait_front_state(
     loop {
         let state = match wait_agree(ctx, start, total, hold, NoOracle::AnyStable).await {
             Ok(state) => state,
-            Err(AgreeError::Other(e)) => return Err(e),
-            Err(AgreeError::Timeout(e)) => {
+            Err(WaitError::Other(e)) => return Err(e),
+            Err(WaitError::Timeout(e)) => {
                 return Err(front_timeout(ctx, app, clear_at_start, front_mark, &e));
             }
         };
@@ -1899,27 +1905,43 @@ enum NoOracle {
     Playing,
 }
 
-/// Error of `wait_agree`.
-enum AgreeError {
-    /// The states did not agree in time.
+/// Error of `wait_agree` and `wait_rate`. A caller that makes a skip from it must match on
+/// `Timeout` or call [`WaitError::skip_timeout`]. A caller that fails in both cases calls
+/// [`WaitError::fail`] or [`WaitError::prefixed`].
+enum WaitError {
+    /// The expected value did not show in time.
     Timeout(Fail),
     /// Another error, for example the connection closed.
     Other(Fail),
 }
 
-impl From<Fail> for AgreeError {
+impl From<Fail> for WaitError {
     fn from(e: Fail) -> Self {
         Self::Other(e)
     }
 }
 
-impl AgreeError {
+impl WaitError {
+    /// The error of a check that fails in both cases. Text and skip flag stay.
+    fn fail(self) -> Fail {
+        let (Self::Timeout(e) | Self::Other(e)) = self;
+        e
+    }
+
     /// The error with `prefix` before the message.
     fn prefixed(self, prefix: &str) -> Fail {
         let (Self::Timeout(e) | Self::Other(e)) = self;
         Fail {
             msg: format!("{prefix}: {}", e.msg),
             skip: e.skip,
+        }
+    }
+
+    /// A skip with `text(message)` for a timeout. Another error is returned as it is.
+    fn skip_timeout(self, text: impl FnOnce(&str) -> String) -> Fail {
+        match self {
+            Self::Timeout(e) => Fail::skip(text(&e.msg)),
+            Self::Other(e) => e,
         }
     }
 }
@@ -1932,7 +1954,7 @@ async fn wait_agree(
     total: Duration,
     hold: impl Fn(&str) -> Duration,
     no_oracle: NoOracle,
-) -> Result<String, AgreeError> {
+) -> Result<String, WaitError> {
     let deadline = start + total;
     let mut agreed: Option<(String, Instant)> = None;
     loop {
@@ -1959,7 +1981,7 @@ async fn wait_agree(
             agreed = None;
         }
         if Instant::now() >= deadline {
-            return Err(AgreeError::Timeout(Fail::new(format!(
+            return Err(WaitError::Timeout(Fail::new(format!(
                 "driver state {shown}, expected {expected} ({}): not the same long enough in {} s",
                 device_text(device),
                 total.as_secs()
@@ -2139,7 +2161,7 @@ pub async fn playback(ctx: &mut Ctx) -> Check {
             ctx.client
                 .wait_text(&speed, "current_option", 5, &other)
                 .await?;
-            let seen = wait_rate(ctx, rate).await?;
+            let seen = wait_rate(ctx, rate).await.map_err(WaitError::fail)?;
             // A listed rate above 1x is a playback speed, not a scan: PLAYING, not BUFFERING.
             if rate > 1.0 {
                 let shown = wait_agree(
@@ -2167,7 +2189,7 @@ pub async fn playback(ctx: &mut Ctx) -> Check {
             ctx.client
                 .wait_text(&speed, "current_option", 5, "1x")
                 .await?;
-            wait_rate(ctx, 1.0).await
+            wait_rate(ctx, 1.0).await.map_err(WaitError::fail)
         }
         .await;
         let seen = tried?.and(reset?);
@@ -2573,7 +2595,8 @@ const NOT_CONNECTED: &str = "NotConnected";
 const WAKE_COMMAND_BAD: [&str; 3] = [NOT_CONNECTED, DID_NOT_CONNECT, PLAY_PAUSE_NOT_SENT];
 
 /// Make sure the video plays: send PLAY if needed, then wait until the driver and the second
-/// connection show PLAYING for 3 s. Skips if it does not play.
+/// connection show PLAYING for 3 s. Skips if it does not play. Another error of that wait, for
+/// example a closed connection, is a FAIL.
 async fn ensure_playing(ctx: &mut Ctx) -> Result<(), Fail> {
     if stable_playback(ctx).await? != "PLAYING" {
         set_play_state(ctx, "PLAYING")
@@ -2588,11 +2611,9 @@ async fn ensure_playing(ctx: &mut Ctx) -> Result<(), Fail> {
         NoOracle::Playing,
     )
     .await
-    .map_err(|e| {
-        Fail::skip(format!(
-            "the video does not play: {}",
-            e.prefixed("PLAY").msg
-        ))
+    .map_err(|e| match e {
+        WaitError::Timeout(e) => Fail::skip(format!("the video does not play: PLAY: {}", e.msg)),
+        e @ WaitError::Other(_) => e.prefixed("PLAY"),
     })?;
     if state != "PLAYING" {
         return Err(Fail::skip(format!(
@@ -2858,7 +2879,8 @@ async fn set_device_rate(
                     "rate {rate} sent, not seen: {NO_ORACLE_MRP}"
                 )));
             }
-            Err(e) => {
+            Err(WaitError::Other(e)) => return Err(e),
+            Err(WaitError::Timeout(e)) => {
                 let now = compare_oracle(ctx).and_then(MrpView::rate);
                 match now.filter(|r| !same_rate(*r, 1.0)) {
                     // Another rate, for example a scan: end it with PLAY before the owner acts.
@@ -2895,7 +2917,7 @@ async fn set_device_rate(
         Ok(Seen::NotCompared) => Err(Fail::skip(format!(
             "{refused}. Set on the TV, not seen: {NO_ORACLE_MRP}"
         ))),
-        Err(e) => Err(Fail::skip(format!("{refused}. Set on the TV: {}", e.msg))),
+        Err(e) => Err(e.skip_timeout(|msg| format!("{refused}. Set on the TV: {msg}"))),
     }
 }
 
@@ -2985,10 +3007,14 @@ async fn speeds(ctx: &mut Ctx, paused: bool) -> Check {
         let mut note = "back to 1x";
         if !at_1x {
             mp_command(ctx, "PLAY", json!({})).await?;
-            let seen = wait_rate(ctx, 1.0).await;
-            if matches!(seen, Ok(Seen::NotCompared)) {
+            let seen = match wait_rate(ctx, 1.0).await {
+                Ok(seen) => Some(seen),
+                Err(WaitError::Timeout(_)) => None,
+                Err(WaitError::Other(e)) => return Err(e),
+            };
+            if seen == Some(Seen::NotCompared) {
                 note = "1x not checked: the second connection has no MRP";
-            } else if seen.is_err() {
+            } else if seen.is_none() {
                 let rate = compare_oracle(ctx).and_then(MrpView::rate);
                 let rate = rate.map_or_else(|| "unknown".to_owned(), |r| format!("{r}x"));
                 let text = format!(
@@ -3007,7 +3033,7 @@ async fn speeds(ctx: &mut Ctx, paused: bool) -> Check {
                 // If the owner's change on the TV did not work, it is not a driver fault.
                 let seen = wait_rate(ctx, 1.0)
                     .await
-                    .map_err(|e| Fail::skip(format!("set 1x on the TV: {}", e.msg)))?;
+                    .map_err(|e| e.skip_timeout(|msg| format!("set 1x on the TV: {msg}")))?;
                 if seen == Seen::NotCompared {
                     return Err(Fail::skip(format!(
                         "1x set on the TV, not seen: {NO_ORACLE_MRP}"
@@ -5445,6 +5471,50 @@ mod tests {
         let mut float = wav(1, 16_000, &[1, 2]);
         float[32..34].copy_from_slice(&3_u16.to_le_bytes());
         assert!(wav_pcm(&float).is_err(), "not PCM");
+    }
+
+    #[test]
+    fn wait_error_skips_only_a_timeout() {
+        let text = |msg: &str| format!("ignored: {msg}");
+        let timeout = WaitError::Timeout(Fail::new("no rate")).skip_timeout(text);
+        assert!(timeout.skip);
+        assert_eq!("ignored: no rate", timeout.msg);
+        let closed = WaitError::Other(Fail::new("connection closed")).skip_timeout(text);
+        assert!(!closed.skip, "a closed connection is a FAIL");
+        assert_eq!("connection closed", closed.msg);
+        // A skip from a helper inside the wait stays a skip.
+        let skip = WaitError::Other(Fail::skip("no MRP")).skip_timeout(text);
+        assert!(skip.skip);
+        assert_eq!("no MRP", skip.msg);
+    }
+
+    #[test]
+    fn wait_error_from_fail_is_other() {
+        // `?` on a read error inside a wait must not give a timeout.
+        let e = WaitError::from(Fail::new("connection closed"));
+        assert!(matches!(e, WaitError::Other(_)));
+    }
+
+    #[test]
+    fn wait_error_as_fail_keeps_text_and_skip() {
+        let both = || {
+            [
+                WaitError::Timeout(Fail::new("a")),
+                WaitError::Other(Fail::new("a")),
+            ]
+        };
+        for e in both() {
+            let fail = e.fail();
+            assert!(!fail.skip);
+            assert_eq!("a", fail.msg);
+        }
+        for e in both() {
+            let fail = e.prefixed("at 1x");
+            assert!(!fail.skip);
+            assert_eq!("at 1x: a", fail.msg);
+        }
+        assert!(WaitError::Other(Fail::skip("a")).fail().skip);
+        assert!(WaitError::Other(Fail::skip("a")).prefixed("at 1x").skip);
     }
 
     #[test]
