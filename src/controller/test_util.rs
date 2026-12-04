@@ -73,6 +73,18 @@ impl Handler<RemoteIp> for Controller {
     }
 }
 
+/// The number of connected Remotes.
+#[derive(Message)]
+#[rtype(result = "usize")]
+pub(crate) struct SessionCount;
+
+impl Handler<SessionCount> for Controller {
+    type Result = usize;
+    fn handle(&mut self, _: SessionCount, _: &mut Context<Self>) -> Self::Result {
+        self.sessions.len()
+    }
+}
+
 /// Answer when the store has done all queued file jobs.
 #[derive(Message)]
 #[rtype(result = "()")]
@@ -115,6 +127,7 @@ pub(crate) fn controller(name: &str) -> Addr<Controller> {
     let settings = Settings {
         interface: "127.0.0.1".into(),
         http_port: 0,
+        http_port_invalid: false,
         config_home: dir.clone(),
         client_name: "test".into(),
         client_name_changed: false,

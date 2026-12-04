@@ -160,8 +160,14 @@ The driver reads these environment variables:
 `config.json` contains the pairing keys. On Linux and macOS, only the owner can read it.
 The folder also holds `settings.json` (debug log and Siri protocol) and the cache files. Artwork
 is kept in memory only. A `config.json` that cannot be read is moved to `config.json.bad-<time>`.
+A device in `config.json` whose key does not belong to its identifier, or whose key an earlier
+device has, is skipped with an error in the log; the file is not changed.
 A `settings.json` that cannot be read gives the default settings; the next save writes a new file
 over it, if it can.
+
+The driver does not check who connects. Each client that can reach the port can send commands, run
+the setup and read the backup with the pairing keys. Run the driver only on a network that you
+trust.
 
 ### Docker
 
@@ -199,6 +205,12 @@ docker run -d --name uc-intg-appletv --network host \
   change.
 - Fast-forward and rewind depend on the app. In Disney+ they skip forward and back instead.
   HBO Max and Netflix do not support them. Skip works in all three.
+- A button sequence (`send_cmd_sequence`) can have at most 200 presses: the number of entries in
+  `sequence` times the repeat value that the driver uses. A sequence with more presses is refused.
+- The audio output list starts with the Apple TV alone. Then come the groups of the Apple TV with
+  1, 2, 3 and 4 other devices. A group size is in the list only if all groups of that size fit in
+  64 entries in total; the first size that does not fit ends the list. The current group is
+  always in the list: if it is missing, it is added as the last entry.
 
 ## Troubleshooting
 
@@ -272,7 +284,8 @@ Nested spans are joined with `:`, for example
 addr=192.168.1.20:49152}` (one line).
 
 - `device{name=...}`: the Apple TV that the driver works with.
-- `setup{ws=...}`: the setup of the Remote connection with this address.
+- `setup{ws=...}`: the setup of the Remote connection with this id. The id is the address of the
+  Remote and the number of the connection, for example `192.168.1.30:51234#7`.
 - `session{...}`: the ratv connection, pairing or connect. Each session gets its own `id`, so all
   lines of one connection have the same `id`.
 

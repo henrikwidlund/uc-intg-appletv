@@ -23,7 +23,7 @@ const ENV_CONFIG_HOME: &str = "UC_CONFIG_HOME";
 /// Environment variable for the network interface to listen on.
 const ENV_INTERFACE: &str = "UC_INTEGRATION_INTERFACE";
 /// Environment variable for the HTTP port to listen on.
-const ENV_HTTP_PORT: &str = "UC_INTEGRATION_HTTP_PORT";
+pub const ENV_HTTP_PORT: &str = "UC_INTEGRATION_HTTP_PORT";
 /// Environment variable to disable mDNS service publishing. Not needed on the Remote.
 pub const ENV_DISABLE_MDNS_PUBLISH: &str = "UC_DISABLE_MDNS_PUBLISH";
 /// Environment variable for Integration-API tracing of text messages: `all`, `in` or `out`.
@@ -35,7 +35,7 @@ pub const ENV_API_MSG_TRACING: &str = "UC_API_MSG_TRACING";
 pub const ENV_CLIENT_NAME: &str = "UC_CLIENT_NAME";
 
 const DEF_INTERFACE: &str = "0.0.0.0";
-const DEF_HTTP_PORT: u16 = 9090;
+pub const DEF_HTTP_PORT: u16 = 9090;
 const DEF_DRIVER_ID: &str = "appletv_rs";
 const DEF_DRIVER_NAME: &str = "Apple TV (Rust)";
 
@@ -49,6 +49,8 @@ pub struct Settings {
     pub interface: String,
     /// HTTP port for the WebSocket server and the artwork route.
     pub http_port: u16,
+    /// `UC_INTEGRATION_HTTP_PORT` is not a port number, so the default port is used.
+    pub http_port_invalid: bool,
     /// Directory for the configuration files.
     pub config_home: PathBuf,
     /// Name shown on the Apple TV for pairing and connections.
@@ -81,10 +83,8 @@ impl Default for HeartbeatSettings {
 impl Settings {
     /// Read the settings from the environment.
     pub fn from_env() -> Self {
-        let http_port = env::var(ENV_HTTP_PORT)
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(DEF_HTTP_PORT);
+        let env_port = env::var(ENV_HTTP_PORT).ok();
+        let (http_port, http_port_invalid) = env_http_port(env_port.as_deref());
         let env_name = env::var(ENV_CLIENT_NAME).ok();
         let (client_name, client_name_changed) = env_client_name(env_name.as_deref());
         let client_name = client_name
@@ -98,6 +98,7 @@ impl Settings {
         Self {
             interface: env::var(ENV_INTERFACE).unwrap_or_else(|_| DEF_INTERFACE.into()),
             http_port,
+            http_port_invalid,
             config_home: env::var_os(ENV_CONFIG_HOME)
                 .map_or_else(|| PathBuf::from("."), PathBuf::from),
             client_name,
@@ -105,6 +106,19 @@ impl Settings {
             heartbeat: HeartbeatSettings::default(),
         }
     }
+}
+
+/// The port from the value of `UC_INTEGRATION_HTTP_PORT`, and `true` if the value is not a port
+/// number. Then the port is [`DEF_HTTP_PORT`]. White space at the ends does not count. No value
+/// or an empty value gives the default port and `false`. Port `0` is kept: the system then
+/// chooses a free port.
+fn env_http_port(value: Option<&str>) -> (u16, bool) {
+    let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return (DEF_HTTP_PORT, false);
+    };
+    value
+        .parse()
+        .map_or((DEF_HTTP_PORT, true), |port| (port, false))
 }
 
 /// `name` without control characters and without spaces at the ends. `None` if nothing is left.
@@ -200,6 +214,25 @@ mod tests {
             let (got, got_changed) = env_client_name(value);
             assert_eq!(name, got.as_deref(), "{value:?}");
             assert_eq!(changed, got_changed, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn env_http_port_flags_invalid_values() {
+        for (value, port, invalid) in [
+            (None, DEF_HTTP_PORT, false),
+            (Some(""), DEF_HTTP_PORT, false),
+            (Some("  "), DEF_HTTP_PORT, false),
+            (Some("8080"), 8080, false),
+            (Some(" 8080\n"), 8080, false),
+            (Some("0"), 0, false),
+            (Some("65535"), 65535, false),
+            (Some("65536"), DEF_HTTP_PORT, true),
+            (Some("-1"), DEF_HTTP_PORT, true),
+            (Some("80 80"), DEF_HTTP_PORT, true),
+            (Some("http"), DEF_HTTP_PORT, true),
+        ] {
+            assert_eq!((port, invalid), env_http_port(value), "{value:?}");
         }
     }
 

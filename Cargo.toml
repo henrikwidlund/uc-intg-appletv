@@ -27,7 +27,7 @@ actix-web = { version = "4.20", default-features = false, features = ["macros"] 
 actix-ws = "0.4"
 bytes = "1.12"
 futures = { version = "0.3", default-features = false, features = ["std"] }
-tokio = { version = "1.54", features = ["fs", "macros", "sync", "time"] }
+tokio = { version = "1.54", features = ["macros", "signal", "sync", "time"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 prost = "0.14"
 
@@ -44,7 +44,6 @@ strum = { version = "0.28", features = ["derive"] }
 thiserror = "2.0"
 jiff = { version = "1.0", default-features = false, features = ["serde", "std"] }
 bytestring = "1.6"
-uuid = { version = "1.29", features = ["v4"] }
 
 # Logging. ratv logs with tracing. The driver and other crates log with `log`: tracing-log
 # forwards these records to the tracing subscriber.
@@ -94,7 +93,8 @@ multiple_crate_versions = "allow"
 significant_drop_tightening = "allow"
 # Needs `repository` and other fields that are not set.
 cargo_common_metadata = "allow"
-# The driver runs on one thread (actix), so futures do not need to be `Send`.
+# Each actix runtime has one thread: the controller and the devices run on the main thread, the
+# connections on the server worker thread. Futures do not need to be `Send`.
 future_not_send = "allow"
 module_name_repetitions = "allow"
 missing_errors_doc = "allow"

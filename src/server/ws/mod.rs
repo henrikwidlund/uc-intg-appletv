@@ -13,7 +13,10 @@ use log::debug;
 use std::env;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+use tokio::sync::watch;
+use tokio::time::timeout;
 use uc_api::intg::IntegrationDriverUpdate;
 use uc_api::ws::WsMessage;
 
@@ -45,6 +48,8 @@ struct WsConn {
     authentication: ByteString,
     /// Messages that are not a JSON object, to close the connection after too many.
     invalid: connection::InvalidMessages,
+    /// The first `version` answer of the Remote is in the log.
+    version_logged: bool,
 }
 
 /// The `authentication` message with the driver version. It is the same for each connection.
@@ -59,6 +64,32 @@ impl Authentication {
         });
         Self(text.into())
     }
+}
+
+/// Tells the WebSocket connections that the driver stops.
+#[derive(Clone, Default)]
+pub struct Shutdown(watch::Sender<bool>);
+
+impl Shutdown {
+    /// Close each connection with the close code 1001. Returns `false` if a connection is still
+    /// open after `limit`. A connection that comes later is closed at once.
+    pub async fn close_connections(&self, limit: Duration) -> bool {
+        self.0.send_replace(true);
+        // Each connection holds a receiver until it has ended.
+        timeout(limit, self.0.closed()).await.is_ok()
+    }
+}
+
+/// Number of the next connection, for its id.
+static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
+
+/// Id of a new connection: the peer address and a number that each connection gets only once.
+/// A new connection from the same address and port as an earlier connection gets a new id.
+fn connection_id(request: &HttpRequest) -> String {
+    let n = NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed);
+    request
+        .peer_addr()
+        .map_or_else(|| format!("unknown#{n}"), |addr| format!("{addr}#{n}"))
 }
 
 /// Audio received from the Remote in one voice session.
@@ -92,6 +123,7 @@ impl WsConn {
             audio: controller_addr.clone().recipient(),
             controller_addr,
             invalid: connection::InvalidMessages::new(),
+            version_logged: false,
         }
     }
 }
@@ -118,11 +150,9 @@ pub async fn ws_index(
     heartbeat: web::Data<HeartbeatSettings>,
     controller: web::Data<Addr<Controller>>,
     authentication: web::Data<Authentication>,
+    shutdown: web::Data<Shutdown>,
 ) -> Result<HttpResponse, Error> {
-    // Use peer IP:port as unique client identifier.
-    let client_id = request
-        .peer_addr()
-        .map_or_else(|| uuid::Uuid::new_v4().to_string(), |addr| addr.to_string());
+    let client_id = connection_id(&request);
     debug!("New WebSocket connection from: {client_id}");
 
     let (resp, session, msg_stream) = actix_ws::handle(&request, stream)?;
@@ -142,8 +172,9 @@ pub async fn ws_index(
         authentication.0.clone(),
     );
 
+    let stop = shutdown.0.subscribe();
     actix_web::rt::spawn(async move {
-        conn.run(session, stream).await;
+        conn.run(session, stream, stop).await;
     });
 
     Ok(resp)
@@ -151,8 +182,39 @@ pub async fn ws_index(
 
 #[cfg(test)]
 mod tests {
-    use super::Authentication;
+    use super::{Authentication, Shutdown, connection_id};
+    use actix_web::test::TestRequest;
     use serde_json::{Value, json};
+    use std::time::Duration;
+
+    #[actix::test]
+    async fn close_connections_waits_for_each_connection() {
+        let shutdown = Shutdown::default();
+        let connection = shutdown.0.subscribe();
+        // Own limit: the connection does not end, so the wait must reach its limit.
+        let limit = Duration::from_millis(10);
+        assert!(!shutdown.close_connections(limit).await, "still open");
+        assert!(*connection.borrow(), "told to stop");
+        drop(connection);
+        assert!(shutdown.close_connections(limit).await, "ended");
+    }
+
+    #[test]
+    fn connection_id_differs_for_the_same_peer_address() {
+        let peer = "10.0.0.2:5000".parse().expect("address");
+        let request = TestRequest::default().peer_addr(peer).to_http_request();
+        let first = connection_id(&request);
+        let second = connection_id(&request);
+        assert_ne!(first, second);
+        for id in [first, second] {
+            let (addr, n) = id.split_once('#').expect("number");
+            assert_eq!("10.0.0.2:5000", addr);
+            assert!(n.parse::<u64>().is_ok(), "{id}");
+        }
+        // No peer address: only in tests and on a Unix socket.
+        let id = connection_id(&TestRequest::default().to_http_request());
+        assert!(id.starts_with("unknown#"), "{id}");
+    }
 
     #[test]
     fn authentication_has_driver_version() {

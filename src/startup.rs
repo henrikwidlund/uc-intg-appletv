@@ -17,8 +17,5 @@ pub const APP_VERSION: &str = formatcp!(
         Some(v) => v,
         None => formatcp!("{}-non-git", built_info::PKG_VERSION),
     },
-    match built_info::GIT_DIRTY {
-        Some(true) => "-dirty",
-        _ => "",
-    }
+    if built_info::GIT_DIRTY { "-dirty" } else { "" }
 );

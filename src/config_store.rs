@@ -140,14 +140,33 @@ pub fn parse_backup(text: &str) -> Option<Vec<DeviceConfig>> {
     if backup.version != BACKUP_VERSION || backup.devices.is_empty() {
         return None;
     }
-    let mut keys: Vec<&str> = Vec::with_capacity(backup.devices.len());
-    for device in &backup.devices {
-        if device.key != device_key(&device.id) || keys.contains(&device.key.as_str()) {
-            return None;
+    let devices = &backup.devices;
+    let valid = (0..devices.len()).all(|i| has_valid_key(&devices[i], &devices[..i]));
+    valid.then_some(backup.devices)
+}
+
+/// Returns `true` if the key of `device` belongs to its identifier and no device in `earlier`
+/// has the same key.
+fn has_valid_key(device: &DeviceConfig, earlier: &[DeviceConfig]) -> bool {
+    device.key == device_key(&device.id) && earlier.iter().all(|d| d.key != device.key)
+}
+
+/// Remove each device that fails [`has_valid_key`] and log an error for it. Of two devices with
+/// the same key, the first stays.
+fn skip_bad_keys(devices: &mut Vec<DeviceConfig>) {
+    let mut i = 0;
+    while i < devices.len() {
+        if has_valid_key(&devices[i], &devices[..i]) {
+            i += 1;
+        } else {
+            let device = devices.remove(i);
+            error!(
+                "{CONFIG_FILE}: device {:?} (id {:?}, key {:?}) skipped: the key does not belong \
+                 to the identifier, or an earlier device has the same key",
+                device.name, device.id, device.key
+            );
         }
-        keys.push(&device.key);
     }
-    Some(backup.devices)
 }
 
 /// 64-bit FNV-1a hash. The output never changes between Rust versions.
@@ -245,12 +264,16 @@ impl ConfigStore {
     /// Load the configured devices. A missing file gives an empty list.
     ///
     /// A file that cannot be read or parsed is moved to `config.json.bad-<unix time>`, so the next
-    /// save does not overwrite it.
+    /// save does not overwrite it. A device with a bad key is skipped, see [`skip_bad_keys`].
     pub fn load_devices(&self) -> Vec<DeviceConfig> {
         self.writer.flush();
         let path = self.dir.join(CONFIG_FILE);
-        let e = match read_json(&path) {
-            Ok(devices) => return devices.unwrap_or_default(),
+        let e = match read_json::<Vec<DeviceConfig>>(&path) {
+            Ok(devices) => {
+                let mut devices = devices.unwrap_or_default();
+                skip_bad_keys(&mut devices);
+                return devices;
+            }
             Err(e) => e,
         };
         let secs = SystemTime::now()
@@ -544,14 +567,19 @@ fn write_file(
         file.sync_all()?;
     }
     fs::rename(&tmp, path)?;
-    // Make the rename durable.
+    // Make the rename durable. The file has the new data, so an error here is not a failed write.
     #[cfg(unix)]
     {
         let dir = path
             .parent()
             .filter(|d| !d.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        fs::File::open(dir)?.sync_all()?;
+        if let Err(e) = fs::File::open(dir).and_then(|d| d.sync_all()) {
+            log::warn!(
+                "{} is written, but the sync of its folder failed: {e}",
+                path.display()
+            );
+        }
     }
     Ok(())
 }
@@ -761,6 +789,52 @@ pub(crate) mod tests {
         let one = serde_json::to_string(&device()).expect("device");
         let twice = format!(r#"{{"version":1,"devices":[{one},{one}]}}"#);
         assert_eq!(None, parse_backup(&twice));
+    }
+
+    /// At load, a device with a key of another identifier, or with the key of an earlier device,
+    /// is skipped. The other devices load.
+    #[test]
+    fn devices_with_bad_keys_are_skipped_at_load() {
+        let dir = std::env::temp_dir().join(format!(
+            "uc-intg-appletv-test-bad-keys-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("dir");
+        let first = device();
+        let wrong_key = DeviceConfig {
+            id: "02:00:00:00:00:01".into(),
+            key: "000000000000".into(),
+            name: "Wrong key".into(),
+            ..device()
+        };
+        let twice = DeviceConfig {
+            name: "Twice".into(),
+            ..device()
+        };
+        let last = DeviceConfig {
+            id: "02:00:00:00:00:02".into(),
+            key: device_key("02:00:00:00:00:02"),
+            name: "Bedroom".into(),
+            ..device()
+        };
+        // A skipped device does not take the key from a later device.
+        let key_of_last = DeviceConfig {
+            id: "02:00:00:00:00:03".into(),
+            key: last.key.clone(),
+            name: "Key of last".into(),
+            ..device()
+        };
+        let all = [&key_of_last, &first, &wrong_key, &twice, &last];
+        let text = serde_json::to_vec(&all).expect("json");
+        fs::write(dir.join(CONFIG_FILE), &text).expect("write");
+
+        let store = ConfigStore::new(&dir);
+        assert_eq!(vec![first, last], store.load_devices());
+        // The file stays as it is.
+        assert_eq!(text, fs::read(dir.join(CONFIG_FILE)).expect("read"));
+
+        fs::remove_dir_all(&dir).expect("cleanup");
     }
 
     #[test]

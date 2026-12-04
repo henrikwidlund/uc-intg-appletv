@@ -16,7 +16,7 @@ use crate::errors::{NOT_SENT, ServiceError};
 use crate::logging;
 use actix::{ActorFutureExt, AsyncContext, Context, Handler, Message, WrapFuture};
 use log::{debug, error, info, warn};
-use ratv::discovery::Device;
+use ratv::discovery::{Address, Device};
 use ratv::{Credentials, Endpoints, PairOptions, PinPrompt};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -65,16 +65,27 @@ pub struct Found {
 }
 
 impl Found {
-    fn new(device: &Device) -> Option<Self> {
+    /// `typed`: the IP address that the user entered for the discovery.
+    fn new(device: &Device, typed: Option<IpAddr>) -> Option<Self> {
         Some(Self {
             id: device.identifier()?.to_string(),
             name: device.name().to_string(),
             model: device.model().unwrap_or_default().to_string(),
-            address: device.addresses.first().map(|a| a.ip),
+            address: stored_address(&device.addresses, typed),
             endpoints: Endpoints::from(device),
             known_ids: device.identifiers().map(str::to_string).collect(),
         })
     }
+}
+
+/// The address to store for a found device: `typed` if it is IPv4 and the device has it, else
+/// the address from [`discovery::pick_address`]. A stored IPv6 address makes each connect
+/// slower, because the scan cannot send to IPv6. So a typed IPv6 address is stored only when it
+/// is the picked address. `None` for a device with only link-local IPv6 addresses.
+fn stored_address(addresses: &[Address], typed: Option<IpAddr>) -> Option<IpAddr> {
+    typed
+        .filter(|t| t.is_ipv4() && addresses.iter().any(|a| a.ip == *t))
+        .or_else(|| discovery::pick_address(addresses))
 }
 
 /// Page the setup flow waits for. Diagram: `docs/ARCHITECTURE.md`.
@@ -105,6 +116,86 @@ pub enum SetupState {
     },
     /// Options of a configured device, and the Apple TVs on the network it can be linked to.
     Configure { key: String, found: Vec<Found> },
+}
+
+/// Action of the configuration page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfigAction {
+    Settings,
+    Add,
+    Remove,
+    Configure,
+    Pair,
+    Backup,
+    Restore,
+    Reset,
+}
+
+impl ConfigAction {
+    const ALL: [Self; 8] = [
+        Self::Settings,
+        Self::Add,
+        Self::Remove,
+        Self::Configure,
+        Self::Pair,
+        Self::Backup,
+        Self::Restore,
+        Self::Reset,
+    ];
+
+    /// Id in the setup page.
+    const fn id(self) -> &'static str {
+        match self {
+            Self::Settings => "settings",
+            Self::Add => "add",
+            Self::Remove => "remove",
+            Self::Configure => "configure",
+            Self::Pair => "pair",
+            Self::Backup => "backup",
+            Self::Restore => "restore",
+            Self::Reset => "reset",
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Settings => "Save settings",
+            Self::Add => "Add a new device",
+            Self::Remove => "Delete selected device",
+            Self::Configure => "Configure selected device",
+            Self::Pair => "Pair selected device again",
+            Self::Backup => "Backup configuration",
+            Self::Restore => "Restore configuration from backup",
+            Self::Reset => "Reset configuration and reconfigure",
+        }
+    }
+
+    fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|a| a.id() == id)
+    }
+
+    /// Dropdown item of the setup page.
+    fn item(self) -> Value {
+        json!({ "id": self.id(), "label": { "en": self.label() } })
+    }
+}
+
+/// Read the action of the configuration page, and check that it has a device if it needs one.
+/// `has_device`: the chosen device is configured. `any_device`: a device is configured.
+/// The error text does not contain the input.
+fn check_config_action(
+    action: &str,
+    has_device: bool,
+    any_device: bool,
+) -> Result<ConfigAction, &'static str> {
+    let action = ConfigAction::from_id(action).ok_or("Unknown action")?;
+    match action {
+        ConfigAction::Remove | ConfigAction::Configure | ConfigAction::Pair if !has_device => {
+            Err("Unknown device")
+        }
+        ConfigAction::Backup if !any_device => Err("Nothing to back up"),
+        _ => Ok(action),
+    }
 }
 
 /// Error of the input of a setup page.
@@ -288,7 +379,7 @@ impl Controller {
         match step {
             SetupState::Discover => {
                 let address = parse_address(values.get("address").map(String::as_str))
-                    .map_err(|e| InputError::Invalid(Box::new(SetupState::Discover), e))?;
+                    .map_err(|e| InputError::Invalid(Box::new(SetupState::Discover), e.into()))?;
                 ctx.run_later(ACK_DELAY, move |act, ctx| {
                     if act.is_setup_flow(flow, &ws_id) {
                         act.discover(ws_id, address, ctx);
@@ -364,7 +455,7 @@ impl Controller {
                     Err(e) => {
                         return Err(InputError::Invalid(
                             Box::new(SetupState::Configure { key, found }),
-                            e,
+                            e.into(),
                         ));
                     }
                 };
@@ -457,7 +548,7 @@ impl Controller {
                             act.setup_replace
                                 || !act.devices.values().any(|c| c.cfg.matches(d.identifiers()))
                         })
-                        .filter_map(Found::new)
+                        .filter_map(|d| Found::new(d, address))
                         .collect();
                     if found.is_empty() {
                         info!("[{ws_id}] no Apple TV found to add");
@@ -474,19 +565,6 @@ impl Controller {
         );
     }
 
-    /// Check the action of the configuration page, and that it has a device if it needs one.
-    fn check_config_action(&self, action: &str, key: &str) -> Result<(), InputError> {
-        let invalid = |m: String| Err(InputError::Invalid(Box::new(SetupState::ConfigMode), m));
-        match action {
-            "settings" | "add" | "restore" | "reset" => Ok(()),
-            "remove" | "configure" | "pair" if self.devices.contains_key(key) => Ok(()),
-            "remove" | "configure" | "pair" => invalid("Unknown device".into()),
-            "backup" if !self.devices.is_empty() => Ok(()),
-            "backup" => invalid("Nothing to back up".into()),
-            _ => invalid(format!("Unknown action: {action}")),
-        }
-    }
-
     fn config_mode(
         &mut self,
         ws_id: String,
@@ -494,11 +572,15 @@ impl Controller {
         ctx: &mut Context<Self>,
     ) -> Result<(), InputError> {
         let flow = self.setup_flow;
-        let action = values.get("action").map_or_default(String::as_str);
         let key = values.get("choice").map_or_default(String::as_str);
         // Check the input first: a page that is shown again changes no settings.
-        self.check_config_action(action, key)?;
-        let backup = if action == "backup" {
+        let action = check_config_action(
+            values.get("action").map_or_default(String::as_str),
+            self.devices.contains_key(key),
+            !self.devices.is_empty(),
+        )
+        .map_err(|m| InputError::Invalid(Box::new(SetupState::ConfigMode), m.into()))?;
+        let backup = if action == ConfigAction::Backup {
             Some(backup_json(&mut self.configs()).ok_or_else(|| {
                 InputError::Invalid(Box::new(SetupState::ConfigMode), "Backup failed".into())
             })?)
@@ -512,15 +594,15 @@ impl Controller {
         self.set_siri_mode(&ws_id, values);
         // `check_config_action` has checked the action, the device and that devices exist.
         match action {
-            "settings" => self.finish_setup_later(ws_id, None, ctx),
-            "add" => {
+            ConfigAction::Settings => self.finish_setup_later(ws_id, None, ctx),
+            ConfigAction::Add => {
                 ctx.run_later(ACK_DELAY, move |act, ctx| {
                     if act.is_setup_flow(flow, &ws_id) {
                         act.request_discover(&ws_id, ctx);
                     }
                 });
             }
-            "remove" => {
+            ConfigAction::Remove => {
                 let mut configs = self.configs();
                 configs.retain(|c| c.key != key);
                 let save = self.store.save_devices(&mut configs);
@@ -531,11 +613,11 @@ impl Controller {
                     }
                 });
             }
-            "configure" => {
+            ConfigAction::Configure => {
                 let cfg = self.devices[key].cfg.clone();
                 self.request_configure(ws_id, cfg, ctx);
             }
-            "pair" => {
+            ConfigAction::Pair => {
                 let cfg = self.devices[key].cfg.clone();
                 ctx.run_later(ACK_DELAY, move |act, ctx| {
                     if act.is_setup_flow(flow, &ws_id) {
@@ -543,7 +625,7 @@ impl Controller {
                     }
                 });
             }
-            "backup" => {
+            ConfigAction::Backup => {
                 let text = backup.unwrap_or_default();
                 ctx.run_later(ACK_DELAY, move |act, ctx| {
                     if act.is_setup_flow(flow, &ws_id) {
@@ -552,7 +634,7 @@ impl Controller {
                     }
                 });
             }
-            "restore" => {
+            ConfigAction::Restore => {
                 ctx.run_later(ACK_DELAY, move |act, ctx| {
                     if act.is_setup_flow(flow, &ws_id) {
                         act.setup = Some(SetupState::Restore);
@@ -560,7 +642,7 @@ impl Controller {
                     }
                 });
             }
-            "reset" => {
+            ConfigAction::Reset => {
                 // The devices are replaced when the setup ends with a paired Apple TV.
                 self.setup_replace = true;
                 info!("[{ws_id}] devices are replaced when an Apple TV is paired");
@@ -570,7 +652,6 @@ impl Controller {
                     }
                 });
             }
-            _ => {}
         }
         Ok(())
     }
@@ -794,7 +875,7 @@ impl Controller {
                             cfg.matches(d.identifiers())
                                 || !act.devices.values().any(|c| c.cfg.matches(d.identifiers()))
                         })
-                        .filter_map(Found::new)
+                        .filter_map(|d| Found::new(d, None))
                         .collect();
                     let page = configure_page(&cfg, &found);
                     act.setup = Some(SetupState::Configure {
@@ -822,7 +903,7 @@ impl Controller {
                 }
                 match result {
                     Ok(Some(device)) => {
-                        let Some(mut found) = Found::new(&device) else {
+                        let Some(mut found) = Found::new(&device, None) else {
                             act.finish_setup(&ws_id, Some(IntegrationSetupError::NotFound), ctx);
                             return;
                         };
@@ -1129,22 +1210,22 @@ impl Controller {
             .iter()
             .map(|c| json!({ "id": c.key, "label": { "en": format!("{} ({})", c.name, c.id) } }))
             .collect();
-        let mut actions = vec![json!({ "id": "add", "label": { "en": "Add a new device" } })];
+        let mut actions = vec![ConfigAction::Add.item()];
         if items.is_empty() {
             items.push(json!({ "id": "", "label": { "en": "---" } }));
         } else {
-            actions.extend([
-                json!({ "id": "remove", "label": { "en": "Delete selected device" } }),
-                json!({ "id": "configure", "label": { "en": "Configure selected device" } }),
-                json!({ "id": "pair", "label": { "en": "Pair selected device again" } }),
-                json!({ "id": "reset", "label": { "en": "Reset configuration and reconfigure" } }),
-                json!({ "id": "backup", "label": { "en": "Backup configuration" } }),
-            ]);
+            actions.extend(
+                [
+                    ConfigAction::Remove,
+                    ConfigAction::Configure,
+                    ConfigAction::Pair,
+                    ConfigAction::Reset,
+                    ConfigAction::Backup,
+                ]
+                .map(ConfigAction::item),
+            );
         }
-        actions.extend([
-            json!({ "id": "restore", "label": { "en": "Restore configuration from backup" } }),
-            json!({ "id": "settings", "label": { "en": "Save settings" } }),
-        ]);
+        actions.extend([ConfigAction::Restore, ConfigAction::Settings].map(ConfigAction::item));
         let first = devices.first().map_or_default(|c| c.key.as_str());
         json!({
             "title": { "en": "Configuration mode" },
@@ -1157,7 +1238,7 @@ impl Controller {
                 {
                     "id": "action",
                     "label": { "en": "Action" },
-                    "field": { "dropdown": { "value": "add", "items": actions } }
+                    "field": { "dropdown": { "value": ConfigAction::Add.id(), "items": actions } }
                 },
                 debug_log_field(self.driver_settings.debug_log),
                 siri_mode_field(self.driver_settings.siri_mode)
@@ -1204,7 +1285,7 @@ fn restore_choice_page(settings: DriverSettings) -> Value {
         "settings": [
             {
                 "id": "info",
-                "label": { "en": "Integration upgrade" },
+                "label": { "en": "Backup" },
                 "field": { "label": { "value": { "en": "Do you have a configuration backup? Restore it now. Otherwise, continue to add a new device.\n\nYou can make a backup later: run the setup again and choose _Backup configuration_." } } }
             },
             {
@@ -1391,13 +1472,11 @@ fn matching_config<'a>(
     first
 }
 
-fn parse_address(value: Option<&str>) -> Result<Option<IpAddr>, String> {
+/// Read the optional IP address of a setup page. The error text does not contain the input.
+fn parse_address(value: Option<&str>) -> Result<Option<IpAddr>, &'static str> {
     match value.map(str::trim) {
         None | Some("") => Ok(None),
-        Some(v) => v
-            .parse()
-            .map(Some)
-            .map_err(|_| format!("Invalid IP address: {v}")),
+        Some(v) => v.parse().map(Some).map_err(|_| "Invalid IP address"),
     }
 }
 
@@ -1477,7 +1556,201 @@ mod tests {
             Some(IpAddr::from([192, 0, 2, 2])),
             parse_address(Some("192.0.2.2")).expect("ok")
         );
-        assert!(parse_address(Some("tv.local")).is_err());
+        // The error text does not contain the input.
+        for text in ["tv.local", "192.0.2.2\n[a] other line", "{\"version\":1}"] {
+            assert_eq!(Err("Invalid IP address"), parse_address(Some(text)));
+        }
+    }
+
+    #[test]
+    fn stored_address_is_the_typed_ipv4_address_of_the_device() {
+        let first = IpAddr::from([192, 0, 2, 2]);
+        let second = IpAddr::from([192, 0, 2, 3]);
+        let v6: IpAddr = "2001:db8::2".parse().expect("ip");
+        let local: IpAddr = "fe80::1".parse().expect("ip");
+        let address = |ip| Address { ip, scope_id: 0 };
+        let all = [address(first), address(second), address(v6)];
+        let mixed = [address(local), address(v6), address(second)];
+        let link_local = [
+            address(local),
+            Address {
+                ip: local,
+                scope_id: 4,
+            },
+        ];
+        for (addresses, typed, stored) in [
+            // IPv4 is stored before IPv6, also when it is not first.
+            (&mixed[..], None, Some(second)),
+            (&mixed[..], Some(v6), Some(second)),
+            // A link-local address is not stored.
+            (&mixed[..2], None, Some(v6)),
+            (&mixed[..2], Some(local), Some(v6)),
+            (&link_local[..], None, None),
+            (&link_local[..], Some(local), None),
+            (&link_local[..], Some(first), None),
+            (&all[..], None, Some(first)),
+            (&all[..], Some(first), Some(first)),
+            (&all[..], Some(second), Some(second)),
+            // A typed IPv6 address is not stored when the device has an IPv4 address.
+            (&all[..], Some(v6), Some(first)),
+            // Not an address of the device.
+            (&all[..], Some(IpAddr::from([192, 0, 2, 9])), Some(first)),
+            (&all[2..], Some(v6), Some(v6)),
+            (&all[2..], Some(first), Some(v6)),
+            (&all[..0], Some(first), None),
+            (&all[..0], None, None),
+        ] {
+            assert_eq!(
+                stored,
+                stored_address(addresses, typed),
+                "{addresses:?} {typed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn config_actions_are_checked() {
+        // Id, action, needs the chosen device, needs a configured device.
+        let actions = [
+            ("settings", ConfigAction::Settings, false, false),
+            ("add", ConfigAction::Add, false, false),
+            ("remove", ConfigAction::Remove, true, false),
+            ("configure", ConfigAction::Configure, true, false),
+            ("pair", ConfigAction::Pair, true, false),
+            ("backup", ConfigAction::Backup, false, true),
+            ("restore", ConfigAction::Restore, false, false),
+            ("reset", ConfigAction::Reset, false, false),
+        ];
+        assert_eq!(ConfigAction::ALL.len(), actions.len());
+        for (id, action, needs_device, needs_any) in actions {
+            assert_eq!(id, action.id());
+            assert_eq!(Some(action), ConfigAction::from_id(id));
+            assert_eq!(Ok(action), check_config_action(id, true, true), "{id}");
+            let no_choice = if needs_device {
+                Err("Unknown device")
+            } else {
+                Ok(action)
+            };
+            assert_eq!(no_choice, check_config_action(id, false, true), "{id}");
+            let no_devices = if needs_any {
+                Err("Nothing to back up")
+            } else {
+                no_choice
+            };
+            assert_eq!(no_devices, check_config_action(id, false, false), "{id}");
+        }
+        // The error text does not contain the input.
+        for id in ["", "Add", " add", "delete", "add\n[a] other line"] {
+            assert_eq!(Err("Unknown action"), check_config_action(id, true, true));
+        }
+    }
+
+    fn found(id: &str, address: Option<IpAddr>, known_ids: &[&str]) -> Found {
+        Found {
+            id: id.into(),
+            name: id.into(),
+            model: String::new(),
+            address,
+            endpoints: Endpoints::default(),
+            known_ids: known_ids.iter().map(|k| (*k).to_owned()).collect(),
+        }
+    }
+
+    fn page(values: &[(&str, &str)]) -> HashMap<String, String> {
+        values
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn configure_sets_the_address() {
+        let base = crate::config_store::tests::device();
+        let stored = base.address;
+        let typed = IpAddr::from([192, 0, 2, 7]);
+        let seen = IpAddr::from([192, 0, 2, 8]);
+        let list = [
+            found("same", Some(seen), &["UUID-1"]),
+            found("bare", None, &["UUID-1"]),
+        ];
+        let manual = DeviceConfig {
+            manual_address: true,
+            ..base.clone()
+        };
+        // Start, typed address, chosen device, stored address, manual address.
+        for (start, address, device, expected, is_manual) in [
+            (&base, None, "", stored, false),
+            // An empty address field ends the manual address. The address stays.
+            (&manual, None, "", stored, false),
+            (&base, Some(typed), "", Some(typed), true),
+            // The typed address comes before the address of the chosen device.
+            (&base, Some(typed), "same", Some(typed), true),
+            (&manual, Some(typed), "same", Some(typed), true),
+            (&base, None, "same", Some(seen), false),
+            (&manual, None, "same", Some(seen), false),
+            // A found device without an address, or an unknown choice, keeps the address.
+            (&base, None, "bare", stored, false),
+            (&base, None, "other", stored, false),
+        ] {
+            let mut cfg = start.clone();
+            configure(
+                &mut cfg,
+                &list,
+                address,
+                &page(&[("device", device)]),
+                false,
+            );
+            let case = format!("{address:?} {device:?} manual {}", start.manual_address);
+            assert_eq!(expected, cfg.address, "{case}");
+            assert_eq!(is_manual, cfg.manual_address, "{case}");
+            // Nothing else changes.
+            let rest = DeviceConfig {
+                address: start.address,
+                manual_address: start.manual_address,
+                ..cfg
+            };
+            assert_eq!(*start, rest, "{case}");
+        }
+    }
+
+    #[test]
+    fn configure_links_the_chosen_device_and_sets_the_volume_option() {
+        let base = crate::config_store::tests::device();
+        let list = [
+            found("same", None, &["UUID-1", "UUID-9"]),
+            found("new", None, &["NEW-1", "NEW-2"]),
+        ];
+        for (device, known_ids) in [
+            // A device that matches keeps the stored identifiers.
+            ("same", base.known_ids.clone()),
+            ("new", vec!["NEW-1".to_owned(), "NEW-2".to_owned()]),
+            ("", base.known_ids.clone()),
+            ("other", base.known_ids.clone()),
+        ] {
+            for log in [false, true] {
+                let mut cfg = base.clone();
+                configure(&mut cfg, &list, None, &page(&[("device", device)]), log);
+                assert_eq!(known_ids, cfg.known_ids, "{device:?}");
+                assert_eq!(base.id, cfg.id, "{device:?}");
+                assert_eq!(base.key, cfg.key, "{device:?}");
+            }
+        }
+
+        // A missing value keeps the volume option.
+        for (start, value, expected) in [
+            (true, None, true),
+            (false, None, false),
+            (true, Some("false"), false),
+            (false, Some("true"), true),
+        ] {
+            let mut cfg = DeviceConfig {
+                global_volume: start,
+                ..base.clone()
+            };
+            let values = value.map_or_default(|v| page(&[("global_volume", v)]));
+            configure(&mut cfg, &list, None, &values, false);
+            assert_eq!(expected, cfg.global_volume, "{start} {value:?}");
+        }
     }
 
     #[test]

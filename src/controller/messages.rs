@@ -17,7 +17,8 @@ use uc_api::ws::WsMessage;
 /// Sample rate of the voice audio stream. Siri needs 16 kHz.
 pub const VOICE_SAMPLE_RATE: u32 = 16_000;
 
-/// Send a WebSocket message to a Remote. Best effort only.
+/// Send a WebSocket message to a Remote. It is lost if the connection is closed or the Remote
+/// does not read. An event is also lost if the queue of the connection is full.
 #[derive(Message)]
 #[rtype(result = "()")]
 pub enum SendWsMessage {
@@ -56,7 +57,7 @@ pub struct R2SessionDisconnect {
 ///
 /// The controller returns the response, or `None` if it sends the response itself.
 #[derive(Debug, Message)]
-#[rtype(result = "Result<Option<WsMessage>, ServiceError>")]
+#[rtype(result = "Result<Option<SendWsMessage>, ServiceError>")]
 pub struct R2RequestMsg {
     pub ws_id: Arc<str>,
     pub req_id: u32,

@@ -47,6 +47,11 @@ flowchart LR
 - The artwork route serves images that have no URL. They are kept in memory only.
 - `tools/remote-sim` runs the driver against a simulated Remote for tests.
 
+Stop: at SIGTERM, SIGINT or SIGQUIT (Ctrl-C on Windows), the driver tells each Remote connection
+to close with the WebSocket close code 1001. It waits up to 2 s until each connection has queued
+its close frame and told the controller that it left. Then it stops the server, which waits up to
+3 s for its connections to end. A second signal ends the driver at once.
+
 ## Operation mode
 
 The `operation_mode` state machine in `src/controller/mod.rs` (`rust_fsm`). Labels on the arrows
@@ -190,9 +195,9 @@ sequenceDiagram
 - ratv reports changes through watch channels and events. `AppleTvActor` updates its `Snapshot`
   and marks what changed with `Dirty` flags. `emit` builds the attributes of the entities that the
   flags touch and sends them as `DeviceEvent::Changes`.
-- The controller merges the attributes into its cache (`diff`) and sends only the changed ones as
-  `entity_change`. `media_position_updated_at` is sent only with a new position, duration or
-  state.
+- The controller compares the attributes with its cache (`diff`), sends only the changed ones as
+  `entity_change` and stores them in the cache (`apply_changes`). `media_position_updated_at` is
+  sent only with a new position, duration or state.
 - The answer of `get_entity_states` holds the subscribed entities, or all entities when the Remote
   has no subscriptions. The entities left out of the answer are marked stale.
 - A Remote in standby gets no `entity_change`. After the Remote read the entity states, an entity

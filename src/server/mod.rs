@@ -12,13 +12,13 @@ mod ws;
 pub use artwork::{ArtworkStore, artwork_index};
 #[cfg(feature = "mdns-sd")]
 pub use mdns::publish_service;
-pub use ws::{Authentication, save_local_address, ws_index};
+pub use ws::{Authentication, Shutdown, save_local_address, ws_index};
 
 /// Fallback if no mDNS library is enabled.
 #[cfg(not(feature = "mdns-sd"))]
 #[allow(clippy::unnecessary_wraps)]
 pub fn publish_service(
-    _instance_name: impl Into<String>,
+    _instance_name: impl AsRef<str>,
     _service_name: impl AsRef<str>,
     _protocol: impl AsRef<str>,
     _port: u16,

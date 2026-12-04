@@ -74,7 +74,7 @@ state_machine! {
 struct R2Session {
     recipient: Recipient<SendWsMessage>,
     /// Id of the last request message from the driver to the Remote.
-    ws_id: u32,
+    last_req_id: u32,
     standby: bool,
     /// The Remote sent the `disconnect` event and wants no device connections until `connect`,
     /// `exit_standby` or its next request.
@@ -95,7 +95,7 @@ impl R2Session {
     fn new(recipient: Recipient<SendWsMessage>) -> Self {
         Self {
             recipient,
-            ws_id: 0,
+            last_req_id: 0,
             standby: false,
             devices_off: false,
             subscribed_entities: HashSet::default(),
@@ -138,8 +138,8 @@ impl R2Session {
     }
 
     const fn new_msg_id(&mut self) -> u32 {
-        self.ws_id += 1;
-        self.ws_id
+        self.last_req_id += 1;
+        self.last_req_id
     }
 }
 
@@ -388,7 +388,8 @@ impl Actor for Controller {
     type Context = Context<Self>;
 
     fn started(&mut self, ctx: &mut Self::Context) {
-        // Remote events and device events must not be dropped in a burst.
+        // A request waits when the mailbox is full. Remote events, responses, audio and device
+        // events are queued with `do_send`, which has no limit.
         ctx.set_mailbox_capacity(CONTROLLER_MAILBOX_CAPACITY);
         let devices = self.store.load_devices();
         info!("{} configured Apple TV devices", devices.len());
@@ -453,6 +454,7 @@ mod tests {
         };
         use crate::controller::{
             Controller, R2AudioChunkMsg, R2EventMsg, R2RequestMsg, R2SessionDisconnect,
+            SendWsMessage,
         };
         use crate::device::{
             AppleTvActor, DeviceCache, DeviceEvent, DeviceStatus, Reply, hold_connect, holds_siri,
@@ -520,7 +522,10 @@ mod tests {
                 .await
                 .expect("send")
                 .expect("ok")
-                .map(|m| serde_json::to_value(m).expect("json"))
+                .map(|m| match m {
+                    SendWsMessage::Msg(m) => serde_json::to_value(m).expect("json"),
+                    SendWsMessage::Text(t) => serde_json::from_str(&t).expect("json"),
+                })
         }
 
         async fn event(controller: &Addr<Controller>, ws_id: &str, event: R2Event) {
@@ -1439,6 +1444,44 @@ mod tests {
             assert!(
                 resp < change,
                 "response {resp} must come before the event {change}"
+            );
+        }
+
+        /// Changes that no Remote gets are stored: the first attributes of an entity and a
+        /// later change.
+        #[actix::test]
+        async fn changes_without_a_subscription_are_stored() {
+            let (controller, key, a) = single("store-unsubscribed").await;
+            let player = EntityKind::MediaPlayer.entity_id(&key);
+            let mut attrs = Map::new();
+            attrs.insert("state".into(), "ON".into());
+            attrs.insert("media_title".into(), "Song".into());
+            let first = DeviceEvent::Changes {
+                key: key.clone(),
+                changes: vec![(EntityKind::MediaPlayer, attrs)],
+            };
+            controller.send(first).await.expect("send");
+            controller
+                .send(change(&key, "PLAYING"))
+                .await
+                .expect("send");
+            request(&controller, "a", R2Request::GetEntityStates).await;
+            settle(&controller, &[&a]).await;
+            assert_eq!(Vec::<Value>::new(), changes(&a, &player), "no event");
+            let response = a
+                .lock()
+                .expect("lock")
+                .iter()
+                .rfind(|m| m["msg"] == "entity_states")
+                .cloned()
+                .expect("response");
+            assert_eq!(
+                json!([{
+                    "entity_type": "media_player",
+                    "entity_id": player,
+                    "attributes": { "state": "PLAYING", "media_title": "Song" },
+                }]),
+                response["msg_data"]
             );
         }
 

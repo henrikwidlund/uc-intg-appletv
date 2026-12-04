@@ -14,6 +14,7 @@ it. Releases up to `v0.0.2-pre12` have their notes only on GitHub.
 ### Added
 
 - `UNMUTE` simple command for the remote entity.
+- A warning in the log when the port value (`UC_INTEGRATION_HTTP_PORT`) is not valid.
 
 ### Changed
 
@@ -26,6 +27,17 @@ it. Releases up to `v0.0.2-pre12` have their notes only on GitHub.
 - The setup page says which network the search covers.
 - Lists of devices, apps and AirPlay outputs are sorted without regard to upper and lower case.
 - Control characters are removed from the client name (`UC_CLIENT_NAME`).
+- On a stop signal, the driver closes the connections to the Remote cleanly and stops fast.
+- The connection id in the log has a number after the address.
+- A button sequence with more than 200 presses is refused.
+- The audio output list has only whole group sizes, and the current group is always in it.
+- An IPv4 address typed in the setup is stored as typed when the Apple TV has it.
+- A device in `config.json` with a wrong key is skipped at start, with an error in the log.
+- Error texts for command parameters say if a parameter is missing or invalid. Setup error texts
+  do not repeat the input.
+- The field on the first setup page is named "Backup".
+- The log says why the driver could not start its server.
+- The log shows the version of the Remote when it connects.
 
 ### Fixed
 
@@ -41,6 +53,13 @@ it. Releases up to `v0.0.2-pre12` have their notes only on GitHub.
   get a number after the name.
 - Voice sessions of two Remotes at the same time could get mixed up.
 - A voice session did not always end when its Apple TV was removed or changed.
+- A new connection of the Remote could lose its session when it used the address and port of an
+  old one.
+- A stored IPv6 link-local address was not replaced by a better address.
+- A wrong page offset in browse.
+- A failed artwork fetch could leave the image of an older item.
+- A Siri session could start after a disconnect that came while it waited.
+- The setup could report a failed save when the configuration was saved.
 
 ### Security
 

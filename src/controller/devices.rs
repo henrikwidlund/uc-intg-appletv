@@ -25,36 +25,17 @@ use uc_api::intg::{
     AssistantError, AssistantErrorCode, AssistantEvent, AvailableIntgEntity, DeviceState,
     EntityCommand,
 };
-use uc_api::ws::{EventCategory, WsMessage, WsResultMsgData};
+use uc_api::ws::{EventCategory, WsMessage};
 
 /// Attribute that changes with each position update.
 const POSITION_UPDATED_AT: &str = "media_position_updated_at";
 
 /// `entity_change` data. Borrows the attributes, so that they are not copied to serialize them.
 #[derive(Serialize)]
-pub(super) struct EntityChangeRef<'a, A = &'a Map<String, Value>> {
+pub(super) struct EntityChangeRef<'a> {
     entity_type: EntityType,
     entity_id: &'a str,
-    attributes: A,
-}
-
-/// The attributes of `keys`, read from the cache.
-struct Picked<'a> {
-    cache: &'a Map<String, Value>,
-    keys: &'a [String],
-}
-
-impl Serialize for Picked<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeMap;
-        let mut map = serializer.serialize_map(Some(self.keys.len()))?;
-        for key in self.keys {
-            if let Some(value) = self.cache.get(key) {
-                map.serialize_entry(key, value)?;
-            }
-        }
-        map.end()
-    }
+    attributes: &'a Map<String, Value>,
 }
 
 /// Event, the same as [`WsMessage::event`] gives. Borrows the data, so that it is not copied to
@@ -187,7 +168,7 @@ impl Controller {
         .start();
         // Remove first: `insert` keeps the old key, and events are matched by the key instance.
         // The new actor uses the same cache file.
-        self.stop_device(&key, false);
+        let replaced = self.stop_device(&key, false).is_some();
         self.devices.insert(
             key,
             Device {
@@ -198,6 +179,10 @@ impl Controller {
                 cfg_version: 0,
             },
         );
+        if replaced {
+            // The replaced device might have had an error.
+            self.update_device_state();
+        }
     }
 
     /// True if the key belongs to the running actor of the device.
@@ -481,7 +466,7 @@ impl Controller {
         &mut self,
         msg: R2RequestMsg,
         ctx: &Context<Self>,
-    ) -> ResponseFuture<Result<Option<WsMessage>, ServiceError>> {
+    ) -> ResponseFuture<Result<Option<SendWsMessage>, ServiceError>> {
         let req_id = msg.req_id;
         let ws_id = Arc::clone(&msg.ws_id);
         let command: EntityCommand = match msg.deserialize() {
@@ -548,7 +533,7 @@ impl Controller {
         &self,
         msg: R2RequestMsg,
         resp_msg: &'static str,
-    ) -> ResponseFuture<Result<Option<WsMessage>, ServiceError>> {
+    ) -> ResponseFuture<Result<Option<SendWsMessage>, ServiceError>> {
         let req_id = msg.req_id;
         let data: BrowseMediaMsgData = match msg.deserialize() {
             Ok(d) => d,
@@ -571,7 +556,7 @@ impl Controller {
                 })
                 .await
                 .map_err(ServiceError::from_device_mailbox)??;
-            Ok(Some(WsMessage::response(req_id, resp_msg, result)))
+            Ok(Some(WsMessage::response(req_id, resp_msg, result).into()))
         })
     }
 
@@ -601,7 +586,7 @@ impl Controller {
             return;
         }
         let mut entity_id = String::new();
-        for (kind, attrs) in updates {
+        for (kind, mut attrs) in updates {
             entity_id.clear();
             kind.write_entity_id(key, &mut entity_id);
             let (mut send, mut tracked) = (false, false);
@@ -611,55 +596,49 @@ impl Controller {
                 send |= !s.standby && wants;
                 tracked |= s.keeps(wants);
             }
-            // The attribute names are only needed to send them.
-            let (any, changed) = if let Some(cache) = self.entities.get_mut(&entity_id) {
-                diff(cache, attrs, send)
+            // After this, `attrs` holds only the changed attributes.
+            let cache = self.entities.get(&entity_id);
+            let any = if let Some(cache) = cache {
+                diff(cache, &mut attrs)
             } else {
-                let mut attrs = attrs;
                 stamp_first_position(&mut attrs);
-                let changed = if send {
-                    attrs.keys().cloned().collect()
-                } else {
-                    Vec::new()
-                };
-                let any = !attrs.is_empty();
-                self.entities.insert(entity_id.clone(), attrs);
-                (any, changed)
+                !attrs.is_empty()
             };
-            if !any {
-                continue;
-            }
-            if tracked {
-                for session in self.sessions.values_mut() {
-                    if session.tracks(&entity_id) && !session.stale.contains(&entity_id) {
-                        session.stale.insert(entity_id.clone());
+            if any {
+                if tracked {
+                    for session in self.sessions.values_mut() {
+                        if session.tracks(&entity_id) && !session.stale.contains(&entity_id) {
+                            session.stale.insert(entity_id.clone());
+                        }
                     }
                 }
+                if send {
+                    self.send_changes(kind, &entity_id, &attrs);
+                }
             }
-            if send {
-                self.send_changes(kind, &entity_id, &changed);
+            if let Some(cache) = self.entities.get_mut(&entity_id) {
+                cache.extend(attrs);
+            } else {
+                self.entities.insert(entity_id.clone(), attrs);
             }
         }
     }
 
-    /// Send `entity_change` with the attributes of `keys` to the awake Remotes that subscribed the
-    /// entity. The message is serialized once.
-    fn send_changes(&self, kind: EntityKind, entity_id: &str, keys: &[String]) {
+    /// Send `entity_change` with the changed attributes `attrs` to the awake Remotes that
+    /// subscribed the entity. The message is serialized once.
+    fn send_changes(&self, kind: EntityKind, entity_id: &str, attrs: &Map<String, Value>) {
         let mut targets = self
             .sessions
             .iter()
             .filter(|(_, s)| !s.standby && s.wants(entity_id))
             .peekable();
-        let Some(cache) = self.entities.get(entity_id) else {
-            return;
-        };
         if targets.peek().is_none() {
             return;
         }
         let Some(text) = entity_change_text(EntityChangeRef {
             entity_type: kind.entity_type(),
             entity_id,
-            attributes: Picked { cache, keys },
+            attributes: attrs,
         }) else {
             return;
         };
@@ -688,43 +667,31 @@ impl Controller {
     }
 }
 
-/// Merge new attributes into the cache. Returns whether anything changed, and the names of the
-/// attributes that changed if `collect` is set.
-fn diff(
-    cache: &mut Map<String, Value>,
-    attrs: Map<String, Value>,
-    collect: bool,
-) -> (bool, Vec<String>) {
+/// Attributes that give the position timestamp a new value when they change.
+const POSITION_ATTRIBUTES: [&str; 3] = ["media_position", "media_duration", "state"];
+
+/// Keep in `attrs` only the attributes that differ from the cache. Returns whether anything
+/// changed. The caller stores `attrs` in the cache.
+fn diff(cache: &Map<String, Value>, attrs: &mut Map<String, Value>) -> bool {
+    let differs = |name: &str, value: &Value| cache.get(name) != Some(value);
+    // The Remote counts on from the timestamp while playing, so a resume needs a new one.
+    let new_position = POSITION_ATTRIBUTES
+        .iter()
+        .any(|name| attrs.get(*name).is_some_and(|value| differs(name, value)));
     let mut any = false;
-    let mut changed = Vec::new();
-    let mut updated_at = false;
-    let mut new_position = false;
-    for (name, value) in attrs {
+    attrs.retain(|name, value| {
         if name == POSITION_UPDATED_AT {
-            updated_at = true;
-            continue;
-        }
-        if cache.get(&name) != Some(&value) {
-            // The Remote counts on from the timestamp while playing, so a resume needs a new one.
-            new_position |= matches!(name.as_str(), "media_position" | "media_duration" | "state");
-            any = true;
-            if collect {
-                changed.push(name.clone());
+            // The timestamp is only sent with a new position, duration or state.
+            if new_position {
+                *value = media_player::position_timestamp().into();
             }
-            cache.insert(name, value);
+            return new_position;
         }
-    }
-    // The timestamp is only sent with a new position or state.
-    if updated_at && new_position {
-        if collect {
-            changed.push(POSITION_UPDATED_AT.into());
-        }
-        cache.insert(
-            POSITION_UPDATED_AT.into(),
-            media_player::position_timestamp().into(),
-        );
-    }
-    (any, changed)
+        let changed = differs(name, value);
+        any |= changed;
+        changed
+    });
+    any
 }
 
 /// The first attributes of an entity: a position gets its time, so that the Remote counts on
@@ -764,9 +731,13 @@ fn entity_change<'a>(
     })
 }
 
-/// Answer to an entity command that started.
-fn command_sent(req_id: u32) -> WsMessage {
-    WsMessage::response(req_id, "result", WsResultMsgData::new("OK", "Command sent"))
+/// Answer to an entity command that started. The text is the same as [`WsMessage::response`]
+/// gives for a `result` with the code `OK`.
+fn command_sent(req_id: u32) -> SendWsMessage {
+    let text = format!(
+        r#"{{"kind":"resp","req_id":{req_id},"msg":"result","code":200,"msg_data":{{"code":"OK","message":"Command sent"}}}}"#
+    );
+    SendWsMessage::Text(text.into())
 }
 
 impl Handler<DeviceEvent> for Controller {
@@ -816,7 +787,7 @@ impl Handler<DeviceEvent> for Controller {
                 }
             }
             DeviceEvent::Accepted(Reply { ws_id, req_id }) => {
-                self.send_r2_response(&ws_id, SendWsMessage::Msg(command_sent(req_id)));
+                self.send_r2_response(&ws_id, command_sent(req_id));
             }
             DeviceEvent::Assistant { ws_id, event } => {
                 let session_id = assistant_session_id(&event);
@@ -976,57 +947,80 @@ mod tests {
         }
     }
 
+    /// [`diff`], then store the changes in the cache as `apply_changes` does. Returns whether
+    /// anything changed, and the changed attributes.
+    fn merge(cache: &mut Map<String, Value>, attrs: Value) -> (bool, Map<String, Value>) {
+        let mut attrs = map(attrs);
+        let any = diff(cache, &mut attrs);
+        cache.extend(attrs.clone());
+        (any, attrs)
+    }
+
     #[test]
     fn diff_keeps_only_changes() {
         let mut cache = map(json!({ "state": "ON", "media_position": 1 }));
-        let (_, changed) = diff(
-            &mut cache,
-            map(json!({ "state": "ON", "media_title": "Song" })),
-            true,
+        let (any, changed) = merge(&mut cache, json!({ "state": "ON", "media_title": "Song" }));
+        assert!(any);
+        assert_eq!(map(json!({ "media_title": "Song" })), changed);
+        assert_eq!(
+            map(json!({ "state": "ON", "media_position": 1, "media_title": "Song" })),
+            cache
         );
-        assert_eq!(vec!["media_title"], changed);
-        assert_eq!(Some(&json!("Song")), cache.get("media_title"));
     }
 
+    /// The attribute names, sorted.
     fn keys(m: &Map<String, Value>) -> Vec<&str> {
-        let mut k: Vec<&str> = m.keys().map(String::as_str).collect();
-        k.sort_unstable();
-        k
-    }
-
-    fn sorted(mut v: Vec<String>) -> Vec<String> {
-        v.sort_unstable();
-        v
+        let mut keys: Vec<&str> = m.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        keys
     }
 
     #[test]
     fn position_timestamp_only_with_new_position() {
         let mut cache = map(json!({ "media_position": 1 }));
-        let (any, changed) = diff(
+        let (any, changed) = merge(
             &mut cache,
-            map(json!({ "media_position": 1, POSITION_UPDATED_AT: null })),
-            true,
+            json!({ "media_position": 1, POSITION_UPDATED_AT: null }),
         );
         assert!(!any, "only a timestamp is no change");
-        assert_eq!(Vec::<String>::new(), changed);
-        let (_, changed) = diff(
+        assert!(changed.is_empty(), "{changed:?}");
+        assert_eq!(vec!["media_position"], keys(&cache));
+        let (any, changed) = merge(
             &mut cache,
-            map(json!({ "media_position": 2, POSITION_UPDATED_AT: null })),
-            true,
+            json!({ "media_position": 2, POSITION_UPDATED_AT: null }),
         );
-        assert_eq!(vec!["media_position", POSITION_UPDATED_AT], sorted(changed));
-        assert!(cache[POSITION_UPDATED_AT].is_string());
+        assert!(any);
+        assert_eq!(vec!["media_position", POSITION_UPDATED_AT], keys(&changed));
+        assert!(changed[POSITION_UPDATED_AT].is_string());
+        assert_eq!(changed, cache);
     }
 
     #[test]
     fn position_timestamp_with_new_state() {
         let mut cache = map(json!({ "state": "PAUSED", "media_position": 130 }));
-        let (_, changed) = diff(
+        let (_, changed) = merge(
             &mut cache,
-            map(json!({ "state": "PLAYING", "media_position": 130, POSITION_UPDATED_AT: null })),
-            true,
+            json!({ "state": "PLAYING", "media_position": 130, POSITION_UPDATED_AT: null }),
         );
-        assert_eq!(vec![POSITION_UPDATED_AT, "state"], sorted(changed));
+        assert_eq!(vec![POSITION_UPDATED_AT, "state"], keys(&changed));
+        assert!(changed[POSITION_UPDATED_AT].is_string());
+    }
+
+    #[test]
+    fn position_timestamp_with_new_duration() {
+        let mut cache = map(json!({ "media_duration": 100, "media_position": 130 }));
+        let (_, changed) = merge(
+            &mut cache,
+            json!({ "media_duration": 200, "media_position": 130, POSITION_UPDATED_AT: null }),
+        );
+        assert_eq!(vec!["media_duration", POSITION_UPDATED_AT], keys(&changed));
+        // Another attribute does not give a new timestamp.
+        let (any, changed) = merge(
+            &mut cache,
+            json!({ "media_title": "Song", POSITION_UPDATED_AT: null }),
+        );
+        assert!(any);
+        assert_eq!(vec!["media_title"], keys(&changed));
     }
 
     #[test]
@@ -1041,17 +1035,31 @@ mod tests {
     }
 
     #[test]
-    fn diff_without_collect_updates_cache_only() {
-        let mut cache = map(json!({ "media_position": 1 }));
-        let (any, changed) = diff(
-            &mut cache,
-            map(json!({ "media_position": 2, POSITION_UPDATED_AT: null })),
-            false,
-        );
-        assert!(any, "a change without names");
-        assert_eq!(Vec::<String>::new(), changed);
-        assert_eq!(vec!["media_position", POSITION_UPDATED_AT], keys(&cache));
-        assert!(cache[POSITION_UPDATED_AT].is_string());
+    fn command_sent_matches_ws_message() {
+        use uc_api::ws::WsResultMsgData;
+
+        for req_id in [0, 7, u32::MAX] {
+            let SendWsMessage::Text(text) = command_sent(req_id) else {
+                panic!("text");
+            };
+            let own: Value = serde_json::from_str(&text).expect("json");
+            let data = WsResultMsgData::new("OK", "Command sent");
+            let expected =
+                serde_json::to_value(WsMessage::response(req_id, "result", data)).expect("json");
+            assert_eq!(expected, own);
+        }
+    }
+
+    /// The answer to a command: one block for the text and one for its shared owner.
+    #[test]
+    fn alloc_command_sent() {
+        let mut req_id = 0;
+        let (_, allocs) = crate::util::alloc_count::measure(|| {
+            req_id += 1;
+            command_sent(req_id)
+        });
+        // The bytes limit is about 5 % above the measured value.
+        assert!(allocs.blocks <= 2 && allocs.bytes <= 238, "{allocs:?}");
     }
 
     #[test]
@@ -1116,14 +1124,15 @@ mod tests {
                 100.0,
                 &mut attrs,
             );
-            let (any, keys) = diff(cache, attrs, true);
-            assert!(any);
-            entity_change_text(EntityChangeRef {
+            assert!(diff(cache, &mut attrs));
+            let text = entity_change_text(EntityChangeRef {
                 entity_type: EntityType::MediaPlayer,
                 entity_id: "media_player.x",
-                attributes: Picked { cache, keys: &keys },
+                attributes: &attrs,
             })
-            .expect("text")
+            .expect("text");
+            cache.extend(attrs);
+            text
         };
         let mut cache = Map::new();
         event(&s, &mut cache);
@@ -1140,23 +1149,21 @@ mod tests {
             !text.contains("media_duration"),
             "only changed attributes: {text}"
         );
-        // Attribute names and the map, the changed names, the timestamp and the text. The bytes
-        // limit is about 5 % above the measured value, because other targets and Rust versions
-        // can allocate a little more.
-        assert!(allocs.blocks <= 10 && allocs.bytes <= 1469, "{allocs:?}");
+        // Attribute names and the map, the timestamp and the text. The bytes limit is about 5 %
+        // above the measured value, because other targets and Rust versions can allocate a
+        // little more.
+        assert!(allocs.blocks <= 6 && allocs.bytes <= 1301, "{allocs:?}");
     }
 
     #[test]
-    fn entity_change_text_has_only_the_keys() {
-        let cache = map(json!({ "state": "ON", "media_title": "Song" }));
-        let keys = ["media_title".to_string()];
+    fn entity_change_text_has_only_the_changes() {
+        let cache = map(json!({ "state": "ON", "media_title": "Old" }));
+        let mut attrs = map(json!({ "state": "ON", "media_title": "Song" }));
+        assert!(diff(&cache, &mut attrs));
         let text = entity_change_text(EntityChangeRef {
             entity_type: EntityType::MediaPlayer,
             entity_id: "media_player.x",
-            attributes: Picked {
-                cache: &cache,
-                keys: &keys,
-            },
+            attributes: &attrs,
         })
         .expect("text");
         let v: Value = serde_json::from_str(&text).expect("json");
@@ -1174,9 +1181,67 @@ mod tests {
         use crate::config_store::ConfigStore;
         use crate::config_store::tests::device;
         use crate::controller::Controller;
-        use crate::controller::test_util::{DeviceAddr, controller, test_dir, wait_stopped};
-        use crate::device::{DeviceCache, SaveCacheNow};
-        use actix::{Context, Handler, Message};
+        use crate::controller::test_util::{
+            DeviceAddr, connect, controller, settle, test_dir, wait_stopped,
+        };
+        use crate::device::{DeviceCache, DeviceStatus, SaveCacheNow};
+        use actix::{Context, Handler, Message, MessageResult};
+        use serde_json::Value;
+        use uc_api::intg::DeviceState;
+
+        /// Give the device a pairing error, then start a new actor for it. Returns the driver
+        /// state before and after the new actor.
+        #[derive(Message)]
+        #[rtype(result = "(DeviceState, DeviceState)")]
+        struct ReplaceAfterAuthError;
+
+        impl Handler<ReplaceAfterAuthError> for Controller {
+            type Result = MessageResult<ReplaceAfterAuthError>;
+            fn handle(
+                &mut self,
+                _: ReplaceAfterAuthError,
+                ctx: &mut Context<Self>,
+            ) -> Self::Result {
+                let cfg = device();
+                let device = self.devices.get_mut(cfg.key.as_str()).expect("device");
+                device.status = DeviceStatus::AuthError;
+                self.update_device_state();
+                let before = self.device_state;
+                self.add_device(cfg, DeviceCache::default(), ctx);
+                MessageResult((before, self.device_state))
+            }
+        }
+
+        /// A new actor for a device with a pairing error ends the error state of the driver,
+        /// and the Remote gets the new state.
+        #[actix::test]
+        async fn replaced_device_ends_the_error_state() {
+            let name = "replace-auth-error";
+            let dir = test_dir(name);
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("dir");
+            let cfg = device();
+            ConfigStore::new(&dir)
+                .save_devices(&mut [&cfg])
+                .expect("save")
+                .wait()
+                .await
+                .expect("write");
+            let controller = controller(name);
+            let remote = connect(&controller, "a").await;
+            let states = controller.send(ReplaceAfterAuthError).await.expect("send");
+            assert_eq!((DeviceState::Error, DeviceState::Connected), states);
+            settle(&controller, &[&remote]).await;
+            let sent: Vec<Value> = remote
+                .lock()
+                .expect("lock")
+                .iter()
+                .filter(|m| m["msg"] == "device_state")
+                .map(|m| m["msg_data"]["state"].clone())
+                .collect();
+            assert_eq!(vec!["CONNECTED", "ERROR", "CONNECTED"], sent);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
 
         /// Queue a cache save in the actor, then remove the device or start a new actor for it.
         /// The save waits in the mailbox of the actor until the controller is done.

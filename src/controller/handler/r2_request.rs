@@ -49,7 +49,7 @@ pub(crate) fn driver_version(metadata: &IntegrationDriverUpdate) -> DriverVersio
 }
 
 impl Handler<R2RequestMsg> for Controller {
-    type Result = ResponseFuture<Result<Option<WsMessage>, ServiceError>>;
+    type Result = ResponseFuture<Result<Option<SendWsMessage>, ServiceError>>;
 
     #[allow(clippy::too_many_lines)]
     fn handle(&mut self, msg: R2RequestMsg, ctx: &mut Self::Context) -> Self::Result {
@@ -90,18 +90,15 @@ impl Handler<R2RequestMsg> for Controller {
         // Driver and setup requests.
         match msg.request {
             R2Request::GetDriverVersion => {
-                return_fut_ok!(Some(WsMessage::response(
-                    req_id,
-                    resp_msg,
-                    driver_version(&self.drv_metadata),
-                )));
+                return_fut_ok!(Some(
+                    WsMessage::response(req_id, resp_msg, driver_version(&self.drv_metadata))
+                        .into()
+                ));
             }
             R2Request::GetDriverMetadata => {
-                return_fut_ok!(Some(WsMessage::response(
-                    req_id,
-                    resp_msg,
-                    &self.drv_metadata
-                )));
+                return_fut_ok!(Some(
+                    WsMessage::response(req_id, resp_msg, &self.drv_metadata).into()
+                ));
             }
             // The setup messages are handled here and not sent to the mailbox again, so a later
             // event (for example abort_driver_setup) cannot be handled first.
@@ -109,7 +106,7 @@ impl Handler<R2RequestMsg> for Controller {
                 let ws_id = msg.ws_id.to_string();
                 let result = msg
                     .deserialize()
-                    .map_err(ServiceError::from)
+                    .map_err(invalid_setup_data)
                     .and_then(|data| {
                         let ack = Some((req_id, resp_msg));
                         self.handle(SetupDriverMsg { ws_id, data, ack }, ctx)
@@ -121,7 +118,7 @@ impl Handler<R2RequestMsg> for Controller {
                 let ws_id = msg.ws_id.to_string();
                 let result = msg
                     .deserialize()
-                    .map_err(ServiceError::from)
+                    .map_err(invalid_setup_data)
                     .and_then(|data| {
                         let ack = Some((req_id, resp_msg));
                         self.handle(SetDriverUserDataMsg { ws_id, data, ack }, ctx)
@@ -148,7 +145,7 @@ impl Handler<R2RequestMsg> for Controller {
                     available_entities: self.available_entities(entity_type),
                     filter,
                 };
-                return_fut_ok!(Some(WsMessage::response(req_id, resp_msg, msg_data)));
+                return_fut_ok!(Some(WsMessage::response(req_id, resp_msg, msg_data).into()));
             }
             R2Request::GetEntityStates => {
                 self.mark_states_read(&msg.ws_id);
@@ -182,7 +179,9 @@ impl Handler<R2RequestMsg> for Controller {
                     Ok(ids) => self.unsubscribe(&ws_id, ids.as_deref()),
                     Err(e) => return_fut_err!(e.into()),
                 }
-                return_fut_ok!(Some(WsMessage::response(req_id, resp_msg, Value::Null)));
+                return_fut_ok!(Some(
+                    WsMessage::response(req_id, resp_msg, Value::Null).into()
+                ));
             }
             R2Request::EntityCommand => self.entity_command(msg, ctx),
             R2Request::BrowseMedia => self.browse_media(msg, resp_msg),
@@ -202,6 +201,12 @@ impl Handler<R2RequestMsg> for Controller {
             }
         }
     }
+}
+
+/// Error for setup data that cannot be read. The text of the parse error can hold a value of the
+/// data, for example a PIN that is a number, so it is not used.
+fn invalid_setup_data(_: serde_json::Error) -> ServiceError {
+    ServiceError::BadRequest("Invalid setup data".into())
 }
 
 /// `msg_data` of `subscribe_events` and `unsubscribe_events`.
@@ -243,5 +248,41 @@ mod tests {
             entity_ids(Some(json!({ "entity_ids": ["a"] }))).expect("ok")
         );
         assert!(entity_ids(Some(json!({ "entity_ids": "a" }))).is_err());
+    }
+
+    /// The error for bad setup data has no value of the data.
+    #[actix::test]
+    async fn bad_setup_data_error_has_no_value() {
+        use crate::controller::test_util::{connect, controller};
+
+        let controller = controller("setup-data-error");
+        let _remote = connect(&controller, "a").await;
+        let requests = [
+            (
+                R2Request::SetDriverUserData,
+                Some(json!({ "input_values": { "pin": 1234 } })),
+            ),
+            (
+                R2Request::SetupDriver,
+                Some(json!({ "setup_data": { "pin": 1234 } })),
+            ),
+            (R2Request::SetupDriver, None),
+        ];
+        for (request, msg_data) in requests {
+            let result = controller
+                .send(R2RequestMsg {
+                    ws_id: "a".into(),
+                    req_id: 1,
+                    request,
+                    msg_data,
+                })
+                .await
+                .expect("send");
+            assert_eq!(
+                Err(ServiceError::BadRequest("Invalid setup data".into())),
+                result.map(|_| ()),
+                "{request}"
+            );
+        }
     }
 }
