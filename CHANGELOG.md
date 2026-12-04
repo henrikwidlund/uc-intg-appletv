@@ -11,6 +11,8 @@ it. Releases up to `v0.0.2-pre12` have their notes only on GitHub.
 
 ## [Unreleased]
 
+## [0.0.2-pre13] - 2026-12-04
+
 ### Added
 
 - `UNMUTE` simple command for the remote entity.
