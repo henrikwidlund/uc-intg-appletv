@@ -12,7 +12,7 @@ use crate::driver::{Driver, LogMark, RustLog};
 use crate::oracle::{Content, Modes, MrpView, NO_ORACLE_MRP, Oracle, plays};
 use crate::ws::{Client, field_ids, field_value};
 use crate::{Check, Ctx, Fail};
-use actix_ws_client::WebSocketConfig;
+use actix_ws_client::{DisconnectReason, WebSocketConfig};
 use ratv::companion::AttentionState;
 use ratv::mrp::{PlaybackState, same_rate};
 use serde_json::{Value, json};
@@ -1486,6 +1486,20 @@ pub async fn app_select(ctx: &mut Ctx) -> Check {
         .map(str::to_owned)
         .or_else(|| options.iter().find(|o| **o != current).cloned())
         .ok_or_else(|| Fail::new("no other app"))?;
+    // From the Home Screen the select must open the app, also when it is the current source.
+    press(ctx, "HOME").await?;
+    ctx.client.listen_ms(800).await?;
+    // The driver clears the source some seconds after HOME. While the target is the source, the
+    // select cannot be seen.
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while ctx.client.text(&mp, "source") == target {
+        if Instant::now() >= deadline {
+            return Err(Fail::skip(format!(
+                "{target} is still the source 8 s after HOME: the select cannot be seen"
+            )));
+        }
+        ctx.client.listen_ms(200).await?;
+    }
     let start = Instant::now();
     ctx.client
         .command_ok(
@@ -4595,7 +4609,7 @@ pub async fn ws_idle(ctx: &mut Ctx) -> Check {
     Ok(format!("{IDLE_SECS} s without messages"))
 }
 
-/// Driver log text before the peer address of a new Remote connection.
+/// Driver log text before the id of a new Remote connection, for example `127.0.0.1:52814#1`.
 const WS_NEW: &str = "New WebSocket connection from: ";
 
 /// Driver log text after `[id]` when a Remote connection ends.
@@ -4614,7 +4628,7 @@ const WS_DISCONNECTED: &str = "Remote disconnected";
 pub async fn ws_close(ctx: &mut Ctx) -> Check {
     let mark = ctx.driver.log_len();
     let client = Client::connect(ctx.driver.port).await?;
-    // The driver logs lines of a connection with its peer address as `[id]`.
+    // The driver logs lines of a connection with its id as `[id]`.
     let mut tail = LogTail::new(mark);
     let log = tail.read(&ctx.driver);
     let Some(id) = log.entries().find_map(|l| {
@@ -4660,15 +4674,25 @@ pub async fn ws_close(ctx: &mut Ctx) -> Check {
     }
 }
 
+/// Driver log line at the end of a stop by SIGTERM.
+const DRIVER_STOPPED: &str = "Stopped";
+
 /// The Remote's client connects again after the driver restarts, like a Remote after a driver
-/// update.
+/// update. The driver must stop by itself after SIGTERM: close code 1001 on the connection, the
+/// [`DRIVER_STOPPED`] line and exit code 0.
 pub async fn ws_driver_restart(ctx: &mut Ctx) -> Check {
     let config = WebSocketConfig::builder()
         .initial_backoff(Duration::from_millis(500))
         .build()?;
     let mut client = Client::connect_with(ctx.driver.port, config).await?;
     let stopped = Instant::now();
-    ctx.driver.stop().await;
+    let mark = ctx.driver.log_len();
+    let exit = ctx.driver.stop().await;
+    let ended = Instant::now();
+    // Read before the restart: the new driver writes to the same log.
+    let stopped_line = driver_log(&ctx.driver, mark)
+        .entries()
+        .any(|l| l.message == DRIVER_STOPPED);
     let reason = client.wait_closed(5).await;
     // Start the driver also when the check fails, so the next steps have a driver.
     restart(ctx).await?;
@@ -4677,7 +4701,30 @@ pub async fn ws_driver_restart(ctx: &mut Ctx) -> Check {
         let Some(reason) = reason else {
             return Err(Fail::new("the client saw no close in 5 s"));
         };
-        let connected = client.wait_connected(10).await?;
+        ensure!(
+            matches!(
+                reason,
+                DisconnectReason::ClosedByServer {
+                    code: Some(1001),
+                    ..
+                }
+            ),
+            "no close code 1001 after SIGTERM: {reason:?}"
+        );
+        ensure!(
+            exit.is_some_and(|e| e.success()),
+            "the driver did not end by itself with exit code 0 after SIGTERM: {exit:?}"
+        );
+        ensure!(
+            stopped_line,
+            "no {DRIVER_STOPPED:?} line in the driver log after SIGTERM"
+        );
+        // The driver closes a connection that comes while it stops: only a connect after its
+        // end counts.
+        let mut connected = client.wait_connected(10).await?;
+        while connected < ended {
+            connected = client.wait_connected(10).await?;
+        }
         client.send_event("connect").await?;
         let states = client.request_ok("get_entity_states", Value::Null).await?;
         ensure!(
@@ -5137,7 +5184,12 @@ pub async fn atv_restart(ctx: &mut Ctx) -> Check {
     let oracle = match reconnect_oracle(ctx).await {
         Ok(()) => String::new(),
         Err(e) if e.skip => format!(", second connection not open again: {e}"),
-        Err(e) => format!(", second connection open again, then: {e}"),
+        Err(e) => {
+            return Err(Fail::new(format!(
+                "closed after {closed_ms} ms, connected after {joined_ms} ms, {state} after \
+                 {available} ms, second connection open again, then: {e}"
+            )));
+        }
     };
     Ok(format!(
         "closed after {closed_ms} ms, connected after {joined_ms} ms, {state} after \

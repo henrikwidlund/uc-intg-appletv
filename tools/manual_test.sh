@@ -24,6 +24,12 @@ set -u
 # The braces make bash read the whole script first.
 {
 
+# The steps change the driver configuration, so a person must answer each prompt.
+if [[ ! -t 0 ]]; then
+    echo "No terminal on standard input: run this script in a terminal."
+    exit 1
+fi
+
 cd "$(dirname "$0")/.." || exit 1
 
 mkdir -p test-results || exit 1
@@ -110,11 +116,14 @@ start_driver() {
 fake_ids() {
     # Replace the stored device ids with ids that no device has, as after a tvOS update.
     if [[ "$IDE" = 1 ]]; then
-        read -r -p "Stop the driver in RustRover now, then press Enter: " _
+        read -r -p "Stop the driver in RustRover now, then press Enter: " _ || return
     else
         stop_driver
     fi
-    if ! cp "$CONFIG_DIR/config.json" "$CONFIG_DIR/config.json.before-link-test"; then
+    # A config.json with the replaced ids is not copied: the backup keeps the real ids.
+    if grep -q '00:00:00:00:00:01' "$CONFIG_DIR/config.json" && [[ -f "$CONFIG_DIR/config.json.before-link-test" ]]; then
+        echo "config.json has the replaced ids already. The backup is kept."
+    elif ! cp "$CONFIG_DIR/config.json" "$CONFIG_DIR/config.json.before-link-test"; then
         echo "Stored ids not replaced: no backup of config.json."
         start_driver
         return
@@ -126,6 +135,8 @@ with open(path) as f:
     devices = json.load(f)
 for d in devices:
     d["id"] = "00:00:00:00:00:01"
+    # The driver skips a device with a key that does not belong to its id.
+    d["key"] = "000000000001"
     d["known_ids"] = ["00:00:00:00:00:01", "00000000-0000-0000-0000-000000000001"]
 with open(path, "w") as f:
     json.dump(devices, f, indent=2)
@@ -134,6 +145,25 @@ PY
         echo "Stored ids not replaced. Backup: $CONFIG_DIR/config.json.before-link-test"
     else
         echo "Stored ids replaced. Backup: $CONFIG_DIR/config.json.before-link-test"
+        echo "To get the real ids back, stop the driver and run:"
+        echo "  cp '$CONFIG_DIR/config.json.before-link-test' '$CONFIG_DIR/config.json'"
+    fi
+    start_driver
+}
+
+real_ids() {
+    # Put the backup of fake_ids back. Does nothing if config.json does not have the replaced ids.
+    grep -q '00:00:00:00:00:01' "$CONFIG_DIR/config.json" || return
+    if [[ "$IDE" = 1 ]]; then
+        read -r -p "Stop the driver in RustRover now, then press Enter: " _ || return
+    else
+        stop_driver
+    fi
+    if cp "$CONFIG_DIR/config.json.before-link-test" "$CONFIG_DIR/config.json"; then
+        echo "The real ids are back in config.json."
+    else
+        echo "The real ids are not back. Stop the driver and run:"
+        echo "  cp '$CONFIG_DIR/config.json.before-link-test' '$CONFIG_DIR/config.json'"
     fi
     start_driver
 }
@@ -147,7 +177,15 @@ recent_log() {
     tail -c "+$((LOG_START + 1))" "$LOG" | grep -v "actix_server" | grep -E "${1:-.}" | tail -n "${2:-15}"
 }
 
-trap stop_driver EXIT
+on_exit() {
+    stop_driver
+    if grep -q '00:00:00:00:00:01' "$CONFIG_DIR/config.json" 2>/dev/null; then
+        echo "config.json still has the replaced ids. To get the real ids back, run:"
+        echo "  cp '$CONFIG_DIR/config.json.before-link-test' '$CONFIG_DIR/config.json'"
+    fi
+}
+
+trap on_exit EXIT
 
 save() {
     printf '%s\n' "$@" >>"$RESULTS"
@@ -177,9 +215,9 @@ step() {
         fi
         echo
         if [[ -n "$cmd" ]]; then
-            read -r -p "Enter = run the command, s + Enter = skip this step, q + Enter = quit: " key
+            read -r -p "Enter = run the command, s + Enter = skip this step, q + Enter = quit: " key || exit 1
         else
-            read -r -p "Enter = start this step, s + Enter = skip this step, q + Enter = quit: " key
+            read -r -p "Enter = start this step, s + Enter = skip this step, q + Enter = quit: " key || exit 1
         fi
         case "$key" in
             q | Q)
@@ -550,7 +588,8 @@ step "Link: the device ids change" \
 "The driver runs and the Apple TV is connected." \
 "Press Enter. The script stops the driver, replaces the stored device ids with ids that no
 device has (as after a tvOS update), and starts the driver again. Wait 30 s." \
-"The entities become unavailable. The log shows 'not found on the network'." \
+"The entities become unavailable. The log shows 'not found on the network'.
+The driver has other entity ids until the step 'Link: choose the device again' is done." \
 "fake_ids; sleep 30; recent_log 'not found|connected|WARN|ERROR'"
 
 step "Link: choose the device again" \
@@ -558,10 +597,11 @@ step "Link: choose the device again" \
 "Start the setup of the integration again (reconfigure). Choose the device and
 'Configure selected device'. Press Next.
 In 'Apple TV on the network', choose the Apple TV. Press Next.
-Then press Enter here to show the log." \
+Then press Enter here. The script shows the log, stops the driver, puts the real device ids
+back and starts the driver again." \
 "Setup ends with success. The log shows 'linked to' and then 'connected'.
-The entities are available again with the same entity ids (activities still work)." \
-"recent_log 'linked to|configuration changed|connected|not found|WARN|ERROR' 20"
+With the real ids back, the entities are available again (activities still work)." \
+"recent_log 'linked to|configuration changed|connected|not found|WARN|ERROR' 20; real_ids"
 
 # ---------------------------------------------------------------- more
 

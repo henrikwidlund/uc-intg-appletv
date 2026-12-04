@@ -14,7 +14,7 @@ pub mod log;
 
 use crate::Fail;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
@@ -135,14 +135,19 @@ impl Driver {
         command
     }
 
-    /// Kill the driver process and wait until it ended. Does nothing without one.
-    pub async fn stop(&mut self) {
-        // The child stays in `self.child` until the kill is done: if this future is dropped
+    /// Stop the driver process and wait until it ended. Does nothing without one. On unix the
+    /// driver gets SIGTERM and [`SOFT_STOP`] to end by itself. A driver that still runs is
+    /// killed. Returns the exit status of a driver that ended by itself after SIGTERM.
+    pub async fn stop(&mut self) -> Option<ExitStatus> {
+        // The child stays in `self.child` until the stop is done: if this future is dropped
         // while it waits, the next `stop` waits for the end of the same process.
-        if let Some(child) = self.child.as_mut() {
+        let child = self.child.as_mut()?;
+        let soft = soft_stop(child).await;
+        if soft.is_none() {
             let _ = child.kill().await;
         }
         self.child = None;
+        soft
     }
 
     pub fn alive(&mut self) -> bool {
@@ -181,6 +186,36 @@ impl Driver {
             .and_then(|mut f| f.write_all(text.as_bytes()))
             .expect("write the test log");
     }
+}
+
+/// Longest wait for the driver to end after SIGTERM. The driver needs up to 5 s.
+#[cfg(unix)]
+const SOFT_STOP: Duration = Duration::from_secs(6);
+
+/// Send SIGTERM to `child` with the `kill` command and wait up to [`SOFT_STOP`] for its end.
+/// Returns its exit status, or `None` if it still runs or the signal was not sent.
+#[cfg(unix)]
+async fn soft_stop(child: &mut Child) -> Option<ExitStatus> {
+    // No id: the end of the process was read before.
+    let pid = child.id()?;
+    let sent = Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .await
+        .is_ok_and(|s| s.success());
+    if !sent {
+        return None;
+    }
+    tokio::time::timeout(SOFT_STOP, child.wait())
+        .await
+        .ok()?
+        .ok()
+}
+
+/// No SIGTERM on this system.
+#[cfg(not(unix))]
+async fn soft_stop(_child: &mut Child) -> Option<ExitStatus> {
+    None
 }
 
 /// Log filter of the driver. Checks read its info and debug lines. `caller` is the `RUST_LOG`
