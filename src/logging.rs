@@ -14,7 +14,8 @@
 //! session{protocol="apple tv" id=1}:session{protocol="mrp" id=3 addr=192.168.1.20:49152}`
 //! (one line). Nested spans are joined with `:`.
 //! The spans come after the message, so that a search for `] <message>` still finds the line.
-//! On Linux, when stderr goes to the systemd journal, a priority prefix such as `<7>` comes first.
+//! On Linux, when stderr goes to the systemd journal, a priority prefix such as `<4>` comes first,
+//! and each line break or NUL in the message, fields or spans becomes a space.
 
 use jiff::Timestamp;
 use std::fmt;
@@ -135,7 +136,9 @@ where
         .with_writer(writer)
 }
 
-/// The sd-daemon priority prefix of a line for the journal, else an empty string.
+/// The sd-daemon priority prefix of a line for the journal, else an empty string. The log export
+/// of the Remote leaves out the debug priority `<7>`, so info lines get the notice priority `<5>`
+/// and debug and trace lines get the info priority `<6>`.
 const fn priority_prefix(level: Level, journal: bool) -> &'static str {
     if !journal {
         return "";
@@ -143,8 +146,8 @@ const fn priority_prefix(level: Level, journal: bool) -> &'static str {
     match level {
         Level::ERROR => "<3>",
         Level::WARN => "<4>",
-        Level::INFO => "<6>",
-        Level::DEBUG | Level::TRACE => "<7>",
+        Level::INFO => "<5>",
+        Level::DEBUG | Level::TRACE => "<6>",
     }
 }
 
@@ -161,7 +164,7 @@ const fn level_name(level: Level) -> &'static str {
 
 /// Writes the lines in the layout of the module docs.
 struct LineFormat {
-    /// Start each line with a priority prefix for the journal.
+    /// Write for the journal: a priority prefix first, and no line breaks in the body.
     journal: bool,
 }
 
@@ -188,20 +191,62 @@ where
             level_name(level),
             meta.target()
         )?;
-        ctx.format_fields(writer.by_ref(), event)?;
-        if let Some(scope) = ctx.event_scope() {
-            let mut separator = ' ';
-            for span in scope.from_root() {
-                write!(writer, "{separator}{}", span.name())?;
-                separator = ':';
-                if let Some(fields) = span.extensions().get::<FormattedFields<N>>()
-                    && !fields.is_empty()
-                {
-                    write!(writer, "{{{fields}}}")?;
-                }
-            }
+        if self.journal {
+            // The journal makes a new entry for each line. `Writer::new` has the flags of this
+            // layer: no ANSI colors, ANSI escapes in the message made safe.
+            debug_assert!(!writer.has_ansi_escapes() && writer.sanitizes_ansi_escapes());
+            let mut joined = JoinLines(writer.by_ref());
+            write_body(ctx, Writer::new(&mut joined), event)?;
+        } else {
+            write_body(ctx, writer.by_ref(), event)?;
         }
         writeln!(writer)
+    }
+}
+
+/// Write the message, the fields and the spans of `event`.
+fn write_body<S, N>(
+    ctx: &FmtContext<'_, S, N>,
+    mut writer: Writer<'_>,
+    event: &Event<'_>,
+) -> fmt::Result
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+    N: for<'a> FormatFields<'a> + 'static,
+{
+    ctx.format_fields(writer.by_ref(), event)?;
+    if let Some(scope) = ctx.event_scope() {
+        let mut separator = ' ';
+        for span in scope.from_root() {
+            write!(writer, "{separator}{}", span.name())?;
+            separator = ':';
+            if let Some(fields) = span.extensions().get::<FormattedFields<N>>()
+                && !fields.is_empty()
+            {
+                write!(writer, "{{{fields}}}")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Writes the text with a space for each line break (`\n` or `\r`) and each NUL. The journal
+/// starts a new entry at each `\n` and NUL. A `\r` breaks the line in log viewers.
+struct JoinLines<W>(W);
+
+impl<W: fmt::Write> fmt::Write for JoinLines<W> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let mut rest = s;
+        // These bytes are ASCII, so `i` and `i + 1` are char boundaries.
+        while let Some(i) = rest
+            .bytes()
+            .position(|b| matches!(b, b'\n' | b'\r' | b'\0'))
+        {
+            self.0.write_str(&rest[..i])?;
+            self.0.write_char(' ')?;
+            rest = &rest[i + 1..];
+        }
+        self.0.write_str(rest)
     }
 }
 
@@ -392,10 +437,13 @@ mod tests {
         let (sub, capture) = subscriber(option_filter(true), true);
         tracing::subscriber::with_default(sub, || {
             tracing::warn!(target: "uc_intg_appletv", "careful");
+            tracing::debug!(target: "uc_intg_appletv", "detail");
         });
         let lines = capture.lines();
         let line = lines[0].strip_prefix("<4>").expect("prefix");
         assert_eq!("WARN  uc_intg_appletv] careful", split_time(line).1);
+        let line = lines[1].strip_prefix("<6>").expect("prefix");
+        assert_eq!("DEBUG uc_intg_appletv] detail", split_time(line).1);
 
         for level in [
             Level::ERROR,
@@ -408,9 +456,42 @@ mod tests {
         }
         assert_eq!("<3>", priority_prefix(Level::ERROR, true));
         assert_eq!("<4>", priority_prefix(Level::WARN, true));
-        assert_eq!("<6>", priority_prefix(Level::INFO, true));
-        assert_eq!("<7>", priority_prefix(Level::DEBUG, true));
-        assert_eq!("<7>", priority_prefix(Level::TRACE, true));
+        assert_eq!("<5>", priority_prefix(Level::INFO, true));
+        assert_eq!("<6>", priority_prefix(Level::DEBUG, true));
+        assert_eq!("<6>", priority_prefix(Level::TRACE, true));
+    }
+
+    #[test]
+    fn journal_lines_have_no_line_breaks() {
+        let emit = || {
+            let span = tracing::info_span!("session", note = %"a\nb");
+            let _enter = span.enter();
+            tracing::info!(target: "uc_intg_appletv", text = %"c\r\nd", "one\ntwo\x1b");
+        };
+        let (sub, journal) = subscriber(option_filter(false), true);
+        tracing::subscriber::with_default(sub, emit);
+        let lines = journal.lines();
+        assert_eq!(1, lines.len(), "{lines:?}");
+        let line = lines[0].strip_prefix("<5>").expect("prefix");
+        assert_eq!(
+            "INFO  uc_intg_appletv] one two\\x1b text=c  d session{note=a b}",
+            split_time(line).1
+        );
+
+        let (sub, plain) = subscriber(option_filter(false), false);
+        tracing::subscriber::with_default(sub, emit);
+        assert_eq!(4, plain.lines().len());
+    }
+
+    #[test]
+    fn join_lines_replaces_each_break() {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        let mut joined = JoinLines(&mut out);
+        for part in ["", "a\n", "\rb", "\n\n", "c", "ä\nö", "\0e"] {
+            joined.write_str(part).expect("write");
+        }
+        assert_eq!("a  b  cä ö e", out);
     }
 
     #[test]

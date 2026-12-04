@@ -300,12 +300,16 @@ after the Apple TV is renamed, its lines show the new spans from the next connec
 ### systemd journal
 
 On Linux, the output can go to the systemd journal (`JOURNAL_STREAM` names the stderr of the
-driver). Then each log entry starts with a priority prefix such as `<7>`:
+driver). Then each log entry starts with a priority prefix such as `<4>`:
 
 - The journal gets the level of each entry, and `journalctl -p warning` shows only warnings and
   errors.
-- The second and later lines of a message with more than one line, and the output of a panic, get
-  the default priority of the journal.
+- The log export of the Remote leaves out the debug priority. So info lines get the notice
+  priority, and debug and trace lines get the info priority. The text of the line still says
+  `INFO`, `DEBUG` or `TRACE`. `journalctl -p info` shows debug lines too.
+- Each line break or NUL character in a message, its fields or its spans becomes a space, so that
+  a message stays one entry.
+- The output of a panic gets the default priority of the journal.
 
 ## Build
 
