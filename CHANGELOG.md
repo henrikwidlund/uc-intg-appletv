@@ -60,6 +60,7 @@ it. Releases up to `v0.0.2-pre12` have their notes only on GitHub.
 - A failed artwork fetch could leave the image of an older item.
 - A Siri session could start after a disconnect that came while it waited.
 - The setup could report a failed save when the configuration was saved.
+- Volume and mute did not follow a speaker group that changed after the connect.
 
 ### Security
 

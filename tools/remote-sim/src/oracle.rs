@@ -184,6 +184,7 @@ impl Oracle {
         let protocol = match siri {
             ratv::Siri::Companion(_) => "Companion",
             ratv::Siri::Mrp(_) => "MRP",
+            _ => "unknown",
         };
         let mut tick = tokio::time::interval(Duration::from_millis(100));
         let mut sent = 0;

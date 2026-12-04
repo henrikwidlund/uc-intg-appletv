@@ -10,7 +10,7 @@ publish = false
 [workspace]
 
 [dependencies]
-ratv = { git = "https://github.com/henrikwidlund/ratv", rev = "681a4075421672556b8ad824618983cad18e3b02", features = ["opus"] }
+ratv = { git = "https://github.com/henrikwidlund/ratv", rev = "e969a7e3d7ad108b975e878a6439c3d52338a1ed", features = ["opus"] }
 # The WebSocket client of the Remote. Without TLS: the driver is on ws://.
 actix-ws-client = { git = "https://github.com/unfoldedcircle/actix-ws-client", rev = "e3bf55bb19f06f5be5ab4b096500d6a3bbd1ad38", default-features = false }
 actix = "0.13"

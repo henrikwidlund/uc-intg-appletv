@@ -2558,14 +2558,8 @@ async fn connect_endpoints(
             .await
             .map(|tv| (tv, false));
     };
-    let companion_ep = Endpoints {
-        companion: Some(companion),
-        airplay: None,
-    };
-    let mrp_ep = Endpoints {
-        companion: None,
-        airplay: Some(airplay),
-    };
+    let companion_ep = Endpoints::new(Some(companion), None);
+    let mrp_ep = Endpoints::new(None, Some(airplay));
     // Boxed: a connect future is large, and two run here.
     let (result, extra) = companion_first(
         Box::pin(AppleTv::connect(&companion_ep, credentials, options)),
@@ -2656,10 +2650,10 @@ fn merge_endpoints(old: Endpoints, found: Endpoints) -> Endpoints {
     if ip(found) != ip(old) {
         return found;
     }
-    Endpoints {
-        companion: found.companion.or(old.companion),
-        airplay: found.airplay.or(old.airplay),
-    }
+    Endpoints::new(
+        found.companion.or(old.companion),
+        found.airplay.or(old.airplay),
+    )
 }
 
 /// The protocol that `mode` needs for Siri is connected.
@@ -6033,15 +6027,9 @@ pub(super) mod tests {
     #[test]
     fn ip_prefers_companion() {
         let addr = |s: &str| Some(s.parse::<SocketAddr>().unwrap());
-        let ep = Endpoints {
-            companion: addr("192.0.2.2:49153"),
-            airplay: addr("192.0.2.3:7000"),
-        };
+        let ep = Endpoints::new(addr("192.0.2.2:49153"), addr("192.0.2.3:7000"));
         assert_eq!(ip(ep), Some("192.0.2.2".parse().unwrap()));
-        let ep = Endpoints {
-            companion: None,
-            ..ep
-        };
+        let ep = Endpoints::new(None, ep.airplay);
         assert_eq!(ip(ep), Some("192.0.2.3".parse().unwrap()));
         assert_eq!(ip(Endpoints::default()), None);
     }
@@ -6049,27 +6037,15 @@ pub(super) mod tests {
     #[test]
     fn merge_endpoints_keeps_missing_service() {
         let addr = |s: &str| Some(s.parse::<SocketAddr>().unwrap());
-        let old = Endpoints {
-            companion: addr("192.0.2.2:49153"),
-            airplay: addr("192.0.2.2:7000"),
-        };
+        let old = Endpoints::new(addr("192.0.2.2:49153"), addr("192.0.2.2:7000"));
         // Companion moved to a new port.
-        let found = Endpoints {
-            companion: addr("192.0.2.2:49160"),
-            airplay: addr("192.0.2.2:7000"),
-        };
+        let found = Endpoints::new(addr("192.0.2.2:49160"), addr("192.0.2.2:7000"));
         assert_eq!(merge_endpoints(old, found), found);
         // Companion is not listed yet: keep the old port.
-        let found = Endpoints {
-            companion: None,
-            airplay: addr("192.0.2.2:7000"),
-        };
+        let found = Endpoints::new(None, addr("192.0.2.2:7000"));
         assert_eq!(merge_endpoints(old, found), old);
         // New IP address: old ports are not valid there.
-        let found = Endpoints {
-            companion: None,
-            airplay: addr("192.0.2.3:7000"),
-        };
+        let found = Endpoints::new(None, addr("192.0.2.3:7000"));
         assert_eq!(merge_endpoints(old, found), found);
         // Nothing found before.
         assert_eq!(merge_endpoints(Endpoints::default(), found), found);

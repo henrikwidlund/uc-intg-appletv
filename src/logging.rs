@@ -472,10 +472,7 @@ mod tests {
         let addr = std::net::TcpListener::bind("127.0.0.1:0")
             .and_then(|l| l.local_addr())
             .expect("free port");
-        let endpoints = ratv::Endpoints {
-            companion: Some(addr),
-            airplay: None,
-        };
+        let endpoints = ratv::Endpoints::new(Some(addr), None);
         let credentials = crate::config_store::tests::device().credentials;
         let result =
             ratv::AppleTv::connect(&endpoints, &credentials, &ratv::ClientOptions::default()).await;
