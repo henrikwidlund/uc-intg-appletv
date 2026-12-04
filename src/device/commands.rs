@@ -242,9 +242,14 @@ impl Planner<'_> {
 
     fn select(&self, kind: SelectKind, op: &SelectOp) -> Result<Call, ServiceError> {
         let s = self.s;
-        let now = super::now();
         let options = select::options(s, kind);
-        let current = select::current(s, kind, now);
+        // Only next and previous read the current option.
+        let current = match op {
+            SelectOp::Next { .. } | SelectOp::Previous { .. } => {
+                select::current(s, kind, super::now())
+            }
+            _ => None,
+        };
         let i = select::resolve(op, &options, current.as_deref())?;
         Ok(match kind {
             SelectKind::App => Call::LaunchApp(s.apps[i].bundle_id.clone()),
@@ -261,16 +266,8 @@ impl Planner<'_> {
             }
             SelectKind::UpNext => Call::PlayQueueItem(i),
             SelectKind::PlaybackSpeed => Call::PlaybackRate(s.supported_rates[i]),
-            SelectKind::Shuffle => Call::Shuffle(match i {
-                1 => ShuffleMode::Songs,
-                2 => ShuffleMode::Albums,
-                _ => ShuffleMode::Off,
-            }),
-            SelectKind::Repeat => Call::Repeat(match i {
-                1 => RepeatMode::All,
-                2 => RepeatMode::One,
-                _ => RepeatMode::Off,
-            }),
+            SelectKind::Shuffle => Call::Shuffle(select::shuffle_mode(i)),
+            SelectKind::Repeat => Call::Repeat(select::repeat_mode(i)),
         })
     }
 
@@ -378,6 +375,10 @@ fn next_language<'a>(
 impl Call {
     /// The call sends one message to the device, so after [`ratv::Error::Closed`] nothing of it
     /// was sent. Presses, holds and calls that try another way after an error send more.
+    ///
+    /// Check on each ratv update: the list must match what the ratv calls in [`exec`] send. The
+    /// test helper `sends_one_message` names the ratv call of each entry, and the test
+    /// `one_message_list` checks each kind of call against it.
     pub const fn one_message(&self) -> bool {
         match self {
             Self::Seek(_)
@@ -595,6 +596,152 @@ mod tests {
         ] {
             assert!(!call.one_message(), "{call:?}");
         }
+    }
+
+    /// Check on each ratv update. `true`: the ratv call in [`exec`] sends one message and tries
+    /// no other way after an error. The `match` has no wildcard arm, so each new call needs a
+    /// choice here. Add a new call to `one_message_list` too.
+    fn sends_one_message(call: &Call) -> bool {
+        match call {
+            // One call each, in this order: `seek`, `set_muted`, `set_repeat`, `set_shuffle`,
+            // `launch_app`, `mrp::Client::set_outputs`, `play_queue_item`, `enable_language`,
+            // `disable_subtitles`, `set_liked`, `set_disliked`, `switch_account`,
+            // `set_playback_rate`.
+            Call::Seek(_)
+            | Call::Mute(_)
+            | Call::Repeat(_)
+            | Call::Shuffle(_)
+            | Call::LaunchApp(_)
+            | Call::SetOutputs(_)
+            | Call::PlayQueueItem(_)
+            | Call::EnableLanguage(_)
+            | Call::DisableSubtitles
+            | Call::Like
+            | Call::Dislike
+            | Call::SwitchAccount(_)
+            | Call::PlaybackRate(_) => true,
+            // `set_volume`, then one `set_output_volume` for each other output.
+            Call::Volume(_, others) => others.is_empty(),
+            // More than one message, or another way after an error. A sleep sends nothing.
+            Call::TurnOn
+            | Call::TurnOff
+            | Call::Press(_)
+            | Call::Hold(..)
+            | Call::PlayPause
+            | Call::Play
+            | Call::Pause
+            | Call::Stop
+            | Call::Next
+            | Call::Previous
+            | Call::BeginFastForward
+            | Call::EndFastForward
+            | Call::BeginRewind
+            | Call::EndRewind
+            | Call::Skip(_)
+            | Call::AppSwitcher
+            | Call::ContextMenu
+            | Call::ControlCenter
+            | Call::Swipe(_)
+            | Call::NextChapter
+            | Call::PreviousChapter
+            | Call::Sleep(_) => false,
+        }
+    }
+
+    #[test]
+    fn one_message_list() {
+        let calls = [
+            Call::TurnOn,
+            Call::TurnOff,
+            Call::Press(Key::Select),
+            Call::Hold(Key::Select, Duration::from_secs(1)),
+            Call::PlayPause,
+            Call::Play,
+            Call::Pause,
+            Call::Stop,
+            Call::Next,
+            Call::Previous,
+            Call::BeginFastForward,
+            Call::EndFastForward,
+            Call::BeginRewind,
+            Call::EndRewind,
+            Call::Seek(1.0),
+            Call::Skip(10.0),
+            Call::AppSwitcher,
+            Call::ContextMenu,
+            Call::ControlCenter,
+            Call::Volume(0.5, Vec::new()),
+            Call::Volume(0.5, vec!["uid".into()]),
+            Call::Mute(true),
+            Call::Repeat(RepeatMode::All),
+            Call::Shuffle(ShuffleMode::Songs),
+            Call::Swipe(Swipe::Left),
+            Call::LaunchApp("app".into()),
+            Call::SetOutputs(vec!["uid".into()]),
+            Call::PlayQueueItem(0),
+            Call::EnableLanguage(LanguageOption::default()),
+            Call::DisableSubtitles,
+            Call::NextChapter,
+            Call::PreviousChapter,
+            Call::Like,
+            Call::Dislike,
+            Call::SwitchAccount("id".into()),
+            Call::PlaybackRate(1.0),
+            Call::Sleep(Duration::ZERO),
+        ];
+        for call in &calls {
+            assert_eq!(sends_one_message(call), call.one_message(), "{call:?}");
+        }
+        // 36 kinds of calls, and the volume call two times.
+        let kinds: std::collections::HashSet<_> =
+            calls.iter().map(std::mem::discriminant).collect();
+        assert_eq!(36, kinds.len());
+        assert_eq!(37, calls.len());
+    }
+
+    #[test]
+    fn select_ops_give_the_right_option() {
+        let mut s = Snapshot {
+            commands: vec![Command::Play],
+            ..Snapshot::default()
+        };
+        let select = |op| Action::Select(SelectKind::Repeat, op);
+        // Repeat is "One", the last option.
+        s.repeat = Some(RepeatMode::One);
+        assert_eq!(
+            vec![
+                Call::Repeat(RepeatMode::Off),
+                Call::Repeat(RepeatMode::All),
+                Call::Repeat(RepeatMode::Off),
+                Call::Repeat(RepeatMode::One),
+                Call::Repeat(RepeatMode::All),
+            ],
+            plan(
+                &s,
+                &mut None,
+                &[
+                    select(SelectOp::Next { cycle: true }),
+                    select(SelectOp::Previous { cycle: true }),
+                    select(SelectOp::First),
+                    select(SelectOp::Last),
+                    select(SelectOp::Option("All".into())),
+                ]
+            )
+        );
+        let shuffle =
+            |name: &str| Action::Select(SelectKind::Shuffle, SelectOp::Option(name.into()));
+        assert_eq!(
+            vec![
+                Call::Shuffle(ShuffleMode::Off),
+                Call::Shuffle(ShuffleMode::Songs),
+                Call::Shuffle(ShuffleMode::Albums),
+            ],
+            plan(
+                &s,
+                &mut None,
+                &[shuffle("Off"), shuffle("Songs"), shuffle("Albums")]
+            )
+        );
     }
 
     #[test]
@@ -888,5 +1035,244 @@ mod tests {
             vec![Call::Volume(0.5, vec!["K".into()])],
             plan(&s, &mut None, &[Action::Volume(50)])
         );
+    }
+
+    // The `#[proptest]` macro writes paths that the lint finds too long.
+    #[allow(unused_qualifications)]
+    mod props {
+        use super::super::{Call, Planner};
+        use crate::device::state::{AccountInfo, AppInfo, Power, Snapshot};
+        use crate::entities::SelectKind;
+        use crate::entities::media_player::{Action, SelectOp};
+        use proptest::prelude::*;
+        use ratv::mrp::{Chapter, Command, LanguageOption, OutputDevice, QueueItem, Volume};
+        use strum::VariantArray;
+        use test_strategy::proptest;
+
+        /// Names of list entries: equal names, a name that the unique step makes, and no name.
+        const NAMES: &[&str] = &["A", "A", "B", "A (2)", ""];
+
+        /// Option names: from the lists, made by the driver, and not known.
+        const OPTIONS: &[&str] = &[
+            "A",
+            "A (2)",
+            "A (3)",
+            "B",
+            "TV",
+            "TV, A",
+            "TV, A, B",
+            "Off",
+            "Auto",
+            "Songs",
+            "One",
+            "1x",
+            "2x",
+            "Chapter 1",
+            "Unknown",
+            "x",
+            "",
+        ];
+
+        /// Media ids: Up Next items and apps, in the list and not, and broken ids.
+        const MEDIA_IDS: &[&str] = &["queue:0", "queue:2", "queue:", "app:a0", "app:", "a1", ""];
+
+        const RATES: &[f32] = &[0.5, 1.0, 2.0];
+
+        fn op() -> impl Strategy<Value = SelectOp> {
+            prop_oneof![
+                prop::sample::select(OPTIONS).prop_map(|n| SelectOp::Option(n.into())),
+                Just(SelectOp::First),
+                Just(SelectOp::Last),
+                any::<bool>().prop_map(|cycle| SelectOp::Next { cycle }),
+                any::<bool>().prop_map(|cycle| SelectOp::Previous { cycle }),
+            ]
+        }
+
+        /// Actions that read lists of the snapshot, and some that do not.
+        fn action() -> impl Strategy<Value = Action> {
+            prop_oneof![
+                (prop::sample::select(SelectKind::VARIANTS), op())
+                    .prop_map(|(kind, op)| Action::Select(kind, op)),
+                prop::sample::select(OPTIONS).prop_map(|n| Action::SelectSource(n.into())),
+                prop::sample::select(OPTIONS).prop_map(|n| Action::SelectSoundMode(n.into())),
+                prop::sample::select(MEDIA_IDS).prop_map(|id| Action::PlayMedia(id.into())),
+                prop::sample::select(vec![
+                    Action::CycleAudioTrack,
+                    Action::CycleSubtitle,
+                    Action::Toggle,
+                    Action::MuteToggle,
+                    Action::Volume(50),
+                    Action::Skip(true),
+                    Action::FastForwardBegin,
+                    Action::RewindEnd,
+                    Action::Pause,
+                ]),
+            ]
+        }
+
+        /// Indexes into [`NAMES`] for a list with up to `max` entries.
+        fn names(max: usize) -> impl Strategy<Value = Vec<usize>> {
+            prop::collection::vec(0..NAMES.len(), 0..=max)
+        }
+
+        /// Any lists in the snapshot and any actions: no panic, and a call names only entries
+        /// of the lists.
+        #[proptest]
+        fn plan_uses_only_list_entries(
+            #[strategy(names(4))] apps: Vec<usize>,
+            #[strategy(names(4))] devices: Vec<usize>,
+            #[strategy(names(3))] accounts: Vec<usize>,
+            #[strategy(names(3))] audio: Vec<usize>,
+            #[strategy(names(3))] subtitles: Vec<usize>,
+            // The device at each index is in the group. The last one is not on the network.
+            grouped: [bool; 5],
+            // Each chapter has a start.
+            #[strategy(prop::collection::vec(any::<bool>(), 0..4))] chapters: Vec<bool>,
+            // Each Up Next item has an id.
+            #[strategy(prop::collection::vec(any::<bool>(), 0..4))] queue: Vec<bool>,
+            #[strategy(prop::collection::vec(prop::sample::select(RATES), 0..3))] rates: Vec<f32>,
+            // Own output uid known, off, something plays, a language is on.
+            flags: [bool; 4],
+            #[strategy(prop::collection::vec(action(), 0..6))] actions: Vec<Action>,
+        ) {
+            let [own, off, plays, language_on] = flags;
+            let name = |i: &usize| NAMES[*i].to_owned();
+            let language = |(n, i): (usize, &usize)| LanguageOption {
+                display_name: Some(name(i)),
+                identifier: Some(format!("l{n}")),
+                ..LanguageOption::default()
+            };
+            let mut s = Snapshot {
+                name: "TV".into(),
+                power: if off { Power::Off } else { Power::On },
+                global_volume: true,
+                audio_languages: audio.iter().enumerate().map(language).collect(),
+                subtitle_languages: subtitles.iter().enumerate().map(language).collect(),
+                chapters: chapters
+                    .iter()
+                    .enumerate()
+                    .map(|(n, start)| {
+                        let mut c = Chapter::default();
+                        c.start = start.then_some(n as f64 * 60.0);
+                        c
+                    })
+                    .collect(),
+                up_next: queue
+                    .iter()
+                    .enumerate()
+                    .map(|(n, id)| {
+                        let mut q = QueueItem::default();
+                        q.id = id.then(|| n.to_string());
+                        q
+                    })
+                    .collect(),
+                supported_rates: rates,
+                commands: if plays {
+                    vec![Command::Play]
+                } else {
+                    Vec::new()
+                },
+                elapsed: Some(70.0),
+                ..Snapshot::default()
+            };
+            if language_on {
+                s.audio_language = s.audio_languages.last().cloned();
+                s.subtitle_language = s.subtitle_languages.first().cloned();
+            }
+            s.set_own_output_uid(own.then_some("ATV"));
+            s.set_apps(
+                apps.iter()
+                    .enumerate()
+                    .map(|(n, i)| AppInfo {
+                        bundle_id: format!("a{n}"),
+                        name: name(i),
+                    })
+                    .collect(),
+            );
+            s.set_accounts(
+                accounts
+                    .iter()
+                    .enumerate()
+                    .map(|(n, i)| AccountInfo {
+                        id: format!("c{n}"),
+                        name: name(i),
+                    })
+                    .collect(),
+            );
+            s.set_airplay_devices(
+                devices
+                    .iter()
+                    .enumerate()
+                    .map(|(n, i)| (format!("U{n}"), name(i)))
+                    .collect(),
+            );
+            let output = |uid: String| {
+                let mut o = OutputDevice::default();
+                o.uid = uid;
+                o
+            };
+            let mut volume = Volume::default();
+            volume.outputs = std::iter::once("ATV".to_owned())
+                .chain(
+                    (0..devices.len())
+                        .filter(|n| grouped[*n])
+                        .map(|n| format!("U{n}")),
+                )
+                .chain(grouped[4].then(|| "X".to_owned()))
+                .map(output)
+                .collect();
+            s.update_volume(&volume);
+
+            let mut seek = None;
+            let mut planner = Planner {
+                s: &s,
+                seek: &mut seek,
+                power: s.power,
+                muted: s.muted,
+            };
+            let mut out = Vec::new();
+            for action in &actions {
+                let before = out.len();
+                if planner.plan(action, &mut out).is_err() {
+                    continue;
+                }
+                prop_assert!(out.len() > before, "{:?}", action);
+                match out.last() {
+                    // `PlayMedia` can open an app that is not in the list.
+                    Some(Call::LaunchApp(id)) if !matches!(action, Action::PlayMedia(_)) => {
+                        prop_assert!(s.apps.iter().any(|a| a.bundle_id == *id), "{}", id);
+                    }
+                    Some(Call::SetOutputs(uids)) => {
+                        prop_assert!(own);
+                        prop_assert_eq!(Some("ATV"), uids.first().map(String::as_str));
+                        for (n, uid) in uids.iter().enumerate().skip(1) {
+                            prop_assert!(!uids[..n].contains(uid), "{:?}", uids);
+                            let known = s.airplay_devices.iter().any(|(u, _)| u == uid)
+                                || s.outputs.iter().any(|o| o.uid == *uid);
+                            prop_assert!(known, "{}", uid);
+                        }
+                    }
+                    Some(Call::PlayQueueItem(i)) => {
+                        prop_assert!(*i < s.up_next.len());
+                    }
+                    Some(Call::SwitchAccount(id)) => {
+                        prop_assert!(s.accounts.iter().any(|a| a.id == *id), "{}", id);
+                    }
+                    Some(Call::PlaybackRate(rate)) => {
+                        prop_assert!(s.supported_rates.contains(rate));
+                    }
+                    Some(Call::EnableLanguage(option)) => {
+                        prop_assert!(
+                            s.audio_languages.contains(option)
+                                || s.subtitle_languages.contains(option)
+                        );
+                    }
+                    Some(Call::Seek(position)) => {
+                        prop_assert!(position.is_finite());
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 }

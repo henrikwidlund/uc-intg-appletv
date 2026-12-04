@@ -104,7 +104,8 @@ pub enum DeviceStatus {
     Disconnected,
     Connecting,
     Connected,
-    /// Pairing is not valid anymore. No reconnect until the next connect request.
+    /// Pairing is not valid anymore. No reconnect until the next connect request or a change
+    /// of pairing, address or device ids.
     AuthError,
 }
 

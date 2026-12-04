@@ -121,12 +121,6 @@ impl From<serde_json::Error> for ServiceError {
     }
 }
 
-impl From<strum::ParseError> for ServiceError {
-    fn from(e: strum::ParseError) -> Self {
-        Self::BadRequest(e.to_string())
-    }
-}
-
 impl From<ratv::Error> for ServiceError {
     fn from(e: ratv::Error) -> Self {
         match e {

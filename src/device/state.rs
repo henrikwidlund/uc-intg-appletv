@@ -121,6 +121,12 @@ pub struct AccountInfo {
     pub name: String,
 }
 
+/// Most entries of the audio output select that are made from whole group sizes. The current
+/// group can be one more entry.
+const MAX_COMBOS: usize = 64;
+/// Most devices besides the Apple TV in a group of the list. The current group can have more.
+const MAX_GROUP: usize = 4;
+
 /// One entry of the audio output select: a group of AirPlay outputs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputCombo {
@@ -206,7 +212,8 @@ pub struct Snapshot {
     pub muted: Option<bool>,
     pub volume_available: Option<bool>,
     pub outputs: Vec<OutputDevice>,
-    /// Output uid of the Apple TV itself.
+    /// Output uid of the Apple TV itself. Change it with [`Snapshot::set_own_output_uid`]: the
+    /// output combinations leave this uid out.
     pub own_output_uid: Option<String>,
     pub global_volume: bool,
 
@@ -219,7 +226,8 @@ pub struct Snapshot {
     pub launched_app: Option<String>,
     /// AirPlay devices on the network that can join the group: (uid, name).
     pub airplay_devices: Vec<(String, String)>,
-    /// Derived from `airplay_devices` and `outputs`.
+    /// Derived from `airplay_devices`, `outputs`, `name` and `own_output_uid`. Their setters
+    /// and [`Snapshot::update_volume`] build it again.
     pub output_combos: Vec<OutputCombo>,
 }
 
@@ -598,6 +606,16 @@ impl Snapshot {
         Dirty::APPS
     }
 
+    /// Set the output uid of the Apple TV. The output combinations leave it out.
+    pub fn set_own_output_uid(&mut self, uid: Option<&str>) -> Dirty {
+        if self.own_output_uid.as_deref() == uid {
+            return Dirty::NONE;
+        }
+        self.own_output_uid = uid.map(str::to_owned);
+        self.rebuild_output_combos();
+        Dirty::OUTPUTS
+    }
+
     /// Set the device name. The output names include it.
     pub fn set_name(&mut self, name: &str) -> Dirty {
         if self.name == name {
@@ -748,57 +766,86 @@ impl Snapshot {
             && self.prev_item_lasted.is_some_and(|d| d < SHORT_ITEM)
     }
 
-    /// Build the output combinations: the Apple TV alone, then the Apple TV with 1 to 4 devices.
+    /// Build the output combinations: the Apple TV alone, then the Apple TV with 1 device, then
+    /// with 2, 3 and 4 devices. A group size is added only if all its combinations fit in
+    /// [`MAX_COMBOS`]: the first size that does not fit ends the list. The current group is
+    /// added at the end if it is not in the list.
     /// Names include the Apple TV, because it always stays in the group.
     fn rebuild_output_combos(&mut self) {
-        const MAX_COMBOS: usize = 64;
-        const MAX_GROUP: usize = 4;
-
         // Candidates: devices on the network and devices in the group, without the Apple TV.
+        let own = self.own_output_uid.as_deref();
         let mut candidates: Vec<(&str, &str)> = self
             .airplay_devices
             .iter()
             .map(|(u, n)| (u.as_str(), n.as_str()))
+            .filter(|(u, _)| Some(*u) != own)
             .collect();
         for o in &self.outputs {
-            if Some(o.uid.as_str()) != self.own_output_uid.as_deref()
-                && !candidates.iter().any(|(u, _)| *u == o.uid)
-            {
+            if Some(o.uid.as_str()) != own && !candidates.iter().any(|(u, _)| *u == o.uid) {
                 candidates.push((&o.uid, &o.name));
             }
         }
         candidates.sort_unstable_by(|a, b| cmp_names(a.1, b.1).then_with(|| a.0.cmp(b.0)));
 
-        let mut combos = vec![OutputCombo {
-            name: self.name.clone(),
-            uids: Vec::new(),
-        }];
+        let combo = |indexes: &[usize]| {
+            let mut uids: Vec<String> = indexes
+                .iter()
+                .map(|&i| candidates[i].0.to_string())
+                .collect();
+            uids.sort_unstable();
+            let mut name = self.name.clone();
+            for &i in indexes {
+                name.push_str(", ");
+                name.push_str(candidates[i].1);
+            }
+            OutputCombo { name, uids }
+        };
+        let mut combos = vec![combo(&[])];
         let mut indexes = Vec::with_capacity(MAX_GROUP);
-        'outer: for size in 1..=MAX_GROUP.min(candidates.len()) {
+        // Largest group size in the list.
+        let mut listed = 0;
+        for size in 1..=MAX_GROUP.min(candidates.len()) {
+            let count = combination_count(candidates.len(), size);
+            if combos.len().saturating_add(count) > MAX_COMBOS {
+                break;
+            }
+            combos.reserve(count);
             indexes.clear();
             indexes.extend(0..size);
             loop {
-                if combos.len() >= MAX_COMBOS {
-                    break 'outer;
-                }
-                let mut uids: Vec<String> = indexes
-                    .iter()
-                    .map(|&i| candidates[i].0.to_string())
-                    .collect();
-                uids.sort_unstable();
-                let mut name = self.name.clone();
-                for &i in &indexes {
-                    name.push_str(", ");
-                    name.push_str(candidates[i].1);
-                }
-                combos.push(OutputCombo { name, uids });
+                combos.push(combo(&indexes));
                 if !next_combination(&mut indexes, candidates.len()) {
                     break;
                 }
             }
+            listed = size;
+        }
+        // The list has all groups up to the size `listed`, so only a larger group is missing.
+        indexes.clear();
+        indexes.extend(
+            candidates
+                .iter()
+                .enumerate()
+                .filter(|(_, (uid, _))| self.outputs.iter().any(|o| o.uid == *uid))
+                .map(|(i, _)| i),
+        );
+        if indexes.len() > listed {
+            combos.push(combo(&indexes));
         }
         self.output_combos = combos;
     }
+}
+
+/// Number of ways to choose `k` of `n` items. `usize::MAX` if the number does not fit.
+fn combination_count(n: usize, k: usize) -> usize {
+    if k > n {
+        return 0;
+    }
+    // Each step gives a whole number: a product of `i + 1` numbers in a row can be divided by
+    // each number up to `i + 1`.
+    (0..k)
+        .try_fold(1usize, |count, i| Some(count.checked_mul(n - i)? / (i + 1)))
+        .unwrap_or(usize::MAX)
 }
 
 /// Same image bytes. Checks the buffer first: ratv usually keeps the buffer while the image is
@@ -1578,14 +1625,142 @@ mod tests {
         assert_eq!(vec!["B", "A", "Z"], uids);
     }
 
-    #[test]
-    fn output_combinations_are_capped() {
-        let mut s = Snapshot::default();
-        let devices = (0..10)
-            .map(|i| (format!("U{i}"), format!("D{i}")))
+    /// Snapshot with `count` AirPlay devices `U0`, `U1` and so on, named `D0`, `D1` and so on.
+    fn with_devices(count: usize) -> Snapshot {
+        let mut s = Snapshot {
+            name: "TV".into(),
+            own_output_uid: Some("ATV".into()),
+            ..Snapshot::default()
+        };
+        s.set_airplay_devices(
+            (0..count)
+                .map(|i| (format!("U{i}"), format!("D{i}")))
+                .collect(),
+        );
+        s
+    }
+
+    /// Volume update with the Apple TV and the given devices in the group.
+    fn group(uids: &[&str]) -> Volume {
+        let mut v = Volume::default();
+        v.outputs = std::iter::once(output("ATV", "TV", None))
+            .chain(uids.iter().map(|uid| output(uid, uid, None)))
             .collect();
-        s.set_airplay_devices(devices);
-        assert_eq!(64, s.output_combos.len());
+        v
+    }
+
+    #[test]
+    fn output_combinations_have_whole_sizes_only() {
+        // Devices, then the entries and the largest group size.
+        for (devices, entries, largest) in [
+            (1, 2, 1),
+            (4, 16, 4),
+            // 1 + 6 + 15 + 20 + 15.
+            (6, 57, 4),
+            // 1 + 7 + 21 + 35 is the limit. The groups of 4 do not fit.
+            (7, 64, 3),
+            // 1 + 10 + 45. The 120 groups of 3 do not fit.
+            (10, 56, 2),
+            // 1 + 11. The 55 groups of 2 do not fit.
+            (11, 12, 1),
+            (63, 64, 1),
+            // Not all single devices fit: only the Apple TV alone.
+            (64, 1, 0),
+        ] {
+            let s = with_devices(devices);
+            assert_eq!(entries, s.output_combos.len(), "{devices} devices");
+            assert!(s.output_combos.len() <= MAX_COMBOS, "{devices} devices");
+            let max = s.output_combos.iter().map(|c| c.uids.len()).max();
+            assert_eq!(Some(largest), max, "{devices} devices");
+            // Each size in the list is complete.
+            for size in 0..=largest {
+                let count = s
+                    .output_combos
+                    .iter()
+                    .filter(|c| c.uids.len() == size)
+                    .count();
+                assert_eq!(combination_count(devices, size), count, "{devices} devices");
+            }
+        }
+    }
+
+    #[test]
+    fn combination_counts() {
+        assert_eq!(1, combination_count(0, 0));
+        assert_eq!(1, combination_count(5, 0));
+        assert_eq!(0, combination_count(3, 4));
+        assert_eq!(10, combination_count(5, 2));
+        assert_eq!(120, combination_count(10, 3));
+        assert_eq!(210, combination_count(10, 4));
+        assert_eq!(usize::MAX, combination_count(usize::MAX, 2));
+    }
+
+    #[test]
+    fn current_group_is_always_in_the_list() {
+        // Groups of 3 are not in the list of 10 devices.
+        let mut s = with_devices(10);
+        let dirty = s.update_volume(&group(&["U7", "U2", "U5"]));
+        assert!(dirty.any(Dirty::OUTPUTS));
+        assert_eq!(57, s.output_combos.len());
+        assert_eq!(Some(56), s.current_output_combo());
+        let current = &s.output_combos[56];
+        assert_eq!("TV, D2, D5, D7", current.name);
+        assert_eq!(vec!["U2", "U5", "U7"], current.uids);
+
+        // A group that is in the list adds no entry.
+        s.update_volume(&group(&["U7", "U2"]));
+        assert_eq!(56, s.output_combos.len());
+        let current = s.current_output_combo().expect("current");
+        assert_eq!("TV, D2, D7", s.output_combos[current].name);
+        s.update_volume(&group(&[]));
+        assert_eq!(56, s.output_combos.len());
+        assert_eq!(Some(0), s.current_output_combo());
+
+        // A group with more devices than the largest group of the list, and with a device that
+        // is not on the network.
+        let mut s = with_devices(4);
+        s.update_volume(&group(&["U0", "U1", "U2", "U3", "X"]));
+        // 5 devices: 1 + 5 + 10 + 10 + 5, and the current group.
+        assert_eq!(32, s.output_combos.len());
+        assert_eq!(Some(31), s.current_output_combo());
+        assert_eq!(5, s.output_combos[31].uids.len());
+
+        // The single devices do not fit, but the current group is in the list.
+        let mut s = with_devices(64);
+        s.update_volume(&group(&["U9"]));
+        assert_eq!(2, s.output_combos.len());
+        assert_eq!(Some(1), s.current_output_combo());
+        assert_eq!("TV, D9", s.output_combos[1].name);
+    }
+
+    #[test]
+    fn own_output_uid_is_no_candidate() {
+        // The scan can find the Apple TV while its uid is not known.
+        let mut s = Snapshot {
+            name: "Den".into(),
+            ..Snapshot::default()
+        };
+        s.set_airplay_devices(vec![
+            ("ATV".into(), "Den".into()),
+            ("K".into(), "Kitchen".into()),
+        ]);
+        s.update_volume(&group(&[]));
+        let names = |s: &Snapshot| -> Vec<String> {
+            s.output_combos.iter().map(|c| c.name.clone()).collect()
+        };
+        assert_eq!(
+            vec!["Den", "Den, Den", "Den, Kitchen", "Den, Den, Kitchen"],
+            names(&s)
+        );
+
+        assert_eq!(Dirty::OUTPUTS, s.set_own_output_uid(Some("ATV")));
+        assert_eq!(Dirty::NONE, s.set_own_output_uid(Some("ATV")));
+        assert_eq!(vec!["Den", "Den, Kitchen"], names(&s));
+        assert_eq!(Some(0), s.current_output_combo());
+
+        assert_eq!(Dirty::OUTPUTS, s.set_own_output_uid(None));
+        assert_eq!(None, s.own_output_uid);
+        assert_eq!(4, s.output_combos.len());
     }
 
     #[test]

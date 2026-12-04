@@ -90,23 +90,33 @@ fn has_endpoints(device: &Device) -> bool {
 
 /// Update the identifiers, name and address of a configuration from a discovered device.
 ///
-/// The address changes only if the device does not have the stored address anymore. This is
-/// also done for an address entered by the user: the device matched by its identifiers.
+/// The address changes only if the device does not have the stored address anymore, or if the
+/// stored address is a link-local IPv6 address, see [`new_address`]. This is also done for an
+/// address entered by the user: the device matched by its identifiers.
 ///
 /// Returns `true` if something changed.
 pub fn update_config(cfg: &mut DeviceConfig, device: &Device) -> bool {
+    apply(cfg, device.identifiers(), device.name(), &device.addresses)
+}
+
+/// [`update_config`] with the values of the device.
+fn apply<'a>(
+    cfg: &mut DeviceConfig,
+    ids: impl Iterator<Item = &'a str>,
+    name: &str,
+    addresses: &[Address],
+) -> bool {
     let mut changed = false;
-    for id in merge_ids(&mut cfg.known_ids, device.identifiers()) {
+    for id in merge_ids(&mut cfg.known_ids, ids) {
         info!("[{}] new identifier: {id}", cfg.name);
         changed = true;
     }
-    let name = device.name();
     if !name.is_empty() && name != cfg.name {
         info!("[{}] name changed to {name}", cfg.name);
         cfg.name = name.to_string();
         changed = true;
     }
-    if let Some(ip) = new_address(cfg.address, &device.addresses) {
+    if let Some(ip) = new_address(cfg.address, addresses) {
         info!("[{}] address changed to {ip}", cfg.name);
         cfg.address = Some(ip);
         changed = true;
@@ -114,10 +124,29 @@ pub fn update_config(cfg: &mut DeviceConfig, device: &Device) -> bool {
     changed
 }
 
-/// The address to store, if the device does not have the stored one anymore.
+/// The address to store, if the device does not have the stored one anymore: see
+/// [`pick_address`]. `None` if there is no such address. A stored link-local address counts as
+/// gone.
 fn new_address(stored: Option<IpAddr>, found: &[Address]) -> Option<IpAddr> {
-    let first = found.first()?.ip;
-    (!stored.is_some_and(|a| found.iter().any(|f| f.ip == a))).then_some(first)
+    if stored.is_some_and(|a| !is_link_local(a) && found.iter().any(|f| f.ip == a)) {
+        return None;
+    }
+    pick_address(found)
+}
+
+/// The address of a device to store: the first IPv4 address, else the first IPv6 address that is
+/// not link-local. `None` if there is no such address. The configuration has no scope id, and a
+/// link-local address needs one.
+pub fn pick_address(found: &[Address]) -> Option<IpAddr> {
+    let ips = || found.iter().map(|f| f.ip);
+    ips()
+        .find(IpAddr::is_ipv4)
+        .or_else(|| ips().find(|ip| ip.is_ipv6() && !is_link_local(*ip)))
+}
+
+/// Returns `true` for a link-local IPv6 address.
+const fn is_link_local(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V6(v6) if v6.is_unicast_link_local())
 }
 
 /// Add the ids that are not known yet and return them. Known ids are kept: a scan may not see
@@ -187,6 +216,69 @@ mod tests {
         assert_eq!(None, new_address(Some(a), &[]));
         assert_eq!(Some(b), new_address(Some(a), &found(&[b, v6])));
         assert_eq!(Some(b), new_address(None, &found(&[b])));
+    }
+
+    #[test]
+    fn new_address_is_ipv4_or_ipv6_that_is_not_link_local() {
+        let v4: IpAddr = "192.0.2.6".parse().expect("ip");
+        let global: IpAddr = "2001:db8::1".parse().expect("ip");
+        let local: IpAddr = "fe80::1".parse().expect("ip");
+        let found = |ips: &[IpAddr]| ips.iter().map(|&ip| Address::from(ip)).collect::<Vec<_>>();
+        // IPv4 wins, also when it is not first.
+        assert_eq!(Some(v4), new_address(None, &found(&[global, local, v4])));
+        assert_eq!(Some(global), new_address(None, &found(&[local, global])));
+        // Only link-local: no change.
+        assert_eq!(None, new_address(None, &found(&[local])));
+        assert_eq!(None, new_address(Some(v4), &found(&[local])));
+        // A link-local address with a scope id is not stored: the scope id would be lost.
+        let scoped = Address {
+            ip: local,
+            scope_id: 4,
+        };
+        assert_eq!(None, new_address(Some(v4), &[scoped]));
+        // A stored link-local address counts as gone.
+        assert_eq!(Some(v4), new_address(Some(local), &found(&[local, v4])));
+        assert_eq!(
+            Some(global),
+            new_address(Some(local), &found(&[local, global]))
+        );
+        // Only link-local addresses: no change.
+        assert_eq!(None, new_address(Some(local), &found(&[local])));
+        // Another stored address that the device still has stays.
+        assert_eq!(None, new_address(Some(global), &found(&[v4, global])));
+    }
+
+    #[test]
+    fn update_changes_ids_name_and_address() {
+        let old: IpAddr = "192.0.2.6".parse().expect("ip");
+        let new: IpAddr = "192.0.2.7".parse().expect("ip");
+        let mut cfg = crate::config_store::tests::device();
+        cfg.known_ids = vec!["a".into()];
+        cfg.name = "Den".into();
+        cfg.address = Some(old);
+        let at = |ip: IpAddr| [Address::from(ip)];
+
+        // The same values are no change.
+        assert!(!apply(&mut cfg, ["a"].into_iter(), "Den", &at(old)));
+        // An empty name and an empty address list change nothing.
+        assert!(!apply(&mut cfg, ["a"].into_iter(), "", &[]));
+        assert_eq!(("Den", Some(old)), (cfg.name.as_str(), cfg.address));
+
+        // Each part alone is a change.
+        assert!(apply(&mut cfg, ["a", "b"].into_iter(), "Den", &at(old)));
+        assert_eq!(vec!["a", "b"], cfg.known_ids);
+        assert!(apply(&mut cfg, ["b"].into_iter(), "Living Room", &at(old)));
+        assert_eq!("Living Room", cfg.name);
+        assert!(apply(&mut cfg, std::iter::empty(), "Living Room", &at(new)));
+        assert_eq!(Some(new), cfg.address);
+        // Ids that the scan did not see are kept.
+        assert_eq!(vec!["a", "b"], cfg.known_ids);
+
+        // All parts in one call.
+        assert!(apply(&mut cfg, ["c"].into_iter(), "Den", &at(old)));
+        assert_eq!(vec!["a", "b", "c"], cfg.known_ids);
+        assert_eq!(("Den", Some(old)), (cfg.name.as_str(), cfg.address));
+        assert!(!apply(&mut cfg, ["c", "a"].into_iter(), "Den", &at(old)));
     }
 
     #[test]

@@ -5,7 +5,7 @@
 
 use crate::device::state::{Dirty, Snapshot};
 use crate::entities::SelectKind;
-use crate::entities::media_player::{SelectOp, current_app};
+use crate::entities::media_player::{SelectOp, current_app, param_str};
 use crate::errors::ServiceError;
 use ratv::mrp::{
     LanguageOption, QueueItem, RepeatMode, ShuffleMode, SubtitleState, language_index, same_rate,
@@ -17,11 +17,39 @@ use std::str::FromStr;
 use uc_api::SelectCommand;
 
 /// Option name for no subtitles.
-pub const SUBTITLES_OFF: &str = "Off";
+const SUBTITLES_OFF: &str = "Off";
 /// Option name for subtitles set to Auto.
-pub const SUBTITLES_AUTO: &str = "Auto";
-pub const SHUFFLE_OPTIONS: [&str; 3] = ["Off", "Songs", "Albums"];
-pub const REPEAT_OPTIONS: [&str; 3] = ["Off", "All", "One"];
+const SUBTITLES_AUTO: &str = "Auto";
+/// Shuffle options with their modes, in the order of the list.
+const SHUFFLE_OPTIONS: [(&str, ShuffleMode); 3] = [
+    ("Off", ShuffleMode::Off),
+    ("Songs", ShuffleMode::Songs),
+    ("Albums", ShuffleMode::Albums),
+];
+/// Repeat options with their modes, in the order of the list.
+const REPEAT_OPTIONS: [(&str, RepeatMode); 3] = [
+    ("Off", RepeatMode::Off),
+    ("All", RepeatMode::All),
+    ("One", RepeatMode::One),
+];
+
+/// Shuffle mode of the option at index `i` of the shuffle select.
+pub const fn shuffle_mode(i: usize) -> ShuffleMode {
+    SHUFFLE_OPTIONS[i].1
+}
+
+/// Repeat mode of the option at index `i` of the repeat select.
+pub const fn repeat_mode(i: usize) -> RepeatMode {
+    REPEAT_OPTIONS[i].1
+}
+
+/// Option name of `mode`. A mode that is not in `table` has the first name.
+fn mode_name<M: PartialEq>(table: &[(&'static str, M)], mode: &M) -> &'static str {
+    table
+        .iter()
+        .find(|(_, m)| m == mode)
+        .map_or(table[0].0, |(name, _)| name)
+}
 
 /// Groups that change the attributes of a select.
 pub const fn dirty_groups(kind: SelectKind) -> Dirty {
@@ -87,8 +115,9 @@ pub fn options(s: &Snapshot, kind: SelectKind) -> Vec<Cow<'_, str>> {
     match kind {
         SelectKind::App => app_names(s),
         SelectKind::AudioOutput => output_names(s),
-        SelectKind::AudioLanguage => language_names(&s.audio_languages),
-        SelectKind::Subtitles => subtitle_names(s),
+        SelectKind::AudioLanguage => unique(raw_language_names(&s.audio_languages)),
+        // "Off", then the subtitles.
+        SelectKind::Subtitles => unique(raw_subtitle_names(s)),
         SelectKind::Account => unique(raw_account_names(s)),
         SelectKind::Chapter => unique(chapter_names(s)),
         SelectKind::UpNext => unique(s.up_next.iter().map(queue_item_name)),
@@ -97,8 +126,14 @@ pub fn options(s: &Snapshot, kind: SelectKind) -> Vec<Cow<'_, str>> {
             .iter()
             .map(|r| Cow::Owned(rate_name(*r)))
             .collect(),
-        SelectKind::Shuffle => SHUFFLE_OPTIONS.iter().map(|o| Cow::Borrowed(*o)).collect(),
-        SelectKind::Repeat => REPEAT_OPTIONS.iter().map(|o| Cow::Borrowed(*o)).collect(),
+        SelectKind::Shuffle => SHUFFLE_OPTIONS
+            .iter()
+            .map(|(name, _)| Cow::Borrowed(*name))
+            .collect(),
+        SelectKind::Repeat => REPEAT_OPTIONS
+            .iter()
+            .map(|(name, _)| Cow::Borrowed(*name))
+            .collect(),
     }
 }
 
@@ -153,16 +188,8 @@ pub fn current(s: &Snapshot, kind: SelectKind, now: f64) -> Option<Cow<'_, str>>
                 .find(|x| same_rate(**x, r))
                 .map(|x| Cow::Owned(rate_name(*x)))
         }
-        SelectKind::Shuffle => Some(Cow::Borrowed(match s.shuffle? {
-            ShuffleMode::Songs => SHUFFLE_OPTIONS[1],
-            ShuffleMode::Albums => SHUFFLE_OPTIONS[2],
-            _ => SHUFFLE_OPTIONS[0],
-        })),
-        SelectKind::Repeat => Some(Cow::Borrowed(match s.repeat? {
-            RepeatMode::All => REPEAT_OPTIONS[1],
-            RepeatMode::One => REPEAT_OPTIONS[2],
-            _ => REPEAT_OPTIONS[0],
-        })),
+        SelectKind::Shuffle => Some(Cow::Borrowed(mode_name(&SHUFFLE_OPTIONS, &s.shuffle?))),
+        SelectKind::Repeat => Some(Cow::Borrowed(mode_name(&REPEAT_OPTIONS, &s.repeat?))),
     }
 }
 
@@ -173,6 +200,7 @@ pub fn command(
 ) -> Result<SelectOp, ServiceError> {
     let cmd = SelectCommand::from_str(cmd_id)
         .map_err(|_| ServiceError::BadRequest(format!("Unknown command: {cmd_id}")))?;
+    // Optional: `true` if it is absent or has a bad value.
     let cycle = || {
         params
             .and_then(|p| p.get("cycle"))
@@ -180,13 +208,7 @@ pub fn command(
             .unwrap_or(true)
     };
     Ok(match cmd {
-        SelectCommand::SelectOption => {
-            let option = params
-                .and_then(|p| p.get("option"))
-                .and_then(Value::as_str)
-                .ok_or_else(|| ServiceError::BadRequest("Missing parameter: option".into()))?;
-            SelectOp::Option(option.into())
-        }
+        SelectCommand::SelectOption => SelectOp::Option(param_str(params, "option")?.into()),
         SelectCommand::SelectFirst => SelectOp::First,
         SelectCommand::SelectLast => SelectOp::Last,
         SelectCommand::SelectNext => SelectOp::Next { cycle: cycle() },
@@ -260,17 +282,15 @@ fn raw_output_names(s: &Snapshot) -> impl Iterator<Item = Cow<'_, str>> + Clone 
         .map(|c| Cow::Borrowed(c.name.as_str()))
 }
 
-/// Display names of language options. Names are made unique.
-pub fn language_names(options: &[LanguageOption]) -> Vec<Cow<'_, str>> {
-    unique(raw_language_names(options))
-}
-
-/// Language names before they are made unique.
+/// Display names of language options before they are made unique: the display name, else the
+/// language tag, else "Track" with the number. An empty text counts as missing.
 fn raw_language_names(options: &[LanguageOption]) -> impl Iterator<Item = Cow<'_, str>> + Clone {
+    fn text(v: Option<&str>) -> Option<&str> {
+        v.filter(|t| !t.is_empty())
+    }
     options.iter().enumerate().map(|(i, o)| {
-        o.display_name
-            .as_deref()
-            .or(o.language_tag.as_deref())
+        text(o.display_name.as_deref())
+            .or_else(|| text(o.language_tag.as_deref()))
             .map_or_else(|| Cow::Owned(format!("Track {}", i + 1)), Cow::Borrowed)
     })
 }
@@ -282,11 +302,6 @@ fn chapter_names(s: &Snapshot) -> impl Iterator<Item = Cow<'_, str>> + Clone {
             .as_deref()
             .map_or_else(|| format!("Chapter {}", i + 1).into(), Cow::Borrowed)
     })
-}
-
-/// "Off", then the subtitles. Names are made unique.
-fn subtitle_names(s: &Snapshot) -> Vec<Cow<'_, str>> {
-    unique(raw_subtitle_names(s))
 }
 
 /// Subtitle names before they are made unique. "Off" comes first if there are subtitles. The
@@ -323,9 +338,13 @@ fn queue_item_name(item: &QueueItem) -> Cow<'_, str> {
 
 /// Format a playback rate, for example `1x` or `1.5x`.
 pub fn rate_name(rate: f32) -> String {
-    let s = format!("{rate:.2}");
-    let s = s.trim_end_matches('0').trim_end_matches('.');
-    format!("{s}x")
+    let mut s = format!("{rate:.2}x");
+    // Cut the zeros at the end of the number, then add the `x` again.
+    let number = &s[..s.len() - 1];
+    let len = number.trim_end_matches('0').trim_end_matches('.').len();
+    s.truncate(len);
+    s.push('x');
+    s
 }
 
 /// Add a number to repeated names: "English", "English (2)".
@@ -767,6 +786,137 @@ mod tests {
             Some(Cow::Borrowed("Auto (2)")),
             current(&s, SelectKind::Subtitles, 0.0)
         );
+    }
+
+    #[test]
+    fn empty_language_names_count_as_missing() {
+        let option = |name: Option<&str>, tag: Option<&str>| LanguageOption {
+            display_name: name.map(Into::into),
+            language_tag: tag.map(Into::into),
+            ..LanguageOption::default()
+        };
+        let s = Snapshot {
+            audio_languages: vec![
+                option(Some(""), Some("en")),
+                option(Some(""), Some("")),
+                option(None, Some("")),
+                option(Some("German"), Some("")),
+            ],
+            ..Snapshot::default()
+        };
+        assert_eq!(
+            opts(&["en", "Track 2", "Track 3", "German"]),
+            options(&s, SelectKind::AudioLanguage)
+        );
+    }
+
+    #[test]
+    fn up_next_names() {
+        let item = |title: Option<&str>, artist: Option<&str>| {
+            let mut q = QueueItem::default();
+            q.title = title.map(Into::into);
+            q.artist = artist.map(Into::into);
+            q
+        };
+        let s = Snapshot {
+            up_next: vec![
+                item(Some("Song"), Some("Band")),
+                item(Some("Song"), None),
+                item(None, Some("Band")),
+                item(None, None),
+                item(Some("Song"), None),
+                item(None, None),
+            ],
+            ..Snapshot::default()
+        };
+        assert_eq!(
+            opts(&[
+                "Song - Band",
+                "Song",
+                "Band",
+                "Unknown",
+                "Song (2)",
+                "Unknown (2)"
+            ]),
+            options(&s, SelectKind::UpNext)
+        );
+        assert_eq!(None, current(&s, SelectKind::UpNext, 0.0));
+    }
+
+    #[test]
+    fn shuffle_and_repeat_options_match_their_modes() {
+        let mut s = Snapshot::default();
+        assert_eq!(None, current(&s, SelectKind::Shuffle, 0.0));
+        assert_eq!(None, current(&s, SelectKind::Repeat, 0.0));
+        // The option at each index gives the mode that is shown with the name of that option.
+        for i in 0..SHUFFLE_OPTIONS.len() {
+            s.shuffle = Some(shuffle_mode(i));
+            let name = options(&s, SelectKind::Shuffle).swap_remove(i);
+            assert_eq!(Some(name), current(&s, SelectKind::Shuffle, 0.0));
+        }
+        for i in 0..REPEAT_OPTIONS.len() {
+            s.repeat = Some(repeat_mode(i));
+            let name = options(&s, SelectKind::Repeat).swap_remove(i);
+            assert_eq!(Some(name), current(&s, SelectKind::Repeat, 0.0));
+        }
+        assert_eq!(
+            opts(&["Off", "Songs", "Albums"]),
+            options(&s, SelectKind::Shuffle)
+        );
+        assert_eq!(
+            opts(&["Off", "All", "One"]),
+            options(&s, SelectKind::Repeat)
+        );
+        // A mode that is not in the list is shown as off.
+        s.shuffle = Some(ShuffleMode::Unknown);
+        s.repeat = Some(RepeatMode::Unknown);
+        assert_eq!(
+            Some(Cow::Borrowed("Off")),
+            current(&s, SelectKind::Shuffle, 0.0)
+        );
+        assert_eq!(
+            Some(Cow::Borrowed("Off")),
+            current(&s, SelectKind::Repeat, 0.0)
+        );
+    }
+
+    #[test]
+    fn option_parameter_errors() {
+        let bad = |text: &str| Err(ServiceError::BadRequest(text.into()));
+        assert_eq!(
+            bad("Missing parameter: option"),
+            command("select_option", None)
+        );
+        let p = json!({}).as_object().cloned();
+        assert_eq!(
+            bad("Missing parameter: option"),
+            command("select_option", p.as_ref())
+        );
+        for value in [json!(null), json!(1), json!(["a"])] {
+            let p = json!({ "option": value }).as_object().cloned();
+            assert_eq!(
+                bad("Invalid parameter: option"),
+                command("select_option", p.as_ref()),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn bad_cycle_parameter_uses_its_default() {
+        for value in [json!("no"), json!(null), json!(0)] {
+            let p = json!({ "cycle": value }).as_object().cloned();
+            assert_eq!(
+                Ok(SelectOp::Next { cycle: true }),
+                command("select_next", p.as_ref()),
+                "{value}"
+            );
+            assert_eq!(
+                Ok(SelectOp::Previous { cycle: true }),
+                command("select_previous", p.as_ref()),
+                "{value}"
+            );
+        }
     }
 
     #[test]

@@ -18,14 +18,22 @@ const ROOT: &str = "root";
 const APPS: &str = "apps";
 const UP_NEXT: &str = "up_next";
 
-/// Browse one level.
+/// Largest page size: the upper limit of the Remote API.
+const MAX_LIMIT: u32 = 100;
+
+/// Browse one level. A page below 1 counts as page 1. The page size is kept in 1 to
+/// [`MAX_LIMIT`].
 pub fn browse(
     s: &Snapshot,
     media_id: Option<&str>,
     paging: &Paging,
 ) -> Result<BrowseMediaResponseMsgData, ServiceError> {
-    let offset = paging.offset() as usize;
-    let limit = paging.limit() as usize;
+    // `Paging::offset` is not used: it wraps for page 0, and without a limit it counts 1 item
+    // for each page.
+    let page = paging.page().max(1);
+    let page_size = paging.limit().clamp(1, MAX_LIMIT);
+    let limit = page_size as usize;
+    let offset = ((page - 1) as usize).saturating_mul(limit);
     let (mut root, count, items) = match media_id.unwrap_or(ROOT) {
         ROOT | "" => {
             let items = [
@@ -91,7 +99,7 @@ pub fn browse(
     root.items = Some(items);
     Ok(BrowseMediaResponseMsgData {
         media: Some(root),
-        pagination: Pagination::new(count as u32, paging.limit(), paging.page()),
+        pagination: Pagination::new(count as u32, page_size, page),
     })
 }
 
@@ -149,6 +157,43 @@ mod tests {
     }
 
     #[test]
+    fn paging_edges() {
+        let s = Snapshot {
+            apps: (0..150)
+                .map(|i| AppInfo {
+                    bundle_id: format!("id{i}"),
+                    name: format!("App {i}"),
+                })
+                .collect(),
+            ..Snapshot::default()
+        };
+        // Page and limit, then the first id, the item count, and the limit and page of the
+        // answer.
+        for (page, limit, first, len, out_limit, out_page) in [
+            // Without a limit, a page has 10 items.
+            (Some(2), None, Some("app:id10"), 10, 10, 2),
+            (None, None, Some("app:id0"), 10, 10, 1),
+            // Page 0 counts as page 1.
+            (Some(0), Some(10), Some("app:id0"), 10, 10, 1),
+            // The limit is kept in 1 to 100.
+            (Some(1), Some(0), Some("app:id0"), 1, 1, 1),
+            (Some(2), Some(u32::MAX), Some("app:id100"), 50, 100, 2),
+            // A page after the last one is empty.
+            (Some(u32::MAX), Some(u32::MAX), None, 0, 100, u32::MAX),
+            (Some(16), Some(10), None, 0, 10, 16),
+        ] {
+            let what = format!("page {page:?}, limit {limit:?}");
+            let answer = browse(&s, Some(APPS), &Paging::new(page, limit)).expect("ok");
+            let items = answer.media.expect("media").items.expect("items");
+            assert_eq!(len, items.len(), "{what}");
+            assert_eq!(first, items.first().map(|i| i.media_id.as_str()), "{what}");
+            assert_eq!(Some(150), answer.pagination.count, "{what}");
+            assert_eq!(out_limit, answer.pagination.limit, "{what}");
+            assert_eq!(out_page, answer.pagination.page, "{what}");
+        }
+    }
+
+    #[test]
     fn up_next_needs_ids() {
         let mut a = QueueItem::default();
         a.id = Some("1".into());
@@ -161,5 +206,71 @@ mod tests {
         let items = page.media.expect("media").items.expect("items");
         assert_eq!(1, items.len());
         assert_eq!("queue:1", items[0].media_id);
+    }
+
+    // The `#[proptest]` macro writes paths that the lint finds too long.
+    #[allow(unused_qualifications)]
+    mod props {
+        use super::super::{APPS, MAX_LIMIT, ROOT, UP_NEXT, browse};
+        use crate::device::state::{AppInfo, Snapshot};
+        use proptest::prelude::*;
+        use ratv::mrp::QueueItem;
+        use test_strategy::proptest;
+        use uc_api::model::Paging;
+
+        /// A page or a limit: none, small values, the edge values, or any value.
+        fn number() -> impl Strategy<Value = Option<u32>> {
+            prop_oneof![
+                Just(None),
+                (0u32..5).prop_map(Some),
+                Just(Some(MAX_LIMIT)),
+                Just(Some(u32::MAX)),
+                any::<u32>().prop_map(Some),
+            ]
+        }
+
+        /// Any page and limit on each level: no panic, the page and the limit of the answer are
+        /// in their ranges, and the answer has the items of that page.
+        #[proptest]
+        fn paging_never_panics(
+            #[strategy(number())] page: Option<u32>,
+            #[strategy(number())] limit: Option<u32>,
+            #[strategy(0usize..130)] apps: usize,
+            #[strategy(0usize..130)] queue: usize,
+            #[strategy(prop::sample::select(&[ROOT, APPS, UP_NEXT][..]))] level: &'static str,
+        ) {
+            let s = Snapshot {
+                apps: (0..apps)
+                    .map(|i| AppInfo {
+                        bundle_id: format!("id{i}"),
+                        name: format!("App {i}"),
+                    })
+                    .collect(),
+                up_next: (0..queue)
+                    .map(|i| {
+                        let mut item = QueueItem::default();
+                        item.id = Some(i.to_string());
+                        item
+                    })
+                    .collect(),
+                ..Snapshot::default()
+            };
+            let count = match level {
+                ROOT => 2,
+                APPS => apps,
+                _ => queue,
+            };
+            let answer = browse(&s, Some(level), &Paging::new(page, limit)).expect("ok");
+            let items = answer.media.expect("media").items.expect("items");
+            let p = answer.pagination;
+            prop_assert!((1..=MAX_LIMIT).contains(&p.limit));
+            prop_assert!(p.page >= 1);
+            prop_assert_eq!(Some(count as u32), p.count);
+            let offset = (u64::from(p.page) - 1) * u64::from(p.limit);
+            let expected = (count as u64)
+                .saturating_sub(offset)
+                .min(u64::from(p.limit));
+            prop_assert_eq!(expected, items.len() as u64);
+        }
     }
 }

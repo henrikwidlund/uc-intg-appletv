@@ -264,6 +264,59 @@ mod tests {
         assert_eq!(None, EntityKind::parse("light.KEY"));
     }
 
+    #[test]
+    fn remote_and_voice_attributes_follow_their_groups() {
+        let s = Snapshot {
+            connected: true,
+            ..Snapshot::default()
+        };
+        let build = |kind, dirty| {
+            let mut out = Map::new();
+            attributes(&s, kind, dirty, 0.0, &mut out);
+            out
+        };
+        // All groups besides `CONNECTION` and `POWER`.
+        let groups = [
+            Dirty::PLAYBACK,
+            Dirty::METADATA,
+            Dirty::POSITION,
+            Dirty::ARTWORK,
+            Dirty::VOLUME,
+            Dirty::APPS,
+            Dirty::OUTPUTS,
+            Dirty::LANGUAGES,
+            Dirty::CHAPTERS,
+            Dirty::QUEUE,
+            Dirty::RATE,
+            Dirty::SHUFFLE_REPEAT,
+            Dirty::ACCOUNTS,
+            Dirty::CHAPTER,
+            Dirty::APP,
+            Dirty::LANGUAGE,
+            Dirty::RATES,
+            Dirty::DURATION,
+        ];
+        for group in groups {
+            assert!(build(EntityKind::Remote, group).is_empty());
+            assert!(build(EntityKind::VoiceAssistant, group).is_empty());
+        }
+        assert!(build(EntityKind::Remote, Dirty::NONE).is_empty());
+        assert!(build(EntityKind::VoiceAssistant, Dirty::NONE).is_empty());
+        assert!(build(EntityKind::VoiceAssistant, Dirty::POWER).is_empty());
+
+        for dirty in [Dirty::CONNECTION, Dirty::POWER, Dirty::ALL] {
+            let out = build(EntityKind::Remote, dirty);
+            assert_eq!(Some(&Value::from("ON")), out.get("state"));
+            assert_eq!(1, out.len());
+        }
+        for dirty in [Dirty::CONNECTION, Dirty::ALL] {
+            let mut expected = Map::new();
+            voice::attributes(&s, &mut expected);
+            assert!(!expected.is_empty());
+            assert_eq!(expected, build(EntityKind::VoiceAssistant, dirty));
+        }
+    }
+
     // The `#[proptest]` macro writes paths that the lint finds too long.
     #[allow(unused_qualifications)]
     mod props {

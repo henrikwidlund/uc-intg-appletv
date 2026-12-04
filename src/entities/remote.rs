@@ -15,6 +15,10 @@ use uc_api::intg::{
 
 /// Highest repeat count of a command.
 const MAX_REPEAT: u64 = 20;
+/// Most presses of a command sequence: the number of commands in the sequence times the
+/// repeat count that is used. Each command counts, also one that is no key. The device command
+/// lock is held for the whole run.
+const MAX_PRESSES: u64 = 200;
 /// Longest hold time of a key in milliseconds. The device command lock is held for this time.
 const MAX_HOLD_MS: u64 = 10_000;
 /// Longest pause between commands in milliseconds.
@@ -189,25 +193,29 @@ pub fn command(
             })
         }
         IntgRemoteCommand::SendCmdSequence => {
-            let sequence = params
-                .and_then(|p| p.get("sequence"))
-                .and_then(Value::as_array)
-                .ok_or_else(|| ServiceError::BadRequest("Missing parameter: sequence".into()))?;
+            let sequence = media_player::param(params, "sequence")?
+                .as_array()
+                .ok_or_else(|| media_player::invalid_param("sequence"))?;
+            let repeat = repeat(params);
+            let presses = (sequence.len() as u64).saturating_mul(repeat);
+            if presses > MAX_PRESSES {
+                return Err(ServiceError::BadRequest(format!(
+                    "Sequence too long: {presses} presses, the limit is {MAX_PRESSES}"
+                )));
+            }
             let hold = hold(params);
             let actions = sequence
                 .iter()
                 .map(|c| {
                     c.as_str()
-                        .ok_or_else(|| {
-                            ServiceError::BadRequest("Invalid command in sequence".into())
-                        })
+                        .ok_or_else(|| media_player::invalid_param("sequence"))
                         .and_then(map_command)
                         .map(|a| with_hold(a, hold))
                 })
                 .collect::<Result<_, _>>()?;
             Ok(RemoteRun {
                 actions,
-                repeat: repeat(params),
+                repeat,
                 delay: delay(params),
             })
         }
@@ -251,7 +259,8 @@ fn hold(params: Option<&Map<String, Value>>) -> Duration {
     Duration::from_millis(param_u64(params, "hold").min(MAX_HOLD_MS))
 }
 
-/// Hold the key of `action` for `hold`. Actions without a key are not changed.
+/// Hold the key of `action` for `hold`. Actions without a key are not changed. `hold` does not
+/// apply to the volume keys and `PLAY_PAUSE_KEY`: see [`Action::key`].
 fn with_hold(action: Action, hold: Duration) -> Action {
     match action.key() {
         Some(key) if !hold.is_zero() => Action::Hold(key, hold),
@@ -263,6 +272,7 @@ fn delay(params: Option<&Map<String, Value>>) -> Duration {
     Duration::from_millis(param_u64(params, "delay").min(MAX_DELAY_MS))
 }
 
+/// Optional number parameter. 0 if it is absent or has a bad value.
 fn param_u64(params: Option<&Map<String, Value>>, name: &str) -> u64 {
     params
         .and_then(|p| p.get(name))
@@ -427,6 +437,110 @@ mod tests {
             vec![Action::Hold(Key::Home, hold), Action::AppSwitcher],
             run.actions
         );
+    }
+
+    #[test]
+    fn hold_does_not_apply_to_volume_and_play_pause_key() {
+        for (name, action) in [
+            ("VOLUME_UP", Action::VolumeUp),
+            ("VOLUME_DOWN", Action::VolumeDown),
+            ("PLAY_PAUSE_KEY", Action::PlayPauseKey),
+        ] {
+            let p = params(json!({ "command": name, "hold": 1000 }));
+            let run = command("send_cmd", Some(&p)).expect("ok");
+            assert_eq!(vec![action], run.actions, "{name}");
+            assert!(!run.is_long(), "{name}");
+        }
+    }
+
+    #[test]
+    fn sequence_press_limit() {
+        let run = |len: usize, repeat: u64| {
+            let p = params(json!({ "sequence": vec!["HOME"; len], "repeat": repeat }));
+            command("send_cmd_sequence", Some(&p))
+        };
+        let refused = |presses: u64| {
+            Err(ServiceError::BadRequest(format!(
+                "Sequence too long: {presses} presses, the limit is 200"
+            )))
+        };
+        assert_eq!(200, run(200, 1).expect("ok").actions.len());
+        assert_eq!(refused(201), run(201, 1));
+        assert_eq!(10, run(10, 20).expect("ok").actions.len());
+        assert_eq!(refused(220), run(11, 20));
+        // The repeat count that is used counts: 0 and 4 are 1, and 20 is the highest.
+        assert!(run(200, 0).is_ok());
+        assert!(run(200, 4).is_ok());
+        assert_eq!(refused(400), run(200, 2));
+        assert_eq!(refused(220), run(11, 50));
+        // Each command counts, also one that is no key.
+        let p = params(json!({ "sequence": vec!["APP_SWITCHER"; 201] }));
+        assert_eq!(refused(201), command("send_cmd_sequence", Some(&p)));
+        // The limit is checked before the command names.
+        let p = params(json!({ "sequence": vec!["no_command"; 201] }));
+        assert_eq!(refused(201), command("send_cmd_sequence", Some(&p)));
+        // `send_cmd` has no such limit: its repeat limit is lower.
+        let p = params(json!({ "command": "HOME", "repeat": 20 }));
+        assert!(command("send_cmd", Some(&p)).is_ok());
+    }
+
+    #[test]
+    fn parameter_error_texts() {
+        let bad = |text: &str| Err(ServiceError::BadRequest(text.into()));
+        for (cmd, name) in [("send_cmd", "command"), ("send_cmd_sequence", "sequence")] {
+            let missing = bad(&format!("Missing parameter: {name}"));
+            assert_eq!(missing, command(cmd, None), "{cmd}");
+            let p = params(json!({ "repeat": 2 }));
+            assert_eq!(missing, command(cmd, Some(&p)), "{cmd}");
+            // JSON `null` is present, so it is invalid. So is a wrong type.
+            for value in [json!(null), json!(1), json!({})] {
+                let p = params(json!({ name: value }));
+                assert_eq!(
+                    bad(&format!("Invalid parameter: {name}")),
+                    command(cmd, Some(&p)),
+                    "{cmd} {value}"
+                );
+            }
+        }
+        // A sequence entry that is no text.
+        for entry in [json!(null), json!(1)] {
+            let p = params(json!({ "sequence": ["HOME", entry] }));
+            assert_eq!(
+                bad("Invalid parameter: sequence"),
+                command("send_cmd_sequence", Some(&p))
+            );
+        }
+        // An unknown name keeps its own text.
+        let p = params(json!({ "sequence": ["HOME", "no_command"] }));
+        assert_eq!(
+            bad("Unknown command: no_command"),
+            command("send_cmd_sequence", Some(&p))
+        );
+    }
+
+    #[test]
+    fn bad_optional_parameters_use_their_defaults() {
+        let expected = RemoteRun {
+            actions: vec![Action::Press(Key::Select)],
+            repeat: 1,
+            delay: Duration::ZERO,
+        };
+        for bad in [
+            json!({ "repeat": "x", "hold": -1, "delay": null }),
+            json!({ "repeat": null, "hold": "x", "delay": -1 }),
+            json!({ "repeat": -1, "hold": null, "delay": "x" }),
+            json!({ "repeat": 1.5, "hold": [1], "delay": {} }),
+        ] {
+            let mut p = params(bad.clone());
+            p.insert("command".into(), "CURSOR_ENTER".into());
+            assert_eq!(Ok(expected.clone()), command("send_cmd", Some(&p)), "{bad}");
+            p.insert("sequence".into(), json!(["CURSOR_ENTER"]));
+            assert_eq!(
+                Ok(expected.clone()),
+                command("send_cmd_sequence", Some(&p)),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

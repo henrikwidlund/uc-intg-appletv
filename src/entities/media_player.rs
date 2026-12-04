@@ -386,7 +386,8 @@ impl Action {
         )
     }
 
-    /// Key of a key action. Used for the `hold` parameter of the remote entity.
+    /// Key of a key action. Used for the `hold` parameter of the remote entity. The volume keys
+    /// and [`Action::PlayPauseKey`] give `None`: `hold` does not apply to them.
     pub const fn key(&self) -> Option<Key> {
         match self {
             Self::Press(k) | Self::Hold(k, _) => Some(*k),
@@ -415,16 +416,14 @@ pub fn command(cmd_id: &str, params: Option<&Map<String, Value>>) -> Result<Acti
         Cmd::Seek => {
             let position = param_f64(params, "media_position")?;
             if position < 0.0 {
-                return Err(ServiceError::BadRequest(
-                    "Invalid parameter: media_position".into(),
-                ));
+                return Err(invalid_param("media_position"));
             }
             Action::Seek(position)
         }
         Cmd::Volume => {
             let v = param_f64(params, "volume")?;
             if !(0.0..=100.0).contains(&v) {
-                return Err(ServiceError::BadRequest("Invalid parameter: volume".into()));
+                return Err(invalid_param("volume"));
             }
             Action::Volume(v.round() as u8)
         }
@@ -434,18 +433,18 @@ pub fn command(cmd_id: &str, params: Option<&Map<String, Value>>) -> Result<Acti
         Cmd::Mute => Action::Mute(true),
         Cmd::Unmute => Action::Mute(false),
         Cmd::Repeat => {
-            let mode = param_str(params, "repeat")?;
-            Action::Repeat(match MediaPlayerRepeatMode::from_str(mode)? {
+            let mode = MediaPlayerRepeatMode::from_str(param_str(params, "repeat")?)
+                .map_err(|_| invalid_param("repeat"))?;
+            Action::Repeat(match mode {
                 MediaPlayerRepeatMode::Off => RepeatMode::Off,
                 MediaPlayerRepeatMode::All => RepeatMode::All,
                 MediaPlayerRepeatMode::One => RepeatMode::One,
             })
         }
         Cmd::Shuffle => {
-            let on = params
-                .and_then(|p| p.get("shuffle"))
-                .and_then(Value::as_bool)
-                .ok_or_else(|| ServiceError::BadRequest("Missing parameter: shuffle".into()))?;
+            let on = param(params, "shuffle")?
+                .as_bool()
+                .ok_or_else(|| invalid_param("shuffle"))?;
             Action::Shuffle(if on {
                 ShuffleMode::Songs
             } else {
@@ -500,26 +499,42 @@ const fn simple_command(cmd: SimpleCommand) -> Action {
     }
 }
 
+/// Value of a required parameter. The rule for all required command parameters: a parameter that
+/// is absent gives "Missing parameter: {name}". A parameter that is present with a wrong type or
+/// a bad value gives [`invalid_param`]. JSON `null` is present. An optional parameter with a bad
+/// value uses its default.
+pub fn param<'a>(
+    params: Option<&'a Map<String, Value>>,
+    name: &str,
+) -> Result<&'a Value, ServiceError> {
+    params
+        .and_then(|p| p.get(name))
+        .ok_or_else(|| ServiceError::BadRequest(format!("Missing parameter: {name}")))
+}
+
+/// Error "Invalid parameter: {name}", see [`param`].
+pub fn invalid_param(name: &str) -> ServiceError {
+    ServiceError::BadRequest(format!("Invalid parameter: {name}"))
+}
+
+/// Text parameter, see [`param`].
 pub fn param_str<'a>(
     params: Option<&'a Map<String, Value>>,
     name: &str,
 ) -> Result<&'a str, ServiceError> {
-    params
-        .and_then(|p| p.get(name))
-        .and_then(Value::as_str)
-        .ok_or_else(|| ServiceError::BadRequest(format!("Missing parameter: {name}")))
+    param(params, name)?
+        .as_str()
+        .ok_or_else(|| invalid_param(name))
 }
 
-/// Number parameter. `NaN` and infinite values are rejected.
+/// Number parameter, see [`param`]. `NaN` and infinite values are rejected.
 fn param_f64(params: Option<&Map<String, Value>>, name: &str) -> Result<f64, ServiceError> {
-    let value = params
-        .and_then(|p| p.get(name))
-        .ok_or_else(|| ServiceError::BadRequest(format!("Missing parameter: {name}")))?;
+    let value = param(params, name)?;
     value
         .as_f64()
         .or_else(|| value.as_str().and_then(|s| s.trim().parse().ok()))
         .filter(|v: &f64| v.is_finite())
-        .ok_or_else(|| ServiceError::BadRequest(format!("Invalid parameter: {name}")))
+        .ok_or_else(|| invalid_param(name))
 }
 
 #[cfg(test)]
@@ -669,6 +684,53 @@ mod tests {
             command("eject", None),
             Err(ServiceError::NotSupported(_))
         ));
+    }
+
+    #[test]
+    fn parameter_error_texts() {
+        let bad = |text: &str| Err(ServiceError::BadRequest(text.into()));
+        // An absent parameter is missing, with and without other parameters.
+        for (cmd, name) in [
+            ("seek", "media_position"),
+            ("volume", "volume"),
+            ("repeat", "repeat"),
+            ("shuffle", "shuffle"),
+            ("select_source", "source"),
+            ("select_sound_mode", "mode"),
+            ("play_media", "media_id"),
+        ] {
+            let missing = bad(&format!("Missing parameter: {name}"));
+            assert_eq!(missing, command(cmd, None), "{cmd}");
+            let p = params(json!({ "other": 1 }));
+            assert_eq!(missing, command(cmd, Some(&p)), "{cmd}");
+            // JSON `null` is present, so it is invalid.
+            let p = params(json!({ name: null }));
+            assert_eq!(
+                bad(&format!("Invalid parameter: {name}")),
+                command(cmd, Some(&p)),
+                "{cmd}"
+            );
+        }
+        // A wrong type or a bad value is invalid.
+        for (cmd, name, value) in [
+            ("seek", "media_position", json!(true)),
+            ("seek", "media_position", json!(-1)),
+            ("volume", "volume", json!("loud")),
+            ("volume", "volume", json!(101)),
+            ("repeat", "repeat", json!(1)),
+            ("repeat", "repeat", json!("SOME")),
+            ("shuffle", "shuffle", json!("true")),
+            ("select_source", "source", json!(1)),
+            ("select_sound_mode", "mode", json!(["a"])),
+            ("play_media", "media_id", json!({})),
+        ] {
+            let p = params(json!({ name: value }));
+            assert_eq!(
+                bad(&format!("Invalid parameter: {name}")),
+                command(cmd, Some(&p)),
+                "{cmd} {value}"
+            );
+        }
     }
 
     #[test]

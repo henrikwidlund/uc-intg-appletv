@@ -121,18 +121,28 @@ fn is_live(s: &Snapshot) -> bool {
 
 /// Episode text, for example `Show - S2E5`.
 fn episode(s: &Snapshot) -> Option<String> {
+    use std::fmt::Write;
+
+    /// Room for ` - S00E00` and longer numbers.
+    const NUMBER_LEN: usize = 16;
+
     let series = s.series_name.as_deref();
-    let number = match (s.season, s.episode) {
-        (Some(season), Some(episode)) => Some(Cow::<str>::Owned(format!("S{season}E{episode}"))),
-        (None, Some(episode)) => Some(Cow::Owned(format!("E{episode}"))),
-        _ => None,
-    };
-    match (series, number) {
-        (Some(series), Some(number)) => Some(format!("{series} - {number}")),
-        (Some(series), None) => Some(series.to_string()),
-        (None, Some(number)) => Some(number.into_owned()),
-        (None, None) => None,
+    if series.is_none() && s.episode.is_none() {
+        return None;
     }
+    let mut out = String::with_capacity(series.map_or(0, str::len) + NUMBER_LEN);
+    out.push_str(series.unwrap_or_default());
+    // The season is shown only with an episode.
+    if let Some(episode) = s.episode {
+        if series.is_some() {
+            out.push_str(" - ");
+        }
+        if let Some(season) = s.season {
+            let _ = write!(out, "S{season}");
+        }
+        let _ = write!(out, "E{episode}");
+    }
+    Some(out)
 }
 
 fn audio_format(f: &AudioFormat) -> String {
@@ -230,8 +240,14 @@ mod tests {
         s.season = None;
         assert_eq!(Some("Show - E5".into()), episode(&s));
         s.series_name = None;
+        assert_eq!(Some("E5".into()), episode(&s));
+        s.season = Some(2);
+        assert_eq!(Some("S2E5".into()), episode(&s));
+        // A season without an episode is not shown.
         s.episode = None;
         assert_eq!(None, episode(&s));
+        s.series_name = Some("Show".into());
+        assert_eq!(Some("Show".into()), episode(&s));
     }
 
     #[test]

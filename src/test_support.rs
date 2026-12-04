@@ -68,23 +68,18 @@ impl Start {
 
 /// Wait until `cond` is true. Fails the test after [`WAIT_LIMIT`] with
 /// "timed out waiting for {what}".
-pub async fn until(what: &str, mut cond: impl FnMut() -> bool) {
-    let start = Start::now();
-    loop {
-        let ok = cond();
-        start.check_clock(what, None);
-        if ok {
-            return;
-        }
-        assert!(start.in_limit(), "timed out waiting for {what}");
-        // Poll step: the wait checks its condition again after this time.
-        tokio::time::sleep(POLL).await;
-    }
+pub async fn until(what: &str, cond: impl FnMut() -> bool) {
+    poll(what, cond, None::<fn() -> String>).await;
 }
 
 /// Like [`until`]. At the time limit, the message also has the text from `detail`, for example
 /// what the test saw.
-pub async fn until_with(what: &str, mut cond: impl FnMut() -> bool, detail: impl Fn() -> String) {
+pub async fn until_with(what: &str, cond: impl FnMut() -> bool, detail: impl Fn() -> String) {
+    poll(what, cond, Some(detail)).await;
+}
+
+/// The loop of [`until`] and [`until_with`].
+async fn poll(what: &str, mut cond: impl FnMut() -> bool, detail: Option<impl Fn() -> String>) {
     let start = Start::now();
     loop {
         let ok = cond();
@@ -94,8 +89,10 @@ pub async fn until_with(what: &str, mut cond: impl FnMut() -> bool, detail: impl
         }
         assert!(
             start.in_limit(),
-            "timed out waiting for {what}: {}",
-            detail()
+            "timed out waiting for {what}{}",
+            detail
+                .as_ref()
+                .map_or_else(String::new, |detail| format!(": {}", detail()))
         );
         // Poll step: the wait checks its condition again after this time.
         tokio::time::sleep(POLL).await;
