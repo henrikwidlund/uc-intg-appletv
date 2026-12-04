@@ -81,14 +81,14 @@ pub async fn pair(address: IpAddr, file: &Path) -> Result<(), Fail> {
     let mut options = PairOptions::default();
     options.name = NAME.into();
     let prompt = ratv::pair(&ep, &options).await?;
-    println!("Type the PIN shown on the Apple TV and press Enter:");
+    crate::out("Type the PIN shown on the Apple TV and press Enter:");
     let mut pin = String::new();
     BufReader::new(tokio::io::stdin())
         .read_line(&mut pin)
         .await?;
     let credentials = prompt.finish(pin.trim()).await?;
     write_private(file, credentials.to_secret_string().expose_secret())?;
-    println!("Saved the pairing to {}", file.display());
+    crate::out(format_args!("Saved the pairing to {}", file.display()));
     Ok(())
 }
 

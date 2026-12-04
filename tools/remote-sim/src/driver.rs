@@ -4,11 +4,11 @@
 //! The driver as a child process. It listens on 127.0.0.1 only and does not publish itself with
 //! mDNS.
 //!
-//! On unix the child has its own process group, so a Ctrl-C on the terminal goes only to this
-//! tool. The tool must stop the child on every path: [`Driver::stop`] before a process exit, and
-//! the kill when the [`Driver`] is dropped, also when a panic unwinds. The tool takes SIGINT,
-//! SIGTERM, SIGHUP and SIGQUIT and stops the child. A signal that it cannot take, for example
-//! SIGKILL, leaves the child running.
+//! On unix the child has its own process group, so Ctrl-C, Ctrl-\ and a closed terminal go only
+//! to this tool. The tool must stop the child on every path: [`Driver::stop`] before a process
+//! exit, and the kill when the [`Driver`] is dropped, also when a panic unwinds. The tool takes
+//! SIGINT, SIGTERM, SIGHUP and SIGQUIT and stops the child. A signal that it cannot take, for
+//! example SIGKILL, leaves the child running.
 
 pub mod log;
 

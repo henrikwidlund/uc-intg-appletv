@@ -479,8 +479,8 @@ async fn ask_hint(
     let keys = keys_text(kind);
     drop_typed_lines(ctx);
     match hint {
-        Some(hint) => crate::out(&format!("\n  >>> {text}\n  {hint}\n  {keys}")),
-        None => crate::out(&format!("\n  >>> {text}\n  {keys}")),
+        Some(hint) => crate::out(format_args!("\n  >>> {text}\n  {hint}\n  {keys}")),
+        None => crate::out(format_args!("\n  >>> {text}\n  {keys}")),
     }
     let answer = loop {
         let Some(line) = read_line(ctx).await? else {
@@ -488,7 +488,7 @@ async fn ask_hint(
         };
         match parse_answer(kind, &line) {
             Some(answer) => break answer,
-            None => crate::out(&format!("  Unknown answer. {keys}")),
+            None => crate::out(format_args!("  Unknown answer. {keys}")),
         }
     };
     ctx.answers.push(format!("{text:?}: {answer:?}"));
@@ -4495,7 +4495,7 @@ fn join_errors(first: Result<(), Fail>, second: Result<(), Fail>) -> Result<(), 
     }
 }
 
-/// Get the driver ready for the end steps after the checks were stopped with Ctrl-C. The stopped
+/// Get the driver ready for the end steps after a signal stopped the checks. The stopped
 /// check can leave the driver stopped, started without `RUST_LOG`, in a setup flow, in standby,
 /// in a voice session or with a changed configuration file. So an open voice session gets its
 /// end message, which makes the driver release Siri, the driver is stopped, the device key and
@@ -5341,7 +5341,7 @@ pub async fn log(ctx: &mut Ctx) -> Check {
         .collect();
     let warnings: Vec<&str> = text.level_lines("WARN").map(|l| l.line).collect();
     for line in errors.iter().chain(&warnings) {
-        crate::out(&format!("      {line}"));
+        crate::out(format_args!("      {line}"));
     }
     if let Some(line) = text.panic_line() {
         return Err(Fail::new(format!(

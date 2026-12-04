@@ -147,13 +147,16 @@ The time of a step includes the time you need to answer.
 - `--no-power` skips the `power` check. `restore_power` still turns the Apple TV off at the end if
   it was off at the start. To keep the Apple TV on, add `--skip restore_power`.
 
-## Stop a run with Ctrl-C
+## Stop a run with Ctrl-C or another signal
 
 - The first Ctrl-C stops the check that runs, at the point where it waits, and no other check
   starts. The tool says so on the terminal. The end steps `restore_power` and `log` still run,
   unless `--skip` names them.
-- On macOS and Linux the driver has its own process group, so Ctrl-C goes only to the tool, not to
-  the driver. The tool stops the driver on each path.
+- On macOS and Linux, SIGTERM, SIGHUP (for example a closed terminal) and SIGQUIT (`Ctrl-\`)
+  count like Ctrl-C, from the first start of the driver on. The texts name the signal that came.
+  After a closed terminal, the texts of the tool are lost; the results file has the report.
+- On macOS and Linux the driver has its own process group, so Ctrl-C, `Ctrl-\` and a closed
+  terminal go only to the tool, not to the driver. The tool stops the driver on each path.
 - Before the end steps, the tool gets the driver ready. If a Siri check has a voice session open,
   it sends the end of the session first, so the driver releases Siri. Then it stops the driver,
   writes back the `config.json` that it read after the `states` step, starts the driver again and
@@ -161,30 +164,49 @@ The time of a step includes the time you need to answer.
   configuration.
 - A stop before the end of `states` keeps `config.json` as it is. `restore_power` then does
   nothing if the stop came before `states` read the power.
-- The report gets a `STOP` line for the stopped check, the summary ends with "stopped by Ctrl-C",
-  the results file is written and the exit code is 130.
+- The report gets a `STOP` line for the stopped check, the summary ends with, for example,
+  "stopped by Ctrl-C", and the results file is written. The exit code of a signal is 128 plus
+  its number: 130 for Ctrl-C, 143 for SIGTERM, 129 for SIGHUP and 131 for SIGQUIT. The run ends
+  with the exit code of this signal, unless another signal comes later (see below).
 - The end steps only turn the Apple TV off if it was off at the start. An Apple TV that the
   stopped check turned off stays off. What the stopped check changed is not set back, for
   example the power, the playback, the playback speed, the app in front or a Siri answer on the
   TV. Check these by hand. If the TV stays dimmed after a stopped Siri check, press Siri on a
   remote, then Back twice.
-- A second Ctrl-C, or a first Ctrl-C while the end steps run, ends the tool at once: the driver
-  is stopped and the Apple TV may not be set back. Check the power by hand. The results file is
-  written with the checks until then, a `STOP` line for the check that ran, and a summary that
-  starts with "NOT COMPLETE" and names the signal. The exit code is 130.
-- SIGTERM, SIGHUP (for example a closed terminal) and SIGQUIT (Ctrl-\) end the tool at once in
-  the same way, with exit code 143, 129 or 131.
+- A first Ctrl-C or other signal while the end steps run does not stop them. The tool says so on
+  the terminal, the end steps run to their end, the summary names the signal, for example
+  "SIGTERM while the end steps ran", and the results file is written. The run ends with the exit
+  code of this signal, unless another signal comes later (see below).
+- A second signal that is Ctrl-C, SIGTERM or SIGQUIT ends the tool at once. It can come while
+  the tool gets the driver ready or while the end steps run: the driver is stopped and the Apple
+  TV may not be set back. Check the power by hand. The results file is written with the checks
+  until then, a `STOP` line for the check that was stopped or that ran (no line if there is no
+  such check), and a summary that starts with "NOT COMPLETE" and names the signal. The exit
+  code is the code of the signal that ended the tool.
+- SIGHUP counts only as the first signal of the tool. A SIGHUP after another signal (also after a
+  SIGHUP) is ignored: it never ends the tool at once and does not change the exit code. So a
+  terminal that closes cannot end the end steps, which set the Apple TV back. The tool says one
+  time that it ignored a SIGHUP.
+- The tool takes SIGHUP, SIGINT, SIGTERM and SIGQUIT also when the parent process set them to
+  ignore. So `nohup` does not keep the checks running: a SIGHUP as the first signal stops the
+  checks, and the end steps run.
+- Signals of the same kind that come very close together can count as one. Send Ctrl-C, SIGTERM
+  or SIGQUIT again if the tool does not end.
 - From the start of the driver until the first check, and in `pair-driver`, a Ctrl-C, SIGTERM,
-  SIGHUP or SIGQUIT stops the driver and ends the tool with the same exit codes. No results file
-  is written then. In `pair-driver` the tool names the files: the pairing file can be the old or
-  the new one, and after an accepted PIN the new pairing can be only in `<config>.tmp` or in the
-  `config.json` of the driver folder. During the driver build and in `pair`, no driver runs and
-  Ctrl-C ends the tool at once.
+  SIGHUP or SIGQUIT stops the driver and ends the tool with the exit code of the signal. No
+  results file is written then. In `pair-driver` the tool names the files: the pairing file can
+  be the old or the new one, and after an accepted PIN the new pairing can be only in
+  `<config>.tmp` or in the `config.json` of the driver folder. During the driver build and in
+  `pair`, no driver runs and the tool does not take the signals: each of them ends the tool at
+  once.
 - A Ctrl-C, SIGTERM, SIGHUP or SIGQUIT after the last step does not stop the end of the run: the
-  driver is stopped, the results file is written and the exit code is the code of the signal.
-  If the signal comes before the second connection is closed, the tool does not wait for that
-  close. If it comes before the driver is stopped, the summary names the signal, for example
-  "Ctrl-C after the last step". A signal while the results file is written is ignored.
+  driver is stopped and the results file is written. If the signal comes before the second
+  connection is closed, the tool does not wait for that close. If it comes before the driver is
+  stopped, the summary names the signal, for example "Ctrl-C after the last step", and the exit
+  code is the code of that signal. A signal while the results file is written is ignored. A
+  SIGHUP counts here only as the first signal of the tool.
+- If a run came to its end with two signals, the first before the end of the last step and the
+  second after the last step, the exit code is the code of the second one.
 - A signal that the tool cannot take, for example SIGKILL, leaves the driver running. Stop it by
   hand: it keeps the port.
 

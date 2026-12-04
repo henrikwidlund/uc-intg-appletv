@@ -26,6 +26,8 @@
 //! overlay on the Apple TV, which blocks navigation until Siri and then Back twice are pressed.
 //! It is for testing that.
 
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
 mod checks;
 mod driver;
 mod oracle;
@@ -86,7 +88,7 @@ const STEPS: [&str; 42] = [
 /// Steps that set up the driver and connect it. The other checks need them.
 const BASE_STEPS: [&str; 3] = ["setup", "entities", "states"];
 /// Steps at the end that set the Apple TV back and check the driver log. They also run after a
-/// stop with Ctrl-C, see [`run`].
+/// stop with a signal, see [`run`].
 const END_STEPS: [&str; 2] = ["restore_power", "log"];
 
 /// Steps that run only when `--only` names them.
@@ -104,7 +106,7 @@ fn selected(only: &[String], skip: &[String], name: &str) -> bool {
     runs && !skip.iter().any(|n| n == name)
 }
 
-/// If the step `name` runs. After a stop of the checks with Ctrl-C (`stopped`), only the
+/// If the step `name` runs. After a stop of the checks with a signal (`stopped`), only the
 /// [`END_STEPS`] that [`selected`] allows run. Else [`selected`] tells.
 fn runs(only: &[String], skip: &[String], stopped: bool, name: &str) -> bool {
     selected(only, skip, name) && (!stopped || END_STEPS.contains(&name))
@@ -140,11 +142,11 @@ const BIN_NAME: &str = "uc-intg-appletv";
 /// progress of cargo go to the terminal.
 async fn build_driver() -> Result<PathBuf, String> {
     let manifest = repo_root().join("Cargo.toml");
-    println!(
+    out(format_args!(
         "Building the driver: cargo {} --manifest-path {}",
         BUILD_ARGS.join(" "),
         manifest.display()
-    );
+    ));
     let build = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
         use std::io::BufRead;
         let mut child = std::process::Command::new("cargo")
@@ -327,8 +329,8 @@ pub struct Ctx {
     results: PathBuf,
     /// The step that runs, and its start.
     running: Option<(&'static str, Instant)>,
-    /// The checks were stopped with Ctrl-C, see [`run`].
-    stopped: bool,
+    /// The first signal, if it came before the end of the last step, see [`run`].
+    first: Option<First>,
     report: Vec<String>,
     failed: usize,
     skipped: usize,
@@ -366,7 +368,7 @@ impl Ctx {
     }
 
     fn runs(&self, name: &str) -> bool {
-        runs(&self.opt.only, &self.opt.skip, self.stopped, name)
+        runs(&self.opt.only, &self.opt.skip, self.stopped(), name)
     }
 
     /// Run a check and print the result. Returns false for a failure.
@@ -425,11 +427,21 @@ impl Ctx {
         self.report.push(line);
     }
 
-    /// Mark the checks as stopped with Ctrl-C, so that only the [`END_STEPS`] run from here on.
-    /// Returns the step that was running and the time it ran.
-    fn stop(&mut self) -> Option<(&'static str, Duration)> {
-        self.stopped = true;
+    /// Mark the checks as stopped by the signal `stop`, so that only the [`END_STEPS`] run from
+    /// here on. Returns the step that was running and the time it ran.
+    fn stop(&mut self, stop: Stop) -> Option<(&'static str, Duration)> {
+        self.first = Some(First::Stopped(stop));
         self.take_running()
+    }
+
+    /// A signal stopped the checks.
+    const fn stopped(&self) -> bool {
+        checks_stopped(self.first)
+    }
+
+    /// The summary line of this run, see [`summary_text`].
+    fn summary(&self, end: End) -> String {
+        summary_text(self.failed, self.skipped, self.first, end)
     }
 
     /// The step that runs and the time it ran. The step counts as not running after this.
@@ -439,23 +451,30 @@ impl Ctx {
             .map(|(name, start)| (name, start.elapsed()))
     }
 
-    /// Add the `STOP` line for the step `running` of [`Ctx::stop`]. `ready` is the result of
-    /// [`checks::after_stop`]. The answers and notes of the stopped step go into the line.
-    fn stop_line(&mut self, running: Option<(&'static str, Duration)>, ready: Result<(), Fail>) {
-        let line = stop_text(running, ready.as_ref().map_err(|e| e.msg.as_str()).copied());
-        self.finish_line(line);
+    /// Add the `STOP` line for the step `running` of [`Ctx::stop`], which the signal `stop`
+    /// stopped. `ready` is the result of [`checks::after_stop`]. The answers and notes of the
+    /// stopped step go into the line.
+    fn stop_line(
+        &mut self,
+        running: Option<(&'static str, Duration)>,
+        stop: Stop,
+        ready: Result<(), Fail>,
+    ) {
+        let ready = ready.as_ref().map_err(|e| e.msg.as_str()).copied();
+        self.finish_line(stop_text(running, stop, ready));
     }
 }
 
-/// The `STOP` line of the report. `running` is the stopped step and the time it ran, `None`
-/// between two steps. `ready` has the error of [`checks::after_stop`].
-fn stop_text(running: Option<(&str, Duration)>, ready: Result<(), &str>) -> String {
+/// The `STOP` line of the report after the signal `stop`. `running` is the stopped step and the
+/// time it ran, `None` between two steps. `ready` has the error of [`checks::after_stop`].
+fn stop_text(running: Option<(&str, Duration)>, stop: Stop, ready: Result<(), &str>) -> String {
+    let stop = stop.name();
     let mut line = match running {
         Some((name, ran)) => format!(
-            "STOP  {name} ({} ms): stopped by Ctrl-C. {STOP_LEFT}",
+            "STOP  {name} ({} ms): stopped by {stop}. {STOP_LEFT}",
             ran.as_millis()
         ),
-        None => "STOP  stopped by Ctrl-C between two steps".to_owned(),
+        None => format!("STOP  stopped by {stop} between two steps"),
     };
     if let Err(e) = ready {
         line.push_str(". The driver is not ready for the end steps: ");
@@ -465,17 +484,18 @@ fn stop_text(running: Option<(&str, Duration)>, ready: Result<(), &str>) -> Stri
 }
 
 /// The `STOP` line of the report for the step `name`, which ran for `ran`, when the signal `stop`
-/// ends the tool at once. `after_ctrl_c`: a Ctrl-C stopped the step before, and `stop` came
-/// before the end steps. The end steps do not run, so the line does not have [`STOP_LEFT`].
-fn hard_stop_text(name: &str, ran: Duration, stop: Stop, after_ctrl_c: bool) -> String {
+/// ends the tool at once. `first`: this signal stopped the step before, and `stop` came before
+/// the end steps. The end steps do not run to their end, so the line does not have
+/// [`STOP_LEFT`].
+fn hard_stop_text(name: &str, ran: Duration, stop: Stop, first: Option<Stop>) -> String {
     let ms = ran.as_millis();
-    if after_ctrl_c {
-        format!(
-            "STOP  {name} ({ms} ms): stopped by Ctrl-C, then {} came before the end steps",
-            stop.name()
-        )
-    } else {
-        format!("STOP  {name} ({ms} ms): stopped by {}", stop.name())
+    let stop = stop.name();
+    match first {
+        Some(first) => format!(
+            "STOP  {name} ({ms} ms): stopped by {}, then {stop} came before the end steps",
+            first.name()
+        ),
+        None => format!("STOP  {name} ({ms} ms): stopped by {stop}"),
     }
 }
 
@@ -488,13 +508,28 @@ const STOP_LEFT: &str = "The end steps only turn the Apple TV off if it was off 
 /// signal comes before it.
 const LATE_STOP_TEXT: &str = " after the last step";
 
-/// The first lines after a Ctrl-C.
-const STOP_TEXT: &str = "\nCtrl-C: the checks stop. The end steps restore_power and log still \
-    run, unless --skip names them, with a new start of the driver. Press Ctrl-C again to end at \
-    once";
+/// The part of the summary after a first stop signal that came while the end steps ran. The name
+/// of the signal comes before it.
+const NOTED_SUMMARY_TEXT: &str = " while the end steps ran";
 
-/// The text after a stop signal that ends the tool while the checks run: a second Ctrl-C, a
-/// Ctrl-C while the end steps run, SIGTERM, SIGHUP or SIGQUIT.
+/// The text after the first stop signal while the base or middle steps run. The name of the
+/// signal comes before it, [`SECOND_STOP_TEXT`] after it.
+const STOP_TEXT: &str = "the checks stop. The end steps restore_power and log still run, unless \
+    --skip names them, with a new start of the driver";
+
+/// The text after a first stop signal that comes while the end steps run. The name of the signal
+/// comes before it, [`SECOND_STOP_TEXT`] after it.
+const NOTED_STOP_TEXT: &str = "the end steps run to their end, then the tool ends";
+
+/// What a second stop signal does. It comes after [`STOP_TEXT`] and [`NOTED_STOP_TEXT`].
+const SECOND_STOP_TEXT: &str = "Press Ctrl-C to end the tool at once. SIGTERM and SIGQUIT do the \
+    same, a SIGHUP is ignored";
+
+/// The text for the first SIGHUP that does not count, see [`Stops`].
+const HANGUP_LEFT_OUT_TEXT: &str = "SIGHUP: ignored, it came after another signal";
+
+/// The text after a second stop signal that is not SIGHUP. It ends the tool while
+/// [`checks::after_stop`] or the end steps run. The name of the signal comes before it.
 const HARD_STOP_TEXT: &str = "the tool ends at once. The Apple TV may not be set back: check \
     the power by hand. The results file has the checks until now and is not complete";
 
@@ -514,6 +549,10 @@ fn pair_stop_text(config: &Path, driver_config: &Path) -> String {
 
 /// A signal that stops the tool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    not(unix),
+    allow(dead_code, reason = "only the unix signals make all variants")
+)]
 enum Stop {
     /// Ctrl-C on the terminal (SIGINT).
     CtrlC,
@@ -526,7 +565,7 @@ enum Stop {
 }
 
 impl Stop {
-    /// Exit code of a run that this signal stopped: 128 plus the signal number.
+    /// Exit code of the tool for this signal: 128 plus the signal number.
     const fn exit_code(self) -> i32 {
         match self {
             Self::CtrlC => 130,
@@ -549,9 +588,19 @@ impl Stop {
 
 /// The stop signals of the process. `main` makes one before the first start of the driver and
 /// uses it until the process ends: the driver has its own process group and gets no signal of
-/// the terminal, so each signal must end with a stopped driver. Tasks listen from
+/// the terminal, so each signal must end with a stopped driver. One task listens from
 /// [`Stops::listen`] on, so a signal between two waits is kept.
-struct Stops(tokio::sync::mpsc::UnboundedReceiver<Stop>);
+///
+/// A SIGHUP counts only as the first signal. After another signal (also a SIGHUP) it is left
+/// out, so it never ends the tool at once: a terminal that closes must not end the end steps,
+/// which set the Apple TV back.
+struct Stops {
+    signals: tokio::sync::mpsc::UnboundedReceiver<Stop>,
+    /// A signal came.
+    seen: bool,
+    /// A SIGHUP was left out, and [`HANGUP_LEFT_OUT_TEXT`] was shown.
+    left_out: bool,
+}
 
 impl Stops {
     /// Start to listen. On unix, SIGINT, SIGTERM, SIGHUP and SIGQUIT are taken when this
@@ -563,42 +612,85 @@ impl Stops {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         #[cfg(unix)]
         {
-            use tokio::signal::unix::{SignalKind, signal};
-            for (kind, stop) in [
-                (SignalKind::interrupt(), Stop::CtrlC),
-                (SignalKind::terminate(), Stop::Terminate),
-                (SignalKind::hangup(), Stop::Hangup),
-                (SignalKind::quit(), Stop::Quit),
-            ] {
-                match signal(kind) {
-                    Ok(mut signal) => {
-                        let tx = tx.clone();
-                        tokio::spawn(async move {
-                            while signal.recv().await.is_some() && tx.send(stop).is_ok() {}
-                        });
-                    }
-                    Err(e) => say(&format!("cannot listen for {}: {e}", stop.name())),
-                }
+            use tokio::signal::unix::{Signal, SignalKind, signal};
+            let take = |kind, stop: Stop| {
+                signal(kind)
+                    .inspect_err(|e| say(format_args!("cannot listen for {}: {e}", stop.name())))
+                    .ok()
+            };
+            // The next signal of `signal`. `None` if the signal was not taken.
+            async fn recv(signal: &mut Option<Signal>) -> Option<()> {
+                signal.as_mut()?.recv().await
             }
+            let mut interrupt = take(SignalKind::interrupt(), Stop::CtrlC);
+            let mut terminate = take(SignalKind::terminate(), Stop::Terminate);
+            let mut quit = take(SignalKind::quit(), Stop::Quit);
+            let mut hangup = take(SignalKind::hangup(), Stop::Hangup);
+            tokio::spawn(async move {
+                loop {
+                    // SIGHUP is last: if it waits together with another signal, the other
+                    // signal is sent first, so the SIGHUP does not count as the first signal.
+                    let stop = tokio::select! {
+                        biased;
+                        Some(()) = recv(&mut interrupt) => Stop::CtrlC,
+                        Some(()) = recv(&mut terminate) => Stop::Terminate,
+                        Some(()) = recv(&mut quit) => Stop::Quit,
+                        Some(()) = recv(&mut hangup) => Stop::Hangup,
+                        else => break,
+                    };
+                    if tx.send(stop).is_err() {
+                        break;
+                    }
+                }
+            });
         }
         #[cfg(not(unix))]
         tokio::spawn(async move {
             while tokio::signal::ctrl_c().await.is_ok() && tx.send(Stop::CtrlC).is_ok() {}
         });
-        Self(rx)
+        Self::new(rx)
     }
 
-    /// Wait for the next signal. Never ends if no signal can be read.
-    async fn next(&mut self) -> Stop {
-        match self.0.recv().await {
-            Some(stop) => stop,
-            None => std::future::pending().await,
+    /// The stop signals that come out of `signals`.
+    const fn new(signals: tokio::sync::mpsc::UnboundedReceiver<Stop>) -> Self {
+        Self {
+            signals,
+            seen: false,
+            left_out: false,
         }
     }
 
-    /// A signal that waits, if there is one. It takes that signal.
+    /// True if `stop` counts: each signal but a SIGHUP that comes after another signal. The
+    /// first SIGHUP that is left out gets a line on stderr.
+    fn counts(&mut self, stop: Stop) -> bool {
+        if !std::mem::replace(&mut self.seen, true) || stop != Stop::Hangup {
+            return true;
+        }
+        if !std::mem::replace(&mut self.left_out, true) {
+            say(HANGUP_LEFT_OUT_TEXT);
+        }
+        false
+    }
+
+    /// Wait for the next signal that counts. Never ends if no signal can be read.
+    async fn next(&mut self) -> Stop {
+        loop {
+            match self.signals.recv().await {
+                Some(stop) if self.counts(stop) => return stop,
+                Some(_) => {}
+                None => return std::future::pending().await,
+            }
+        }
+    }
+
+    /// A signal that waits and counts, if there is one. It takes that signal.
     fn try_next(&mut self) -> Option<Stop> {
-        self.0.try_recv().ok()
+        loop {
+            let stop = self.signals.try_recv().ok()?;
+            if self.counts(stop) {
+                return Some(stop);
+            }
+        }
     }
 }
 
@@ -612,16 +704,44 @@ async fn until_stop<T>(stops: &mut Stops, work: impl Future<Output = T>) -> Resu
     }
 }
 
+/// Run `work`, the end steps, and return its result, or the signal that ends the tool at once.
+/// `work` is then dropped where it waits. With `stopped` (a signal stopped the checks before),
+/// each signal ends the tool and the second value is `None`. Else the first signal does not stop
+/// `work`: [`NOTED_STOP_TEXT`] is shown and the signal is returned as the second value, and only
+/// a second signal ends the tool.
+/// A SIGHUP after another signal does not come out of `stops`, so it never ends the tool.
+async fn to_end<T>(
+    stops: &mut Stops,
+    stopped: bool,
+    work: impl Future<Output = T>,
+) -> (Result<T, Stop>, Option<Stop>) {
+    let mut work = std::pin::pin!(work);
+    let mut noted = None;
+    loop {
+        match until_stop(stops, work.as_mut()).await {
+            Ok(done) => return (Ok(done), noted),
+            Err(stop) if stopped || noted.is_some() => return (Err(stop), noted),
+            Err(stop) => {
+                say(format_args!(
+                    "\n{}: {NOTED_STOP_TEXT}. {SECOND_STOP_TEXT}",
+                    stop.name()
+                ));
+                noted = Some(stop);
+            }
+        }
+    }
+}
+
 /// Write `text` as a line to stderr. An error is ignored: after SIGHUP the terminal can be gone,
-/// and `eprintln` would panic. All texts from the first start of the driver on use this or
-/// [`out`], so a closed terminal cannot end the tool before the driver is stopped.
-fn say(text: &str) {
+/// and `eprintln` would panic. All texts of the tool use this or [`out`], so a closed terminal or
+/// pipe cannot end the tool before the end steps ran and the driver is stopped.
+pub fn say(text: impl Display) {
     use std::io::Write;
     let _ = writeln!(std::io::stderr(), "{text}");
 }
 
 /// Write `text` as a line to stdout. An error is ignored, as in [`say`]: `println` would panic.
-pub fn out(text: &str) {
+pub fn out(text: impl Display) {
     use std::io::Write;
     let _ = writeln!(std::io::stdout(), "{text}");
 }
@@ -629,25 +749,27 @@ pub fn out(text: &str) {
 /// End the process at once after the signal `stop`, with `text` on stderr. The driver is stopped
 /// first: the exit runs no drop.
 async fn end_now(driver: &mut Driver, stop: Stop, text: &str) -> ! {
-    say(&format!("\n{}: {text}", stop.name()));
+    say(format_args!("\n{}: {text}", stop.name()));
     driver.stop().await;
     std::process::exit(stop.exit_code());
 }
 
-/// End the process at once after the signal `stop` while the checks run. The driver is stopped
-/// first: the exit runs no drop. Then the results file is written with the report until now, a
-/// `STOP` line from [`hard_stop_text`] (with the owner answers and notes of the step, also
-/// shown on the terminal), and a summary that says that the run is not complete. The `STOP`
-/// line is for `cut`, the step that a Ctrl-C stopped before, or else for the step that runs. A
-/// failed write does not stop the exit.
+/// End the process at once after the signal `stop`, which came while [`checks::after_stop`] or
+/// the end steps ran. `stop` is a second signal and never a SIGHUP, see [`Stops`]. The driver is
+/// stopped first: the exit runs no drop. Then the results file is written with the report until
+/// now, a `STOP` line from [`hard_stop_text`] (with the owner answers and notes of the step,
+/// also shown on the terminal), and a summary that says that the run is not complete. The
+/// `STOP` line is for `cut`, the step that the first signal stopped, or else for the step that
+/// runs. A failed write does not stop the exit.
 async fn hard_stop(ctx: &mut Ctx, stop: Stop, cut: Option<(&'static str, Duration)>) -> ! {
-    say(&format!("\n{}: {HARD_STOP_TEXT}", stop.name()));
+    say(format_args!("\n{}: {HARD_STOP_TEXT}", stop.name()));
     ctx.driver.stop().await;
     let running = ctx.take_running();
     if let Some((name, ran)) = cut.or(running) {
-        ctx.finish_line(hard_stop_text(name, ran, stop, cut.is_some()));
+        let first = cut_by(ctx.first, cut.is_some());
+        ctx.finish_line(hard_stop_text(name, ran, stop, first));
     }
-    let summary = summary_text(ctx.failed, ctx.skipped, ctx.stopped, End::Hard(stop));
+    let summary = ctx.summary(End::Hard(stop));
     show_results(&ctx.results, &ctx.report, &summary);
     std::process::exit(stop.exit_code());
 }
@@ -655,28 +777,80 @@ async fn hard_stop(ctx: &mut Ctx, stop: Stop, cut: Option<(&'static str, Duratio
 /// How a run ended, for [`summary_text`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum End {
-    /// All steps ran, or the end steps ran after a stop with Ctrl-C.
+    /// The run came to its end: no signal ended the tool at once and no signal came after the
+    /// last step.
     Complete,
-    /// All steps ran, and this signal came after the last step.
+    /// The run came to its end, and this signal came after the last step.
     Late(Stop),
-    /// This signal ended the tool at once while the checks ran.
+    /// This second signal ended the tool at once while [`checks::after_stop`] or the end steps
+    /// ran.
     Hard(Stop),
 }
 
 /// The start of the summary after a signal that ended the tool at once.
 const NOT_COMPLETE: &str = "NOT COMPLETE: the run was ended at once by ";
 
-/// The summary line of a run. `stopped`: the checks were stopped with Ctrl-C.
-fn summary_text(failed: usize, skipped: usize, stopped: bool, end: End) -> String {
+/// The first signal of a run, if it came before the end of the last step. It does not end the
+/// tool at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum First {
+    /// This signal stopped the checks.
+    Stopped(Stop),
+    /// This signal came while the end steps ran. It stopped no step.
+    Noted(Stop),
+}
+
+impl First {
+    /// The signal.
+    const fn stop(self) -> Stop {
+        match self {
+            Self::Stopped(stop) | Self::Noted(stop) => stop,
+        }
+    }
+}
+
+/// True if the first signal `first` stopped the checks.
+const fn checks_stopped(first: Option<First>) -> bool {
+    matches!(first, Some(First::Stopped(_)))
+}
+
+/// The signal that stopped a step before the signal of [`hard_stop`] came, for
+/// [`hard_stop_text`]. `cut`: [`hard_stop`] got the stopped step. `None` if `first` stopped no
+/// step or if there is no stopped step.
+const fn cut_by(first: Option<First>, cut: bool) -> Option<Stop> {
+    match first {
+        Some(First::Stopped(stop)) if cut => Some(stop),
+        _ => None,
+    }
+}
+
+/// The signal for the exit code of a run that came to its end: `late`, the signal after the last
+/// step, else the signal of `first`.
+fn exit_stop(first: Option<First>, late: Option<Stop>) -> Option<Stop> {
+    late.or(first.map(First::stop))
+}
+
+/// The summary line of a run with the first signal `first`.
+fn summary_text(failed: usize, skipped: usize, first: Option<First>, end: End) -> String {
+    use fmt::Write;
     let mut summary = String::new();
     if let End::Hard(stop) = end {
         summary.push_str(NOT_COMPLETE);
         summary.push_str(stop.name());
         summary.push_str(", the Apple TV may not be set back. Until then: ");
     }
-    summary.push_str(&format!("{failed} checks failed, {skipped} skipped"));
-    if stopped {
-        summary.push_str(", stopped by Ctrl-C");
+    let _ = write!(summary, "{failed} checks failed, {skipped} skipped");
+    match first {
+        Some(First::Stopped(stop)) => {
+            summary.push_str(", stopped by ");
+            summary.push_str(stop.name());
+        }
+        Some(First::Noted(stop)) => {
+            summary.push_str(", ");
+            summary.push_str(stop.name());
+            summary.push_str(NOTED_SUMMARY_TEXT);
+        }
+        None => {}
     }
     if let End::Late(stop) = end {
         summary.push_str(", ");
@@ -705,17 +879,17 @@ fn show_results(file: &Path, report: &[String], summary: &str) {
         .parent()
         .map_or(Ok(()), std::fs::create_dir_all)
         .and_then(|()| std::fs::write(file, results_text(report, summary)));
-    out(&format!("\n{summary}"));
+    out(format_args!("\n{summary}"));
     match written {
-        Ok(()) => out(&format!("Results: {}", file.display())),
-        Err(e) => say(&format!("cannot write {}: {e}", file.display())),
+        Ok(()) => out(format_args!("Results: {}", file.display())),
+        Err(e) => say(format_args!("cannot write {}: {e}", file.display())),
     }
 }
 
-/// The exit code of a run that came to its end: the code of the signal `stopped` that stopped
-/// the checks or came after them, else 1 if a check failed.
-fn exit_code(failed: usize, stopped: Option<Stop>) -> i32 {
-    stopped.map_or_else(|| i32::from(failed > 0), Stop::exit_code)
+/// The exit code of a run that came to its end: the code of `stop`, the signal of
+/// [`exit_stop`], else 1 if a check failed.
+fn exit_code(failed: usize, stop: Option<Stop>) -> i32 {
+    stop.map_or_else(|| i32::from(failed > 0), Stop::exit_code)
 }
 
 fn parse() -> Result<Options, String> {
@@ -811,7 +985,7 @@ fn step_list(flag: &str, value: Option<String>) -> Result<Vec<String>, String> {
         .collect()
 }
 
-fn exit(message: &str) -> ! {
+fn exit(message: impl Display) -> ! {
     say(message);
     std::process::exit(2);
 }
@@ -825,7 +999,7 @@ fn start_log(dir: &Path) {
     let filter = match tracing_subscriber::EnvFilter::try_from_default_env() {
         Ok(filter) => filter,
         Err(e) => {
-            eprintln!("RUST_LOG not valid: {e}, no sim.log");
+            say(format_args!("RUST_LOG not valid: {e}, no sim.log"));
             return;
         }
     };
@@ -837,22 +1011,22 @@ fn start_log(dir: &Path) {
                 .with_writer(std::sync::Mutex::new(file))
                 .with_ansi(false)
                 .init();
-            println!("Log of the tool: {}", path.display());
+            out(format_args!("Log of the tool: {}", path.display()));
         }
-        Err(e) => eprintln!("cannot create {}: {e}", path.display()),
+        Err(e) => say(format_args!("cannot create {}: {e}", path.display())),
     }
 }
 
 // The WebSocket client is an actix actor and needs an actix system.
 #[actix::main]
 async fn main() {
-    let opt = parse().unwrap_or_else(|e| exit(&format!("{e}\n{USAGE}")));
+    let opt = parse().unwrap_or_else(|e| exit(format_args!("{e}\n{USAGE}")));
     let Some(address) = opt.address else {
         exit(USAGE)
     };
     if opt.pair {
         if let Err(e) = oracle::pair(address, &opt.credentials).await {
-            exit(&format!("pairing failed: {e}"));
+            exit(format_args!("pairing failed: {e}"));
         }
         return;
     }
@@ -865,14 +1039,14 @@ async fn main() {
     if opt.build != Build::Cargo
         && let Some(text) = old_driver(&bin, &opt.build)
     {
-        println!("{text}");
+        out(text);
     }
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let dir = std::env::temp_dir().join(format!("remote-sim-{stamp}"));
     if let Err(e) = tokio::fs::create_dir_all(&dir).await {
-        exit(&format!("cannot create {}: {e}", dir.display()));
+        exit(format_args!("cannot create {}: {e}", dir.display()));
     }
     start_log(&dir);
     // Before the first start of the driver, so each stop signal ends with a stopped driver.
@@ -895,7 +1069,10 @@ async fn main() {
         }
         Err(stop) => end_now(&mut driver, stop, EARLY_STOP_TEXT).await,
     };
-    out(&format!("Driver log and configuration: {}", dir.display()));
+    out(format_args!(
+        "Driver log and configuration: {}",
+        dir.display()
+    ));
     let mut ctx = Ctx {
         opt,
         client,
@@ -914,7 +1091,7 @@ async fn main() {
             .join("test-results")
             .join(format!("remote-sim-results-{stamp}.md")),
         running: None,
-        stopped: false,
+        first: None,
         siri_pcm: None,
         // Started at once on a terminal, so lines typed before a prompt are dropped. A run in the
         // background with a terminal stdin stops; use `< /dev/null` there.
@@ -928,7 +1105,7 @@ async fn main() {
             Ok(result) => {
                 ctx.driver.stop().await;
                 if let Err(e) = result {
-                    exit(&format!("driver pairing failed: {e}"));
+                    exit(format_args!("driver pairing failed: {e}"));
                 }
                 return;
             }
@@ -947,13 +1124,15 @@ async fn main() {
         late = until_stop(&mut stops, oracle.close()).await.err();
     }
     ctx.driver.stop().await;
+    // Let the signal task run, so a signal that it took but did not send yet is seen.
+    tokio::task::yield_now().await;
     late = late.or_else(|| stops.try_next());
     let end = late.map_or(End::Complete, End::Late);
-    let summary = summary_text(ctx.failed, ctx.skipped, ctx.stopped, end);
+    let summary = ctx.summary(end);
     show_results(&ctx.results, &ctx.report, &summary);
     // A signal while the results file is written is ignored.
-    let stopped = late.or(ctx.stopped.then_some(Stop::CtrlC));
-    std::process::exit(exit_code(ctx.failed, stopped));
+    let stop = exit_stop(ctx.first, late);
+    std::process::exit(exit_code(ctx.failed, stop));
 }
 
 /// The driver binary for `build`. [`Build::Cargo`] builds it first.
@@ -1073,33 +1252,41 @@ async fn pair_driver(ctx: &mut Ctx, stamp: u64) -> Result<(), Fail> {
         tokio::fs::copy(target, &old)
             .await
             .map_err(|e| kept(e, &old))?;
-        out(&format!("Old pairing kept in {}", old.display()));
+        out(format_args!("Old pairing kept in {}", old.display()));
     }
     tokio::fs::rename(&tmp, target)
         .await
         .map_err(|e| Fail::new(format!("{} -> {}: {e}", tmp.display(), target.display())))?;
-    out(&format!("Saved the driver pairing to {}", target.display()));
+    out(format_args!(
+        "Saved the driver pairing to {}",
+        target.display()
+    ));
     Ok(())
 }
 
-/// Run the steps. The first Ctrl-C stops the base and middle steps: the step that runs is dropped
-/// where it waits, [`checks::after_stop`] gets the driver ready, and the end steps still run. A
-/// second Ctrl-C, a first one while the end steps run, SIGTERM, SIGHUP or SIGQUIT ends the
-/// process at once, see [`hard_stop`].
+/// Run the steps. The first stop signal (Ctrl-C and, on unix, SIGTERM, SIGHUP or SIGQUIT) stops
+/// the base and middle steps: the step that runs is dropped where it waits,
+/// [`checks::after_stop`] gets the driver ready, and the end steps still run. A second signal
+/// that is not SIGHUP ends the process at once, see [`hard_stop`]; a SIGHUP after another signal
+/// is left out, see [`Stops`]. A first signal that comes while the end steps run does not stop
+/// them: it is kept in [`Ctx::first`] for the summary and the exit code, see [`to_end`].
 async fn run(ctx: &mut Ctx, stops: &mut Stops) {
-    match until_stop(stops, first_steps(ctx)).await {
-        Ok(()) => {}
-        Err(Stop::CtrlC) => {
-            out(STOP_TEXT);
-            let running = ctx.stop();
-            match until_stop(stops, checks::after_stop(ctx)).await {
-                Ok(ready) => ctx.stop_line(running, ready),
-                Err(stop) => hard_stop(ctx, stop, running).await,
-            }
+    if let Err(stop) = until_stop(stops, first_steps(ctx)).await {
+        say(format_args!(
+            "\n{}: {STOP_TEXT}. {SECOND_STOP_TEXT}",
+            stop.name()
+        ));
+        let running = ctx.stop(stop);
+        match until_stop(stops, checks::after_stop(ctx)).await {
+            Ok(ready) => ctx.stop_line(running, stop, ready),
+            Err(second) => hard_stop(ctx, second, running).await,
         }
-        Err(stop) => hard_stop(ctx, stop, None).await,
     }
-    if let Err(stop) = until_stop(stops, end_steps(ctx)).await {
+    let (done, noted) = to_end(stops, ctx.stopped(), end_steps(ctx)).await;
+    if let Some(noted) = noted {
+        ctx.first = Some(First::Noted(noted));
+    }
+    if let Err(stop) = done {
         hard_stop(ctx, stop, None).await;
     }
 }
@@ -1340,18 +1527,71 @@ mod tests {
         assert_eq!(143, exit_code(2, Some(Stop::Terminate)));
         assert_eq!(129, exit_code(0, Some(Stop::Hangup)));
         assert_eq!(131, exit_code(1, Some(Stop::Quit)));
+        // A signal after the last step wins, else the first signal counts.
+        let code = |first: Option<First>, late: Option<Stop>| exit_code(1, exit_stop(first, late));
+        assert_eq!(1, code(None, None));
+        for (stop, want) in [
+            (Stop::CtrlC, 130),
+            (Stop::Terminate, 143),
+            (Stop::Hangup, 129),
+            (Stop::Quit, 131),
+        ] {
+            let stopped = Some(First::Stopped(stop));
+            let noted = Some(First::Noted(stop));
+            assert_eq!(want, code(stopped, None), "stopped the checks");
+            assert_eq!(want, code(noted, None), "in the end steps");
+            assert_eq!(want, code(None, Some(stop)), "after the last step");
+            assert_eq!(130, code(stopped, Some(Stop::CtrlC)), "late wins");
+            assert_eq!(131, code(noted, Some(Stop::Quit)), "late wins");
+        }
+        // `main` takes the signal for the exit code from `exit_stop`.
+        let main_fn = body(include_str!("main.rs"), "async fn main(");
+        assert!(main_fn.contains("exit_code(ctx.failed, stop)"));
+        assert!(main_fn.contains("let stop = exit_stop(ctx.first, late);"));
+    }
+
+    /// Index of the one `text` in `src`.
+    fn at(src: &str, text: &str) -> usize {
+        assert_eq!(1, src.matches(text).count(), "{text}");
+        src.find(text).expect("counted")
+    }
+
+    #[test]
+    fn run_and_main_keep_the_order_of_the_signal_steps() {
+        let src = include_str!("main.rs");
+        let run_fn = body(src, "async fn run(");
+        // The noted signal is stored before the hard stop that shows it in the summary.
+        let stored = at(run_fn, "ctx.first = Some(First::Noted(noted));");
+        let last_hard = run_fn.rfind("hard_stop(").expect("hard_stop in run");
+        assert!(stored < last_hard, "the noted signal is stored too late");
+        assert!(
+            stored > at(run_fn, "to_end("),
+            "stored before the end steps"
+        );
+        // The notice of the first signal goes to stderr.
+        assert!(!run_fn.contains("out("), "run writes to stdout");
+        assert_eq!(1, run_fn.matches("say(").count());
+        // The signal task runs before the last look for a signal.
+        let main_fn = body(src, "async fn main(");
+        let yields = at(main_fn, "tokio::task::yield_now().await;");
+        let last_look = at(main_fn, "stops.try_next()");
+        assert!(yields < last_look, "no yield before the last try_next");
+        let last_stop = main_fn
+            .rfind("ctx.driver.stop().await;")
+            .expect("driver stop in main");
+        assert!(yields > last_stop, "yield before the driver is stopped");
     }
 
     #[tokio::test]
     async fn a_waiting_stop_signal_wins_over_the_work() {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut stops = Stops(rx);
+        let mut stops = Stops::new(rx);
         assert_eq!(Ok(1), until_stop(&mut stops, async { 1 }).await);
         assert_eq!(None, stops.try_next());
         tx.send(Stop::CtrlC).expect("send");
-        tx.send(Stop::Hangup).expect("send");
+        tx.send(Stop::Quit).expect("send");
         assert_eq!(Err(Stop::CtrlC), until_stop(&mut stops, async { 1 }).await);
-        assert_eq!(Some(Stop::Hangup), stops.try_next());
+        assert_eq!(Some(Stop::Quit), stops.try_next());
         // The work that waits is dropped at a signal.
         let work = std::future::pending::<()>();
         tx.send(Stop::Terminate).expect("send");
@@ -1359,6 +1599,340 @@ mod tests {
         // Without a sender, only the work counts.
         drop(tx);
         assert_eq!(Ok(2), until_stop(&mut stops, async { 2 }).await);
+    }
+
+    const ALL_STOPS: [Stop; 4] = [Stop::CtrlC, Stop::Terminate, Stop::Hangup, Stop::Quit];
+
+    /// The signal `stop` stopped the checks.
+    const fn stopped(stop: Stop) -> Option<First> {
+        Some(First::Stopped(stop))
+    }
+
+    /// The signal `stop` came while the end steps ran.
+    const fn noted(stop: Stop) -> Option<First> {
+        Some(First::Noted(stop))
+    }
+
+    /// Each signal as the first signal comes out of [`until_stop`] and drops the work that waits,
+    /// and the `STOP` line and the summary name it. `run` treats each signal the same way.
+    #[tokio::test]
+    async fn each_first_signal_stops_only_the_checks() {
+        for stop in ALL_STOPS {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut stops = Stops::new(rx);
+            tx.send(stop).expect("send");
+            let work = std::future::pending::<()>();
+            assert_eq!(Err(stop), until_stop(&mut stops, work).await);
+            let name = stop.name();
+            assert_eq!(
+                format!("STOP  stopped by {name} between two steps"),
+                stop_text(None, stop, Ok(()))
+            );
+            assert_eq!(
+                format!("0 checks failed, 0 skipped, stopped by {name}"),
+                summary_text(0, 0, stopped(stop), End::Complete)
+            );
+        }
+        // `run` has no path for one signal only.
+        let run_fn = body(include_str!("main.rs"), "async fn run(");
+        assert!(!run_fn.contains("Stop::"), "run names a signal");
+    }
+
+    #[test]
+    fn the_first_signal_tells_what_was_stopped() {
+        for stop in ALL_STOPS {
+            assert!(checks_stopped(stopped(stop)));
+            assert!(!checks_stopped(noted(stop)));
+            assert_eq!(Some(stop), cut_by(stopped(stop), true));
+            assert_eq!(None, cut_by(stopped(stop), false));
+            assert_eq!(None, cut_by(noted(stop), true));
+            assert_eq!(None, cut_by(noted(stop), false));
+        }
+        assert!(!checks_stopped(None));
+        assert_eq!(None, cut_by(None, true));
+        assert_eq!(None, cut_by(None, false));
+    }
+
+    /// The signal paths that no test can run call the tested functions with the right values.
+    #[test]
+    fn the_signal_paths_use_the_tested_functions() {
+        let src = include_str!("main.rs");
+        let ctx_fns = body(src, "impl Ctx {");
+        at(ctx_fns, "self.first = Some(First::Stopped(stop));");
+        at(ctx_fns, "checks_stopped(self.first)");
+        at(
+            ctx_fns,
+            "runs(&self.opt.only, &self.opt.skip, self.stopped(), name)",
+        );
+        at(
+            ctx_fns,
+            "summary_text(self.failed, self.skipped, self.first, end)",
+        );
+        at(
+            ctx_fns,
+            "self.finish_line(stop_text(running, stop, ready));",
+        );
+
+        let run_fn = body(src, "async fn run(");
+        at(run_fn, "\"\\n{}: {STOP_TEXT}. {SECOND_STOP_TEXT}\",");
+        let marked = at(run_fn, "let running = ctx.stop(stop);");
+        let ready = at(run_fn, "until_stop(stops, checks::after_stop(ctx))");
+        assert!(marked < ready, "after_stop before the stop is marked");
+        at(run_fn, "Ok(ready) => ctx.stop_line(running, stop, ready),");
+        at(
+            run_fn,
+            "Err(second) => hard_stop(ctx, second, running).await,",
+        );
+        at(run_fn, "to_end(stops, ctx.stopped(), end_steps(ctx))");
+        at(run_fn, "hard_stop(ctx, stop, None).await;");
+
+        let to_end_fn = body(src, "async fn to_end<T>(");
+        at(
+            to_end_fn,
+            "\"\\n{}: {NOTED_STOP_TEXT}. {SECOND_STOP_TEXT}\",",
+        );
+
+        // The notices go to stderr.
+        assert!(!to_end_fn.contains("out("), "to_end writes to stdout");
+        assert_eq!(1, to_end_fn.matches("say(").count());
+        let counts_fn = body(src, "fn counts(&mut self, stop: Stop)");
+        at(counts_fn, "say(HANGUP_LEFT_OUT_TEXT);");
+
+        let hard = body(src, "async fn hard_stop(");
+        at(
+            hard,
+            "say(format_args!(\"\\n{}: {HARD_STOP_TEXT}\", stop.name()));",
+        );
+        at(hard, "if let Some((name, ran)) = cut.or(running) {");
+        at(hard, "let first = cut_by(ctx.first, cut.is_some());");
+        at(hard, "hard_stop_text(name, ran, stop, first)");
+        at(hard, "ctx.summary(End::Hard(stop))");
+        // The driver is stopped and the results are written before the exit.
+        let stopped = at(hard, "ctx.driver.stop().await;");
+        let shown = at(hard, "show_results(&ctx.results, &ctx.report, &summary);");
+        let exit = at(hard, "std::process::exit(stop.exit_code());");
+        assert!(stopped < shown, "results before the driver stop");
+        assert!(shown < exit, "exit before the results");
+
+        let now = body(src, "async fn end_now(");
+        at(now, "say(format_args!(\"\\n{}: {text}\", stop.name()));");
+        let stopped = at(now, "driver.stop().await;");
+        let exit = at(now, "std::process::exit(stop.exit_code());");
+        assert!(stopped < exit, "exit before the driver stop");
+
+        let main_fn = body(src, "async fn main(");
+        let early = "Err(stop) => end_now(&mut driver, stop, EARLY_STOP_TEXT).await,";
+        assert_eq!(2, main_fn.matches(early).count());
+        at(main_fn, "end_now(&mut ctx.driver, stop, &text).await");
+        at(
+            main_fn,
+            "late = until_stop(&mut stops, oracle.close()).await.err();",
+        );
+        at(main_fn, "late = late.or_else(|| stops.try_next());");
+        at(main_fn, "let end = late.map_or(End::Complete, End::Late);");
+        at(main_fn, "let summary = ctx.summary(end);");
+        let last_stop = main_fn
+            .rfind("ctx.driver.stop().await;")
+            .expect("driver stop in main");
+        let shown = at(
+            main_fn,
+            "show_results(&ctx.results, &ctx.report, &summary);",
+        );
+        assert!(last_stop < shown, "results before the driver stop");
+    }
+
+    #[tokio::test]
+    async fn a_hangup_counts_only_as_the_first_signal() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut stops = Stops::new(rx);
+        for stop in [Stop::Hangup, Stop::Hangup, Stop::CtrlC, Stop::Hangup] {
+            tx.send(stop).expect("send");
+        }
+        assert_eq!(Stop::Hangup, stops.next().await);
+        assert_eq!(
+            Stop::CtrlC,
+            stops.next().await,
+            "the second SIGHUP is left out"
+        );
+        assert_eq!(None, stops.try_next(), "the third SIGHUP is left out");
+        // The end steps are not stopped by a SIGHUP that follows the first.
+        tx.send(Stop::Hangup).expect("send");
+        assert_eq!(Ok(1), until_stop(&mut stops, async { 1 }).await);
+        tx.send(Stop::CtrlC).expect("send");
+        tx.send(Stop::CtrlC).expect("send");
+        assert_eq!(Some(Stop::CtrlC), stops.try_next());
+        assert_eq!(Some(Stop::CtrlC), stops.try_next(), "each Ctrl-C counts");
+        // A SIGHUP after each other signal is left out.
+        for first in [Stop::CtrlC, Stop::Terminate, Stop::Quit] {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut stops = Stops::new(rx);
+            tx.send(first).expect("send");
+            tx.send(Stop::Hangup).expect("send");
+            assert_eq!(Some(first), stops.try_next());
+            assert_eq!(None, stops.try_next(), "SIGHUP after {}", first.name());
+        }
+    }
+
+    /// A future that is ready at its second poll.
+    async fn second_poll() -> u8 {
+        tokio::task::yield_now().await;
+        1
+    }
+
+    #[tokio::test]
+    async fn a_first_signal_in_the_end_steps_is_noted_and_a_second_ends_them() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut stops = Stops::new(rx);
+        // No signal: the work ends.
+        assert_eq!((Ok(1), None), to_end(&mut stops, false, async { 1 }).await);
+        // A first signal that waits at the start is noted, and the work still ends.
+        tx.send(Stop::Terminate).expect("send");
+        assert_eq!(
+            (Ok(1), Some(Stop::Terminate)),
+            to_end(&mut stops, false, second_poll()).await
+        );
+        // A second signal ends the work, and the first one is still given.
+        tx.send(Stop::Quit).expect("send");
+        tx.send(Stop::CtrlC).expect("send");
+        let work = std::future::pending::<()>();
+        assert_eq!(
+            (Err(Stop::CtrlC), Some(Stop::Quit)),
+            to_end(&mut stops, false, work).await
+        );
+        // A signal that comes while the work waits is noted, and the work goes on where it was.
+        let (go, wait) = tokio::sync::oneshot::channel::<u8>();
+        let sender = tx.clone();
+        let signal = async move {
+            tokio::task::yield_now().await;
+            sender.send(Stop::CtrlC).expect("send");
+            tokio::task::yield_now().await;
+            go.send(7).expect("send");
+        };
+        let (got, ()) = tokio::join!(to_end(&mut stops, false, wait), signal);
+        assert_eq!((Ok(Ok(7)), Some(Stop::CtrlC)), got);
+        // After a signal that stopped the checks, the first signal here ends the work.
+        tx.send(Stop::CtrlC).expect("send");
+        let work = std::future::pending::<()>();
+        assert_eq!(
+            (Err(Stop::CtrlC), None),
+            to_end(&mut stops, true, work).await
+        );
+    }
+
+    #[tokio::test]
+    async fn each_first_signal_in_the_end_steps_is_noted() {
+        for stop in ALL_STOPS {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut stops = Stops::new(rx);
+            tx.send(stop).expect("send");
+            assert_eq!(
+                (Ok(1), Some(stop)),
+                to_end(&mut stops, false, second_poll()).await,
+                "{}",
+                stop.name()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_hangup_does_not_end_the_end_steps() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut stops = Stops::new(rx);
+        // SIGHUP is noted, and the SIGHUP after it does not count.
+        tx.send(Stop::Hangup).expect("send");
+        tx.send(Stop::Hangup).expect("send");
+        assert_eq!(
+            (Ok(1), Some(Stop::Hangup)),
+            to_end(&mut stops, false, second_poll()).await
+        );
+        // The same after a SIGHUP that stopped the checks.
+        tx.send(Stop::Hangup).expect("send");
+        assert_eq!((Ok(1), None), to_end(&mut stops, true, second_poll()).await);
+        // Another signal after the SIGHUP ends the work.
+        tx.send(Stop::Terminate).expect("send");
+        let work = std::future::pending::<()>();
+        assert_eq!(
+            (Err(Stop::Terminate), None),
+            to_end(&mut stops, true, work).await
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hangup_after_ctrl_c_does_not_end_the_end_steps() {
+        // Ctrl-C stopped the checks, then SIGHUP comes while the end steps run.
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut stops = Stops::new(rx);
+        tx.send(Stop::CtrlC).expect("send");
+        let work = std::future::pending::<()>();
+        assert_eq!(Err(Stop::CtrlC), until_stop(&mut stops, work).await);
+        tx.send(Stop::Hangup).expect("send");
+        assert_eq!((Ok(1), None), to_end(&mut stops, true, second_poll()).await);
+        assert_eq!(None, stops.try_next());
+        // Ctrl-C is noted in the end steps, then SIGHUP comes: Ctrl-C stays the noted signal.
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut stops = Stops::new(rx);
+        tx.send(Stop::CtrlC).expect("send");
+        tx.send(Stop::Hangup).expect("send");
+        assert_eq!(
+            (Ok(1), Some(Stop::CtrlC)),
+            to_end(&mut stops, false, second_poll()).await
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hangup_is_never_the_signal_that_ends_the_end_steps() {
+        // SIGTERM, SIGHUP, SIGTERM: the third signal ends the work.
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut stops = Stops::new(rx);
+        for stop in [Stop::Terminate, Stop::Hangup, Stop::Terminate] {
+            tx.send(stop).expect("send");
+        }
+        let work = std::future::pending::<()>();
+        assert_eq!(
+            (Err(Stop::Terminate), Some(Stop::Terminate)),
+            to_end(&mut stops, false, work).await
+        );
+        // SIGHUP, SIGTERM: the SIGTERM ends the work.
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut stops = Stops::new(rx);
+        tx.send(Stop::Hangup).expect("send");
+        tx.send(Stop::Terminate).expect("send");
+        let work = std::future::pending::<()>();
+        assert_eq!(
+            (Err(Stop::Terminate), Some(Stop::Hangup)),
+            to_end(&mut stops, false, work).await
+        );
+    }
+
+    /// A second signal while [`checks::after_stop`] runs ends that work. A SIGHUP does not.
+    #[tokio::test]
+    async fn a_second_signal_before_the_end_steps_ends_the_work() {
+        for second in [Stop::CtrlC, Stop::Terminate, Stop::Quit] {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut stops = Stops::new(rx);
+            tx.send(Stop::Hangup).expect("send");
+            tx.send(Stop::Hangup).expect("send");
+            tx.send(second).expect("send");
+            let work = std::future::pending::<()>();
+            assert_eq!(Err(Stop::Hangup), until_stop(&mut stops, work).await);
+            let work = std::future::pending::<()>();
+            assert_eq!(Err(second), until_stop(&mut stops, work).await);
+        }
+    }
+
+    #[test]
+    fn the_stop_texts_fit_each_signal() {
+        assert_eq!(
+            "Press Ctrl-C to end the tool at once. SIGTERM and SIGQUIT do the same, a SIGHUP is \
+             ignored",
+            SECOND_STOP_TEXT
+        );
+        // A SIGHUP that is sent again does not end the tool, so the texts must not ask for the
+        // same signal again.
+        for text in [STOP_TEXT, NOTED_STOP_TEXT, SECOND_STOP_TEXT] {
+            assert!(!text.contains("again"), "{text}");
+            assert!(!text.starts_with("Ctrl-C"), "{text}");
+        }
     }
 
     /// A signal to this process comes out of [`Stops::listen`] and does not end the process.
@@ -1372,6 +1946,7 @@ mod tests {
         use tokio::signal::unix::{SignalKind, signal};
         // If a signal cannot be taken, the test fails here and sends no signal to itself.
         for kind in [
+            SignalKind::interrupt(),
             SignalKind::hangup(),
             SignalKind::terminate(),
             SignalKind::quit(),
@@ -1380,8 +1955,10 @@ mod tests {
         }
         let mut stops = Stops::listen();
         let pid = std::process::id().to_string();
+        // SIGHUP is first: it counts only as the first signal.
         for (flag, stop) in [
             ("-HUP", Stop::Hangup),
+            ("-INT", Stop::CtrlC),
             ("-TERM", Stop::Terminate),
             ("-QUIT", Stop::Quit),
         ] {
@@ -1393,34 +1970,84 @@ mod tests {
             let got = tokio::time::timeout(Duration::from_secs(5), stops.next()).await;
             assert_eq!(Ok(stop), got);
         }
+        // A SIGHUP after the other signals is left out: the SIGTERM after it is the next one.
+        for flag in ["-HUP", "-TERM"] {
+            let status = std::process::Command::new("kill")
+                .args([flag, &pid])
+                .status()
+                .expect("kill");
+            assert!(status.success());
+        }
+        let got = tokio::time::timeout(Duration::from_secs(5), stops.next()).await;
+        assert_eq!(Ok(Stop::Terminate), got);
+        assert_eq!(None, stops.try_next());
+        // SIGHUP and Ctrl-C wait together: Ctrl-C goes first, so the SIGHUP is left out.
+        let mut stops = Stops::listen();
+        for flag in ["-HUP", "-INT"] {
+            let status = std::process::Command::new("kill")
+                .args([flag, &pid])
+                .status()
+                .expect("kill");
+            assert!(status.success());
+        }
+        // No wait of the runtime before both handlers ran, so the task sees both signals at
+        // its first run.
+        std::thread::sleep(Duration::from_millis(100));
+        let got = tokio::time::timeout(Duration::from_secs(5), stops.next()).await;
+        assert_eq!(Ok(Stop::CtrlC), got);
+        // Let the task send the SIGHUP.
+        tokio::task::yield_now().await;
+        assert_eq!(None, stops.try_next());
+        assert!(stops.left_out, "the SIGHUP did not come after the Ctrl-C");
     }
 
     #[test]
     fn summaries_and_results_text() {
         assert_eq!(
             "0 checks failed, 2 skipped",
-            summary_text(0, 2, false, End::Complete)
+            summary_text(0, 2, None, End::Complete)
         );
         assert_eq!(
             "1 checks failed, 0 skipped, stopped by Ctrl-C",
-            summary_text(1, 0, true, End::Complete)
+            summary_text(1, 0, stopped(Stop::CtrlC), End::Complete)
         );
         assert_eq!(
-            "1 checks failed, 0 skipped, SIGHUP after the last step",
-            summary_text(1, 0, false, End::Late(Stop::Hangup))
+            "1 checks failed, 0 skipped, stopped by SIGTERM",
+            summary_text(1, 0, stopped(Stop::Terminate), End::Complete)
         );
+        for stop in ALL_STOPS {
+            let name = stop.name();
+            assert_eq!(
+                format!("1 checks failed, 0 skipped, {name} after the last step"),
+                summary_text(1, 0, None, End::Late(stop))
+            );
+            assert_eq!(
+                format!("1 checks failed, 0 skipped, {name} while the end steps ran"),
+                summary_text(1, 0, noted(stop), End::Complete)
+            );
+        }
         assert_eq!(
             "0 checks failed, 0 skipped, stopped by Ctrl-C, Ctrl-C after the last step",
-            summary_text(0, 0, true, End::Late(Stop::CtrlC))
+            summary_text(0, 0, stopped(Stop::CtrlC), End::Late(Stop::CtrlC))
         );
-        let hard = summary_text(1, 2, true, End::Hard(Stop::CtrlC));
+        assert_eq!(
+            "0 checks failed, 0 skipped, SIGHUP while the end steps ran, Ctrl-C after the last \
+             step",
+            summary_text(0, 0, noted(Stop::Hangup), End::Late(Stop::CtrlC))
+        );
+        assert_eq!(
+            "NOT COMPLETE: the run was ended at once by SIGQUIT, the Apple TV may not be set \
+             back. Until then: 0 checks failed, 1 skipped, Ctrl-C while the end steps ran",
+            summary_text(0, 1, noted(Stop::CtrlC), End::Hard(Stop::Quit))
+        );
+        let hard = summary_text(1, 2, stopped(Stop::Hangup), End::Hard(Stop::CtrlC));
         assert_eq!(
             "NOT COMPLETE: the run was ended at once by Ctrl-C, the Apple TV may not be set \
-             back. Until then: 1 checks failed, 2 skipped, stopped by Ctrl-C",
+             back. Until then: 1 checks failed, 2 skipped, stopped by SIGHUP",
             hard
         );
         assert!(
-            summary_text(0, 0, false, End::Hard(Stop::Terminate))
+            summary_text(0, 0, None, End::Hard(Stop::Terminate))
                 .starts_with(&format!("{NOT_COMPLETE}SIGTERM, "))
         );
         let report = ["PASS  a (1 ms)".to_owned(), "STOP  b (2 ms): x".to_owned()];
@@ -1444,27 +2071,30 @@ mod tests {
     #[test]
     fn stop_lines() {
         let ran = Duration::from_millis(1500);
-        assert_eq!(
-            format!("STOP  playback (1500 ms): stopped by Ctrl-C. {STOP_LEFT}"),
-            stop_text(Some(("playback", ran)), Ok(()))
-        );
+        for stop in ALL_STOPS {
+            let name = stop.name();
+            assert_eq!(
+                format!("STOP  playback (1500 ms): stopped by {name}. {STOP_LEFT}"),
+                stop_text(Some(("playback", ran)), stop, Ok(()))
+            );
+        }
         assert_eq!(
             "STOP  stopped by Ctrl-C between two steps",
-            stop_text(None, Ok(()))
+            stop_text(None, Stop::CtrlC, Ok(()))
         );
         assert_eq!(
-            "STOP  stopped by Ctrl-C between two steps. The driver is not ready for the end \
+            "STOP  stopped by SIGHUP between two steps. The driver is not ready for the end \
              steps: no driver",
-            stop_text(None, Err("no driver"))
+            stop_text(None, Stop::Hangup, Err("no driver"))
         );
         // A signal that ends the tool at once: no text about the end steps.
         assert_eq!(
-            "STOP  playback (1500 ms): stopped by SIGTERM",
-            hard_stop_text("playback", ran, Stop::Terminate, false)
+            "STOP  restore_power (1500 ms): stopped by SIGTERM",
+            hard_stop_text("restore_power", ran, Stop::Terminate, None)
         );
-        let second = hard_stop_text("playback", ran, Stop::CtrlC, true);
+        let second = hard_stop_text("playback", ran, Stop::CtrlC, Some(Stop::Quit));
         assert_eq!(
-            "STOP  playback (1500 ms): stopped by Ctrl-C, then Ctrl-C came before the end steps",
+            "STOP  playback (1500 ms): stopped by SIGQUIT, then Ctrl-C came before the end steps",
             second
         );
         assert!(!second.contains(STOP_LEFT));
