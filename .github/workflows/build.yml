@@ -323,9 +323,12 @@ jobs:
           for D in *; do if [ -d "$D" ]; then mv "$D"/* ./; fi; done
           ls -lah
 
-      - name: Create release
+      # The release is a draft until all files are uploaded: an immutable release takes no new
+      # files after it is published.
+      - name: Create draft release
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
+          draft: true
           # Tags with a suffix, for example v0.1.0-beta.1, are pre-releases.
           prerelease: ${{ contains(github.ref_name, '-') }}
           # From the changelog job. It replaces text that was typed in the GitHub release page.
@@ -333,3 +336,8 @@ jobs:
           files: |
             *.tar.gz
             *.zip
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false
