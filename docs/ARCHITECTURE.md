@@ -185,7 +185,8 @@ sequenceDiagram
 
 - The result tells only that the command was accepted. Errors after the result are only logged.
 - Shuffle and repeat that the app does not list are refused before the result, while MRP is open,
-  now playing is known and no other command waits or runs.
+  now playing is known and no other command waits or runs. When nothing plays after Home, there
+  is no list: the command is accepted and the error is only logged.
 - Voice commands answer through the controller with `DeviceEvent::Accepted`, so the result comes
   before the assistant events. One exception: when the device is removed before the answer, the
   error event of the voice session can come first.

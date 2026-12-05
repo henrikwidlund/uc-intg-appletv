@@ -979,6 +979,54 @@ mod tests {
         assert!(allocs.blocks == 0 && allocs.bytes == 0, "{allocs:?}");
     }
 
+    /// The value of ratv when nothing plays after Home clears the whole item. The item can come
+    /// back.
+    #[test]
+    fn empty_value_clears_the_item() {
+        let mut np = NowPlaying::default();
+        np.app = Some("com.app".into());
+        np.title = Some("Song".into());
+        np.artist = Some("Artist".into());
+        np.album = Some("Album".into());
+        np.artwork_id = Some("id".into());
+        np.state = Some(PlaybackState::Paused);
+        np.duration = Some(200.0);
+        np.commands = vec![Command::ChangePlaybackRate];
+        np.supported_rates = vec![1.0, 2.0];
+        np.audio_languages = vec![LanguageOption::default()];
+        np.up_next = vec![QueueItem::default()];
+        np.chapters = vec![Chapter::default()];
+        let mut s = Snapshot::default();
+        s.update_now_playing(&np);
+        let item = s.item_seq;
+
+        let empty = NowPlaying::default();
+        assert_ne!(Dirty::NONE, s.update_now_playing(&empty));
+        assert_eq!(
+            (None, None, None, None, None, None, None),
+            (
+                s.state,
+                s.app.as_deref(),
+                s.title.as_deref(),
+                s.artist.as_deref(),
+                s.album.as_deref(),
+                s.artwork_id.as_deref(),
+                s.duration
+            )
+        );
+        assert!(s.commands.is_empty() && s.supported_rates.is_empty());
+        assert!(s.audio_languages.is_empty() && s.up_next.is_empty() && s.chapters.is_empty());
+        assert_eq!(Dirty::NONE, s.update_now_playing(&empty));
+        let empty_item = s.item_seq;
+        assert_ne!(item, empty_item);
+
+        s.update_now_playing(&np);
+        assert_eq!(Some("Song"), s.title.as_deref());
+        assert_eq!(Some("Artist"), s.artist.as_deref());
+        assert_eq!(vec![Command::ChangePlaybackRate], s.commands);
+        assert_ne!(empty_item, s.item_seq);
+    }
+
     #[test]
     fn companion_update_keeps_mrp_fields() {
         let mut s = Snapshot::default();

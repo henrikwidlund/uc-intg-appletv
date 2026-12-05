@@ -3281,7 +3281,8 @@ impl AppleTvActor {
     /// now playing channel of the current connection, which holds the MRP command list that ratv
     /// checks. Only when the run would see the same list: MRP is open, ratv knows now playing,
     /// and no command waits or runs before it, for example an app launch. Otherwise ratv checks
-    /// the list when it runs the call.
+    /// the list when it runs the call. The channel has no list when nothing plays after Home:
+    /// the plan then refuses the call.
     fn refuse_unlisted(&self, run: &remote::RemoteRun) -> Result<(), ServiceError> {
         check_listed(&run.actions, || {
             let live = self.waiting_cmds == 0
@@ -4622,6 +4623,9 @@ pub(super) mod tests {
         assert!(!wake.holds(&np(None, PlaybackState::Playing)));
         assert!(!wake.holds(&np(Some("old"), PlaybackState::Seeking)));
         assert!(!home.holds(&np(Some("old"), PlaybackState::Paused)));
+        // The value of ratv when nothing plays after Home.
+        assert!(wake.holds(&NowPlaying::default()));
+        assert!(!home.holds(&NowPlaying::default()));
     }
 
     /// tvOS wakes to the Home Screen: a wake from sleep clears an item that does not play.
