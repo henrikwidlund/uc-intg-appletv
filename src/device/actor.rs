@@ -115,6 +115,47 @@ pub struct DeviceCache {
     airplay_devices: Vec<(String, String)>,
 }
 
+/// Now playing is cleared because the Home Screen shows, see [`AppleTvActor::clear_for_home`].
+#[derive(Debug, Clone, Copy)]
+struct HomeClear {
+    since: Instant,
+    /// Media control flags at the clear.
+    flags: Option<ratv::companion::MediaControlFlags>,
+    /// [`title_key`] of the item at a wake clear. Until it plays or seeks, this item does not
+    /// end the clear.
+    item: Option<u64>,
+}
+
+impl HomeClear {
+    /// Returns `true` if `flags` show a player and differ from the flags at the clear. After a
+    /// wake from sleep, the app that owns now playing keeps its flags, so the same flags do not
+    /// end the clear.
+    fn ended_by(&self, flags: Option<ratv::companion::MediaControlFlags>) -> bool {
+        flags.is_some_and(|f| !f.is_empty()) && flags != self.flags
+    }
+
+    /// Returns `true` if `np` keeps the clear: the item of a wake clear that does not play or
+    /// seek. An update without a title counts as the same item.
+    fn holds(&self, np: &NowPlaying) -> bool {
+        self.item.is_some_and(|key| {
+            !matches!(
+                np.state,
+                Some(PlaybackState::Playing | PlaybackState::Seeking)
+            ) && np
+                .title
+                .as_deref()
+                .is_none_or(|t| title_key(Some(t)) == key)
+        })
+    }
+}
+
+/// Key of an item title, see [`HomeClear::item`].
+fn title_key(title: Option<&str>) -> u64 {
+    let mut h = std::hash::DefaultHasher::new();
+    std::hash::Hash::hash(&title, &mut h);
+    std::hash::Hasher::finish(&h)
+}
+
 /// A watch channel has a new value.
 #[derive(Debug, Clone, Copy, Message)]
 #[rtype(result = "()")]
@@ -405,10 +446,13 @@ pub struct AppleTvActor {
     chapter: Option<usize>,
     /// Incremented on each artwork update. Results of older fetches are ignored.
     artwork_seq: u64,
-    /// The Home Screen shows: now playing is cleared since then.
-    home_since: Option<Instant>,
-    /// A now playing update came while `home_since` was new. It is read again later.
+    /// The Home Screen shows: now playing is cleared.
+    home: Option<HomeClear>,
+    /// A now playing update came while the clear was new. It is read again later.
     home_dropped: bool,
+    /// `companion_gen` of the connection that reported the Apple TV asleep. `None` if the last
+    /// known state is not asleep.
+    asleep_gen: Option<u64>,
     /// When the chapter timer fires.
     chapter_due: Option<Instant>,
     /// Time of the last app launch through the driver.
@@ -481,8 +525,9 @@ impl AppleTvActor {
             siri: None,
             siri_lock: Arc::default(),
             artwork_seq: 0,
-            home_since: None,
+            home: None,
             home_dropped: false,
+            asleep_gen: None,
             chapter_due: None,
             launched_at: None,
             shown_file: None,
@@ -1043,7 +1088,7 @@ impl AppleTvActor {
         self.volume = None;
         self.seek = None;
         self.drop_siri(SiriDrop::Done);
-        if self.home_since.take().is_some() {
+        if self.home.take().is_some() {
             debug!(
                 "[{}] Home Screen clear ended: connection closed",
                 self.cfg.name
@@ -1520,7 +1565,7 @@ impl AppleTvActor {
                     return;
                 }
                 match result {
-                    Ok(state) => act.set_attention(state),
+                    Ok(state) => act.set_attention(ctx, state),
                     Err(e) => {
                         if let Some(&delay) = NOT_READY_RETRY.get(attempt) {
                             debug!(
@@ -1558,7 +1603,7 @@ impl AppleTvActor {
         match tv.last_power_state() {
             AttentionState::Unknown => self.query_power(ctx, 0, then_poll),
             state => {
-                self.set_attention(state);
+                self.set_attention(ctx, state);
                 if then_poll {
                     self.poll_companion(ctx, 0);
                 }
@@ -1566,14 +1611,36 @@ impl AppleTvActor {
         }
     }
 
-    fn set_attention(&mut self, state: AttentionState) {
+    fn set_attention(&mut self, ctx: &mut Context<Self>, state: AttentionState) {
         self.expected_power = None;
-        let dirty = self.s.set_power(state.into());
+        // Only a sleep seen on this connection counts. After a reconnect the old state is not
+        // known.
+        let woke = self.asleep_gen == Some(self.companion_gen) && state.is_on();
+        if state != AttentionState::Unknown {
+            self.asleep_gen = (state == AttentionState::Asleep).then_some(self.companion_gen);
+        }
+        let mut dirty = self.s.set_power(state.into());
+        // tvOS wakes to the Home Screen. The app that owns now playing keeps its item and its
+        // media control flags, so the flags do not show the Home Screen. Without a playback
+        // state there is no item to clear.
+        if woke && self.home.is_none() && self.s.state.is_some_and(|s| s != PlaybackState::Playing)
+        {
+            debug!(
+                "[{}] woke from sleep: clearing now playing (state {:?}, rate {:?})",
+                self.cfg.name, self.s.state, self.s.rate
+            );
+            let item = title_key(self.s.title.as_deref());
+            dirty |= self.clear_for_home(ctx, Some(item));
+        }
         self.emit(dirty);
     }
 
     fn update_now_playing(&mut self, ctx: &mut Context<Self>) -> Dirty {
-        if let Some(since) = self.home_since.filter(|t| t.elapsed() < HOME_GRACE) {
+        if let Some(since) = self
+            .home
+            .map(|h| h.since)
+            .filter(|t| t.elapsed() < HOME_GRACE)
+        {
             // Read again when the wait ends, but only if something plays: the update can also
             // still be the app from before the Home Screen.
             if !self.home_dropped {
@@ -1588,8 +1655,7 @@ impl AppleTvActor {
                             .np
                             .as_ref()
                             .is_some_and(|rx| rx.borrow().state == Some(PlaybackState::Playing));
-                        if act.companion_gen == companion_gen && act.home_since.is_some() && playing
-                        {
+                        if act.companion_gen == companion_gen && act.home.is_some() && playing {
                             let dirty = act.update_now_playing(ctx);
                             act.emit(dirty);
                         }
@@ -1601,7 +1667,12 @@ impl AppleTvActor {
         let Some(rx) = &self.np else {
             return Dirty::NONE;
         };
-        if self.home_since.take().is_some() {
+        // After a wake clear, the device can send the old paused item again, for example after
+        // an MRP reconnect. Only the title is compared: Companion data has no artist and album.
+        if self.home.is_some_and(|h| h.holds(&rx.borrow())) {
+            return Dirty::NONE;
+        }
+        if self.home.take().is_some() {
             debug!(
                 "[{}] now playing again after the Home Screen",
                 self.cfg.name
@@ -1682,7 +1753,7 @@ impl AppleTvActor {
                     .tv
                     .as_ref()
                     .is_some_and(|tv| tv.is_open(Protocol::Companion))
-                || act.home_since.is_some()
+                || act.home.is_some()
                 || act.s.state == Some(PlaybackState::Playing)
                 || act.player_shown()
             {
@@ -1692,13 +1763,24 @@ impl AppleTvActor {
                 "[{}] Home Screen: clearing now playing (state {:?}, rate {:?})",
                 act.cfg.name, act.s.state, act.s.rate
             );
-            act.home_since = Some(Instant::now());
-            let (state, rate) = (act.s.state, act.s.rate);
-            let dirty = act.s.update_now_playing(&NowPlaying::default());
-            act.log_playback(state, rate);
-            let dirty = act.apply_now_playing(dirty, ctx);
+            let dirty = act.clear_for_home(ctx, None);
             act.emit(dirty);
         }));
+    }
+
+    /// Clear now playing as on the Home Screen. An update that ends the clear shows now playing
+    /// again, see [`Self::update_now_playing`]. `item` is [`HomeClear::item`], read before the
+    /// clear. Callers log the reason.
+    fn clear_for_home(&mut self, ctx: &mut Context<Self>, item: Option<u64>) -> Dirty {
+        self.home = Some(HomeClear {
+            since: Instant::now(),
+            flags: self.tv.as_ref().and_then(AppleTv::media_controls),
+            item,
+        });
+        let (state, rate) = (self.s.state, self.s.rate);
+        let dirty = self.s.update_now_playing(&NowPlaying::default());
+        self.log_playback(state, rate);
+        self.apply_now_playing(dirty, ctx)
     }
 
     /// If no app shows a player, run the Home Screen check: now playing can still hold an old
@@ -1736,9 +1818,12 @@ impl AppleTvActor {
             .is_some_and(|f| !f.is_empty())
     }
 
-    /// An app has media controls again: show now playing.
+    /// An app has new media controls: show now playing.
     fn leave_home(&mut self, ctx: &mut Context<Self>) {
-        if self.home_since.is_some() {
+        if self
+            .home
+            .is_some_and(|h| h.ended_by(self.tv.as_ref().and_then(AppleTv::media_controls)))
+        {
             let dirty = self.update_now_playing(ctx);
             self.emit(dirty);
         }
@@ -2882,7 +2967,7 @@ impl Handler<CompanionEvent> for AppleTvActor {
             return;
         }
         match msg.event {
-            Some(Event::SystemStatus(state)) => self.set_attention(state),
+            Some(Event::SystemStatus(state)) => self.set_attention(ctx, state),
             Some(Event::SiriStatus { enabled }) => {
                 info!(
                     "[{}] Siri is {}",
@@ -2903,9 +2988,7 @@ impl Handler<CompanionEvent> for AppleTvActor {
             // newer.
             Some(Event::MediaControl(flags)) => {
                 debug!("[{}] media control flags: {:#x}", self.cfg.name, flags.0);
-                if self.player_shown() {
-                    self.leave_home(ctx);
-                }
+                self.leave_home(ctx);
             }
             Some(_) => {}
             // Events were lost: read again. ratv keeps the power state and media control flags of a
@@ -2913,9 +2996,7 @@ impl Handler<CompanionEvent> for AppleTvActor {
             None => {
                 self.log_media_flags("after lost events");
                 self.read_power(ctx, false);
-                if self.player_shown() {
-                    self.leave_home(ctx);
-                }
+                self.leave_home(ctx);
             }
         }
     }
@@ -4414,6 +4495,225 @@ pub(super) mod tests {
         fn handle(&mut self, msg: Run<F>, _: &mut Context<Self>) -> Self::Result {
             MessageResult(msg.0(self))
         }
+    }
+
+    /// Like [`Run`], with the actor context.
+    struct RunCtx<F>(F);
+
+    impl<F, R> Message for RunCtx<F>
+    where
+        F: FnOnce(&mut AppleTvActor, &mut Context<AppleTvActor>) -> R,
+        R: 'static,
+    {
+        type Result = R;
+    }
+
+    impl<F, R> Handler<RunCtx<F>> for AppleTvActor
+    where
+        F: FnOnce(&mut Self, &mut Context<Self>) -> R,
+        R: 'static,
+    {
+        type Result = MessageResult<RunCtx<F>>;
+        fn handle(&mut self, msg: RunCtx<F>, ctx: &mut Context<Self>) -> Self::Result {
+            MessageResult(msg.0(self, ctx))
+        }
+    }
+
+    #[test]
+    fn home_clear_ends_only_on_new_player_flags() {
+        use ratv::companion::MediaControlFlags as F;
+        let clear = |flags| HomeClear {
+            since: Instant::now(),
+            flags,
+            item: None,
+        };
+        let shown = Some(F(0x633));
+        assert!(clear(None).ended_by(shown));
+        assert!(clear(Some(F(0))).ended_by(shown));
+        assert!(clear(Some(F(0x603))).ended_by(shown));
+        assert!(!clear(shown).ended_by(shown));
+        assert!(!clear(None).ended_by(Some(F(0))));
+        assert!(!clear(Some(F(0x633))).ended_by(None));
+    }
+
+    #[test]
+    fn wake_clear_holds_the_same_item_that_does_not_play() {
+        let np = |title: Option<&str>, state| {
+            let mut np = NowPlaying::default();
+            np.title = title.map(Into::into);
+            np.state = Some(state);
+            np
+        };
+        let wake = HomeClear {
+            since: Instant::now(),
+            flags: None,
+            item: Some(title_key(Some("old"))),
+        };
+        let home = HomeClear { item: None, ..wake };
+        assert!(wake.holds(&np(Some("old"), PlaybackState::Paused)));
+        assert!(wake.holds(&np(None, PlaybackState::Paused)));
+        assert!(!wake.holds(&np(Some("new"), PlaybackState::Paused)));
+        assert!(!wake.holds(&np(Some("old"), PlaybackState::Playing)));
+        assert!(!wake.holds(&np(None, PlaybackState::Playing)));
+        assert!(!wake.holds(&np(Some("old"), PlaybackState::Seeking)));
+        assert!(!home.holds(&np(Some("old"), PlaybackState::Paused)));
+    }
+
+    /// tvOS wakes to the Home Screen: a wake from sleep clears an item that does not play.
+    #[actix::test]
+    async fn wake_from_sleep_clears_an_item_that_does_not_play() {
+        use AttentionState::{Asleep, Awake, Idle, Screensaver};
+        let (paused, stopped, playing) = (
+            Some(PlaybackState::Paused),
+            Some(PlaybackState::Stopped),
+            Some(PlaybackState::Playing),
+        );
+        // Asleep on this connection, playback state, a clear is active, new attention state,
+        // cleared.
+        let rows = [
+            (true, paused, false, Awake, true),
+            (true, paused, false, Screensaver, true),
+            (true, paused, false, Idle, true),
+            (true, stopped, false, Awake, true),
+            (true, playing, false, Awake, false),
+            (true, None, false, Awake, false),
+            (true, paused, true, Awake, false),
+            (true, paused, false, Asleep, false),
+            (true, paused, false, AttentionState::Unknown, false),
+            (false, paused, false, Awake, false),
+        ];
+        let actor = idle_actor("wake-clear", None);
+        actor
+            .send(RunCtx(
+                move |act: &mut AppleTvActor, ctx: &mut Context<AppleTvActor>| {
+                    let earlier = HomeClear {
+                        since: Instant::now(),
+                        flags: None,
+                        item: None,
+                    };
+                    for (i, (asleep, state, home, to, cleared)) in rows.into_iter().enumerate() {
+                        act.home = home.then_some(earlier);
+                        act.asleep_gen = asleep.then_some(act.companion_gen);
+                        act.s.state = state;
+                        act.s.title = Some("old".into());
+                        act.set_attention(ctx, to);
+                        let changed = act.home.map(|h| h.since) != home.then_some(earlier.since);
+                        let got = (act.s.title.as_deref(), act.s.state, act.s.power, changed);
+                        let want = if cleared {
+                            (None, None, Power::On, true)
+                        } else {
+                            (Some("old"), state, Power::from(to), false)
+                        };
+                        assert_eq!(want, got, "row {i}");
+                    }
+                    // A sleep seen on an older connection is not a wake.
+                    act.home = None;
+                    act.asleep_gen = Some(act.companion_gen.wrapping_sub(1));
+                    act.s.state = paused;
+                    act.s.title = Some("old".into());
+                    act.set_attention(ctx, Awake);
+                    assert_eq!(Some("old"), act.s.title.as_deref(), "older connection");
+                },
+            ))
+            .await
+            .expect("send");
+    }
+
+    /// The attention events in order: only the first on state after a sleep is a wake.
+    #[actix::test]
+    async fn wake_needs_a_sleep_before_it() {
+        use AttentionState::{Asleep, Awake, Unknown};
+        let actor = idle_actor("wake-order", None);
+        actor
+            .send(RunCtx(
+                |act: &mut AppleTvActor, ctx: &mut Context<AppleTvActor>| {
+                    let mut run = |act: &mut AppleTvActor, events: &[AttentionState]| {
+                        act.home = None;
+                        act.asleep_gen = None;
+                        act.s.state = Some(PlaybackState::Paused);
+                        act.s.title = Some("old".into());
+                        for &e in events {
+                            act.set_attention(ctx, e);
+                        }
+                        act.s.title.is_none()
+                    };
+                    assert!(run(act, &[Asleep, Awake]), "sleep, wake");
+                    assert!(run(act, &[Asleep, Asleep, Awake]), "sleep twice");
+                    assert!(run(act, &[Asleep, Unknown, Awake]), "unknown between");
+                    assert!(!run(act, &[Awake]), "no sleep");
+                    // After a wake, a new paused item and one more on state: not a wake.
+                    assert!(run(act, &[Asleep, Awake]));
+                    act.home = None;
+                    act.s.state = Some(PlaybackState::Paused);
+                    act.s.title = Some("new".into());
+                    act.set_attention(ctx, Awake);
+                    assert_eq!(Some("new"), act.s.title.as_deref(), "second on state");
+                },
+            ))
+            .await
+            .expect("send");
+    }
+
+    /// After a wake clear, the same paused item sent again keeps the clear, also as Companion
+    /// data without the artist. A new item or play ends it. A Home Screen clear ends on any
+    /// update.
+    #[actix::test]
+    async fn wake_clear_holds_until_the_item_changes_or_plays() {
+        let actor = idle_actor("wake-hold", None);
+        actor
+            .send(RunCtx(
+                |act: &mut AppleTvActor, ctx: &mut Context<AppleTvActor>| {
+                    let item = |title: &str, state| {
+                        let mut np = NowPlaying::default();
+                        np.title = Some(title.into());
+                        np.state = Some(state);
+                        np
+                    };
+                    let mut with_artist = item("old", PlaybackState::Paused);
+                    with_artist.artist = Some("band".into());
+                    let (tx, rx) = watch::channel(with_artist);
+                    act.np = Some(rx);
+                    let clear =
+                        |act: &mut AppleTvActor, ctx: &mut Context<AppleTvActor>, wake: bool| {
+                            act.home = None;
+                            act.s.update_now_playing(&tx.borrow());
+                            if wake {
+                                act.asleep_gen = Some(act.companion_gen);
+                                act.set_attention(ctx, AttentionState::Awake);
+                            } else {
+                                let dirty = act.clear_for_home(ctx, None);
+                                act.emit(dirty);
+                            }
+                            assert_eq!(None, act.s.title, "cleared");
+                            // Past the grace time.
+                            let since = Instant::now().checked_sub(HOME_GRACE * 2).expect("time");
+                            act.home = act.home.map(|h| HomeClear { since, ..h });
+                        };
+                    let send = |act: &mut AppleTvActor, ctx: &mut Context<AppleTvActor>, np| {
+                        tx.send_replace(np);
+                        act.update_now_playing(ctx);
+                        (act.s.title.clone(), act.home.is_some())
+                    };
+
+                    clear(act, ctx, true);
+                    let same = send(act, ctx, item("old", PlaybackState::Paused));
+                    assert_eq!((None, true), same, "same paused item");
+                    let new = send(act, ctx, item("new", PlaybackState::Paused));
+                    assert_eq!((Some("new".into()), false), new, "new item");
+
+                    tx.send_replace(item("old", PlaybackState::Paused));
+                    clear(act, ctx, true);
+                    let plays = send(act, ctx, item("old", PlaybackState::Playing));
+                    assert_eq!((Some("old".into()), false), plays, "same item plays");
+
+                    tx.send_replace(item("old", PlaybackState::Paused));
+                    clear(act, ctx, false);
+                    let home = send(act, ctx, item("old", PlaybackState::Paused));
+                    assert_eq!((Some("old".into()), false), home, "Home Screen clear");
+                },
+            ))
+            .await
+            .expect("send");
     }
 
     #[actix::test]

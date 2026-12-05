@@ -9,6 +9,12 @@ on the GitHub release page. Before a release, rename `[Unreleased]` to the versi
 `v`, for example `[0.0.2-pre13] - 2026-12-02`. Then add a new empty `[Unreleased]` section above
 it. Releases up to `v0.0.2-pre12` have their notes only on GitHub.
 
+## [Unreleased]
+
+### Fixed
+
+- The old paused item is cleared in more cases when the Apple TV wakes from sleep.
+
 ## [0.0.2-pre14] - 2026-12-04
 
 ### Fixed

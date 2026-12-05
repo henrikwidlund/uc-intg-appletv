@@ -1660,6 +1660,8 @@ fn has_value(ctx: &Ctx, entity: &str, attr: &str, name: &str) -> bool {
 
 /// Driver log line when the Home Screen clears now playing.
 const HOME_CLEAR: &str = "Home Screen: clearing now playing";
+/// Driver log line when a wake from sleep clears now playing. It ends like a Home Screen clear.
+const WAKE_CLEAR: &str = "woke from sleep: clearing now playing";
 /// Driver log line of the Home Screen check at a connect without a player.
 const NO_PLAYER_CHECK: &str = "no player at the connect";
 /// Driver log line when now playing shows again after the Home Screen clear.
@@ -1667,10 +1669,11 @@ const HOME_LEFT: &str = "now playing again after the Home Screen";
 /// Driver log line when the connection closes during the Home Screen clear.
 const HOME_CLOSED: &str = "Home Screen clear ended: connection closed";
 
-/// True if the last Home Screen clear in the driver log since the driver start was not ended.
+/// True if the last Home Screen or wake clear in the driver log since the driver start was not
+/// ended.
 fn home_clear_active(ctx: &Ctx) -> bool {
     let log = driver_log(&ctx.driver, ctx.driver.log_start());
-    let Some(clear) = log.last_with(&[HOME_CLEAR]) else {
+    let Some(clear) = log.last_with(&[HOME_CLEAR, WAKE_CLEAR]) else {
         return false;
     };
     let ended = log.last_with(&[HOME_LEFT, HOME_CLOSED]);
@@ -1685,8 +1688,8 @@ fn home_clear_active(ctx: &Ctx) -> bool {
 /// `standby` is true if the driver state was STANDBY or OFF at the start of the check.
 ///
 /// The Home Screen skip needs STANDBY or OFF at the start and a clear that had not ended before
-/// the app was opened and is still active at the time limit. A clear after the app was opened
-/// is a FAIL.
+/// the app was opened and is still active at the time limit. A Home Screen clear after the app
+/// was opened is a FAIL, a wake clear after it is a skip.
 ///
 /// When the Apple TV has no item, it skips if the driver shows no title and no image. A title
 /// or image on the driver after 3 seconds is a FAIL.
@@ -1823,12 +1826,20 @@ fn front_timeout(
             Some(_) => {}
         }
     }
-    // The Home Screen clear stays until an app has media controls or now playing changes.
+    // A Home Screen clear stays until an app has new media controls or now playing changes. A
+    // wake clear stays until the item changes, plays or seeks.
     let paused = device
         .is_some_and(|d| matches!(d, Some(PlaybackState::Paused | PlaybackState::Interrupted)));
     if shown == "STANDBY" && paused {
-        if driver_log(&ctx.driver, front_mark).contains(HOME_CLEAR) {
+        let front_log = driver_log(&ctx.driver, front_mark);
+        if front_log.contains(HOME_CLEAR) {
             return Fail::new(format!("Home Screen clear fired with {app} in front"));
+        }
+        if front_log.contains(WAKE_CLEAR) {
+            return Fail::skip(format!(
+                "driver keeps the wake clear: driver {shown}, Apple TV {}",
+                device_text(device)
+            ));
         }
         if clear_at_start && home_clear_active(ctx) {
             return Fail::skip(format!(
@@ -2689,7 +2700,7 @@ async fn wake_toggle(ctx: &mut Ctx) -> Check {
     bad.extend(tail.lines_with(&[PLAY_PAUSE_FAILED]));
     ensure!(bad.is_empty(), "{}", bad.join(" | "));
     ensure!(
-        !log.contains(HOME_CLEAR),
+        !log.contains(HOME_CLEAR) && !log.contains(WAKE_CLEAR),
         "the driver cleared now playing as if the Home Screen showed"
     );
     let shown = mp_state(ctx);
@@ -2798,7 +2809,7 @@ async fn screensaver_toggle(ctx: &mut Ctx) -> Check {
         "{sent} 'play_pause ->' lines in the log, expected 1"
     );
     ensure!(
-        !log.contains(HOME_CLEAR),
+        !log.contains(HOME_CLEAR) && !log.contains(WAKE_CLEAR),
         "the driver cleared now playing as if the Home Screen showed"
     );
     Ok(format!(
@@ -3543,7 +3554,8 @@ async fn wake_home_steps(ctx: &mut Ctx) -> Check {
         let left = item_left(ctx, &mp);
         let log = tail.read(&ctx.driver);
         let ended = clear_ended(log);
-        let clear_missing = log.contains(NO_PLAYER_CHECK) && (!log.contains(HOME_CLEAR) || ended);
+        let clear_missing = log.contains(NO_PLAYER_CHECK)
+            && (!(log.contains(HOME_CLEAR) || log.contains(WAKE_CLEAR)) || ended);
         if left.is_empty() && !clear_missing {
             break;
         }
@@ -3640,11 +3652,11 @@ fn flags_text(oracle: &Oracle) -> String {
         .map_or_else(|| "none".to_owned(), |f| format!("{f:#x}"))
 }
 
-/// True if the last Home Screen clear in `log` ended (now playing again, or the connection
-/// closed) and no new clear came after that. Also true for an end line without a clear before
-/// it.
+/// True if the last Home Screen or wake clear in `log` ended (now playing again, or the
+/// connection closed) and no new clear came after that. Also true for an end line without a
+/// clear before it.
 fn clear_ended(log: &DriverLog) -> bool {
-    log.last_with(&[HOME_LEFT, HOME_CLOSED]) > log.last_with(&[HOME_CLEAR])
+    log.last_with(&[HOME_LEFT, HOME_CLOSED]) > log.last_with(&[HOME_CLEAR, WAKE_CLEAR])
 }
 
 /// Wait up to 10 s after HOME until the driver clears now playing or the second connection
@@ -5444,6 +5456,10 @@ mod tests {
         assert!(clear_ended_of(&format!("{left}{clear}{closed}")));
         assert!(!clear_ended_of(&format!("{closed}{clear}")));
         assert!(!clear_ended_of(&format!("{clear}{closed}{clear}")));
+        let wake = line(WAKE_CLEAR);
+        assert!(!clear_ended_of(&wake));
+        assert!(clear_ended_of(&format!("{wake}{left}")));
+        assert!(!clear_ended_of(&format!("{left}{wake}")));
     }
 
     #[test]
@@ -6060,6 +6076,7 @@ mod tests {
             ("PAIRING_INVALID", format!("] {PAIRING_INVALID}, "), actor),
             ("NO_PLAYER_CHECK", format!("] {NO_PLAYER_CHECK}, "), actor),
             ("HOME_CLEAR", format!("] {HOME_CLEAR} ("), actor),
+            ("WAKE_CLEAR", format!("] {WAKE_CLEAR} ("), actor),
             ("HOME_LEFT", format!("] {HOME_LEFT}\""), actor),
             ("HOME_CLOSED", format!("] {HOME_CLOSED}\""), actor),
             (
