@@ -136,6 +136,13 @@ pub enum DeviceEvent {
     },
     /// A command with a [`Reply`] started. Sent before the events of the command.
     Accepted(Reply),
+    /// A connect has ended while a connection is wanted, with or without a connection, and the
+    /// states of the connection that the actor has at that time are sent. Also sent when a
+    /// missing protocol connects later. The controller answers held `get_entity_states` requests
+    /// then.
+    Settled {
+        key: Arc<str>,
+    },
 }
 
 /// Connect, and stay connected. If connected, read the state again.

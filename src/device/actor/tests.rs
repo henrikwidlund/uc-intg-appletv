@@ -84,6 +84,101 @@ impl Handler<DeviceEvent> for NoController {
     fn handle(&mut self, _: DeviceEvent, _: &mut Context<Self>) {}
 }
 
+/// A device event without its data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Seen {
+    Status(DeviceStatus),
+    Changes,
+    Settled,
+}
+
+/// Keeps the status, changes and settled events.
+#[derive(Default)]
+struct ConnectEvents(Vec<Seen>);
+
+impl Actor for ConnectEvents {
+    type Context = Context<Self>;
+}
+
+impl Handler<DeviceEvent> for ConnectEvents {
+    type Result = ();
+    fn handle(&mut self, msg: DeviceEvent, _: &mut Context<Self>) {
+        match msg {
+            DeviceEvent::Status { status, .. } => self.0.push(Seen::Status(status)),
+            DeviceEvent::Changes { .. } => self.0.push(Seen::Changes),
+            DeviceEvent::Settled { .. } => self.0.push(Seen::Settled),
+            _ => {}
+        }
+    }
+}
+
+/// Returns the events so far and forgets them.
+#[derive(Message)]
+#[rtype(result = "Vec<Seen>")]
+struct TakeSeen;
+
+impl Handler<TakeSeen> for ConnectEvents {
+    type Result = MessageResult<TakeSeen>;
+    fn handle(&mut self, _: TakeSeen, _: &mut Context<Self>) -> Self::Result {
+        MessageResult(std::mem::take(&mut self.0))
+    }
+}
+
+/// Run `end` on an actor that connects, and return the events that it sends. With `connected`,
+/// the entities show a connection from before.
+async fn events_of_a_connect_end(name: &str, want: bool, connected: bool, end: Step) -> Vec<Seen> {
+    let events = ConnectEvents::default().start();
+    let actor = idle_actor_with(name, None, events.clone().recipient());
+    let connecting = Run(move |act: &mut AppleTvActor| {
+        act.want = want;
+        act.s.connected = connected;
+        act.set_status(DeviceStatus::Connecting);
+    });
+    actor.send(connecting).await.expect("send");
+    events.send(TakeSeen).await.expect("send");
+    actor.send(end).await.expect("send");
+    // The reconnect timer of a failed connect must not start a connect in the test.
+    actor.send(Step::CancelTimers).await.expect("send");
+    events.send(TakeSeen).await.expect("send")
+}
+
+/// A failed connect ends with `Settled`, after the status and the states. A device that was
+/// not connected sends no states.
+#[actix::test]
+async fn failed_connect_sends_settled_last() {
+    use DeviceStatus::{AuthError, Disconnected};
+    let failed = Step::ConnectFailed;
+    assert_eq!(
+        vec![Seen::Status(Disconnected), Seen::Settled],
+        events_of_a_connect_end("settled-failed", true, false, failed).await
+    );
+    let failed = Step::ConnectFailed;
+    assert_eq!(
+        vec![Seen::Status(Disconnected), Seen::Changes, Seen::Settled],
+        events_of_a_connect_end("settled-lost", true, true, failed).await
+    );
+    let pairing = Step::PairingFailed;
+    assert_eq!(
+        vec![
+            Seen::Status(Disconnected),
+            Seen::Status(AuthError),
+            Seen::Settled
+        ],
+        events_of_a_connect_end("settled-pairing", true, false, pairing).await
+    );
+    // Not asked to connect: no `Settled`.
+    let failed = Step::ConnectFailed;
+    assert_eq!(
+        vec![Seen::Status(Disconnected)],
+        events_of_a_connect_end("settled-unwanted", false, false, failed).await
+    );
+    let pairing = Step::PairingFailed;
+    assert_eq!(
+        vec![Seen::Status(Disconnected), Seen::Status(AuthError)],
+        events_of_a_connect_end("settled-unwanted-pairing", false, false, pairing).await
+    );
+}
+
 /// Keeps the assistant events: the Remote connection, and the error text or the kind of the
 /// event.
 #[derive(Default)]

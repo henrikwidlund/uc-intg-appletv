@@ -10,7 +10,7 @@ use crate::controller::{Controller, NewR2Session, SendWsMessage};
 use crate::device::AppleTvActor;
 use crate::server::ArtworkStore;
 use crate::test_support::until;
-use actix::{Actor, Addr, Context, Handler, Message};
+use actix::{Actor, Addr, Context, Handler, Message, Recipient};
 use serde_json::{Value, json};
 use std::ops::Deref;
 use std::path::PathBuf;
@@ -109,6 +109,25 @@ pub(crate) struct TestRemote {
     addr: Addr<Remote>,
 }
 
+impl TestRemote {
+    /// A Remote that is not connected to a controller.
+    pub(crate) fn start() -> Self {
+        let messages = Arc::default();
+        let addr = Remote(Arc::clone(&messages)).start();
+        Self { messages, addr }
+    }
+
+    /// Where the controller sends the messages for this Remote.
+    pub(crate) fn recipient(&self) -> Recipient<SendWsMessage> {
+        self.addr.clone().recipient()
+    }
+
+    /// Wait until the Remote handled all messages that were sent to it.
+    pub(crate) async fn flush(&self) {
+        self.addr.send(Probe).await.expect("send");
+    }
+}
+
 impl Deref for TestRemote {
     type Target = Mutex<Vec<Value>>;
     fn deref(&self) -> &Self::Target {
@@ -123,6 +142,11 @@ pub(crate) fn test_dir(name: &str) -> PathBuf {
 
 /// Start a controller that uses [`test_dir`].
 pub(crate) fn controller(name: &str) -> Addr<Controller> {
+    new_controller(name).start()
+}
+
+/// A controller that uses [`test_dir`] and is not started.
+pub(crate) fn new_controller(name: &str) -> Controller {
     let dir = test_dir(name);
     let settings = Settings {
         interface: "127.0.0.1".into(),
@@ -140,22 +164,20 @@ pub(crate) fn controller(name: &str) -> Addr<Controller> {
         metadata,
         ArtworkStore::new(dir.join("artwork")),
     )
-    .start()
 }
 
 /// Connect a Remote with the session id `id`.
 pub(crate) async fn connect(controller: &Addr<Controller>, id: &str) -> TestRemote {
-    let messages = Arc::default();
-    let addr = Remote(Arc::clone(&messages)).start();
+    let remote = TestRemote::start();
     controller
         .send(NewR2Session {
-            addr: addr.clone().recipient(),
+            addr: remote.recipient(),
             id: id.into(),
             local_ip: None,
         })
         .await
         .expect("send");
-    TestRemote { messages, addr }
+    remote
 }
 
 /// Wait until the controller handled all queued messages, and then until the Remotes handled
@@ -163,6 +185,6 @@ pub(crate) async fn connect(controller: &Addr<Controller>, id: &str) -> TestRemo
 pub(crate) async fn settle(controller: &Addr<Controller>, remotes: &[&TestRemote]) {
     controller.send(Probe).await.expect("send");
     for remote in remotes {
-        remote.addr.send(Probe).await.expect("send");
+        remote.flush().await;
     }
 }

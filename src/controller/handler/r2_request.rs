@@ -148,14 +148,10 @@ impl Handler<R2RequestMsg> for Controller {
                 return_fut_ok!(Some(WsMessage::response(req_id, resp_msg, msg_data).into()));
             }
             R2Request::GetEntityStates => {
-                self.mark_states_read(&msg.ws_id);
-                let states = self.entity_states(&msg.ws_id);
-                // Sent from here, so that a later `entity_change` event cannot be sent first.
-                let text = match response_text(req_id, resp_msg, &states) {
-                    Ok(text) => text,
-                    Err(e) => return_fut_err!(e),
-                };
-                self.send_r2_response(&msg.ws_id, SendWsMessage::Text(text));
+                // The controller sends the answer itself, at once or later.
+                if let Err(e) = self.answer_states(msg.ws_id, req_id, resp_msg, ctx) {
+                    return_fut_err!(e);
+                }
                 return_fut_ok!(None);
             }
             R2Request::SubscribeEvents => {

@@ -16,6 +16,11 @@ it. Releases up to `v0.0.2-pre12` have their notes only on GitHub.
 - Simple command `PLAY_PAUSE_HOLD`: holds the Play/Pause key for 1 second. Some apps, for
   example Infuse, open a menu for the selected item.
 
+### Fixed
+
+- After a driver update, selects, sensors and the Siri entity could stay unavailable on the
+  Remote.
+
 ## [0.0.2-pre15] - 2026-12-05
 
 ### Changed

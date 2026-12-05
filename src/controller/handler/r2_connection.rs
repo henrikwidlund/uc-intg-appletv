@@ -42,6 +42,7 @@ impl Handler<R2SessionDisconnect> for Controller {
             self.abort_setup(&msg.id, false, ctx);
         }
         self.sessions.remove(&msg.id);
+        self.drop_held_states(&msg.id, ctx);
         // Its voice sessions cannot get audio or events any more.
         self.voice_sessions.retain(|(ws_id, _), _| *ws_id != msg.id);
         self.update_connections(Trigger::Sleep);

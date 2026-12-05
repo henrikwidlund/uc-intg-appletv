@@ -15,7 +15,7 @@ pub use messages::*;
 
 use crate::config_store::{ConfigStore, DriverSettings};
 use crate::configuration::{DEF_SETUP_TIMEOUT_SEC, ENV_SETUP_TIMEOUT, Settings};
-use crate::controller::devices::{Device, VoiceSession};
+use crate::controller::devices::{Device, HeldStates, VoiceSession};
 use crate::controller::handler::{AbortDriverSetup, SetupState};
 use crate::device::DeviceContext;
 use crate::errors::ServiceError;
@@ -178,6 +178,11 @@ pub struct Controller {
     /// Device of each active voice session, by Remote connection and its session id. Each
     /// Remote counts its own session ids.
     voice_sessions: HashMap<(Arc<str>, u32), VoiceSession>,
+    /// The `get_entity_states` requests that wait for a connect, oldest first, see
+    /// [`Controller::hold_states`].
+    held_states: Vec<HeldStates>,
+    /// The id of the last held request.
+    last_held: u64,
 }
 
 impl Controller {
@@ -224,6 +229,8 @@ impl Controller {
             devices: HashMap::default(),
             entities: HashMap::default(),
             voice_sessions: HashMap::default(),
+            held_states: Vec::new(),
+            last_held: 0,
         }
     }
 
@@ -480,16 +487,7 @@ mod tests {
                 let cfg = device();
                 let key: Arc<str> = cfg.key.as_str().into();
                 let addr = Context::<AppleTvActor>::new().address();
-                self.devices.insert(
-                    key.clone(),
-                    Device {
-                        cfg,
-                        addr,
-                        status: DeviceStatus::Disconnected,
-                        wanted: false,
-                        cfg_version: 0,
-                    },
-                );
+                self.devices.insert(key.clone(), Device::new(cfg, addr));
                 Some(key)
             }
         }
@@ -560,6 +558,18 @@ mod tests {
                 Some(json!({ "entity_ids": [entity_id] })),
             )
             .await;
+        }
+
+        /// The device ends its connect, as the actor reports it. No state changes. After it, a
+        /// `get_entity_states` request does not wait for the device.
+        async fn end_connect(controller: &Addr<Controller>, key: &Arc<str>) {
+            let connected = DeviceEvent::Status {
+                key: key.clone(),
+                status: DeviceStatus::Connected,
+            };
+            controller.send(connected).await.expect("send");
+            let settled = DeviceEvent::Settled { key: key.clone() };
+            controller.send(settled).await.expect("send");
         }
 
         /// One Remote with a device.
@@ -1232,6 +1242,7 @@ mod tests {
                     .is_none(),
                 "the controller sends the response itself"
             );
+            end_connect(&controller, &key).await;
 
             let response = controller.send(R2RequestMsg {
                 ws_id: "a".into(),
@@ -1262,6 +1273,98 @@ mod tests {
                 json!({ "kind": "resp", "req_id": 7, "msg": "entity_states", "code": 200, "msg_data": [] }),
                 resp
             );
+        }
+
+        /// The request comes while the device connects: the answer waits for the states of the
+        /// connection, and no event is sent for them.
+        #[actix::test]
+        async fn entity_states_request_during_a_connect_gets_the_new_states() {
+            let (controller, key, a) = single("states-hold").await;
+            let player = EntityKind::MediaPlayer.entity_id(&key);
+            controller
+                .send(change(&key, "UNAVAILABLE"))
+                .await
+                .expect("send");
+            subscribe(&controller, "a", &player).await;
+            let response = controller.send(R2RequestMsg {
+                ws_id: "a".into(),
+                req_id: 7,
+                request: R2Request::GetEntityStates,
+                msg_data: None,
+            });
+            assert!(response.await.expect("send").expect("ok").is_none());
+            settle(&controller, &[&a]).await;
+            assert_eq!(None, position(&a, |m| m["req_id"] == 7), "held");
+
+            let connected = DeviceEvent::Status {
+                key: key.clone(),
+                status: DeviceStatus::Connected,
+            };
+            controller.send(connected).await.expect("send");
+            controller.send(change(&key, "ON")).await.expect("send");
+            settle(&controller, &[&a]).await;
+            assert_eq!(None, position(&a, |m| m["req_id"] == 7), "held");
+            let settled = DeviceEvent::Settled { key: key.clone() };
+            controller.send(settled).await.expect("send");
+            settle(&controller, &[&a]).await;
+            let response = a
+                .lock()
+                .expect("lock")
+                .iter()
+                .find(|m| m["kind"] == "resp" && m["req_id"] == 7)
+                .cloned()
+                .expect("response");
+            assert_eq!("entity_states", response["msg"]);
+            assert_eq!("ON", response["msg_data"][0]["attributes"]["state"]);
+            assert_eq!(Vec::<Value>::new(), changes(&a, &player), "no event");
+        }
+
+        /// A request in standby wakes the Remote and is held while the device connects again.
+        /// Its answer has the changes from the standby and from the hold, and clears them.
+        #[actix::test]
+        async fn entity_states_request_in_standby_waits_for_the_connect() {
+            let (controller, key, a) = single("states-hold-standby").await;
+            let player = EntityKind::MediaPlayer.entity_id(&key);
+            subscribe(&controller, "a", &player).await;
+            request(&controller, "a", R2Request::GetEntityStates).await;
+            end_connect(&controller, &key).await;
+            event(&controller, "a", R2Event::EnterStandby).await;
+            let disconnected = DeviceEvent::Status {
+                key: key.clone(),
+                status: DeviceStatus::Disconnected,
+            };
+            controller.send(disconnected).await.expect("send");
+            controller
+                .send(change(&key, "PLAYING"))
+                .await
+                .expect("send");
+            settle(&controller, &[&a]).await;
+            let before = a.lock().expect("lock").len();
+
+            let response = controller.send(R2RequestMsg {
+                ws_id: "a".into(),
+                req_id: 9,
+                request: R2Request::GetEntityStates,
+                msg_data: None,
+            });
+            assert!(response.await.expect("send").expect("ok").is_none());
+            controller.send(change(&key, "PAUSED")).await.expect("send");
+            settle(&controller, &[&a]).await;
+            assert_eq!(before, a.lock().expect("lock").len(), "held, no event");
+
+            let settled = DeviceEvent::Settled { key: key.clone() };
+            controller.send(settled).await.expect("send");
+            settle(&controller, &[&a]).await;
+            let sent = a.lock().expect("lock")[before..].to_vec();
+            assert_eq!(1, sent.len(), "{sent:?}");
+            assert_eq!(json!(9), sent[0]["req_id"]);
+            assert_eq!("entity_states", sent[0]["msg"]);
+            assert_eq!("PAUSED", sent[0]["msg_data"][0]["attributes"]["state"]);
+
+            // The answer had the missed state.
+            event(&controller, "a", R2Event::ExitStandby).await;
+            settle(&controller, &[&a]).await;
+            assert_eq!(Vec::<Value>::new(), changes(&a, &player));
         }
 
         #[actix::test]
@@ -1295,6 +1398,7 @@ mod tests {
                 request(&controller, ws_id, R2Request::GetEntityStates).await;
                 request(&controller, ws_id, R2Request::SubscribeEvents).await;
             }
+            end_connect(&controller, &key).await;
             event(&controller, "a", R2Event::EnterStandby).await;
             controller.send(change(&key, "ON")).await.expect("send");
             controller
@@ -1491,6 +1595,7 @@ mod tests {
             let player = EntityKind::MediaPlayer.entity_id(&key);
             request(&controller, "a", R2Request::GetEntityStates).await;
             subscribe(&controller, "a", &player).await;
+            end_connect(&controller, &key).await;
             event(&controller, "a", R2Event::EnterStandby).await;
             controller
                 .send(change(&key, "PLAYING"))
@@ -1516,6 +1621,7 @@ mod tests {
                 data(json!([])),
             )
             .await;
+            end_connect(&controller, &key).await;
             request(&controller, "a", R2Request::GetEntityStates).await;
             let response = request_data(
                 &controller,

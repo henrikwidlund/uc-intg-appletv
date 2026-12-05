@@ -208,6 +208,19 @@ sequenceDiagram
   `disconnect`. Then it gets the current state of each stale subscribed entity once. If the
   request is `get_entity_states`, its answer holds them. The other stale entities are sent when
   the Remote subscribes them.
+- Each `entity_change` of a select or sensor has its `state`, if the cache has one: the
+  controller adds it from the cache (`add_cached_state`). The first attributes of an entity get
+  no added `state`. The state tells only whether the device is connected. It changes seldom, so
+  a Remote that lost that event gets the state with the next value.
+- A `get_entity_states` request waits while a device that the Remote uses connects
+  (`Controller::answer_states`). The actor sends `DeviceEvent::Settled` when a connect has ended
+  while a connection is wanted, with or without a connection, after the states of that end. It
+  also sends it when a missing protocol connects later. Then the request is answered, or after
+  2 seconds at the latest (`STATES_WAIT`). While its request waits, the Remote gets no
+  `entity_change` event for a change of a device that it waits for: the answer holds the states.
+  A Remote without subscriptions uses no device: its request does not wait. A later request of
+  the same Remote waits behind a held one, so that the answers keep their order. The limits are
+  listed at `Controller::hold_states`.
 - Lists of entity states (the states that the Remote reads, a new subscription and the missed
   states) go out in this order: media players, then remotes, then the other entities. In each
   group: devices in list order, then entity id.

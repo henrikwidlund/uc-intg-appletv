@@ -185,12 +185,26 @@ impl AppleTvActor {
         self.endpoints = None;
         self.lost_connection(ctx);
         self.set_status(DeviceStatus::AuthError);
+        if self.want {
+            self.settled();
+        }
     }
 
     /// A connect failed for another reason. It is tried again later.
     pub(super) fn connect_failed(&mut self, ctx: &mut Context<Self>) {
         self.lost_connection(ctx);
+        if self.want {
+            self.settled();
+        }
         self.schedule_reconnect(ctx);
+    }
+
+    /// Tell the controller that a connect has ended and that the states of that end are sent,
+    /// see [`DeviceEvent::Settled`].
+    fn settled(&self) {
+        self.controller.do_send(DeviceEvent::Settled {
+            key: self.key.clone(),
+        });
     }
 
     /// Log the new handle. Returns the endpoints for the MRP join and `keep_companion`.
@@ -323,6 +337,8 @@ impl AppleTvActor {
         }
         self.first_state_wait(np_known, ctx);
         self.emit(dirty);
+        // After the connection states. `read_power` above can send a power change before them.
+        self.settled();
 
         self.scan_outputs(ctx);
         self.timers.poll = Some(ctx.run_interval(POLL_INTERVAL, Self::poll));
