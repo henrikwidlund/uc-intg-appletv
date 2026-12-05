@@ -13,7 +13,7 @@ flowchart LR
         art["Artwork in memory<br/>server/artwork.rs"]
         ctrl["Controller actor<br/>controller/*<br/>sessions, operation mode,<br/>setup, entity state cache"]
         store[("config.json, settings.json,<br/>cache_*.json<br/>config_store.rs")]
-        dev["AppleTvActor<br/>one per Apple TV<br/>device/actor.rs"]
+        dev["AppleTvActor<br/>one per Apple TV<br/>device/actor/"]
         disc["Discovery<br/>device/discovery.rs"]
     end
     ratv["ratv library<br/>Companion + MRP"]
@@ -125,7 +125,7 @@ stateDiagram-v2
 
 ## Device connection
 
-`DeviceStatus` in `src/device/mod.rs`, changed by `AppleTvActor` in `src/device/actor.rs`.
+`DeviceStatus` in `src/device/mod.rs`, changed by `AppleTvActor` in `src/device/actor/`.
 
 ```mermaid
 stateDiagram-v2

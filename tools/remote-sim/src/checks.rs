@@ -6049,10 +6049,17 @@ mod tests {
     /// Each text is written as it is in the source, with its format placeholders.
     #[test]
     fn driver_texts_are_in_the_driver_source() {
-        let actor = (
-            "src/device/actor.rs",
-            include_str!("../../../src/device/actor.rs"),
-        );
+        let actor_src = [
+            include_str!("../../../src/device/actor/mod.rs"),
+            include_str!("../../../src/device/actor/artwork.rs"),
+            include_str!("../../../src/device/actor/connect.rs"),
+            include_str!("../../../src/device/actor/playing.rs"),
+            include_str!("../../../src/device/actor/run.rs"),
+            include_str!("../../../src/device/actor/siri.rs"),
+        ]
+        .map(code_part)
+        .join("\n");
+        let actor = ("src/device/actor/", actor_src.as_str());
         let connection = (
             "src/server/ws/connection.rs",
             include_str!("../../../src/server/ws/connection.rs"),
