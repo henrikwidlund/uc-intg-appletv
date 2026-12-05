@@ -327,6 +327,8 @@ The release build for the Remote uses the [UCR2 toolchain](https://github.com/un
 See `.github/workflows/build.yml`. A tag like `v1.2.3` creates a GitHub release with the archive
 for the Remote and binaries for Linux, macOS and Windows, for amd64 and arm64.
 A tag with `-`, like `v1.2.3-beta.1`, creates a pre-release.
+Push the tag with git and let the workflow create the release. Do not publish the release in
+the GitHub release page: a published release takes no new files, so the workflow cannot add them.
 The tag needs a section for its version, without the `v`, in `CHANGELOG.md`. Without it, the
 build and the GitHub release stop. Docker images are still pushed.
 The commit of the tag must be on `main`. If it is not, nothing is released and no Docker image is

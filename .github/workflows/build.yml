@@ -331,7 +331,7 @@ jobs:
           draft: true
           # Tags with a suffix, for example v0.1.0-beta.1, are pre-releases.
           prerelease: ${{ contains(github.ref_name, '-') }}
-          # From the changelog job. It replaces text that was typed in the GitHub release page.
+          # From the changelog job.
           body_path: release-notes.md
           files: |
             *.tar.gz
