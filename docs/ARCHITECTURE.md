@@ -138,7 +138,7 @@ stateDiagram-v2
     Connecting --> AuthError: pairing not valid
     Connected --> Disconnected: Disconnect [waits up to 2 s for a running command]
     Connected --> Disconnected: all protocols closed [reconnect timer]
-    Connected --> Connecting: 3 command timeouts in 60 s
+    Connected --> Connecting: 3 timeouts in 60 s
     Connected --> Connecting: new pairing, address or ids
     AuthError --> Connecting: Connect, or new pairing, address or ids while wanted
     AuthError --> Disconnected: new pairing, address or ids while not wanted

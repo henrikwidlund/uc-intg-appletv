@@ -87,7 +87,8 @@ const FIRST_STATE_WAIT: Duration = Duration::from_secs(1);
 const NETWORK_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 /// Longest time to retry fast while the network is not ready. Then the normal delay is used.
 const NETWORK_RETRY_TIMEOUT: Duration = Duration::from_secs(3);
-/// Command timeouts in [`COMMAND_TIMEOUT_WINDOW`] after which the connection is made again.
+/// Timeouts of commands and state reads in [`COMMAND_TIMEOUT_WINDOW`] after which the connection
+/// is made again.
 const MAX_COMMAND_TIMEOUTS: usize = 3;
 const COMMAND_TIMEOUT_WINDOW: Duration = Duration::from_secs(60);
 /// A connection that stayed up this long resets the reconnect delay.
@@ -453,6 +454,8 @@ pub struct AppleTvActor {
     /// `companion_gen` of the connection that reported the Apple TV asleep. `None` if the last
     /// known state is not asleep.
     asleep_gen: Option<u64>,
+    /// [`Self::generation`] at the start of the running [`Self::refresh`]. `None` if none runs.
+    refreshing: Option<u64>,
     /// When the chapter timer fires.
     chapter_due: Option<Instant>,
     /// Time of the last app launch through the driver.
@@ -477,7 +480,7 @@ pub struct AppleTvActor {
     expected_power: Option<Power>,
     /// End of the fast retries while the network is not ready.
     network_retry_end: Option<Instant>,
-    /// Times of the last command timeouts.
+    /// Times of the last timeouts of commands and state reads.
     command_timeouts: VecDeque<Instant>,
 }
 
@@ -528,6 +531,7 @@ impl AppleTvActor {
             home: None,
             home_dropped: false,
             asleep_gen: None,
+            refreshing: None,
             chapter_due: None,
             launched_at: None,
             shown_file: None,
@@ -847,6 +851,14 @@ impl AppleTvActor {
             });
             let h = spawn_stream(ctx, events);
             replace_handle(ctx, &mut self.timers.companion, h);
+            // ratv decides this once for each Companion connection.
+            if !companion.refresh_checks_connection() {
+                debug!(
+                    "[{}] no fetch answer in time at the connect: a state read does not check \
+                     the connection",
+                    self.cfg.name
+                );
+            }
         }
 
         let mrp_open = tv.is_open(Protocol::Mrp);
@@ -1103,6 +1115,7 @@ impl AppleTvActor {
         self.missing_network_end = None;
         self.end_mrp_join();
         self.artwork_after_mrp = false;
+        self.refreshing = None;
         // No `..`: a new timer field must be handled here. The reconnect timer stays.
         let Timers {
             reconnect,
@@ -1259,7 +1272,7 @@ impl AppleTvActor {
         true
     }
 
-    /// Connect again if too many commands timed out in a short time.
+    /// Connect again if too many commands or state reads timed out in a short time.
     ///
     /// The connection can look open while one protocol does not answer.
     /// Commands that work do not reset the count, because they can use the other protocol.
@@ -1278,7 +1291,7 @@ impl AppleTvActor {
             return;
         }
         warn!(
-            "[{}] {MAX_COMMAND_TIMEOUTS} command timeouts in {} s, {}",
+            "[{}] {MAX_COMMAND_TIMEOUTS} timeouts in {} s, {}",
             self.cfg.name,
             COMMAND_TIMEOUT_WINDOW.as_secs(),
             if self.want { "reconnecting" } else { "closing" }
@@ -1622,7 +1635,7 @@ impl AppleTvActor {
         let mut dirty = self.s.set_power(state.into());
         // tvOS wakes to the Home Screen. The app that owns now playing keeps its item and its
         // media control flags, so the flags do not show the Home Screen. Without a playback
-        // state there is no item to clear.
+        // state nothing shows as paused.
         if woke && self.home.is_none() && self.s.state.is_some_and(|s| s != PlaybackState::Playing)
         {
             debug!(
@@ -1633,6 +1646,51 @@ impl AppleTvActor {
             dirty |= self.clear_for_home(ctx, Some(item));
         }
         self.emit(dirty);
+        // After the clear: the answers go through the rules of the clear.
+        if woke {
+            self.refresh(ctx, "the Apple TV woke");
+        }
+    }
+
+    /// Ask the Apple TV for now playing and the media control flags again. The answers come as
+    /// watch changes and events. One request runs at a time. For the result, see
+    /// [`Self::refresh_done`].
+    fn refresh(&mut self, ctx: &mut Context<Self>, why: &str) {
+        if self.refreshing.is_some() || self.status != DeviceStatus::Connected {
+            return;
+        }
+        let Some(tv) = self.tv.clone() else { return };
+        debug!("[{}] {why}: reading the state again", self.cfg.name);
+        let generation = self.generation;
+        self.refreshing = Some(generation);
+        ctx.spawn(
+            async move { tv.refresh().await }
+                .into_span(self)
+                .map(move |result, act, ctx| act.refresh_done(ctx, generation, result)),
+        );
+    }
+
+    /// The [`Self::refresh`] that started at `generation` ended. A timeout that ratv reports
+    /// counts like a command timeout, if the handle is still the same. ratv reports one error:
+    /// a closed protocol can hide a timeout of the other one.
+    fn refresh_done(
+        &mut self,
+        ctx: &mut Context<Self>,
+        generation: u64,
+        result: Result<(), ratv::Error>,
+    ) {
+        // After a `close`, the result belongs to an old connection.
+        if self.refreshing != Some(generation) {
+            return;
+        }
+        self.refreshing = None;
+        if let Err(e) = result {
+            // One protocol can have answered.
+            debug!("[{}] state not fully read again: {e}", self.cfg.name);
+            if self.generation == generation && crate::errors::timed_out(&e) {
+                self.command_timed_out(ctx);
+            }
+        }
     }
 
     fn update_now_playing(&mut self, ctx: &mut Context<Self>) -> Dirty {
@@ -1808,9 +1866,10 @@ impl AppleTvActor {
         flags
     }
 
-    /// Returns `true` if an app shows a player, also when it is paused. ratv keeps the last media
-    /// control flags of Companion, also those sent during the connect. `false` without an open
-    /// Companion connection or if the device did not send the flags.
+    /// Returns `true` if the app that owns now playing has media controls, also when it is
+    /// paused. It can stay `true` while the app is behind the Home Screen. ratv keeps the last
+    /// media control flags of Companion, also those sent during the connect. `false` without an
+    /// open Companion connection or if the device did not send the flags.
     fn player_shown(&self) -> bool {
         self.tv
             .as_ref()
@@ -1818,7 +1877,7 @@ impl AppleTvActor {
             .is_some_and(|f| !f.is_empty())
     }
 
-    /// An app has new media controls: show now playing.
+    /// The media control flags came: show now playing if they end the clear.
     fn leave_home(&mut self, ctx: &mut Context<Self>) {
         if self
             .home
@@ -3006,7 +3065,13 @@ impl Handler<Connect> for AppleTvActor {
     type Result = ();
 
     fn handle(&mut self, _: Connect, ctx: &mut Self::Context) {
+        // A Remote wants the device, for example after it woke. An open connection can have
+        // missed changes, or the Apple TV does not answer on it.
+        let connected = self.status == DeviceStatus::Connected;
         self.start_connect(ctx);
+        if connected {
+            self.refresh(ctx, "connect asked");
+        }
     }
 }
 
@@ -4613,6 +4678,63 @@ pub(super) mod tests {
                     act.s.title = Some("old".into());
                     act.set_attention(ctx, Awake);
                     assert_eq!(Some("old"), act.s.title.as_deref(), "older connection");
+                },
+            ))
+            .await
+            .expect("send");
+    }
+
+    /// Without a connection nothing is asked. A close resets the flag of a running request.
+    #[actix::test]
+    async fn refresh_needs_a_connection_and_close_resets_it() {
+        let actor = idle_actor("refresh", None);
+        actor
+            .send(RunCtx(
+                |act: &mut AppleTvActor, ctx: &mut Context<AppleTvActor>| {
+                    act.refresh(ctx, "test");
+                    assert_eq!(None, act.refreshing, "not connected");
+                    act.refreshing = Some(act.generation);
+                    act.close(ctx);
+                    assert_eq!(None, act.refreshing, "closed");
+                },
+            ))
+            .await
+            .expect("send");
+    }
+
+    /// Only the result of the running request counts, and a timeout only on the same handle.
+    #[actix::test]
+    async fn refresh_result_counts_a_timeout_only_on_the_same_handle() {
+        let actor = idle_actor("refresh-done", None);
+        actor
+            .send(RunCtx(
+                |act: &mut AppleTvActor, ctx: &mut Context<AppleTvActor>| {
+                    let no_answer = || Err(ratv::Error::NoAnswer("x"));
+                    let generation = act.generation;
+                    let state = |act: &AppleTvActor| (act.refreshing, act.command_timeouts.len());
+
+                    // A result from before a close, with a newer request running.
+                    act.refreshing = Some(generation + 1);
+                    act.refresh_done(ctx, generation, no_answer());
+                    assert_eq!((Some(generation + 1), 0), state(act), "old result");
+
+                    act.refreshing = Some(generation);
+                    act.refresh_done(ctx, generation, Ok(()));
+                    assert_eq!((None, 0), state(act), "answer");
+
+                    act.refreshing = Some(generation);
+                    act.refresh_done(ctx, generation, Err(ratv::Error::Closed));
+                    assert_eq!((None, 0), state(act), "closed protocol");
+
+                    act.refreshing = Some(generation);
+                    act.refresh_done(ctx, generation, no_answer());
+                    assert_eq!((None, 1), state(act), "no answer");
+
+                    // A new handle came while the request ran.
+                    act.refreshing = Some(generation);
+                    act.generation += 1;
+                    act.refresh_done(ctx, generation, no_answer());
+                    assert_eq!((None, 1), state(act), "new handle");
                 },
             ))
             .await

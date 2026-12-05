@@ -60,8 +60,8 @@ One pairing with one PIN covers all features.
   only mute toggle and does not report the mute state.
 - More selects and sensors. The built-in integration has only the app and the audio output.
 - A hold time and a delay for remote commands. The built-in integration has only repeat.
-- Playback updates come only when the Apple TV sends them. The built-in integration also asks the
-  Apple TV every 10 seconds what plays.
+- Playback updates come when the Apple TV sends them. The driver asks only when the Remote or the
+  Apple TV wakes. The built-in integration also asks the Apple TV every 10 seconds what plays.
 - Entities keep their state while the Remote sleeps. They do not show as unavailable when it wakes
   up.
 - Backup and restore of the configuration, and _Pair selected device again_ in the setup.
@@ -274,7 +274,7 @@ MRP (Media Remote Protocol) gives most of the playback data.
   After that, the command is dropped.
 - The driver connects Companion first. Commands wait at most 0.5 seconds for MRP. Siri in the
   _MRP only_ mode waits for the MRP connect, also at most 10 seconds.
-- If 3 commands time out within 60 seconds, the driver connects again.
+- If 3 commands or state reads time out within 60 seconds, the driver connects again.
 
 ### Log format
 

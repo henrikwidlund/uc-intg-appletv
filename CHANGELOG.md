@@ -11,6 +11,10 @@ it. Releases up to `v0.0.2-pre12` have their notes only on GitHub.
 
 ## [Unreleased]
 
+### Changed
+
+- The playing item is read again when the Remote or the Apple TV wakes.
+
 ### Fixed
 
 - The old paused item is cleared in more cases when the Apple TV wakes from sleep.

@@ -138,7 +138,7 @@ pub enum DeviceEvent {
     Accepted(Reply),
 }
 
-/// Connect, and stay connected.
+/// Connect, and stay connected. If connected, read the state again.
 #[derive(Debug, Message)]
 #[rtype(result = "()")]
 pub struct Connect;
