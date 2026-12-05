@@ -260,7 +260,8 @@ fn hold(params: Option<&Map<String, Value>>) -> Duration {
 }
 
 /// Hold the key of `action` for `hold`. Actions without a key are not changed. `hold` does not
-/// apply to the volume keys and `PLAY_PAUSE_KEY`: see [`Action::key`].
+/// apply to the volume keys and `PLAY_PAUSE_KEY`: see [`Action::key`]. For a hold action, `hold`
+/// replaces its time.
 fn with_hold(action: Action, hold: Duration) -> Action {
     match action.key() {
         Some(key) if !hold.is_zero() => Action::Hold(key, hold),
@@ -396,6 +397,23 @@ mod tests {
         let p = params(json!({ "command": "CONTEXT_MENU" }));
         let run = command("send_cmd", Some(&p)).expect("ok");
         assert_eq!(vec![Action::ContextMenu], run.actions);
+    }
+
+    #[test]
+    fn play_pause_hold() {
+        let p = params(json!({ "command": "PLAY_PAUSE_HOLD" }));
+        let run = command("send_cmd", Some(&p)).expect("ok");
+        assert_eq!(
+            vec![Action::Hold(Key::PlayPause, Duration::from_secs(1))],
+            run.actions
+        );
+        assert!(run.is_long());
+        // `hold` sets another time.
+        let p = params(json!({ "command": "PLAY_PAUSE_HOLD", "hold": 2000 }));
+        assert_eq!(
+            vec![Action::Hold(Key::PlayPause, Duration::from_secs(2))],
+            command("send_cmd", Some(&p)).expect("ok").actions
+        );
     }
 
     #[test]

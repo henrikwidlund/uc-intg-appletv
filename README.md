@@ -36,8 +36,8 @@ Contents:
 
 - **Media player**: power, playback, seek, fast forward and rewind, skip, chapters, volume and mute,
   repeat and shuffle, audio track and subtitles, navigation, swipes, channel up and down, Guide,
-  Context Menu, App Switcher, Control Center, Screensaver, like and dislike, app list,
-  audio outputs, browse (apps and Up Next) and play media.
+  Context Menu, Play/Pause hold, App Switcher, Control Center, Screensaver, like and dislike,
+  app list, audio outputs, browse (apps and Up Next) and play media.
   It shows title, artist, album, artwork, position, duration and media type.
 - **Remote**: buttons, hold, repeat and button sequences. It has a UI page with App Switcher,
   Screensaver, Control Center and Guide.

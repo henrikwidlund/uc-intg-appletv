@@ -40,6 +40,8 @@ pub enum SimpleCommand {
     Play,
     Pause,
     PlayPauseKey,
+    /// Hold the Play/Pause key for 1 s. Some apps open a menu for the focused item.
+    PlayPauseHold,
     Like,
     Dislike,
     NextChapter,
@@ -492,6 +494,7 @@ const fn simple_command(cmd: SimpleCommand) -> Action {
         SimpleCommand::Play => Action::Play,
         SimpleCommand::Pause => Action::Pause,
         SimpleCommand::PlayPauseKey => Action::PlayPauseKey,
+        SimpleCommand::PlayPauseHold => Action::Hold(Key::PlayPause, Duration::from_secs(1)),
         SimpleCommand::Like => Action::Like,
         SimpleCommand::Dislike => Action::Dislike,
         SimpleCommand::NextChapter => Action::NextChapter,
@@ -630,6 +633,10 @@ mod tests {
         assert_eq!(
             Action::ContextMenu,
             command("context_menu", None).expect("ok")
+        );
+        assert_eq!(
+            Action::Hold(Key::PlayPause, Duration::from_secs(1)),
+            command("PLAY_PAUSE_HOLD", None).expect("ok")
         );
         assert!(command("TOP_MENU", None).is_err());
         assert_eq!(

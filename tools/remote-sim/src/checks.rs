@@ -60,7 +60,7 @@ const SENSORS: [&str; 13] = [
 ];
 
 /// Simple commands of the media player.
-const SIMPLE_COMMANDS: [&str; 20] = [
+const SIMPLE_COMMANDS: [&str; 21] = [
     "APP_SWITCHER",
     "SCREENSAVER",
     "CONTROL_CENTER",
@@ -77,6 +77,7 @@ const SIMPLE_COMMANDS: [&str; 20] = [
     "PLAY",
     "PAUSE",
     "PLAY_PAUSE_KEY",
+    "PLAY_PAUSE_HOLD",
     "LIKE",
     "DISLIKE",
     "NEXT_CHAPTER",
