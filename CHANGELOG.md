@@ -11,6 +11,8 @@ it. Releases up to `v0.0.2-pre12` have their notes only on GitHub.
 
 ## [Unreleased]
 
+## [0.0.2-pre15] - 2026-12-05
+
 ### Changed
 
 - The playing item is read again when the Remote or the Apple TV wakes.
@@ -85,3 +87,8 @@ it. Releases up to `v0.0.2-pre12` have their notes only on GitHub.
 
 - Dependency updates that fix known vulnerabilities.
 - The Docker build leaves out local configuration and pairing credentials.
+
+[Unreleased]: https://github.com/henrikwidlund/uc-intg-denonmarantz/compare/v0.0.1...HEAD
+[0.0.2-pre15]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.2-pre15
+[0.0.2-pre14]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.2-pre14
+[0.0.2-pre13]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.2-pre13
