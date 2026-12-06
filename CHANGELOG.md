@@ -12,6 +12,8 @@ on GitHub. There is no release `v0.0.2-pre16`.
 
 ## [Unreleased]
 
+## [0.0.2-pre18] - 2026-12-06
+
 ### Changed
 
 - Log lines in the log of the Remote have no level name in the text. The level is shown once, as
@@ -107,7 +109,8 @@ on GitHub. There is no release `v0.0.2-pre16`.
 - Dependency updates that fix known vulnerabilities.
 - The Docker build leaves out local configuration and pairing credentials.
 
-[Unreleased]: https://github.com/henrikwidlund/uc-intg-appletv/compare/v0.0.2-pre17...HEAD
+[Unreleased]: https://github.com/henrikwidlund/uc-intg-appletv/compare/v0.0.2-pre18...HEAD
+[0.0.2-pre18]: https://github.com/henrikwidlund/uc-intg-appletv/releases/tag/v0.0.2-pre18
 [0.0.2-pre17]: https://github.com/henrikwidlund/uc-intg-appletv/releases/tag/v0.0.2-pre17
 [0.0.2-pre15]: https://github.com/henrikwidlund/uc-intg-appletv/releases/tag/v0.0.2-pre15
 [0.0.2-pre14]: https://github.com/henrikwidlund/uc-intg-appletv/releases/tag/v0.0.2-pre14
