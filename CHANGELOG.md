@@ -6,8 +6,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 A release takes the text of its section as release notes. This text replaces text that was typed
 on the GitHub release page. Before a release, rename `[Unreleased]` to the version without the
-`v`, for example `[0.0.2-pre13] - 2026-12-02`. Then add a new empty `[Unreleased]` section above
-it. Releases up to `v0.0.2-pre12` have their notes only on GitHub.
+`v`, for example `[0.0.2-pre13] - 2026-12-04`. Then add a new empty `[Unreleased]` section above
+it. A section without text stops the release. Releases up to `v0.0.2-pre12` have their notes only
+on GitHub. There is no release `v0.0.2-pre16`.
 
 ## [Unreleased]
 
@@ -100,8 +101,8 @@ it. Releases up to `v0.0.2-pre12` have their notes only on GitHub.
 - Dependency updates that fix known vulnerabilities.
 - The Docker build leaves out local configuration and pairing credentials.
 
-[Unreleased]: https://github.com/henrikwidlund/uc-intg-denonmarantz/compare/v0.0.2-pre17...HEAD
-[0.0.2-pre17]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.2-pre17
-[0.0.2-pre15]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.2-pre15
-[0.0.2-pre14]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.2-pre14
-[0.0.2-pre13]: https://github.com/henrikwidlund/uc-intg-denonmarantz/releases/tag/v0.0.2-pre13
+[Unreleased]: https://github.com/henrikwidlund/uc-intg-appletv/compare/v0.0.2-pre17...HEAD
+[0.0.2-pre17]: https://github.com/henrikwidlund/uc-intg-appletv/releases/tag/v0.0.2-pre17
+[0.0.2-pre15]: https://github.com/henrikwidlund/uc-intg-appletv/releases/tag/v0.0.2-pre15
+[0.0.2-pre14]: https://github.com/henrikwidlund/uc-intg-appletv/releases/tag/v0.0.2-pre14
+[0.0.2-pre13]: https://github.com/henrikwidlund/uc-intg-appletv/releases/tag/v0.0.2-pre13

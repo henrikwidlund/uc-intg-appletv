@@ -21,7 +21,7 @@ flowchart LR
 
     mdns -. "driver found" .-> remote
     remote <-- "WebSocket: requests, responses, events" --> ws
-    remote -- "GET /artwork/{device}/{file}" --> art
+    remote -- "GET /artwork/{device}/{name}" --> art
     ws <--> ctrl
     ctrl <--> store
     dev -- "save cache" --> store
@@ -36,8 +36,8 @@ flowchart LR
 
 - The controller connects a device when an awake Remote uses one of its entities. It
   disconnects the device when no awake Remote uses it.
-- A command also starts a connect. That connection stays until a Remote goes to standby or
-  leaves.
+- A command also starts a connect. That connection stays until a Remote goes to standby,
+  sends `disconnect` or leaves.
 - Device actors push changed attributes. The controller compares them with its cache and sends
   `entity_change` events to the Remotes that subscribed to the entity and are not in standby.
 - `config.json` holds the devices and pairing keys, `settings.json` the setup options. A
@@ -131,7 +131,9 @@ stateDiagram-v2
 stateDiagram-v2
     [*] --> Disconnected
     Disconnected --> Connecting: Connect, command, reconnect timer
+    Disconnected --> Connecting: new pairing, address or ids while wanted
     Connecting --> Connected: connected
+    Connecting --> Connecting: new pairing, address or ids [connect starts again]
     Connecting --> Disconnected: failed, not found [reconnect timer]
     Connecting --> Disconnected: Disconnect
     Connecting --> Connecting: network not ready [retry every 50 ms, up to 3 s]
@@ -148,6 +150,8 @@ stateDiagram-v2
   `Connect` or a command that comes while the device is disconnected, at a new pairing, address
   or ids, and after a connection that stayed up for 60 s. The timer runs only while the device
   is wanted.
+- A reconnect after 3 timeouts, or after a new pairing, address or ids, closes the connection
+  first. The status is `Disconnected` for a short time and the entities become unavailable.
 - `Connected` can have only one protocol open. The actor tries to connect the missing protocol
   again and keeps the status.
 - With the MRP join, Companion connects first and the status becomes `Connected`. MRP connects
@@ -159,7 +163,9 @@ stateDiagram-v2
   dropped (a running request can hold one), ratv closes the connection cleanly in the
   background, in at most 1 s, while the tokio runtime runs. At driver exit the runtime
   stops, so open connections close without a clean close.
-- `AuthError` stays after a `Disconnect`. There is no reconnect until the next `Connect`.
+- `AuthError` stays after a `Disconnect`. There is no reconnect until the next `Connect` or a
+  new pairing, address or ids. A command in `AuthError` starts no connect and is refused with an
+  error.
 - While one device is in `AuthError`, the driver device state is `ERROR`.
 
 ## Entity command
@@ -196,6 +202,8 @@ sequenceDiagram
 - ratv reports changes through watch channels and events. `AppleTvActor` updates its `Snapshot`
   and marks what changed with `Dirty` flags. `emit` builds the attributes of the entities that the
   flags touch and sends them as `DeviceEvent::Changes`.
+- The actor also reads the lists of apps, accounts and AirPlay devices every 5 minutes, and reads
+  the state again at a `Connect` while it is connected.
 - The controller compares the attributes with its cache (`diff`), sends only the changed ones as
   `entity_change` and stores them in the cache (`apply_changes`). `media_position_updated_at` is
   sent only with a new position, duration or state.

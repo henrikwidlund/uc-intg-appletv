@@ -69,11 +69,12 @@ Describe breaking changes in the PR and explain why they are needed.
     cargo audit
     cargo audit --file tools/remote-sim/Cargo.lock
     ```
-    - All checks must pass.
+    - All checks must pass. CI sets `RUSTFLAGS="-D warnings"`, so a compiler warning also fails
+      the test and coverage steps there.
     - Add the changes for users to `CHANGELOG.md` under `[Unreleased]`: one short line each, in
       words that users of the Remote understand.
-    - Commit new files in `proptest-regressions/`. A property test that fails writes the case
-      there, and the test runs it first after that.
+    - Commit new files in `proptest-regressions/`. A property test that fails makes this folder
+      and writes the case there, and the test runs it first after that.
 7. Create a PR against the **main** branch.
     - Describe the issue or improvement, the type of change and linked issues.
     - Check that all CI checks pass.

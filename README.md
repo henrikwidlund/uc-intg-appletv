@@ -45,7 +45,7 @@ Contents:
   speed, shuffle and repeat.
 - **Sensors**: app, audio output, audio language, subtitles, playback speed, shuffle and repeat
   (the same values as the selects), episode, genre, content rating, audio format, live content and
-  volume control.
+  volume control. The playback speed sensor also shows the speed when the select is empty.
 - **Voice assistant**: Siri with the voice button of the Remote.
 
 One pairing with one PIN covers all features.
@@ -60,8 +60,9 @@ One pairing with one PIN covers all features.
   only mute toggle and does not report the mute state.
 - More selects and sensors. The built-in integration has only the app and the audio output.
 - A hold time and a delay for remote commands. The built-in integration has only repeat.
-- Playback updates come when the Apple TV sends them. The driver asks only when the Remote or the
-  Apple TV wakes. The built-in integration also asks the Apple TV every 10 seconds what plays.
+- Playback updates come when the Apple TV sends them. The driver asks for playback data only when
+  the Remote or the Apple TV wakes. It reads the lists of apps, accounts and AirPlay devices every
+  5 minutes. The built-in integration also asks the Apple TV every 10 seconds what plays.
 - Entities keep their state while the Remote sleeps. They do not show as unavailable when it wakes
   up.
 - Backup and restore of the configuration, and _Pair selected device again_ in the setup.
@@ -92,13 +93,17 @@ from one integration to the other.
 
 ## Install on the Remote
 
-1. Download `uc-intg-appletv-rs-<version>-aarch64.tar.gz` from the [releases](https://github.com/henrikwidlund/uc-intg-appletv/releases).
+1. Download `uc-intg-appletv-rs-<tag>-aarch64.tar.gz`, for example
+   `uc-intg-appletv-rs-v1.2.3-aarch64.tar.gz`, from the
+   [releases](https://github.com/henrikwidlund/uc-intg-appletv/releases).
 2. Web configurator: Integrations > Add new > Install custom. Choose the file.
 3. Start the setup of _Apple TV (Rust)_. On the _Restore_ page, leave _Restore from backup_ off.
 4. Leave the IP address empty to search the network.
 5. Choose the Apple TV and enter the PIN that the TV shows.
 
-Start the setup again to add, remove, configure or pair a device again.
+Start the setup again to add, delete or configure a device, to pair it again, or to reset the
+configuration. _Reset configuration and reconfigure_ starts a new setup. When an Apple TV is
+paired in it, all other devices are removed.
 
 ### Update
 
@@ -117,13 +122,20 @@ For each Apple TV, on the page where you choose it and in _Configure selected de
   AirPlay outputs that play with the Apple TV, and the volume shows their average. Turn it off to
   change only the Apple TV.
 
-For the driver, on the _Restore_ page of a new setup, or when you run the setup again (then choose
-_Save settings_):
+_Configure selected device_ has two more fields:
+
+- _Apple TV on the network_ links the configured device to an Apple TV that the search found.
+- _IP address (optional)_: leave it empty to find the Apple TV by search.
+
+For the driver, on the _Restore_ page of a new setup, or when you run the setup again:
 
 - _Debug log_ writes more lines to the log. See [Debug log](#debug-log).
-- _Siri protocol_: keep it at _Auto_. Siri then uses the same protocol as the iPhone remote.
-  _MRP only_ is only for finding errors. See [Network and wake-up](#network-and-wake-up) for the
-  protocols.
+- _Siri protocol_: keep it at _Auto_. Siri then uses Companion, the protocol of the iPhone remote,
+  and MRP only when Companion is not connected. _MRP only_ is only for finding errors. See
+  [Network and wake-up](#network-and-wake-up) for the protocols.
+
+When you run the setup again, these two settings are saved with each action. Choose
+_Save settings_ to change only the settings.
 
 ## Run on a computer
 
@@ -201,8 +213,8 @@ docker run -d --name uc-intg-appletv --network host \
 - Metadata, artwork and playback speeds depend on the app. Many apps send only some of them.
   For example, the Apple TV app sends genre and content rating, and season and episode for shows.
   The Music app sends the genre.
-- The playback speed select is empty when the app does not report speeds or does not allow a speed
-  change.
+- The playback speed select is empty when the app reports no speed other than 1x or does not allow
+  a speed change. Only speeds up to 2x are listed.
 - Fast-forward and rewind depend on the app. In Disney+ they skip forward and back instead.
   HBO Max and Netflix do not support them. Skip works in all three.
 - A button sequence (`send_cmd_sequence`) can have at most 200 presses: the number of entries in
@@ -329,8 +341,8 @@ for the Remote and binaries for Linux, macOS and Windows, for amd64 and arm64.
 A tag with `-`, like `v1.2.3-beta.1`, creates a pre-release.
 Push the tag with git and let the workflow create the release. Do not publish the release in
 the GitHub release page: a published release takes no new files, so the workflow cannot add them.
-The tag needs a section for its version, without the `v`, in `CHANGELOG.md`. Without it, the
-build and the GitHub release stop. Docker images are still pushed.
+The tag needs a section for its version, without the `v`, in `CHANGELOG.md`, and the section needs
+text. Without it, the build and the GitHub release stop. Docker images are still pushed.
 The commit of the tag must be on `main`. If it is not, nothing is released and no Docker image is
 pushed.
 
@@ -364,6 +376,8 @@ cargo audit --file tools/remote-sim/Cargo.lock
 
 These are the checks of CI. CI also runs the tests on the computer targets of the release, except
 macOS, and `cargo check` with the minimum Rust version (`rust-version` in `Cargo.toml`).
+CI sets `RUSTFLAGS="-D warnings"` for all steps, so a compiler warning also fails the test and
+coverage steps there.
 
 The `sensitive-logs` feature adds trace logs with the full Apple TV messages, and debug logs with
 the fields of MRP messages during Siri. They can hold text input and account names: use it only
@@ -375,32 +389,6 @@ measured value and the bytes limit about 5 % above it, because other targets and
 allocate a little more. Each run of the measured code must do the work of one real event: when it
 changes state that later runs read, change its input in each run.
 
-A test that waits until something happens uses `test_support::until` (or `until_with`,
-`until_async`, `until_async_within`) in `src/test_support.rs`. These helpers use `WAIT_LIMIT` as the
-time limit, because a loaded CI machine with coverage can be many times slower than a local run.
-`WAIT_LIMIT` is also used in `timeout(WAIT_LIMIT, ..)`, in `set_read_timeout(Some(WAIT_LIMIT))`, and
-as a `Duration` limit in real time given to the code under test that the test does not expect it to
-reach. A test without real IO in its time checks uses paused tokio time (`tokio::time::pause()` or
-`start_paused = true`). With paused time, each poll of the helpers moves the clock, so timers of the
-code under test can fire during the wait. Such a wait uses `until_async_within` with a bound below
-each timer that can give the same state; the other helpers fail when paused time moved faster
-than real time in the wait (not when a poll takes more than `POLL` of real time). A fixed `sleep`
-in a test step (not a delay of a fake or of the code under test) is only used (a) to order steps
-where nothing depends on an async result, or, with
-paused time, to let all ready tasks run first, (b) to give time for a check that nothing more
-happens, after the wait for the positive part, (c) as a time that the test checks or gives to the
-code, (d) where no state shows the end of a step: then the test checks less when that end comes
-late, or (e) as the poll step of a wait-until loop. A comment on the line of the sleep or on the 3
-lines above it starts with the label of the class and a reason: (a) `// Only orders the steps:`, (b)
-`// Time for ... that must not come`, (c) `// Part of the time check:`, (d) `// No state shows this
-end:`, (e) `// Poll step:`, and `// Fake delay:` for a delay of a fake or of the code under test. A
-sleep in a loop with its own limit can use the `// Own limit:` comment. A deadline, a limit in
-paused time and any other limit in a `timeout`, a read timeout or an `elapsed() >` check outside an
-`assert` (a limit that the test checks, a time given to the code under test, or a limit of a fake)
-has its own value and a `// Own limit: <reason>` comment on the line or on the 3 lines above it. The
-test `waits_use_the_wait_limit` checks the forms that it can find and the labels of the sleeps (not
-whether the class is right), see `src/wait_limit_tests.rs`.
-
 Add the changes for users to `CHANGELOG.md`. A release uses the section of its version as release
 notes.
 
@@ -411,6 +399,44 @@ ratv is a git dependency with a fixed commit. To test local ratv changes, add th
 [patch."https://github.com/henrikwidlund/ratv"]
 ratv = { path = "/path/to/ratv/crates/ratv" }
 ```
+
+#### Waits in tests
+
+A test that waits until something happens uses `test_support::until` (or `until_with`,
+`until_async`, `until_async_within`) in `src/test_support.rs`.
+
+- These helpers use `WAIT_LIMIT` as the time limit, because a loaded CI machine with coverage can
+  be many times slower than a local run.
+- `WAIT_LIMIT` is also used in `timeout(WAIT_LIMIT, ..)`, in `set_read_timeout(Some(WAIT_LIMIT))`,
+  and as a `Duration` limit in real time given to the code under test that the test does not
+  expect it to reach.
+- A test without real IO in its time checks uses paused tokio time (`tokio::time::pause()` or
+  `start_paused = true`).
+- With paused time, each poll of the helpers moves the clock, so timers of the code under test can
+  fire during the wait. Such a wait uses `until_async_within` with a bound below each timer that
+  can give the same state. The other helpers fail when paused time moved faster than real time in
+  the wait (not when a poll takes more than `POLL` of real time).
+
+A fixed `sleep` in a test is only used in the classes of this table. A comment on the line of the
+sleep, or on the 3 lines above it, starts with the label of the class and gives a reason.
+
+| Class                                                                                                        | Label                                               |
+|--------------------------------------------------------------------------------------------------------------|-----------------------------------------------------|
+| Order steps where nothing depends on an async result. With paused time: let all ready tasks run first.       | `// Only orders the steps:`                         |
+| Give time for a check that nothing more happens, after the wait for the positive part.                       | `// Time for ... that must not come` (on one line)  |
+| A time that the test checks or gives to the code.                                                            | `// Part of the time check:`                        |
+| No state shows the end of a step. The test then checks less when that end comes late.                        | `// No state shows this end:`                       |
+| The poll step of a wait-until loop.                                                                          | `// Poll step:`                                     |
+| A delay of a fake or of the code under test.                                                                 | `// Fake delay:`                                    |
+| A sleep in a loop with its own limit.                                                                        | `// Own limit:`                                     |
+
+Each limit that is not `WAIT_LIMIT` has its own value and a `// Own limit: <reason>` comment on
+its line or on the 3 lines above it: a deadline, a limit in paused time, and any other limit in a
+`timeout`, a read timeout or an `elapsed() >` check outside an `assert`. Such a limit is one that
+the test checks, a time given to the code under test, or a limit of a fake.
+
+The test `waits_use_the_wait_limit` checks the forms that it can find and the labels of the sleeps
+(not whether the class is right). See `src/wait_limit_tests.rs`.
 
 ### Device tests
 

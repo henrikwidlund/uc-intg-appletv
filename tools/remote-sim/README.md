@@ -111,6 +111,10 @@ Some checks ask on the terminal:
 - To start a video in the Apple TV app when the playing app lists shuffle and repeat, or no
   commands.
 - Whether Siri answered.
+- To open YouTube and start a video (`third_party`).
+- To restart the Apple TV (`atv_restart`).
+- To choose 1x on the TV when the speed is still not 1x at the end of the `speed`
+  check.
 
 The prompt says what each key does. For the Siri question, s + Enter does not wait for the answer.
 The results file has the questions and the answers.
@@ -123,7 +127,7 @@ The time of a step includes the time you need to answer.
 ## Siri checks
 
 - The Siri checks use the macOS `say` command to speak "What time is it". The audio ends 300 ms
-  after the speech.
+  after the speech. Without `say`, for example on Linux, the Siri checks are skipped.
 - Siri answers some seconds after the audio. Closing the Apple TV connection earlier loses the
   answer. So the Siri checks keep the connections open until you answer, or for 20 s without a
   terminal. Then they close the answer with Back.
@@ -137,7 +141,8 @@ The time of a step includes the time you need to answer.
 ## Choose checks
 
 - `--only a,b` and `--skip a,b` choose the checks. Both can be given more than once. Spaces
-  around a name are ignored. Unknown step names are refused.
+  around a name are ignored. An unknown step name is refused, and the tool prints the list of all
+  step names.
 - For example, `--only quick_wake` runs the quick standby and wake test, and `--skip debug_log`
   leaves out the driver restarts of `debug_log`.
 - `--only` also runs `setup`, `entities` and `states`, because the other checks need them. At the
@@ -214,6 +219,9 @@ The time of a step includes the time you need to answer.
 
 The results are saved to `test-results/remote-sim-results-<time>.md` in the root of the
 repository. If the file cannot be written, the tool prints the error.
+
+Without a signal, the exit code is 0 if no check failed, 1 if a check failed and 2 if the tool
+could not start the run.
 
 `RUST_LOG` is added to the driver log filter, and its values win, for example
 `RUST_LOG=ratv::mrp=trace`. The checks read debug lines of the driver, so a `RUST_LOG` must keep
