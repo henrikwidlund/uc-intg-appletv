@@ -15,7 +15,9 @@
 //! (one line). Nested spans are joined with `:`.
 //! The spans come after the message, so that a search for `] <message>` still finds the line.
 //! On Linux, when stderr goes to the systemd journal, a priority prefix such as `<4>` comes first,
-//! and each line break or NUL in the message, fields or spans becomes a space.
+//! the time has no date and the line has no `<level>`: `<4>[22:04:31.442Z <target>] ...`. The
+//! journal has the date and the level of each entry. Each line break or NUL in the message, fields
+//! or spans becomes a space.
 
 use jiff::Timestamp;
 use std::fmt;
@@ -136,13 +138,10 @@ where
         .with_writer(writer)
 }
 
-/// The sd-daemon priority prefix of a line for the journal, else an empty string. The log export
-/// of the Remote leaves out the debug priority `<7>`, so info lines get the notice priority `<5>`
-/// and debug and trace lines get the info priority `<6>`.
-const fn priority_prefix(level: Level, journal: bool) -> &'static str {
-    if !journal {
-        return "";
-    }
+/// The sd-daemon priority prefix of a line for the journal. The log export of the Remote leaves
+/// out the debug priority `<7>`, so info lines get the notice priority `<5>` and debug and trace
+/// lines get the info priority `<6>`.
+const fn priority_prefix(level: Level) -> &'static str {
     match level {
         Level::ERROR => "<3>",
         Level::WARN => "<4>",
@@ -162,9 +161,24 @@ const fn level_name(level: Level) -> &'static str {
     }
 }
 
+/// Shows the UTC time of day with milliseconds, for example `22:04:31.442Z`.
+struct TimeOfDay(Timestamp);
+
+impl fmt::Display for TimeOfDay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const MS_PER_DAY: i64 = 86_400_000;
+        let ms = self.0.as_millisecond().rem_euclid(MS_PER_DAY);
+        let (seconds, ms) = (ms / 1000, ms % 1000);
+        let (minutes, seconds) = (seconds / 60, seconds % 60);
+        let (hours, minutes) = (minutes / 60, minutes % 60);
+        write!(f, "{hours:02}:{minutes:02}:{seconds:02}.{ms:03}Z")
+    }
+}
+
 /// Writes the lines in the layout of the module docs.
 struct LineFormat {
-    /// Write for the journal: a priority prefix first, and no line breaks in the body.
+    /// Write for the journal: a priority prefix first, the time without the date, no level name,
+    /// and no line breaks in the body.
     journal: bool,
 }
 
@@ -183,21 +197,20 @@ where
         let normalized = event.normalized_metadata();
         let meta = normalized.as_ref().unwrap_or_else(|| event.metadata());
         let level = *meta.level();
-        write!(
-            writer,
-            "{}[{:.3} {} {}] ",
-            priority_prefix(level, self.journal),
-            Timestamp::now(),
-            level_name(level),
-            meta.target()
-        )?;
+        let now = Timestamp::now();
+        let target = meta.target();
         if self.journal {
+            // The priority prefix is the level of the entry.
+            let prefix = priority_prefix(level);
+            let time = TimeOfDay(now);
+            write!(writer, "{prefix}[{time} {target}] ")?;
             // The journal makes a new entry for each line. `Writer::new` has the flags of this
             // layer: no ANSI colors, ANSI escapes in the message made safe.
             debug_assert!(!writer.has_ansi_escapes() && writer.sanitizes_ansi_escapes());
             let mut joined = JoinLines(writer.by_ref());
             write_body(ctx, Writer::new(&mut joined), event)?;
         } else {
+            write!(writer, "[{now:.3} {} {target}] ", level_name(level))?;
             write_body(ctx, writer.by_ref(), event)?;
         }
         writeln!(writer)
@@ -432,8 +445,32 @@ mod tests {
         );
     }
 
+    /// Splits a journal line without its priority prefix into the time of day and the rest.
+    fn split_time_of_day(line: &str) -> (&str, &str) {
+        let rest = line.strip_prefix('[').expect("starts with [");
+        let (time, rest) = rest.split_once(' ').expect("time");
+        let full = format!("2026-11-26T{time}");
+        assert_eq!(24, full.len(), "{time}");
+        assert!(time.ends_with('Z') && time.as_bytes()[8] == b'.', "{time}");
+        assert!(full.parse::<Timestamp>().is_ok(), "{time}");
+        (time, rest)
+    }
+
     #[test]
-    fn journal_prefix_only_with_the_flag() {
+    fn time_of_day_has_no_date() {
+        for (full, short) in [
+            ("2026-11-26T22:04:31.442Z", "22:04:31.442Z"),
+            ("2026-11-26T00:00:00Z", "00:00:00.000Z"),
+            ("2026-11-26T23:59:59.9999Z", "23:59:59.999Z"),
+            ("1969-12-31T23:59:59.999Z", "23:59:59.999Z"),
+        ] {
+            let time: Timestamp = full.parse().expect("time");
+            assert_eq!(short, TimeOfDay(time).to_string(), "{full}");
+        }
+    }
+
+    #[test]
+    fn journal_lines_have_a_prefix_a_short_time_and_no_level_name() {
         let (sub, capture) = subscriber(option_filter(true), true);
         tracing::subscriber::with_default(sub, || {
             tracing::warn!(target: "uc_intg_appletv", "careful");
@@ -441,24 +478,25 @@ mod tests {
         });
         let lines = capture.lines();
         let line = lines[0].strip_prefix("<4>").expect("prefix");
-        assert_eq!("WARN  uc_intg_appletv] careful", split_time(line).1);
+        assert_eq!("uc_intg_appletv] careful", split_time_of_day(line).1);
         let line = lines[1].strip_prefix("<6>").expect("prefix");
-        assert_eq!("DEBUG uc_intg_appletv] detail", split_time(line).1);
+        assert_eq!("uc_intg_appletv] detail", split_time_of_day(line).1);
 
-        for level in [
-            Level::ERROR,
-            Level::WARN,
-            Level::INFO,
-            Level::DEBUG,
-            Level::TRACE,
-        ] {
-            assert_eq!("", priority_prefix(level, false));
-        }
-        assert_eq!("<3>", priority_prefix(Level::ERROR, true));
-        assert_eq!("<4>", priority_prefix(Level::WARN, true));
-        assert_eq!("<5>", priority_prefix(Level::INFO, true));
-        assert_eq!("<6>", priority_prefix(Level::DEBUG, true));
-        assert_eq!("<6>", priority_prefix(Level::TRACE, true));
+        // A line that does not go to the journal has no prefix.
+        let (sub, plain) = subscriber(option_filter(true), false);
+        tracing::subscriber::with_default(sub, || {
+            tracing::warn!(target: "uc_intg_appletv", "careful");
+        });
+        assert_eq!(
+            "WARN  uc_intg_appletv] careful",
+            split_time(&plain.lines()[0]).1
+        );
+
+        assert_eq!("<3>", priority_prefix(Level::ERROR));
+        assert_eq!("<4>", priority_prefix(Level::WARN));
+        assert_eq!("<5>", priority_prefix(Level::INFO));
+        assert_eq!("<6>", priority_prefix(Level::DEBUG));
+        assert_eq!("<6>", priority_prefix(Level::TRACE));
     }
 
     #[test]
@@ -474,8 +512,8 @@ mod tests {
         assert_eq!(1, lines.len(), "{lines:?}");
         let line = lines[0].strip_prefix("<5>").expect("prefix");
         assert_eq!(
-            "INFO  uc_intg_appletv] one two\\x1b text=c  d session{note=a b}",
-            split_time(line).1
+            "uc_intg_appletv] one two\\x1b text=c  d session{note=a b}",
+            split_time_of_day(line).1
         );
 
         let (sub, plain) = subscriber(option_filter(false), false);

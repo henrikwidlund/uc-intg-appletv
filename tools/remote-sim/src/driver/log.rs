@@ -758,7 +758,10 @@ mod tests {
         );
         assert!(line.starts_with("[2026-11-28T10:00:00.000Z INFO  "));
         let src = code_part(include_str!("../../../../src/logging.rs"));
-        assert!(src.contains(r#""{}[{:.3} {} {}] ","#), "line start");
+        assert!(
+            src.contains(r#""[{now:.3} {} {target}] ", level_name(level)"#),
+            "line start"
+        );
         for level in ["ERROR", "WARN ", "INFO ", "DEBUG", "TRACE"] {
             let name = level.trim_end();
             assert!(

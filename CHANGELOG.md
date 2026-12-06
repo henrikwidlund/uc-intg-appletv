@@ -12,6 +12,12 @@ on GitHub. There is no release `v0.0.2-pre16`.
 
 ## [Unreleased]
 
+### Changed
+
+- Log lines in the log of the Remote have no level name in the text. The level is shown once, as
+  in other integrations.
+- Log lines in the log of the Remote have the time without the date.
+
 ## [0.0.2-pre17] - 2026-12-05
 
 ### Added

@@ -290,7 +290,8 @@ MRP (Media Remote Protocol) gives most of the playback data.
 
 ### Log format
 
-Log line layout: `[<UTC time> <level> <target>] <message> <fields> <spans>`.
+Log line layout: `[<UTC time> <level> <target>] <message> <fields> <spans>`. Lines in the
+[systemd journal](#systemd-journal) have a shorter layout.
 Nested spans are joined with `:`, for example
 `device{name="Living Room"}:session{protocol="apple tv" id=1}:session{protocol="mrp" id=3
 addr=192.168.1.20:49152}` (one line).
@@ -317,8 +318,13 @@ driver). Then each log entry starts with a priority prefix such as `<4>`:
 - The journal gets the level of each entry, and `journalctl -p warning` shows only warnings and
   errors.
 - The log export of the Remote leaves out the debug priority. So info lines get the notice
-  priority, and debug and trace lines get the info priority. The text of the line still says
-  `INFO`, `DEBUG` or `TRACE`. `journalctl -p info` shows debug lines too.
+  priority, and debug and trace lines get the info priority. `journalctl -p info` shows debug
+  lines too.
+- The text of the line has no level name: the priority is the level. Layout:
+  `<N>[<UTC time> <target>] <message> <fields> <spans>`.
+- The time in the line is UTC and has no date, for example `22:04:31.442Z`: the journal has the
+  date (`journalctl --utc` shows it in UTC). The time in the line is when the driver wrote the
+  entry. The time of the journal can be some milliseconds later.
 - Each line break or NUL character in a message, its fields or its spans becomes a space, so that
   a message stays one entry.
 - The output of a panic gets the default priority of the journal.
