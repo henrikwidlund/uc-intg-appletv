@@ -19,7 +19,7 @@ sensitive-logs = ["ratv/sensitive-logs"]
 
 [dependencies]
 uc_api = { git = "https://github.com/unfoldedcircle/api-model-rs", rev = "336beb1", features = ["prost"] }
-ratv = { git = "https://github.com/henrikwidlund/ratv", rev = "fdf9c69fd226b3fdb7f227141ec228f2828da51a", features = ["opus"] }
+ratv = { git = "https://github.com/henrikwidlund/ratv", rev = "78300c345d02dd2e47142fdccd14c724e51cb3d9", features = ["opus"] }
 
 # WebSocket server
 actix = "0.13"
