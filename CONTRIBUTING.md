@@ -75,6 +75,10 @@ Describe breaking changes in the PR and explain why they are needed.
       words that users of the Remote understand.
     - Commit new files in `proptest-regressions/`. A property test that fails makes this folder
       and writes the case there, and the test runs it first after that.
+    - `tools/remote-sim` is its own workspace with its own `Cargo.lock`. `cargo update` in the
+      root does not update it. Run `tools/update-locks.sh` to update both lock files. Its
+      arguments go to each `cargo update` call. A crate given with `-p` must be in both lock
+      files, else the script stops with an error.
 7. Create a PR against the **main** branch.
     - Describe the issue or improvement, the type of change and linked issues.
     - Check that all CI checks pass.
