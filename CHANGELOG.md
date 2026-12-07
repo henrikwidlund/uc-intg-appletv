@@ -6,65 +6,38 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 A release takes the text of its section as release notes. This text replaces text that was typed
 on the GitHub release page. Before a release, rename `[Unreleased]` to the version without the
-`v`, for example `[0.0.2-pre13] - 2026-12-04`. Then add a new empty `[Unreleased]` section above
-it. A section without text stops the release. Releases up to `v0.0.2-pre12` have their notes only
-on GitHub. There is no release `v0.0.2-pre16`.
+`v`, for example `[0.0.2] - 2026-12-07`. Then add a new empty `[Unreleased]` section above it.
+A section without text stops the release. Release `v0.0.1` and the pre-releases of `v0.0.2` have
+their notes only on GitHub.
 
 ## [Unreleased]
 
-## [0.0.2-pre18] - 2026-12-06
-
-### Changed
-
-- Log lines in the log of the Remote have no level name in the text. The level is shown once, as
-  in other integrations.
-- Log lines in the log of the Remote have the time without the date.
-
-## [0.0.2-pre17] - 2026-12-05
+## [0.0.2] - 2026-12-07
 
 ### Added
 
+- _Debug log_ setting in the setup.
+- _Siri protocol_ setting in the setup.
+- `UNMUTE` simple command for the remote entity.
 - Simple command `PLAY_PAUSE_HOLD`: holds the Play/Pause key for 1 second. Some apps, for
   example Infuse, open a menu for the selected item.
-
-### Fixed
-
-- After a driver update, selects, sensors and the Siri entity could stay unavailable on the
-  Remote.
-
-## [0.0.2-pre15] - 2026-12-05
-
-### Changed
-
-- The playing item is read again when the Remote or the Apple TV wakes.
-
-### Fixed
-
-- The old paused item is cleared in more cases when the Apple TV wakes from sleep.
-- Artist, album and other details of the old item are cleared when nothing plays on the Home
-  Screen.
-
-## [0.0.2-pre14] - 2026-12-04
-
-### Fixed
-
-- The debug log is in the log export of the Remote again.
-- A log message with line breaks is one entry in the log of the Remote.
-
-## [0.0.2-pre13] - 2026-12-04
-
-### Added
-
-- `UNMUTE` simple command for the remote entity.
 - A warning in the log when the port value (`UC_INTEGRATION_HTTP_PORT`) is not valid.
 
 ### Changed
 
+- Siri uses Companion, the protocol of the iPhone remote. It uses MRP only when Companion is not
+  connected.
+- A voice session tells the user to turn on Siri when Siri is off on the Apple TV.
+- Artwork comes from Companion.
 - Commands that the current app cannot run are not sent.
-- A wake onto the Home Screen clears the old paused item.
+- The playing item is read again when the Remote or the Apple TV wakes.
+- The old paused item is cleared when the Apple TV wakes from sleep.
 - Steadier connection: better reconnect after a lost connection, and a disconnect waits for a
   running command.
 - More detail in the debug log. The message trace hides PINs and backups.
+- Log lines in the log of the Remote have the time without the date and no level name in the
+  text. The level is shown once, as in other integrations.
+- A log message with line breaks is one entry in the log of the Remote.
 - Warnings in the log show which connection they belong to.
 - The setup page says which network the search covers.
 - Lists of devices, apps and AirPlay outputs are sorted without regard to upper and lower case.
@@ -84,9 +57,14 @@ on GitHub. There is no release `v0.0.2-pre16`.
 ### Fixed
 
 - Now playing of apps like Netflix and YouTube on tvOS 27.2.
+- Subtitles show as off when the Apple TV shows none.
 - A paused video was sometimes cleared right after a connect.
+- Artist, album and other details of the old item are cleared when nothing plays on the Home
+  Screen.
 - The same artwork was sometimes sent again.
 - An Apple TV with a new network address was sometimes not found again.
+- After a driver update, selects, sensors and the Siri entity could stay unavailable on the
+  Remote.
 - The connection to the Remote did not always close cleanly.
 - Play/pause in the screensaver did not always resume a paused video.
 - Play/pause pressed more than once in the screensaver sometimes went back a screen.
@@ -109,9 +87,5 @@ on GitHub. There is no release `v0.0.2-pre16`.
 - Dependency updates that fix known vulnerabilities.
 - The Docker build leaves out local configuration and pairing credentials.
 
-[Unreleased]: https://github.com/henrikwidlund/uc-intg-appletv/compare/v0.0.2-pre18...HEAD
-[0.0.2-pre18]: https://github.com/henrikwidlund/uc-intg-appletv/releases/tag/v0.0.2-pre18
-[0.0.2-pre17]: https://github.com/henrikwidlund/uc-intg-appletv/releases/tag/v0.0.2-pre17
-[0.0.2-pre15]: https://github.com/henrikwidlund/uc-intg-appletv/releases/tag/v0.0.2-pre15
-[0.0.2-pre14]: https://github.com/henrikwidlund/uc-intg-appletv/releases/tag/v0.0.2-pre14
-[0.0.2-pre13]: https://github.com/henrikwidlund/uc-intg-appletv/releases/tag/v0.0.2-pre13
+[Unreleased]: https://github.com/henrikwidlund/uc-intg-appletv/compare/v0.0.2...HEAD
+[0.0.2]: https://github.com/henrikwidlund/uc-intg-appletv/releases/tag/v0.0.2
