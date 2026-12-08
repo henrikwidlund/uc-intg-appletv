@@ -251,7 +251,14 @@ impl AppleTvActor {
         }
         let (state, rate) = (self.s.state, self.s.rate);
         let dirty = if self.joining() {
-            self.s.update_companion_now_playing(&rx.borrow())
+            let np = rx.borrow();
+            // Companion alone has no title and no state for a paused item, and for a playing
+            // item before its first event. Such a value does not show that nothing plays. The
+            // update at the end of the join uses the value.
+            if np.title.is_none() && np.state.is_none() {
+                return Dirty::NONE;
+            }
+            self.s.update_companion_now_playing(&np)
         } else {
             self.s.update_now_playing(&rx.borrow())
         };
@@ -902,6 +909,46 @@ mod tests {
                     clear(act, ctx, false);
                     let home = send(act, ctx, item("old", PlaybackState::Paused));
                     assert_eq!((Some("old".into()), false), home, "Home Screen clear");
+                },
+            ))
+            .await
+            .expect("send");
+    }
+
+    /// While MRP joins, a Companion value with no title and no state keeps the item. A value
+    /// with data is used. After the join, the empty value clears the item.
+    #[actix::test]
+    async fn empty_companion_value_keeps_the_item_while_mrp_joins() {
+        let actor = idle_actor("join-empty", None);
+        actor
+            .send(RunCtx(
+                |act: &mut AppleTvActor, ctx: &mut Context<AppleTvActor>| {
+                    let mut old = NowPlaying::default();
+                    old.title = Some("old".into());
+                    old.artist = Some("band".into());
+                    old.state = Some(PlaybackState::Playing);
+                    let (tx, rx) = watch::channel(old);
+                    act.np = Some(rx);
+                    act.update_now_playing(ctx);
+                    assert_eq!(Some("old"), act.s.title.as_deref());
+
+                    act.mrp_join.send_replace(Some(tokio::time::Instant::now()));
+                    tx.send_replace(NowPlaying::default());
+                    assert_eq!(Dirty::NONE, act.update_now_playing(ctx), "empty value");
+                    assert_eq!(Some("old"), act.s.title.as_deref());
+                    assert_eq!(Some(PlaybackState::Playing), act.s.state);
+
+                    let mut paused = NowPlaying::default();
+                    paused.state = Some(PlaybackState::Paused);
+                    tx.send_replace(paused);
+                    assert!(act.update_now_playing(ctx).any(Dirty::PLAYBACK));
+                    assert_eq!(Some("old"), act.s.title.as_deref(), "state only");
+                    assert_eq!(Some("band"), act.s.artist.as_deref());
+
+                    act.end_mrp_join();
+                    tx.send_replace(NowPlaying::default());
+                    assert!(act.update_now_playing(ctx).any(Dirty::METADATA));
+                    assert_eq!(None, act.s.title, "after the join");
                 },
             ))
             .await

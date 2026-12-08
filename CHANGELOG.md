@@ -23,6 +23,7 @@ their notes only on GitHub.
 ### Fixed
 
 - A setup that starts right after a canceled setup is not stopped.
+- The media player does not show an empty state for a moment when the Remote wakes.
 
 ## [0.0.2] - 2026-12-07
 

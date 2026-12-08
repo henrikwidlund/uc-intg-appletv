@@ -367,7 +367,8 @@ impl Snapshot {
     /// A new title clears the fields of the item before. An empty title, or no title and no
     /// state, means that nothing plays. No title with a state keeps the current item: Companion
     /// has no title before its first full update. For the same item, a missing duration or
-    /// captions value keeps the known one.
+    /// captions value keeps the known one. The actor does not pass a value with no title and no
+    /// state while MRP joins.
     pub fn update_companion_now_playing(&mut self, np: &NowPlaying) -> Dirty {
         let mut d = Dirty::NONE;
         // `None`: the title is not in this update.
