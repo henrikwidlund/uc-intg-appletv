@@ -265,8 +265,8 @@ impl<W: fmt::Write> fmt::Write for JoinLines<W> {
 
 /// Longest text from the Remote in a log line or in an error answer, in characters.
 const REMOTE_TEXT_CHARS: usize = 100;
-/// Longest error text in a log line or in an error answer, in characters. A [`RemoteText`] with
-/// a short text before it fits.
+/// Longest text of a [`RemoteError`], in characters. A [`RemoteText`] with a short text before
+/// it fits.
 const ERROR_TEXT_CHARS: usize = 300;
 
 /// Text from the Remote for a log line or an error answer. At most [`REMOTE_TEXT_CHARS`]
@@ -289,10 +289,11 @@ impl fmt::Display for RemoteText<'_> {
     }
 }
 
-/// An error text that can hold text from the Remote, for a log line or an error answer. At most
-/// [`ERROR_TEXT_CHARS`] characters of it are written. Control characters and the line
-/// separators U+2028 and U+2029 are escaped, so it stays on one line. An escape is longer than
-/// its character. `...` follows a text that was cut. The full text is not built first.
+/// A text that can hold text from the Remote, for a log line or an error answer: an error text,
+/// or the data of a message. At most [`ERROR_TEXT_CHARS`] characters of it are written. Control
+/// characters and the line separators U+2028 and U+2029 are escaped, so it stays on one line.
+/// An escape is longer than its character. `...` follows a text that was cut. The full text is
+/// not built first.
 pub struct RemoteError<'a, T>(pub &'a T);
 
 impl<T: fmt::Display> fmt::Display for RemoteError<'_, T> {
@@ -722,6 +723,14 @@ mod tests {
         // The limit can be in a later part.
         let parts = format_args!("{limit}{}", "\n");
         assert_eq!(format!("{limit}..."), RemoteError(&parts).to_string());
+        // A JSON value writes in parts.
+        let data = serde_json::json!({ "os": "2.12.0", "api": "0.14.0" });
+        assert_eq!(data.to_string(), RemoteError(&data).to_string());
+        let long = serde_json::json!({ "os": "x".repeat(1000) });
+        assert_eq!(
+            format!("{}...", &long.to_string()[..ERROR_TEXT_CHARS]),
+            RemoteError(&long).to_string()
+        );
     }
 
     // The `#[proptest]` macro writes paths that the lint finds too long.
