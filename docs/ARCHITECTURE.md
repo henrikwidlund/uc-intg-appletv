@@ -190,6 +190,16 @@ sequenceDiagram
 ```
 
 - The result tells only that the command was accepted. Errors after the result are only logged.
+- Commands run one after the other. A command that waits longer than 10 s for the connect or for
+  the command before it is not sent.
+- A command for an Apple TV that is not connected starts a connect and waits for it. If the
+  command still fails at once because there is no connection, it is answered OK and is not
+  sent. The log says why. A pairing that is not valid, a command that is not supported and a
+  voice command keep their error.
+- A long remote run is a `send_cmd` or a `send_cmd_sequence` with more than one press or a
+  hold. `stop_send` or a new command for the device ends the long runs that run or
+  wait. The new command then runs. A single command always runs to its end. A voice command
+  does not end a run.
 - Shuffle and repeat that the app does not list are refused before the result, while MRP is open,
   now playing is known and no other command waits or runs. When nothing plays after Home, there
   is no list: the command is accepted and the error is only logged.

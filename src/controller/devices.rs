@@ -11,10 +11,11 @@ use crate::device::{
 };
 use crate::entities::{self, EntityKind, media_player};
 use crate::errors::ServiceError;
+use crate::logging::RemoteText;
 use crate::util::{DeserializeMsgData, return_fut_err};
 use actix::{Actor, Addr, AsyncContext, Context, Handler, Message, ResponseFuture, SpawnHandle};
 use bytestring::ByteString;
-use log::{debug, info, warn};
+use log::{Level, debug, info, log, warn};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::cmp::Ordering;
@@ -682,7 +683,7 @@ impl Controller {
         if kind.entity_type() != command.entity_type {
             return_fut_err!(ServiceError::BadRequest(format!(
                 "Invalid entity type for {}",
-                command.entity_id
+                RemoteText(&command.entity_id)
             )));
         }
         let voice_session = self.voice_session(&command, &ws_id);
@@ -701,6 +702,7 @@ impl Controller {
             params: command.params,
             reply,
         });
+        let entity_id = command.entity_id;
         Box::pin(async move {
             let result = request
                 .await
@@ -709,7 +711,7 @@ impl Controller {
                 if let Some(session) = voice_session {
                     controller.do_send(EndVoiceSession(session));
                 }
-                return Err(e);
+                return command_answer(req_id, &entity_id, answered, e);
             }
             if answered {
                 return Ok(None);
@@ -755,12 +757,12 @@ impl Controller {
         &self,
         entity_id: &str,
     ) -> Result<(Addr<AppleTvActor>, EntityKind), ServiceError> {
-        let (key, kind) = EntityKind::parse(entity_id)
-            .ok_or_else(|| ServiceError::NotFound(format!("Unknown entity: {entity_id}")))?;
-        let device = self
-            .devices
-            .get(key)
-            .ok_or_else(|| ServiceError::NotFound(format!("Unknown entity: {entity_id}")))?;
+        let (key, kind) = EntityKind::parse(entity_id).ok_or_else(|| {
+            ServiceError::NotFound(format!("Unknown entity: {}", RemoteText(entity_id)))
+        })?;
+        let device = self.devices.get(key).ok_or_else(|| {
+            ServiceError::NotFound(format!("Unknown entity: {}", RemoteText(entity_id)))
+        })?;
         Ok((device.addr.clone(), kind))
     }
 
@@ -968,6 +970,31 @@ fn command_sent(req_id: u32) -> SendWsMessage {
         r#"{{"kind":"resp","req_id":{req_id},"msg":"result","code":200,"msg_data":{{"code":"OK","message":"Command sent"}}}}"#
     );
     SendWsMessage::Text(text.into())
+}
+
+/// The answer to an entity command that failed at once. A command that the user can send again
+/// is answered OK, see [`ServiceError::answers_ok`]. The device actor logs a warning with the
+/// command for `NotConnected`. A `voice` command keeps its error, so the Remote ends the voice
+/// session.
+fn command_answer(
+    req_id: u32,
+    entity_id: &str,
+    voice: bool,
+    e: ServiceError,
+) -> Result<Option<SendWsMessage>, ServiceError> {
+    if voice || !e.answers_ok() {
+        return Err(e);
+    }
+    let level = if e == ServiceError::NotConnected {
+        Level::Debug
+    } else {
+        Level::Warn
+    };
+    log!(
+        level,
+        "command for {entity_id} not done, the answer is OK: {e}"
+    );
+    Ok(Some(command_sent(req_id)))
 }
 
 impl Handler<DeviceEvent> for Controller {
@@ -1271,6 +1298,36 @@ mod tests {
         let mut attrs = map(json!({ "state": "ON" }));
         stamp_first_position(&mut attrs);
         assert!(!attrs.contains_key(POSITION_UPDATED_AT));
+    }
+
+    #[test]
+    fn command_answer_is_ok_for_a_command_to_send_again() {
+        for e in [ServiceError::NotConnected, ServiceError::Timeout] {
+            let SendWsMessage::Text(text) = command_answer(7, "media_player.x", false, e)
+                .expect("ok")
+                .expect("answer")
+            else {
+                panic!("text");
+            };
+            let SendWsMessage::Text(sent) = command_sent(7) else {
+                panic!("text");
+            };
+            assert_eq!(sent, text);
+        }
+        // A voice command keeps the error.
+        assert_eq!(
+            Some(ServiceError::NotConnected),
+            command_answer(7, "voice_assistant.x", true, ServiceError::NotConnected).err()
+        );
+        // The user must pair again, or the command is wrong.
+        for e in [
+            ServiceError::ServiceUnavailable("x".into()),
+            ServiceError::NotFound("x".into()),
+            ServiceError::BadRequest("x".into()),
+            ServiceError::NotSupported("x".into()),
+        ] {
+            assert!(command_answer(7, "media_player.x", false, e).is_err());
+        }
     }
 
     #[test]

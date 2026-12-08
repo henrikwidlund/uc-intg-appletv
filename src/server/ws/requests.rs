@@ -5,6 +5,7 @@
 
 use crate::controller::{Controller, R2RequestMsg};
 use crate::errors::ServiceError;
+use crate::logging::RemoteText;
 use crate::server::ws::WsConn;
 use actix::Addr;
 use actix::dev::Request;
@@ -35,7 +36,7 @@ impl WsConn {
             return Err(ServiceError::BadRequest("Missing property: msg".into()));
         };
 
-        debug!("[{session_id}] Got request: {msg}");
+        debug!("[{session_id}] Got request: {}", RemoteText(msg));
 
         if let Ok(req_msg) = R2Request::from_str(msg) {
             Ok(controller_addr.send(R2RequestMsg {
@@ -45,6 +46,7 @@ impl WsConn {
                 msg_data: request.msg_data.take(),
             }))
         } else {
+            let msg = RemoteText(msg);
             warn!("[{session_id}] Unknown message: {msg}");
             Err(ServiceError::BadRequest(format!("Unknown message: {msg}")))
         }

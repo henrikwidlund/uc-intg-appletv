@@ -6,6 +6,7 @@
 use crate::device::state::{Power, Snapshot};
 use crate::entities::media_player::{self, Action, SimpleCommand};
 use crate::errors::ServiceError;
+use crate::logging::RemoteText;
 use serde_json::{Map, Value, json};
 use std::str::FromStr;
 use std::time::Duration;
@@ -17,9 +18,10 @@ use uc_api::intg::{
 const MAX_REPEAT: u64 = 20;
 /// Most presses of a command sequence: the number of commands in the sequence times the
 /// repeat count that is used. Each command counts, also one that is no key. The device command
-/// lock is held for the whole run.
+/// lock is held for the whole run. A `stop_send` or a new command for the device ends the run.
 const MAX_PRESSES: u64 = 200;
 /// Longest hold time of a key in milliseconds. The device command lock is held for this time.
+/// A `stop_send` or a new command for the device ends the hold.
 const MAX_HOLD_MS: u64 = 10_000;
 /// Longest pause between commands in milliseconds.
 const MAX_DELAY_MS: u64 = 5_000;
@@ -159,7 +161,7 @@ pub struct RemoteRun {
 impl RemoteRun {
     /// A run that takes time: more than one command, a repeat or a held key. The delay is only
     /// used between commands, so it alone does not make a run long.
-    /// `stop_send` stops only such runs.
+    /// `stop_send` and a new command for the device stop only such runs.
     pub fn is_long(&self) -> bool {
         self.actions.len() > 1
             || self.repeat > 1
@@ -172,8 +174,9 @@ pub fn command(
     cmd_id: &str,
     params: Option<&Map<String, Value>>,
 ) -> Result<RemoteRun, ServiceError> {
-    let cmd = IntgRemoteCommand::from_str(cmd_id)
-        .map_err(|_| ServiceError::BadRequest(format!("Unknown command: {cmd_id}")))?;
+    let cmd = IntgRemoteCommand::from_str(cmd_id).map_err(|_| {
+        ServiceError::BadRequest(format!("Unknown command: {}", RemoteText(cmd_id)))
+    })?;
     let single = |action| RemoteRun {
         actions: vec![action],
         repeat: 1,
@@ -228,7 +231,8 @@ pub fn command(
 fn map_command(command: &str) -> Result<Action, ServiceError> {
     if command.starts_with("remote.") {
         return Err(ServiceError::BadRequest(format!(
-            "Unsupported command: {command}"
+            "Unsupported command: {}",
+            RemoteText(command)
         )));
     }
     if SimpleCommand::from_str(command).is_ok() {
@@ -531,7 +535,7 @@ mod tests {
         // An unknown name keeps its own text.
         let p = params(json!({ "sequence": ["HOME", "no_command"] }));
         assert_eq!(
-            bad("Unknown command: no_command"),
+            bad("Unknown command: \"no_command\""),
             command("send_cmd_sequence", Some(&p))
         );
     }

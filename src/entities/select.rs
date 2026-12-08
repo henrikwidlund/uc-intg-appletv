@@ -7,6 +7,7 @@ use crate::device::state::{Dirty, Snapshot};
 use crate::entities::SelectKind;
 use crate::entities::media_player::{SelectOp, current_app, param_str};
 use crate::errors::ServiceError;
+use crate::logging::RemoteText;
 use ratv::mrp::{
     LanguageOption, QueueItem, RepeatMode, ShuffleMode, SubtitleState, language_index, same_rate,
     subtitle_state,
@@ -198,8 +199,9 @@ pub fn command(
     cmd_id: &str,
     params: Option<&Map<String, Value>>,
 ) -> Result<SelectOp, ServiceError> {
-    let cmd = SelectCommand::from_str(cmd_id)
-        .map_err(|_| ServiceError::BadRequest(format!("Unknown command: {cmd_id}")))?;
+    let cmd = SelectCommand::from_str(cmd_id).map_err(|_| {
+        ServiceError::BadRequest(format!("Unknown command: {}", RemoteText(cmd_id)))
+    })?;
     // Optional: `true` if it is absent or has a bad value.
     let cycle = || {
         params

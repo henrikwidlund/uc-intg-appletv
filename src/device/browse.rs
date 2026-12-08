@@ -5,6 +5,7 @@
 
 use crate::device::state::Snapshot;
 use crate::errors::ServiceError;
+use crate::logging::RemoteText;
 use uc_api::intg::ws::BrowseMediaResponseMsgData;
 use uc_api::model::{Pagination, Paging};
 use uc_api::{BrowseMediaItem, MediaClass};
@@ -94,7 +95,12 @@ pub fn browse(
                 items,
             )
         }
-        other => return Err(ServiceError::NotFound(format!("Unknown media_id: {other}"))),
+        other => {
+            return Err(ServiceError::NotFound(format!(
+                "Unknown media_id: {}",
+                RemoteText(other)
+            )));
+        }
     };
     root.items = Some(items);
     Ok(BrowseMediaResponseMsgData {

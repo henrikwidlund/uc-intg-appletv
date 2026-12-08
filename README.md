@@ -105,6 +105,9 @@ Start the setup again to add, delete or configure a device, to pair it again, or
 configuration. _Reset configuration and reconfigure_ starts a new setup. When an Apple TV is
 paired in it, all other devices are removed.
 
+A first setup replaces the configured devices when it pairs an Apple TV or restores a backup. The
+_Restore_ page says how many devices are configured. A setup that is canceled keeps them.
+
 ### Update
 
 Install the new version the same way: _Install custom_ with the new file. Or use the
@@ -219,6 +222,9 @@ docker run -d --name uc-intg-appletv --network host \
   HBO Max and Netflix do not support them. Skip works in all three.
 - A button sequence (`send_cmd_sequence`) can have at most 200 presses: the number of entries in
   `sequence` times the repeat value that the driver uses. A sequence with more presses is refused.
+- A new command for the Apple TV ends a button sequence, a repeat or a hold that still runs. The
+  new command then runs. In a macro or an activity, add a delay after a sequence, so that the
+  next command for the same Apple TV does not end it.
 - The audio output list starts with the Apple TV alone. Then come the groups of the Apple TV with
   1, 2, 3 and 4 other devices. A group size is in the list only if all groups of that size fit in
   64 entries in total; the first size that does not fit ends the list. The current group is
@@ -351,6 +357,10 @@ The tag needs a section for its version, without the `v`, in `CHANGELOG.md`, and
 text. Without it, the build and the GitHub release stop. Docker images are still pushed.
 The commit of the tag must be on `main`. If it is not, nothing is released and no Docker image is
 pushed.
+
+`tools/release.sh [--dry-run] <version>` does these steps: it moves `[Unreleased]` in
+`CHANGELOG.md` to a section for the version, opens the editor, commits, adds the tag, and after a
+yes pushes `main` and the tag. `--dry-run` shows the change to `CHANGELOG.md` and changes no file.
 
 The version comes from the git tag. `UC_VERSION` replaces it, for a build without git data, for
 example in Docker. `UC_RELEASE_DATE` (`YYYY-MM-DD`) sets the release date; the release builds set

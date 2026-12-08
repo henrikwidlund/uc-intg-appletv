@@ -20,6 +20,7 @@ use ratv::discovery::{Address, Device};
 use ratv::{Credentials, Endpoints, PairOptions, PinPrompt};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::io;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -238,7 +239,7 @@ impl Handler<SetupDriverMsg> for Controller {
             ctx.run_later(ACK_DELAY, move |act, ctx| {
                 if act.is_setup_flow(flow, &ws_id) {
                     act.setup = Some(SetupState::RestoreChoice);
-                    let page = restore_choice_page(act.driver_settings);
+                    let page = restore_choice_page(act.driver_settings, act.devices.len());
                     act.request_input(&ws_id, page, ctx);
                 }
             });
@@ -1111,7 +1112,10 @@ impl Controller {
     fn request_input_again(&mut self, ws_id: &str, message: &str, ctx: &mut Context<Self>) {
         let page = match &self.setup {
             Some(SetupState::Discover) => Some(discover_page()),
-            Some(SetupState::RestoreChoice) => Some(restore_choice_page(self.driver_settings)),
+            Some(SetupState::RestoreChoice) => Some(restore_choice_page(
+                self.driver_settings,
+                self.devices.len(),
+            )),
             Some(SetupState::Restore) => Some(restore_page()),
             Some(SetupState::Backup) => {
                 backup_json(&mut self.configs()).as_deref().map(backup_page)
@@ -1279,14 +1283,30 @@ fn configure(
     }
 }
 
-fn restore_choice_page(settings: DriverSettings) -> Value {
+/// The first page of a first setup. With `configured` devices, it says that the setup replaces
+/// them.
+fn restore_choice_page(settings: DriverSettings, configured: usize) -> Value {
+    let mut text = String::from(
+        "Do you have a configuration backup? Restore it now. Otherwise, continue to add a new device.",
+    );
+    if configured > 0 {
+        let devices = if configured == 1 { "device" } else { "devices" };
+        // A write to a `String` gives no error.
+        let _ = write!(
+            text,
+            "\n\n**Attention:** this setup replaces the {configured} configured {devices} when it pairs an Apple TV or restores a backup."
+        );
+    }
+    text.push_str(
+        "\n\nYou can make a backup later: run the setup again and choose _Backup configuration_.",
+    );
     json!({
         "title": { "en": "Restore" },
         "settings": [
             {
                 "id": "info",
                 "label": { "en": "Backup" },
-                "field": { "label": { "value": { "en": "Do you have a configuration backup? Restore it now. Otherwise, continue to add a new device.\n\nYou can make a backup later: run the setup again and choose _Backup configuration_." } } }
+                "field": { "label": { "value": { "en": text } } }
             },
             {
                 "id": "restore_from_backup",
@@ -1514,6 +1534,23 @@ fn setup_error(e: &ratv::Error) -> IntegrationSetupError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_choice_page_says_what_a_first_setup_replaces() {
+        let text = |configured| {
+            let page = restore_choice_page(DriverSettings::default(), configured);
+            page["settings"][0]["field"]["label"]["value"]["en"]
+                .as_str()
+                .expect("text")
+                .to_owned()
+        };
+        assert!(!text(0).contains("replaces"));
+        assert!(text(1).contains("replaces the 1 configured device when"));
+        assert!(text(2).contains("replaces the 2 configured devices when"));
+        for configured in 0..3 {
+            assert!(text(configured).ends_with("choose _Backup configuration_."));
+        }
+    }
 
     #[test]
     fn setup_span_only_with_debug_logs() {
@@ -1794,9 +1831,10 @@ mod tests {
         use crate::controller::test_util::{
             DeviceAddr, FlushStore, connect, controller, settle, test_dir, wait_stopped,
         };
-        use crate::controller::{Controller, R2RequestMsg, R2SessionDisconnect};
+        use crate::controller::{Controller, R2EventMsg, R2RequestMsg, R2SessionDisconnect};
         use crate::device::DeviceEvent;
         use crate::entities::EntityKind;
+        use crate::errors::ServiceError;
         use crate::test_support::{until_async, until_with};
         use actix::{Addr, AsyncContext, Context, Handler, Message, MessageResult, WrapFuture};
         use ratv::Endpoints;
@@ -1807,7 +1845,7 @@ mod tests {
         use std::sync::{Arc, Mutex, mpsc};
         use std::time::Duration;
         use uc_api::intg::IntegrationSetup;
-        use uc_api::intg::ws::R2Request;
+        use uc_api::intg::ws::{R2Event, R2Request};
 
         /// Returns the attributes that the controller keeps for an entity.
         #[derive(Message)]
@@ -2022,19 +2060,53 @@ mod tests {
             reconfigure: bool,
         ) {
             let before = setup_events(events);
-            let data =
-                serde_json::from_value(json!({ "reconfigure": reconfigure, "setup_data": {} }))
-                    .expect("setup");
             controller
-                .send(SetupDriverMsg {
-                    ws_id: ws_id.into(),
-                    data,
-                    ack: None,
-                })
+                .send(setup_driver(ws_id, reconfigure))
                 .await
                 .expect("send")
                 .expect("setup started");
             wait_page(events, before).await;
+        }
+
+        fn setup_driver(ws_id: &str, reconfigure: bool) -> SetupDriverMsg {
+            let data =
+                serde_json::from_value(json!({ "reconfigure": reconfigure, "setup_data": {} }))
+                    .expect("setup");
+            SetupDriverMsg {
+                ws_id: ws_id.into(),
+                data,
+                ack: None,
+            }
+        }
+
+        /// The abort event is handled when it comes, so a setup request that the Remote sends
+        /// right after it starts a new setup flow.
+        #[actix::test]
+        async fn an_abort_event_is_handled_before_a_later_setup_request() {
+            let name = "abort-order";
+            let controller = controller(name);
+            let events = connect(&controller, "a").await;
+            start_setup(&controller, &events, "a", false).await;
+
+            // Both are in the mailbox of the controller before it handles the event.
+            let before = setup_events(&events);
+            controller.do_send(R2EventMsg {
+                ws_id: "a".into(),
+                event: R2Event::AbortDriverSetup,
+            });
+            let second = controller.send(setup_driver("a", false));
+            second.await.expect("send").expect("setup after the abort");
+            wait_page(&events, before).await;
+            // The second setup flow is active: the abort did not end it.
+            let third = controller
+                .send(setup_driver("a", false))
+                .await
+                .expect("send");
+            assert!(
+                matches!(third, Err(ServiceError::BadRequest(_))),
+                "{third:?}"
+            );
+            let _ = std::fs::remove_dir_all(test_dir(name));
         }
 
         /// Number of `driver_setup_change` events.
@@ -2229,6 +2301,13 @@ mod tests {
             // A first setup that is aborted keeps the device.
             start_setup(&controller, &events, "a", false).await;
             assert_eq!(json!("WAIT_USER_ACTION"), last(&events)["state"]);
+            let text = &last(&events)["require_user_action"]["input"]["settings"][0]["field"]["label"]
+                ["value"]["en"];
+            assert!(
+                text.as_str()
+                    .is_some_and(|t| t.contains("replaces the 1 configured device when")),
+                "{text}"
+            );
             assert_eq!(1, config_len(name));
             controller
                 .send(AbortDriverSetup {

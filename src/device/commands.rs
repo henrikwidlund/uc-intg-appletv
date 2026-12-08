@@ -8,6 +8,7 @@ use crate::device::state::{Power, Snapshot};
 use crate::entities::media_player::{Action, SelectOp, Swipe};
 use crate::entities::{SelectKind, select};
 use crate::errors::ServiceError;
+use crate::logging::RemoteText;
 use ratv::mrp::{
     Command, LanguageOption, NowPlaying, RepeatMode, ShuffleMode, SubtitleState, language_index,
     listed, skip_interval, subtitle_state,
@@ -152,7 +153,9 @@ impl Planner<'_> {
                 let i = select::app_names(s)
                     .iter()
                     .position(|n| *n == *name)
-                    .ok_or_else(|| ServiceError::BadRequest(format!("Unknown source: {name}")))?;
+                    .ok_or_else(|| {
+                        ServiceError::BadRequest(format!("Unknown source: {}", RemoteText(name)))
+                    })?;
                 Call::LaunchApp(s.apps[i].bundle_id.clone())
             }
             Action::SelectSoundMode(name) => {
@@ -160,7 +163,10 @@ impl Planner<'_> {
                     .iter()
                     .position(|n| *n == *name)
                     .ok_or_else(|| {
-                        ServiceError::BadRequest(format!("Unknown sound mode: {name}"))
+                        ServiceError::BadRequest(format!(
+                            "Unknown sound mode: {}",
+                            RemoteText(name)
+                        ))
                     })?;
                 self.outputs(i)?
             }
@@ -352,7 +358,9 @@ fn play_media(s: &Snapshot, id: &str) -> Result<Call, ServiceError> {
             .up_next
             .iter()
             .position(|q| q.id.as_deref() == Some(queue_id))
-            .ok_or_else(|| ServiceError::NotFound(format!("Item not in Up Next: {queue_id}")))?;
+            .ok_or_else(|| {
+                ServiceError::NotFound(format!("Item not in Up Next: {}", RemoteText(queue_id)))
+            })?;
         return Ok(Call::PlayQueueItem(index));
     }
     let bundle_id = id.strip_prefix(APP_PREFIX).unwrap_or(id);

@@ -8,6 +8,7 @@ use crate::controller::{
     NewR2Session, R2AudioChunkMsg, R2SessionDisconnect, SendWsMessage, VOICE_SAMPLE_RATE,
 };
 use crate::errors::ServiceError;
+use crate::logging::{RemoteError, RemoteText};
 use crate::server::ws::{VoiceCount, WsConn};
 use actix::{Actor, ActorFutureExt, Addr, AsyncContext, Handler, WrapFuture};
 use actix_ws::{AggregatedMessage, CloseCode, CloseReason, ProtocolError, Session};
@@ -365,8 +366,9 @@ impl WsConn {
             && serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok();
         if !json && self.invalid.add(Instant::now()) {
             warn!(
-                "[{}] {INVALID_LIMIT} invalid messages, closing the connection: {e}",
-                self.id
+                "[{}] {INVALID_LIMIT} invalid messages, closing the connection: {}",
+                self.id,
+                RemoteError(&e)
             );
             return Err(Some(CloseReason {
                 code: CloseCode::Policy,
@@ -375,9 +377,17 @@ impl WsConn {
         }
         // The error text has no part of `msg_data`, where PINs are.
         if json {
-            warn!("[{}] Unknown message, skipped: {e}", self.id);
+            warn!(
+                "[{}] Unknown message, skipped: {}",
+                self.id,
+                RemoteError(&e)
+            );
         } else {
-            warn!("[{}] Invalid message, skipped: {e}", self.id);
+            warn!(
+                "[{}] Invalid message, skipped: {}",
+                self.id,
+                RemoteError(&e)
+            );
         }
         if json && let Some(response) = invalid_message_response(&self.id, text, &e) {
             sender.do_send(SendWsMessage::Msg(response));
@@ -414,8 +424,9 @@ impl WsConn {
                             };
                             log!(
                                 level,
-                                "[{id}] Error processing received message '{}': {e}",
-                                msg.msg.as_deref().unwrap_or_default()
+                                "[{id}] Error processing received message {}: {}",
+                                RemoteText(msg.msg.as_deref().unwrap_or_default()),
+                                RemoteError(&e)
                             );
                             send_error_response(&id, req_id, e, &sender);
                         }
@@ -429,16 +440,21 @@ impl WsConn {
                     &self.controller_addr,
                     &mut self.version_logged,
                 ) {
-                    warn!("[{}] Error processing response: {e}", self.id);
+                    warn!(
+                        "[{}] Error processing response: {}",
+                        self.id,
+                        RemoteError(&e)
+                    );
                 }
             }
             Route::Event => {
                 if let Err(e) = Self::on_event(&self.id, msg, &self.controller_addr) {
-                    warn!("[{}] Error processing event: {e}", self.id);
+                    warn!("[{}] Error processing event: {}", self.id, RemoteError(&e));
                 }
             }
             Route::RequestWithoutId => warn!("[{}] Request without id, skipped", self.id),
             Route::UnknownKind { kind, req_id } => {
+                let kind = RemoteText(kind);
                 warn!("[{}] Unsupported message kind: {kind}", self.id);
                 if let Some(req_id) = req_id {
                     let e = ServiceError::BadRequest(format!("Unsupported message kind: {kind}"));
@@ -623,7 +639,7 @@ fn invalid_message_response(id: &str, text: &str, e: &serde_json::Error) -> Opti
             is_req: true,
             id: Some(req_id),
         }) => {
-            let e = ServiceError::BadRequest(format!("Invalid message: {e}"));
+            let e = ServiceError::BadRequest(format!("Invalid message: {}", RemoteError(e)));
             Some(service_error_to_ws_message(id, req_id, e))
         }
         _ => None,
@@ -757,26 +773,28 @@ fn send_error_response(id: &str, req_id: u32, error: ServiceError, sender: &Addr
 fn service_error_to_ws_message(id: &str, req_id: u32, error: ServiceError) -> WsMessage {
     debug!("[{id}] Sending error response for: {error:?}");
 
+    // An error text can hold text from the Remote.
+    let text = |e: String| RemoteError(&e).to_string();
     let (code, ws_err) = match error {
         ServiceError::InternalServerError(_) => {
             (500, WsResultMsgData::new("ERROR", "Internal server error"))
         }
         ServiceError::SerializationError(e) | ServiceError::BadRequest(e) => {
-            (400, WsResultMsgData::new("BAD_REQUEST", e))
+            (400, WsResultMsgData::new("BAD_REQUEST", text(e)))
         }
         ServiceError::NotConnected => (
             503,
             WsResultMsgData::new("SERVICE_UNAVAILABLE", "Apple TV is not connected"),
         ),
         ServiceError::ServiceUnavailable(e) => {
-            (503, WsResultMsgData::new("SERVICE_UNAVAILABLE", e))
+            (503, WsResultMsgData::new("SERVICE_UNAVAILABLE", text(e)))
         }
         ServiceError::Timeout => (
             408,
             WsResultMsgData::new("TIMEOUT", "Apple TV did not answer"),
         ),
-        ServiceError::NotFound(e) => (404, WsResultMsgData::new("NOT_FOUND", e)),
-        ServiceError::NotSupported(e) => (501, WsResultMsgData::new("NOT_IMPLEMENTED", e)),
+        ServiceError::NotFound(e) => (404, WsResultMsgData::new("NOT_FOUND", text(e))),
+        ServiceError::NotSupported(e) => (501, WsResultMsgData::new("NOT_IMPLEMENTED", text(e))),
     };
 
     WsMessage::error(req_id, code, ws_err)
@@ -804,11 +822,12 @@ fn log_voice_end(id: &str, session_id: u32, count: VoiceCount) {
 mod tests {
     use super::{
         INVALID_LIMIT, INVALID_WINDOW, InvalidMessages, RequestId, Route, invalid_message_response,
-        redact, route, supported,
+        redact, route, service_error_to_ws_message, supported,
     };
     use crate::configuration::HeartbeatSettings;
     use crate::controller::R2AudioChunkMsg;
     use crate::controller::test_util::controller;
+    use crate::errors::ServiceError;
     use crate::server::ws::WsConn;
     use actix::{Actor, Handler, MessageResult};
     use bytestring::ByteString;
@@ -969,6 +988,25 @@ mod tests {
         );
         let missing = msg(r#"{"id":4,"msg":"x"}"#);
         assert_eq!(Route::MissingKind { req_id: Some(4) }, route(&missing));
+    }
+
+    #[test]
+    fn error_answers_are_short_and_on_one_line() {
+        let long = format!("a\nb{}", "x".repeat(400));
+        for e in [
+            ServiceError::BadRequest(long.clone()),
+            ServiceError::SerializationError(long.clone()),
+            ServiceError::ServiceUnavailable(long.clone()),
+            ServiceError::NotFound(long.clone()),
+            ServiceError::NotSupported(long.clone()),
+        ] {
+            let answer =
+                serde_json::to_value(service_error_to_ws_message("test", 1, e)).expect("json");
+            let text = answer["msg_data"]["message"].as_str().expect("text");
+            assert!(text.starts_with("a\\nbx"), "{text}");
+            assert!(text.ends_with("x..."), "{text}");
+            assert!(text.len() < long.len(), "{text}");
+        }
     }
 
     #[test]

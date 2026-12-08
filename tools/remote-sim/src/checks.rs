@@ -1364,7 +1364,7 @@ pub async fn power(ctx: &mut Ctx) -> Check {
 
 // ---------------------------------------------------------------- commands
 
-/// Driver log line when `stop_send` stops a running `send_cmd`.
+/// Driver log line when `stop_send` or a new command stops a running `send_cmd`.
 // Not "not sent: stopped by stop_send": that is a waiting command, not the running one.
 const SEND_STOPPED: &str = "send_cmd stopped by stop_send";
 
@@ -1390,6 +1390,8 @@ pub async fn remote_commands(ctx: &mut Ctx) -> Check {
         repeat < 400,
         "repeat 3 with delay 200 answered after {repeat} ms"
     );
+    // A new command ends a run, so each run gets time to end.
+    ctx.client.listen_ms(800).await?;
     // A long run stops at `stop_send`.
     let mark = ctx.driver.log_len();
     ctx.client
@@ -1413,6 +1415,7 @@ pub async fn remote_commands(ctx: &mut Ctx) -> Check {
             json!({ "sequence": ["CURSOR_LEFT", "CURSOR_LEFT", "CURSOR_LEFT"], "delay": 100 }),
         )
         .await?;
+    ctx.client.listen_ms(800).await?;
     // Hold: a long press on HOME opens Control Center.
     ctx.client
         .command_ok(
@@ -1422,6 +1425,7 @@ pub async fn remote_commands(ctx: &mut Ctx) -> Check {
             json!({ "command": "HOME", "hold": 1500 }),
         )
         .await?;
+    ctx.client.listen_ms(2000).await?;
     press(ctx, "BACK").await?;
     let code = command_code(
         ctx,
@@ -6118,9 +6122,13 @@ mod tests {
                 format!("{DID_NOT_CONNECT}: {{e}}"),
                 actor,
             ),
+            ("SEND_STOPPED", "] {cmd_id} {reason}\"".to_owned(), actor),
             (
                 "SEND_STOPPED",
-                format!("] {}\"", send_cmd(SEND_STOPPED)),
+                format!(
+                    "Self::Stopped => \"{}",
+                    send_cmd(SEND_STOPPED).trim_start_matches("{cmd_id} ")
+                ),
                 actor,
             ),
             (

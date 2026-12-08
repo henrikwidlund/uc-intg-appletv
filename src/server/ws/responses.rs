@@ -5,6 +5,7 @@
 
 use crate::controller::{Controller, R2ResponseMsg};
 use crate::errors::ServiceError;
+use crate::logging::RemoteText;
 use crate::server::ws::WsConn;
 use actix::Addr;
 use log::{debug, info, warn};
@@ -69,7 +70,7 @@ impl WsConn {
             .as_deref()
             .ok_or_else(|| ServiceError::BadRequest("Missing property: msg".into()))?;
 
-        debug!("[{session_id}] Got response: {msg}");
+        debug!("[{session_id}] Got response: {}", RemoteText(msg));
 
         if let Ok(resp_msg) = R2Response::from_str(msg) {
             // The answer to the `get_version` request that the driver sends at each connect.
@@ -88,7 +89,7 @@ impl WsConn {
                 msg: resp_msg,
             });
         } else {
-            warn!("[{session_id}] Unknown response: {msg}");
+            warn!("[{session_id}] Unknown response: {}", RemoteText(msg));
         }
 
         Ok(())

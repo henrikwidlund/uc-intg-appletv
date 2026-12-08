@@ -10,6 +10,7 @@ use crate::device::state::{Dirty, Power};
 use crate::device::{Command, DeviceEvent, DeviceStatus};
 use crate::entities::{EntityKind, media_player, remote, select};
 use crate::errors::ServiceError;
+use crate::logging::{RemoteError, RemoteText};
 use actix::prelude::*;
 use futures::future::Either;
 use log::{debug, info, warn};
@@ -39,7 +40,9 @@ impl AppleTvActor {
                 delay: Duration::ZERO,
             },
             EntityKind::Sensor(_) | EntityKind::VoiceAssistant => {
-                return Err(ServiceError::NotSupported(msg.cmd_id.clone()));
+                return Err(ServiceError::NotSupported(
+                    RemoteText(&msg.cmd_id).to_string(),
+                ));
             }
         })
     }
@@ -111,29 +114,27 @@ impl AppleTvActor {
         // `stop_send`, invalid parameters, unlisted shuffle or repeat and unknown voice commands
         // are answered before a connect starts.
         if msg.kind == EntityKind::Remote && msg.cmd_id == IntgRemoteCommand::StopSend.as_ref() {
-            self.stop.send_modify(|n| *n = n.wrapping_add(1));
+            self.stop_runs();
             debug!("[{}] stop_send: commands stopped", self.cfg.name);
             return Ok(());
         }
         if msg.kind == EntityKind::VoiceAssistant {
             return match msg.cmd_id.as_str() {
                 "voice_start" => self.voice_start(msg.params.as_ref(), remote, ctx),
-                _ => Err(ServiceError::NotSupported(msg.cmd_id)),
+                _ => Err(ServiceError::NotSupported(
+                    RemoteText(&msg.cmd_id).to_string(),
+                )),
             };
         }
         let run = Self::parse(&msg)?;
         self.refuse_unlisted(&run)?;
         self.connect_for_command(ctx);
-        // `stop_send` stops only long remote runs, so a single press is never lost.
-        let epoch = (msg.kind == EntityKind::Remote && run.is_long()).then(|| *self.stop.borrow());
-        let start = Start {
-            queued: Instant::now(),
-            epoch,
-            disconnects: self.disconnect_count(),
-            again: false,
-            running: false,
-        };
-        self.start_run(msg, run, start, ctx)
+        self.start_run(msg, run, ctx)
+    }
+
+    /// Stop the long remote runs that run or wait.
+    fn stop_runs(&self) {
+        self.stop.send_modify(|n| *n = n.wrapping_add(1));
     }
 
     /// Refuse shuffle and repeat that the app does not list, see [`check_listed`]. Reads the
@@ -176,18 +177,34 @@ impl AppleTvActor {
     }
 
     /// Run a checked command in the background, after the connect and the command before.
+    /// It first stops the long remote runs that run or wait, so it does not wait for them.
     fn start_run(
         &mut self,
         msg: Command,
         run: remote::RemoteRun,
-        start: Start,
         ctx: &mut Context<Self>,
     ) -> Result<(), ServiceError> {
         // A command can come right after the Remote wakes up, while the connect still runs.
         let connecting = self.running_connect();
         if self.tv.is_none() && connecting.is_none() {
-            return Err(not_connected(self.status));
+            let e = not_connected(self.status);
+            // This command gets an OK answer, so this line is the only warning.
+            if e.answers_ok() {
+                warn!("[{}] {} not sent: {e}", self.cfg.name, msg.cmd_id);
+            }
+            return Err(e);
         }
+        self.stop_runs();
+        // A stop ends only long remote runs, so a single press is never lost. The epoch is read
+        // after the stop of this command: the command does not stop itself.
+        let epoch = (msg.kind == EntityKind::Remote && run.is_long()).then(|| *self.stop.borrow());
+        let start = Start {
+            queued: Instant::now(),
+            epoch,
+            disconnects: self.disconnect_count(),
+            again: false,
+            running: false,
+        };
         // The Remote core waits at most 10 s for the answer, so the command runs in the
         // background. Later errors are only logged.
         // Plan after the command before has ended, so toggles see its result.
@@ -203,18 +220,29 @@ impl AppleTvActor {
             self.waiting_cmds += 1;
         }
         let lock = self.cmd_lock.clone();
-        let fut = async move {
-            connect_ended(connecting, JoinWait::Deadline).await;
-            match held {
-                Some(guard) => guard,
-                None => lock.lock_owned().await,
-            }
-        }
+        let stop = self.stop.subscribe();
+        // A stop ends the wait of a long run and frees the lock that it holds.
+        let fut = until_stopped(
+            async move {
+                connect_ended(connecting, JoinWait::Deadline).await;
+                match held {
+                    Some(guard) => guard,
+                    None => lock.lock_owned().await,
+                }
+            },
+            stop,
+            epoch,
+        )
         .into_actor(self)
         .then(move |guard, act, _| {
             if !at_once {
                 act.waiting_cmds -= 1;
             }
+            let Some(guard) = guard else {
+                let reason = Skip::Stopped;
+                info!("[{}] {} not sent: {reason}", act.cfg.name, msg.cmd_id);
+                return Either::Left(fut::ready(()));
+            };
             // A `Disconnect` after the command waits for it if it runs (see `Start::running`).
             // Other commands from before a `Disconnect` or a reconnect for a new configuration
             // are not sent.
@@ -261,9 +289,9 @@ impl AppleTvActor {
 
     /// Send a command once more that was not sent, holding `guard`. It waits
     /// [`SEND_AGAIN_DELAY`], so that the actor has seen the closed connection, and then for the
-    /// reconnect. Only a new connection can help: without a connect and with the handle of the
-    /// first try (`generation`), it is not sent again. `error` is the error of the first try,
-    /// for the log.
+    /// reconnect. A stop ends both waits of a long run. Only a new connection can help: without
+    /// a connect and with the handle of the first try (`generation`), it is not sent again.
+    /// `error` is the error of the first try, for the log.
     fn send_again(
         &self,
         msg: Command,
@@ -277,9 +305,11 @@ impl AppleTvActor {
             again: true,
             ..start
         };
-        tokio::time::sleep(SEND_AGAIN_DELAY)
+        let stop = self.stop.subscribe();
+        // After a stop, `skip_reason` gives `Skip::Stopped`.
+        until_stopped(tokio::time::sleep(SEND_AGAIN_DELAY), stop, start.epoch)
             .into_actor(self)
-            .then(move |(), act, ctx| {
+            .then(move |_, act, ctx| {
                 if let Some(reason @ (Skip::Stopped | Skip::Disconnect)) = act.skip_reason(start) {
                     info!("[{}] {} not sent: {reason}", act.cfg.name, msg.cmd_id);
                     return fut::ready(()).boxed_local();
@@ -287,8 +317,10 @@ impl AppleTvActor {
                 // The Remote does not want the device now.
                 if !act.want {
                     warn!(
-                        "[{}] {} failed: {error} (device not wanted)",
-                        act.cfg.name, msg.cmd_id
+                        "[{}] {} failed: {} (device not wanted)",
+                        act.cfg.name,
+                        msg.cmd_id,
+                        RemoteError(&error)
                     );
                     return fut::ready(()).boxed_local();
                 }
@@ -303,16 +335,19 @@ impl AppleTvActor {
                     }
                     if act.generation == generation {
                         warn!(
-                            "[{}] {} failed: {error} (no new connection)",
-                            act.cfg.name, msg.cmd_id
+                            "[{}] {} failed: {} (no new connection)",
+                            act.cfg.name,
+                            msg.cmd_id,
+                            RemoteError(&error)
                         );
                         return fut::ready(()).boxed_local();
                     }
                 }
                 info!("[{}] {} not sent, sending again", act.cfg.name, msg.cmd_id);
-                async move { connect_ended(connecting, JoinWait::Deadline).await }
+                let wait = connect_ended(connecting, JoinWait::Deadline);
+                until_stopped(wait, act.stop.subscribe(), start.epoch)
                     .into_actor(act)
-                    .then(move |(), act, _| {
+                    .then(move |_, act, _| {
                         match act.skip_reason(start) {
                             // The user asked for the stop, the disconnect or the new
                             // configuration, so it is no failure.
@@ -322,15 +357,19 @@ impl AppleTvActor {
                             }
                             _ if !act.want => {
                                 warn!(
-                                    "[{}] {} failed: {error} (device not wanted)",
-                                    act.cfg.name, msg.cmd_id
+                                    "[{}] {} failed: {} (device not wanted)",
+                                    act.cfg.name,
+                                    msg.cmd_id,
+                                    RemoteError(&error)
                                 );
                                 return fut::ready(()).boxed_local();
                             }
                             Some(reason @ Skip::TooLate) => {
                                 warn!(
-                                    "[{}] {} failed: {error} ({reason})",
-                                    act.cfg.name, msg.cmd_id
+                                    "[{}] {} failed: {} ({reason})",
+                                    act.cfg.name,
+                                    msg.cmd_id,
+                                    RemoteError(&error)
                                 );
                                 return fut::ready(()).boxed_local();
                             }
@@ -347,12 +386,17 @@ impl AppleTvActor {
 
     /// Log the error of a command. `send_again`: it is sent once more, so it is only info.
     fn log_failure(&self, cmd_id: &str, e: &ServiceError, send_again: bool) {
-        match e {
+        let refusal = e.is_refusal();
+        // The error text can hold text from the Remote.
+        let e = RemoteError(e);
+        if refusal {
             // The device refused it in its current state, or the item is gone, for example
             // from Up Next.
-            e if e.is_refusal() => info!("[{}] {cmd_id} not run: {e}", self.cfg.name),
-            _ if send_again => info!("[{}] {cmd_id} failed: {e}", self.cfg.name),
-            _ => warn!("[{}] {cmd_id} failed: {e}", self.cfg.name),
+            info!("[{}] {cmd_id} not run: {e}", self.cfg.name);
+        } else if send_again {
+            info!("[{}] {cmd_id} failed: {e}", self.cfg.name);
+        } else {
+            warn!("[{}] {cmd_id} failed: {e}", self.cfg.name);
         }
     }
 }
@@ -381,7 +425,7 @@ enum Skip {
 impl std::fmt::Display for Skip {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Stopped => "stopped by stop_send",
+            Self::Stopped => "stopped by stop_send or a new command",
             Self::Disconnect => "disconnect or new configuration",
             Self::TooLate => "waited too long",
         })
@@ -401,8 +445,8 @@ fn sends_again(unsent: bool, stays_missing: bool, start: Start, waited: Duration
     unsent && !stays_missing && !start.again && waited < COMMAND_MAX_WAIT
 }
 
-/// When a command was queued, its `stop_send` epoch, the [`AppleTvActor::disconnects`] count
-/// then, and whether it is sent again.
+/// When a command was queued, its stop epoch, the [`AppleTvActor::disconnects`] count then, and
+/// whether it is sent again.
 #[derive(Clone, Copy)]
 struct Start {
     queued: Instant,
@@ -426,7 +470,8 @@ pub(super) fn not_connected(status: DeviceStatus) -> ServiceError {
     }
 }
 
-/// Resolves when a `stop_send` came after `epoch`. Without `epoch` it never resolves.
+/// Resolves when a stop (a `stop_send` or a new command) came after `epoch`. Without `epoch` it
+/// never resolves.
 async fn stopped(mut rx: watch::Receiver<u64>, epoch: Option<u64>) {
     let Some(epoch) = epoch else {
         return std::future::pending().await;
@@ -434,6 +479,20 @@ async fn stopped(mut rx: watch::Receiver<u64>, epoch: Option<u64>) {
     if rx.wait_for(|n| *n != epoch).await.is_err() {
         // The actor is gone, and its futures with it.
         std::future::pending::<()>().await;
+    }
+}
+
+/// Runs `fut` until a stop comes after `epoch`, see [`stopped`]. `None`: the stop came first,
+/// and `fut` is dropped.
+async fn until_stopped<T>(
+    fut: impl Future<Output = T>,
+    stop: watch::Receiver<u64>,
+    epoch: Option<u64>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        () = stopped(stop, epoch) => None,
+        out = fut => Some(out),
     }
 }
 
@@ -469,7 +528,8 @@ impl Expect {
 
 impl AppleTvActor {
     /// Plan and run a command. `guard` is held until the results are applied, and is returned.
-    /// A `stop_send` after `start.epoch` stops the run; without it the run cannot be stopped.
+    /// A `stop_send` or a new command after `start.epoch` stops the run; without it the run
+    /// cannot be stopped.
     /// Sets [`RunEnd::first_error`] if nothing of a first try was sent (no connection, or see
     /// [`exec_all`]), a new connection can help and there is time left. That error is then
     /// logged at info, not warn.
@@ -512,16 +572,19 @@ impl AppleTvActor {
             // `timed_out`: no answer, or the Apple TV does not read.
             let (result, unsent, missing, timed_out) = match prepared {
                 // Dropping the run releases held keys.
-                Ok((tv, calls)) => tokio::select! {
-                    r = exec_all(&tv, calls) => match r {
-                        Ok(()) => (Ok(true), false, false, false),
-                        Err(e) => {
-                            let missing = matches!(e.error, ratv::Error::NotConnected(_));
-                            let timed_out = crate::errors::timed_out(&e.error);
-                            (Err(ServiceError::from(e.error)), e.unsent, missing, timed_out)
-                        }
-                    },
-                    () = stopped(stop, epoch) => (Ok(false), false, false, false),
+                Ok((tv, calls)) => match until_stopped(exec_all(&tv, calls), stop, epoch).await {
+                    Some(Ok(())) => (Ok(true), false, false, false),
+                    Some(Err(e)) => {
+                        let missing = matches!(e.error, ratv::Error::NotConnected(_));
+                        let timed_out = crate::errors::timed_out(&e.error);
+                        (
+                            Err(ServiceError::from(e.error)),
+                            e.unsent,
+                            missing,
+                            timed_out,
+                        )
+                    }
+                    None => (Ok(false), false, false, false),
                 },
                 Err(e) => (Err(e), no_tv, false, false),
             };
@@ -539,7 +602,8 @@ impl AppleTvActor {
                 let result = match result {
                     Ok(true) => Ok(()),
                     Ok(false) => {
-                        info!("[{}] {cmd_id} stopped by stop_send", act.cfg.name);
+                        let reason = Skip::Stopped;
+                        info!("[{}] {cmd_id} {reason}", act.cfg.name);
                         // The device state after a partial run is not known.
                         Err(ServiceError::ServiceUnavailable("stopped".into()))
                     }
@@ -1034,6 +1098,279 @@ mod tests {
         assert_eq!((2, true), state.await.unwrap(), "both wait, lock free");
     }
 
+    /// The actor looks connected and joins MRP, so a command waits for the join.
+    async fn joining(actor: &Addr<AppleTvActor>) {
+        actor
+            .send(Run(|act: &mut AppleTvActor| {
+                act.want = true;
+                act.set_status(DeviceStatus::Connected);
+                // Own limit: the deadline of the MRP join does not come in the test.
+                act.mrp_join
+                    .send_replace(Some(tokio::time::Instant::now() + LONG));
+            }))
+            .await
+            .unwrap();
+    }
+
+    /// The number of commands that wait, and whether the command lock is free.
+    async fn queue(actor: &Addr<AppleTvActor>) -> (usize, bool) {
+        actor
+            .send(Run(|act: &mut AppleTvActor| {
+                (
+                    act.waiting_cmds,
+                    act.cmd_lock.clone().try_lock_owned().is_ok(),
+                )
+            }))
+            .await
+            .unwrap()
+    }
+
+    fn key() -> Command {
+        command(
+            EntityKind::Remote,
+            "send_cmd",
+            serde_json::json!({ "command": "CURSOR_UP" }),
+        )
+    }
+
+    fn sequence() -> Command {
+        command(
+            EntityKind::Remote,
+            "send_cmd_sequence",
+            serde_json::json!({ "sequence": ["CURSOR_UP", "CURSOR_DOWN"] }),
+        )
+    }
+
+    /// A long run (`long`) holds the lock while it waits for the MRP join. The new command
+    /// `new` ends it and runs after the join.
+    async fn new_command_ends_the_run(name: &str, long: Command, new: Command) {
+        tokio::time::pause();
+        let actor = idle_actor(name, None);
+        joining(&actor).await;
+        actor.send(long).await.unwrap().expect("accepted");
+        assert_eq!((0, false), queue(&actor).await, "the run holds the lock");
+        actor.send(new).await.unwrap().expect("accepted");
+        // The wait for the join ends later than the limit of this check.
+        until_async_within(
+            "the end of the run",
+            SEND_AGAIN_DELAY,
+            async || queue(&actor).await,
+            |&state| state == (1, true),
+        )
+        .await;
+        actor
+            .send(Run(|act: &mut AppleTvActor| act.end_mrp_join()))
+            .await
+            .unwrap();
+        // Without a real connection the new command fails and waits to be sent again.
+        until_async_within(
+            "the run of the new command",
+            SEND_AGAIN_DELAY,
+            async || queue(&actor).await,
+            |&state| state == (0, false),
+        )
+        .await;
+    }
+
+    #[actix::test]
+    async fn new_command_ends_a_sequence_and_runs() {
+        new_command_ends_the_run("new-ends-sequence", sequence(), key()).await;
+    }
+
+    #[actix::test]
+    async fn new_command_ends_a_repeat_and_runs() {
+        let repeat = command(
+            EntityKind::Remote,
+            "send_cmd",
+            serde_json::json!({ "command": "CURSOR_UP", "repeat": 3 }),
+        );
+        let play = command(EntityKind::MediaPlayer, "play_pause", Value::Null);
+        new_command_ends_the_run("new-ends-repeat", repeat, play).await;
+    }
+
+    #[actix::test]
+    async fn new_command_ends_a_hold_and_runs() {
+        let hold = command(
+            EntityKind::Remote,
+            "send_cmd",
+            serde_json::json!({ "command": "CURSOR_UP", "hold": 500 }),
+        );
+        new_command_ends_the_run("new-ends-hold", hold, key()).await;
+    }
+
+    /// A new long run ends the long run before it and then runs.
+    #[actix::test]
+    async fn new_sequence_ends_a_sequence_and_runs() {
+        new_command_ends_the_run("new-sequence", sequence(), sequence()).await;
+    }
+
+    /// A single command is not ended: the next command waits for it.
+    #[actix::test]
+    async fn two_fast_commands_keep_their_order() {
+        tokio::time::pause();
+        let actor = idle_actor("fast-order", None);
+        joining(&actor).await;
+        actor.do_send(key());
+        actor.do_send(command(EntityKind::MediaPlayer, "play_pause", Value::Null));
+        // Time for a stop of the first command that must not come.
+        tokio::time::sleep(SEND_AGAIN_DELAY / 4).await;
+        assert_eq!(
+            (1, false),
+            queue(&actor).await,
+            "the first holds the lock, the second waits"
+        );
+    }
+
+    /// A long run that waits for the lock is ended too, so the new command is next.
+    #[actix::test]
+    async fn new_command_ends_a_sequence_that_waits_for_the_lock() {
+        tokio::time::pause();
+        let actor = idle_actor("new-ends-waiting", None);
+        let guard = connected_with_running_command(&actor).await;
+        joining(&actor).await;
+        actor.send(sequence()).await.unwrap().expect("accepted");
+        // The join ends, so the sequence waits for the lock. A new join lets the key wait.
+        actor
+            .send(Run(|act: &mut AppleTvActor| act.end_mrp_join()))
+            .await
+            .unwrap();
+        joining(&actor).await;
+        assert_eq!((1, false), queue(&actor).await, "the sequence waits");
+        actor.send(key()).await.unwrap().expect("accepted");
+        // Only the key waits. The wait for the join ends later than the limit of this check.
+        until_async_within(
+            "the end of the sequence",
+            SEND_AGAIN_DELAY,
+            async || queue(&actor).await,
+            |&state| state == (1, false),
+        )
+        .await;
+        drop(guard);
+    }
+
+    /// A command that is refused does not end a run.
+    #[actix::test]
+    async fn refused_command_does_not_end_a_run() {
+        tokio::time::pause();
+        let actor = idle_actor("refused-keeps-run", None);
+        joining(&actor).await;
+        actor.send(sequence()).await.unwrap().expect("accepted");
+        let unknown = command(
+            EntityKind::Remote,
+            "send_cmd",
+            serde_json::json!({ "command": "NOT_A_COMMAND" }),
+        );
+        assert!(matches!(
+            actor.send(unknown).await.unwrap(),
+            Err(ServiceError::BadRequest(_))
+        ));
+        // Time for a stop of the run that must not come.
+        tokio::time::sleep(SEND_AGAIN_DELAY / 4).await;
+        assert_eq!((0, false), queue(&actor).await, "the run holds the lock");
+    }
+
+    #[actix::test]
+    async fn voice_command_does_not_end_a_run() {
+        tokio::time::pause();
+        let actor = idle_actor("voice-keeps-run", None);
+        joining(&actor).await;
+        actor.send(sequence()).await.unwrap().expect("accepted");
+        let voice = command(
+            EntityKind::VoiceAssistant,
+            "voice_start",
+            serde_json::json!({ "session_id": 1 }),
+        );
+        // The voice command is refused: the test command has no Remote connection.
+        let _ = actor.send(voice).await.unwrap();
+        // Time for a stop of the run that must not come.
+        tokio::time::sleep(SEND_AGAIN_DELAY / 4).await;
+        assert_eq!((0, false), queue(&actor).await, "the run holds the lock");
+    }
+
+    /// `stop_send` ends a long run that waits for the MRP join, and one that waits to be sent
+    /// again. A single command goes on.
+    #[actix::test]
+    async fn stop_send_ends_a_waiting_run() {
+        tokio::time::pause();
+        let actor = idle_actor("stop-send", None);
+        let stop = || command(EntityKind::Remote, "stop_send", Value::Null);
+        joining(&actor).await;
+        actor.send(sequence()).await.unwrap().expect("accepted");
+        actor.send(stop()).await.unwrap().expect("accepted");
+        // The wait for the join ends later than the limit of this check.
+        until_async_within(
+            "the end of the run",
+            SEND_AGAIN_DELAY,
+            async || queue(&actor).await,
+            |&state| state == (0, true),
+        )
+        .await;
+
+        actor.send(sequence()).await.unwrap().expect("accepted");
+        actor
+            .send(Run(|act: &mut AppleTvActor| act.end_mrp_join()))
+            .await
+            .unwrap();
+        // Part of the time check: without a real connection the run fails and waits
+        // `SEND_AGAIN_DELAY` to be sent again.
+        tokio::time::sleep(SEND_AGAIN_DELAY / 4).await;
+        assert_eq!((0, false), queue(&actor).await, "waits to be sent again");
+        actor.send(stop()).await.unwrap().expect("accepted");
+        // Part of the time check: the stop ends the wait before `SEND_AGAIN_DELAY` is over.
+        tokio::time::sleep(SEND_AGAIN_DELAY / 4).await;
+        assert_eq!((0, true), queue(&actor).await, "ended before the delay");
+
+        joining(&actor).await;
+        actor.send(key()).await.unwrap().expect("accepted");
+        actor.send(stop()).await.unwrap().expect("accepted");
+        // Time for a stop of the key that must not come.
+        tokio::time::sleep(SEND_AGAIN_DELAY / 4).await;
+        assert_eq!((0, false), queue(&actor).await, "a single command goes on");
+    }
+
+    /// `stop_send` ends a long run that waits for the reconnect to be sent again.
+    #[actix::test]
+    async fn stop_send_ends_a_run_that_waits_for_the_reconnect() {
+        tokio::time::pause();
+        let actor = idle_actor("stop-reconnect", None);
+        joining(&actor).await;
+        actor.send(sequence()).await.unwrap().expect("accepted");
+        actor
+            .send(Run(|act: &mut AppleTvActor| act.end_mrp_join()))
+            .await
+            .unwrap();
+        // Part of the time check: without a real connection the run fails and waits
+        // `SEND_AGAIN_DELAY` to be sent again.
+        tokio::time::sleep(SEND_AGAIN_DELAY / 4).await;
+        joining(&actor).await;
+        // Part of the time check: after `SEND_AGAIN_DELAY` the run waits for the join.
+        tokio::time::sleep(SEND_AGAIN_DELAY).await;
+        assert_eq!((0, false), queue(&actor).await, "waits for the join");
+        let stop = command(EntityKind::Remote, "stop_send", Value::Null);
+        actor.send(stop).await.unwrap().expect("accepted");
+        // Part of the time check: the stop ends the wait long before the join ends.
+        tokio::time::sleep(SEND_AGAIN_DELAY / 4).await;
+        assert_eq!((0, true), queue(&actor).await, "ended before the join");
+    }
+
+    /// Without a connection and without a connect, the command fails at once.
+    #[actix::test]
+    async fn command_without_a_connection_fails_at_once() {
+        let actor = idle_actor("no-connection", None);
+        actor
+            .send(Run(|act: &mut AppleTvActor| {
+                act.want = true;
+                act.set_status(DeviceStatus::Connected);
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            Err(ServiceError::NotConnected),
+            actor.send(key()).await.unwrap()
+        );
+        assert_eq!((0, true), queue(&actor).await);
+    }
+
     /// A reconnect for a new configuration skips the commands from before and stops the reconnect
     /// timer from before.
     #[actix::test]
@@ -1139,6 +1476,28 @@ mod tests {
         tx.send_modify(|n| *n += 1);
         assert!(wait(Some(0)).await.is_ok(), "stop after the epoch");
         assert!(wait(None).await.is_err(), "a short run cannot be stopped");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn until_stopped_ends_a_long_run_at_a_stop() {
+        let tx = watch::Sender::new(0u64);
+        let done = until_stopped(async { 1 }, tx.subscribe(), Some(0));
+        assert_eq!(Some(1), done.await, "no stop");
+        let mut run = std::pin::pin!(until_stopped(
+            std::future::pending::<()>(),
+            tx.subscribe(),
+            Some(0)
+        ));
+        // Own limit: the time in which the run must not end. With paused time, an end that
+        // comes is seen before this time.
+        let early = tokio::time::timeout(Duration::from_millis(50), &mut run);
+        assert!(early.await.is_err(), "the run goes on");
+        tx.send_modify(|n| *n += 1);
+        assert_eq!(None, run.await, "stopped in the run");
+        let late = until_stopped(async { 1 }, tx.subscribe(), Some(0));
+        assert_eq!(None, late.await, "stopped before the start");
+        let short = until_stopped(async { 1 }, tx.subscribe(), None);
+        assert_eq!(Some(1), short.await, "a short run is not stopped");
     }
 
     // The `#[proptest]` macro writes paths that the lint finds too long.

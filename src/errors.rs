@@ -4,6 +4,7 @@
 
 //! Service error with conversions from common errors.
 
+use crate::logging::RemoteError;
 use actix::MailboxError;
 use log::error;
 use ratv::mrp::Command;
@@ -103,6 +104,24 @@ impl ServiceError {
         }
     }
 
+    /// True if the command was not done and the user can send it again: the Apple TV is not
+    /// connected, or the time was over. The Remote shows an error for each answer that is not
+    /// OK, and the user must close it. So the answer to such a command is OK, and the log says
+    /// why it was not done. `ServiceUnavailable` stays an error: the pairing is not valid and
+    /// the user must pair again.
+    pub const fn answers_ok(&self) -> bool {
+        // No `_` arm, so a new variant must be added to one of the arms.
+        match self {
+            Self::NotConnected | Self::Timeout => true,
+            Self::NotSupported(_)
+            | Self::BadRequest(_)
+            | Self::NotFound(_)
+            | Self::InternalServerError(_)
+            | Self::SerializationError(_)
+            | Self::ServiceUnavailable(_) => false,
+        }
+    }
+
     /// Error for a message to a device actor that was not handled.
     pub fn from_device_mailbox(e: MailboxError) -> Self {
         match e {
@@ -117,7 +136,8 @@ impl ServiceError {
 
 impl From<serde_json::Error> for ServiceError {
     fn from(e: serde_json::Error) -> Self {
-        Self::SerializationError(e.to_string())
+        // The text can hold text from the Remote.
+        Self::SerializationError(RemoteError(&e).to_string())
     }
 }
 

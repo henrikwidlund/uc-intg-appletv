@@ -4,13 +4,24 @@ All notable changes to this project are listed in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-A release takes the text of its section as release notes. This text replaces text that was typed
-on the GitHub release page. Before a release, rename `[Unreleased]` to the version without the
-`v`, for example `[0.0.2] - 2026-12-07`. Then add a new empty `[Unreleased]` section above it.
+A release takes the text of its section as release notes. Before a release, rename `[Unreleased]`
+to the version without the `v`, for example `[0.0.2] - 2026-12-07`. Then add a new empty
+`[Unreleased]` section above it. `tools/release.sh` does this, see [Build](README.md#build).
 A section without text stops the release. Release `v0.0.1` and the pre-releases of `v0.0.2` have
 their notes only on GitHub.
 
 ## [Unreleased]
+
+### Changed
+
+- The first setup page says when the setup replaces the configured devices.
+- Long text from the Remote is cut in the log and in error answers.
+- A new command ends a button sequence, a repeat or a hold that still runs, so the new command
+  does not wait.
+
+### Fixed
+
+- A setup that starts right after a canceled setup is not stopped.
 
 ## [0.0.2] - 2026-12-07
 

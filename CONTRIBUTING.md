@@ -45,46 +45,36 @@ Describe breaking changes in the PR and explain why they are needed.
 2. Create a fork of the repository on GitHub, if you do not have one.
 3. In your fork, create a branch from `main` (`git checkout -b mybranch`).
     - Use a name that shows the purpose, for example `githubhandle/bug-description` or `githubhandle/feat-issue_id`.
-4. Make and commit your changes to the branch.
+4. Make your changes on the branch.
     - See [Build](README.md#build) for how to build.
-    - Follow [Commit Messages](#commit-messages).
-5. Add tests for your change, if applicable.
-6. Run the checks from [Development](README.md#development):
-    ```
-    rustup component add llvm-tools-preview
-    cargo install cargo-llvm-cov cargo-audit cargo-deny
-    cargo fmt --all --check
-    cargo clippy --locked --all-targets -- -D warnings
-    cargo clippy --locked --all-targets --no-default-features -- -D warnings
-    cargo clippy --locked --all-targets --features sensitive-logs -- -D warnings
-    cargo test --locked --no-fail-fast
-    RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --document-private-items
-    cargo fmt --all --check --manifest-path tools/remote-sim/Cargo.toml
-    cargo clippy --locked --all-targets --manifest-path tools/remote-sim/Cargo.toml -- -D warnings
-    cargo test --locked --manifest-path tools/remote-sim/Cargo.toml --no-fail-fast
-    RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --document-private-items --manifest-path tools/remote-sim/Cargo.toml
-    cargo llvm-cov --locked --all-features --summary-only --ignore-filename-regex '(test_support|test_util|tests)\.rs' --fail-under-lines 75
-    cargo deny check
-    cargo deny --manifest-path tools/remote-sim/Cargo.toml check
-    cargo audit
-    cargo audit --file tools/remote-sim/Cargo.lock
-    ```
-    - All checks must pass. CI sets `RUSTFLAGS="-D warnings"`, so a compiler warning also fails
-      the test and coverage steps there.
     - Add the changes for users to `CHANGELOG.md` under `[Unreleased]`: one short line each, in
       words that users of the Remote understand.
+5. Add tests for your change, if applicable.
+    - In a test that waits for something that must come, use the `until` helpers and `WAIT_LIMIT`
+      from `src/test_support.rs`. See [Waits in tests](README.md#waits-in-tests).
     - Commit new files in `proptest-regressions/`. A property test that fails makes this folder
       and writes the case there, and the test runs it first after that.
-    - `tools/remote-sim` is its own workspace with its own `Cargo.lock`. `cargo update` in the
-      root does not update it. Run `tools/update-locks.sh` to update both lock files. Its
-      arguments go to each `cargo update` call. A crate given with `-p` must be in both lock
-      files, else the script stops with an error.
-7. Create a PR against the **main** branch.
+6. Run the checks in [Development](README.md#development).
+    - All checks must pass. CI sets `RUSTFLAGS="-D warnings"`, so a compiler warning also fails
+      the test and coverage steps there.
+7. Commit your changes.
+    - Follow [Commit Messages](#commit-messages).
+8. Create a PR against the **main** branch.
     - Describe the issue or improvement, the type of change and linked issues.
     - Check that all CI checks pass.
-8. Wait for feedback from the maintainers.
-9. When the maintainers approve and all checks pass, the PR is merged.
+9. Wait for feedback from the maintainers.
+10. When the maintainers approve and all checks pass, the PR is merged.
     - You can delete your branch after the merge.
+
+## Lock files
+
+The repository has two lock files: `Cargo.lock` and `tools/remote-sim/Cargo.lock`.
+`tools/remote-sim` is its own workspace, so `cargo update` in the root does not update its lock
+file.
+
+Run `tools/update-locks.sh` to update both. The script gives its arguments to each `cargo update`
+call, for example `tools/update-locks.sh -p serde_json`. A crate that you give with `-p` must be
+in both lock files, or the script stops with an error.
 
 ## Testing with real devices
 
@@ -92,7 +82,7 @@ Some changes need a real Apple TV and Remote. `tools/manual_test.sh` runs the ma
 
 ## Commit Messages
 
-Format commit messages like this (based on [A Note About Git Commit Messages](http://tbaggery.com/2008/04/19/a-note-about-git-commit-messages.html)):
+Format commit messages like this (based on [A Note About Git Commit Messages](https://tbaggery.com/2008/04/19/a-note-about-git-commit-messages.html)):
 
 ```
 Summarize change in 50 characters or less

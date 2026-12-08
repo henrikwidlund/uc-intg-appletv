@@ -6,6 +6,7 @@
 use crate::device::state::{Dirty, Power, Snapshot};
 use crate::entities::{SelectKind, select};
 use crate::errors::ServiceError;
+use crate::logging::RemoteText;
 use ratv::Key;
 use ratv::mrp::{MediaSubType, MediaType, PlaybackState, RepeatMode, ShuffleMode};
 use serde_json::{Map, Value, json};
@@ -403,8 +404,9 @@ pub fn command(cmd_id: &str, params: Option<&Map<String, Value>>) -> Result<Acti
     if let Ok(simple) = SimpleCommand::from_str(cmd_id) {
         return Ok(simple_command(simple));
     }
-    let cmd = Cmd::from_str(cmd_id)
-        .map_err(|_| ServiceError::BadRequest(format!("Unknown command: {cmd_id}")))?;
+    let cmd = Cmd::from_str(cmd_id).map_err(|_| {
+        ServiceError::BadRequest(format!("Unknown command: {}", RemoteText(cmd_id)))
+    })?;
     let action = match cmd {
         Cmd::On => Action::On,
         Cmd::Off => Action::Off,
