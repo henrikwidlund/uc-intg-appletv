@@ -16,6 +16,7 @@ their notes only on GitHub.
 
 - The first setup page says when the setup replaces the configured devices.
 - Long text from the Remote is cut in the log and in error answers.
+- A restore checks the backup more strictly.
 - A new command ends a button sequence, a repeat or a hold that still runs, so the new command
   does not wait.
 

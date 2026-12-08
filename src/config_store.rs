@@ -9,6 +9,7 @@
 //! The data is serialized on the caller thread. One background thread writes the files in order,
 //! so the actor thread does not wait for the disk.
 
+use crate::logging::is_one_line;
 use crate::util::cmp_names;
 use log::{error, info};
 use ratv::{Credentials, ExposeSecret};
@@ -115,10 +116,50 @@ struct BackupRef<'a> {
     devices: &'a [&'a DeviceConfig],
 }
 
+/// Longest name or identifier of a device in a backup, in characters.
+const BACKUP_TEXT_CHARS: usize = 255;
+/// Largest number of `known_ids` of a device in a backup.
+const BACKUP_KNOWN_IDS: usize = 16;
+
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Backup {
     version: u8,
-    devices: Vec<DeviceConfig>,
+    devices: Vec<BackupDevice>,
+}
+
+/// A device of a backup: the fields of [`DeviceConfig`]. A field that is not known is an error.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BackupDevice {
+    id: String,
+    key: String,
+    name: String,
+    #[serde(default)]
+    known_ids: Vec<String>,
+    #[serde(default)]
+    address: Option<IpAddr>,
+    #[serde(default)]
+    manual_address: bool,
+    #[serde(deserialize_with = "de_credentials")]
+    credentials: Credentials,
+    #[serde(default = "default_true")]
+    global_volume: bool,
+}
+
+impl From<BackupDevice> for DeviceConfig {
+    fn from(d: BackupDevice) -> Self {
+        Self {
+            id: d.id,
+            key: d.key,
+            name: d.name,
+            known_ids: d.known_ids,
+            address: d.address,
+            manual_address: d.manual_address,
+            credentials: d.credentials,
+            global_volume: d.global_volume,
+        }
+    }
 }
 
 /// Sort the devices in [`DeviceConfig::cmp_list_order`] and serialize them for a backup. The text
@@ -134,15 +175,37 @@ pub fn backup_json(devices: &mut [&DeviceConfig]) -> Option<String> {
 
 /// Read the devices of a backup. Returns `None` if the text is not a valid backup.
 ///
+/// The text comes from the Remote, so the check is strict: no field that is not known, and
+/// each device must pass [`has_valid_texts`] and [`has_valid_key`]. The configuration file has
+/// no such limits, so [`backup_json`] can write a backup that is refused here: a device that
+/// fails [`has_valid_texts`]. An empty name or identifier is valid.
+///
 /// The reason is not returned, because the text contains secrets and parse errors can quote it.
 pub fn parse_backup(text: &str) -> Option<Vec<DeviceConfig>> {
     let backup: Backup = serde_json::from_str(text.trim()).ok()?;
     if backup.version != BACKUP_VERSION || backup.devices.is_empty() {
         return None;
     }
-    let devices = &backup.devices;
-    let valid = (0..devices.len()).all(|i| has_valid_key(&devices[i], &devices[..i]));
-    valid.then_some(backup.devices)
+    let mut devices: Vec<DeviceConfig> = Vec::with_capacity(backup.devices.len());
+    for device in backup.devices {
+        let device = DeviceConfig::from(device);
+        if !has_valid_texts(&device) || !has_valid_key(&device, &devices) {
+            return None;
+        }
+        devices.push(device);
+    }
+    Some(devices)
+}
+
+/// Returns `true` if the name, the identifier and each of the `known_ids` of `device` are on
+/// one line and have at most [`BACKUP_TEXT_CHARS`] characters, and there are at most
+/// [`BACKUP_KNOWN_IDS`] `known_ids`.
+fn has_valid_texts(device: &DeviceConfig) -> bool {
+    let valid = |text: &str| is_one_line(text, BACKUP_TEXT_CHARS);
+    valid(&device.name)
+        && valid(&device.id)
+        && device.known_ids.len() <= BACKUP_KNOWN_IDS
+        && device.known_ids.iter().all(|id| valid(id))
 }
 
 /// Returns `true` if the key of `device` belongs to its identifier and no device in `earlier`
@@ -728,6 +791,31 @@ pub(crate) mod tests {
         fs::remove_dir_all(&dir).expect("cleanup");
     }
 
+    /// The configuration file is not read as strictly as a backup.
+    #[test]
+    fn device_config_is_lenient() {
+        let mut v = serde_json::to_value(device()).expect("json");
+        v["other"] = true.into();
+        v["name"] = "a\nb".into();
+        let d: DeviceConfig = serde_json::from_value(v).expect("device");
+        assert_eq!("a\nb", d.name);
+    }
+
+    /// A backup device and a configuration device have the same default values.
+    #[test]
+    fn backup_device_has_the_defaults_of_device_config() {
+        let d = device();
+        let v = serde_json::json!({
+            "id": d.id,
+            "key": d.key,
+            "name": d.name,
+            "credentials": CREDS,
+        });
+        let from_config: DeviceConfig = serde_json::from_value(v.clone()).expect("device");
+        let backup = serde_json::json!({ "version": BACKUP_VERSION, "devices": [v] });
+        assert_eq!(Some(vec![from_config]), parse_backup(&backup.to_string()));
+    }
+
     #[test]
     fn backup_round_trip() {
         let devices = vec![device()];
@@ -932,17 +1020,35 @@ pub(crate) mod tests {
     // The `#[proptest]` macro writes paths that the lint finds too long.
     #[allow(unused_qualifications)]
     mod props {
-        use super::super::{DeviceConfig, backup_json, device_key, parse_backup};
+        use super::super::{
+            BACKUP_KNOWN_IDS, BACKUP_TEXT_CHARS, DeviceConfig, backup_json, device_key,
+            parse_backup,
+        };
         use super::device;
         use proptest::prelude::*;
         use std::collections::BTreeSet;
         use test_strategy::proptest;
 
+        /// A text that a backup can hold: no character that breaks a line.
+        const CLEAN: &str = "[^\\p{Cc}\u{2028}\u{2029}]{0,40}";
+
         /// An AirPlay id like `AA:BB:CC:DD:EE:FF`, or any other id.
         fn id() -> impl Strategy<Value = String> {
             prop_oneof![
                 any::<[u8; 6]>().prop_map(|m| m.map(|b| format!("{b:02X}")).join(":")),
-                "(?s).{1,40}",
+                CLEAN,
+            ]
+        }
+
+        /// A text that a backup must not hold: one character that breaks a line in a clean
+        /// text, or a text that is too long.
+        fn hostile() -> impl Strategy<Value = String> {
+            let breaks = prop::sample::select(vec![
+                '\n', '\r', '\0', '\u{1b}', '\u{7f}', '\u{85}', '\u{2028}', '\u{2029}',
+            ]);
+            prop_oneof![
+                (CLEAN, breaks, CLEAN).prop_map(|(a, c, b)| format!("{a}{c}{b}")),
+                (1_usize..50).prop_map(|more| "x".repeat(BACKUP_TEXT_CHARS + more)),
             ]
         }
 
@@ -954,7 +1060,7 @@ pub(crate) mod tests {
         #[proptest]
         fn backup_round_trip(
             #[strategy(prop::collection::btree_set(id(), 1..4))] ids: BTreeSet<String>,
-            name: String,
+            #[strategy(CLEAN)] name: String,
         ) {
             let devices: Vec<_> = ids
                 .into_iter()
@@ -994,18 +1100,74 @@ pub(crate) mod tests {
             }
         }
 
-        /// A backup with another version, no devices, a wrong key or a key twice is refused.
+        /// A backup with one hostile text in one field is refused.
+        #[proptest]
+        fn hostile_backup_is_refused(
+            #[strategy(hostile())] text: String,
+            #[strategy(0_u8..3)] field: u8,
+        ) {
+            let mut d = device();
+            match field {
+                0 => d.name = text,
+                1 => {
+                    d.key = device_key(&text);
+                    d.id = text;
+                }
+                _ => d.known_ids[0] = text,
+            }
+            let backup = backup_json(&mut [&d]).expect("backup");
+            prop_assert!(parse_backup(&backup).is_none());
+        }
+
+        /// Each text field at its limit is read. One character more, or a character that
+        /// breaks a line, is refused. The same holds for the number of `known_ids`.
+        #[test]
+        fn backup_text_limits() {
+            /// `device()` with `text` in the field with the number `field`.
+            fn with(field: u8, text: String) -> DeviceConfig {
+                let mut d = device();
+                match field {
+                    0 => d.name = text,
+                    1 => {
+                        d.key = device_key(&text);
+                        d.id = text;
+                    }
+                    _ => d.known_ids = vec![text],
+                }
+                d
+            }
+            let read = |d: &DeviceConfig| parse_backup(&backup_json(&mut [d]).expect("backup"));
+            for field in 0..3 {
+                for valid in [String::new(), "\u{e5}".repeat(BACKUP_TEXT_CHARS)] {
+                    let d = with(field, valid);
+                    assert_eq!(Some(vec![d.clone()]), read(&d), "field {field}");
+                }
+                for bad in ["\u{e5}".repeat(BACKUP_TEXT_CHARS + 1), "a\nb".into()] {
+                    assert_eq!(None, read(&with(field, bad)), "field {field}");
+                }
+            }
+            let mut d = device();
+            d.known_ids = vec![String::new(); BACKUP_KNOWN_IDS];
+            assert_eq!(Some(vec![d.clone()]), read(&d));
+            d.known_ids.push(String::new());
+            assert_eq!(None, read(&d));
+        }
+
+        /// A backup with another version, no devices, a wrong key, a field that is not known or
+        /// a key twice is refused.
         #[test]
         fn bad_backup_is_refused() {
             let d = device();
             let text = backup_json(&mut [&d]).expect("backup");
             let good: serde_json::Value = serde_json::from_str(&text).expect("json");
-            for fault in 0..4 {
+            for fault in 0..6 {
                 let mut v = good.clone();
                 match fault {
                     0 => v["version"] = u8::MAX.into(),
                     1 => v["devices"] = serde_json::json!([]),
                     2 => v["devices"][0]["key"] = "000000000000".into(),
+                    3 => v["devices"][0]["other"] = true.into(),
+                    4 => v["other"] = true.into(),
                     _ => {
                         let first = v["devices"][0].clone();
                         v["devices"].as_array_mut().expect("list").push(first);
