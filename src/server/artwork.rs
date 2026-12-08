@@ -8,6 +8,7 @@
 //! so the Remote can cache the image.
 
 use crate::config_store::fnv1a;
+use crate::logging::RemoteText;
 use actix_web::http::header;
 use actix_web::{HttpResponse, get, web};
 use bytes::Bytes;
@@ -139,7 +140,11 @@ pub async fn artwork_index(
 ) -> HttpResponse {
     let (device, name) = path.into_inner();
     let Some(data) = store.image(&device, &name) else {
-        debug!("Artwork {device}/{name} is not kept");
+        debug!(
+            "Artwork {}/{} is not kept",
+            RemoteText(&device),
+            RemoteText(&name)
+        );
         return HttpResponse::NotFound().finish();
     };
     HttpResponse::Ok()

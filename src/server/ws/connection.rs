@@ -8,7 +8,7 @@ use crate::controller::{
     NewR2Session, R2AudioChunkMsg, R2SessionDisconnect, SendWsMessage, VOICE_SAMPLE_RATE,
 };
 use crate::errors::ServiceError;
-use crate::logging::{RemoteError, RemoteText};
+use crate::logging::{RemoteError, RemoteText, error_text};
 use crate::server::ws::{VoiceCount, WsConn};
 use actix::{Actor, ActorFutureExt, Addr, AsyncContext, Handler, WrapFuture};
 use actix_ws::{AggregatedMessage, CloseCode, CloseReason, ProtocolError, Session};
@@ -424,9 +424,8 @@ impl WsConn {
                             };
                             log!(
                                 level,
-                                "[{id}] Error processing received message {}: {}",
-                                RemoteText(msg.msg.as_deref().unwrap_or_default()),
-                                RemoteError(&e)
+                                "[{id}] Error processing received message {}: {e}",
+                                RemoteText(msg.msg.as_deref().unwrap_or_default())
                             );
                             send_error_response(&id, req_id, e, &sender);
                         }
@@ -440,16 +439,12 @@ impl WsConn {
                     &self.controller_addr,
                     &mut self.version_logged,
                 ) {
-                    warn!(
-                        "[{}] Error processing response: {}",
-                        self.id,
-                        RemoteError(&e)
-                    );
+                    warn!("[{}] Error processing response: {e}", self.id);
                 }
             }
             Route::Event => {
                 if let Err(e) = Self::on_event(&self.id, msg, &self.controller_addr) {
-                    warn!("[{}] Error processing event: {}", self.id, RemoteError(&e));
+                    warn!("[{}] Error processing event: {e}", self.id);
                 }
             }
             Route::RequestWithoutId => warn!("[{}] Request without id, skipped", self.id),
@@ -639,7 +634,7 @@ fn invalid_message_response(id: &str, text: &str, e: &serde_json::Error) -> Opti
             is_req: true,
             id: Some(req_id),
         }) => {
-            let e = ServiceError::BadRequest(format!("Invalid message: {}", RemoteError(e)));
+            let e = ServiceError::BadRequest(format!("Invalid message: {e}"));
             Some(service_error_to_ws_message(id, req_id, e))
         }
         _ => None,
@@ -773,29 +768,24 @@ fn send_error_response(id: &str, req_id: u32, error: ServiceError, sender: &Addr
 fn service_error_to_ws_message(id: &str, req_id: u32, error: ServiceError) -> WsMessage {
     debug!("[{id}] Sending error response for: {error:?}");
 
-    // An error text can hold text from the Remote.
-    let text = |e: String| RemoteError(&e).to_string();
-    let (code, ws_err) = match error {
-        ServiceError::InternalServerError(_) => {
-            (500, WsResultMsgData::new("ERROR", "Internal server error"))
-        }
+    // No `_` arm, so a new variant must be added to one of the arms.
+    let (code, name, text): (u16, &str, String) = match error {
+        ServiceError::InternalServerError(_) => (500, "ERROR", "Internal server error".into()),
         ServiceError::SerializationError(e) | ServiceError::BadRequest(e) => {
-            (400, WsResultMsgData::new("BAD_REQUEST", text(e)))
+            (400, "BAD_REQUEST", e)
         }
         ServiceError::NotConnected => (
             503,
-            WsResultMsgData::new("SERVICE_UNAVAILABLE", "Apple TV is not connected"),
+            "SERVICE_UNAVAILABLE",
+            "Apple TV is not connected".into(),
         ),
-        ServiceError::ServiceUnavailable(e) => {
-            (503, WsResultMsgData::new("SERVICE_UNAVAILABLE", text(e)))
-        }
-        ServiceError::Timeout => (
-            408,
-            WsResultMsgData::new("TIMEOUT", "Apple TV did not answer"),
-        ),
-        ServiceError::NotFound(e) => (404, WsResultMsgData::new("NOT_FOUND", text(e))),
-        ServiceError::NotSupported(e) => (501, WsResultMsgData::new("NOT_IMPLEMENTED", text(e))),
+        ServiceError::ServiceUnavailable(e) => (503, "SERVICE_UNAVAILABLE", e),
+        ServiceError::Timeout => (408, "TIMEOUT", "Apple TV did not answer".into()),
+        ServiceError::NotFound(e) => (404, "NOT_FOUND", e),
+        ServiceError::NotSupported(e) => (501, "NOT_IMPLEMENTED", e),
     };
+    // An error text can hold text from the Remote.
+    let ws_err = WsResultMsgData::new(name, error_text(text));
 
     WsMessage::error(req_id, code, ws_err)
 }
@@ -828,6 +818,7 @@ mod tests {
     use crate::controller::R2AudioChunkMsg;
     use crate::controller::test_util::controller;
     use crate::errors::ServiceError;
+    use crate::logging::breaks_line;
     use crate::server::ws::WsConn;
     use actix::{Actor, Handler, MessageResult};
     use bytestring::ByteString;
@@ -992,20 +983,38 @@ mod tests {
 
     #[test]
     fn error_answers_are_short_and_on_one_line() {
+        use strum::IntoEnumIterator;
+
         let long = format!("a\nb{}", "x".repeat(400));
-        for e in [
-            ServiceError::BadRequest(long.clone()),
-            ServiceError::SerializationError(long.clone()),
-            ServiceError::ServiceUnavailable(long.clone()),
-            ServiceError::NotFound(long.clone()),
-            ServiceError::NotSupported(long.clone()),
-        ] {
+        for e in ServiceError::iter() {
+            // `sent`: the answer has the text of the error. No `_` arm, so a new variant must
+            // be added here.
+            let (e, sent) = match e {
+                ServiceError::InternalServerError(_) => {
+                    (ServiceError::InternalServerError(long.clone()), false)
+                }
+                ServiceError::SerializationError(_) => {
+                    (ServiceError::SerializationError(long.clone()), true)
+                }
+                ServiceError::BadRequest(_) => (ServiceError::BadRequest(long.clone()), true),
+                ServiceError::NotFound(_) => (ServiceError::NotFound(long.clone()), true),
+                ServiceError::ServiceUnavailable(_) => {
+                    (ServiceError::ServiceUnavailable(long.clone()), true)
+                }
+                ServiceError::NotSupported(_) => (ServiceError::NotSupported(long.clone()), true),
+                e @ (ServiceError::NotConnected | ServiceError::Timeout) => (e, false),
+            };
             let answer =
                 serde_json::to_value(service_error_to_ws_message("test", 1, e)).expect("json");
             let text = answer["msg_data"]["message"].as_str().expect("text");
-            assert!(text.starts_with("a\\nbx"), "{text}");
-            assert!(text.ends_with("x..."), "{text}");
+            assert!(!text.chars().any(breaks_line), "{text}");
             assert!(text.len() < long.len(), "{text}");
+            if sent {
+                assert!(text.starts_with("a\\nbx"), "{text}");
+                assert!(text.ends_with("x..."), "{text}");
+            } else {
+                assert!(!text.contains("xx"), "{text}");
+            }
         }
     }
 

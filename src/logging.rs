@@ -309,8 +309,37 @@ impl<T: fmt::Display> fmt::Display for RemoteError<'_, T> {
     }
 }
 
-/// Writes at most `left` characters of the text to `out` and escapes control characters and the
-/// line and paragraph separators (U+2028, U+2029).
+/// True for a character that can break a log line: a control character, or a line or paragraph
+/// separator (U+2028, U+2029).
+pub const fn breaks_line(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
+}
+
+/// The text that [`RemoteError`] writes for `text`. A text that needs no change is returned
+/// without a copy.
+pub fn error_text(text: String) -> String {
+    if is_one_line(&text, ERROR_TEXT_CHARS) {
+        text
+    } else {
+        RemoteError(&text).to_string()
+    }
+}
+
+/// Returns `true` if `text` has at most `max_chars` characters and none of them
+/// [`breaks_line`].
+pub fn is_one_line(text: &str, max_chars: usize) -> bool {
+    let mut chars = 0_usize;
+    for c in text.chars() {
+        chars += 1;
+        if chars > max_chars || breaks_line(c) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Writes at most `left` characters of the text to `out` and escapes each character that
+/// [`breaks_line`].
 struct OneLine<'a, 'b> {
     out: &'a mut fmt::Formatter<'b>,
     left: usize,
@@ -329,7 +358,7 @@ impl fmt::Write for OneLine<'_, '_> {
                 return Err(fmt::Error);
             }
             self.left -= 1;
-            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+            if breaks_line(c) {
                 self.out.write_str(&s[plain..at])?;
                 write!(self.out, "{}", c.escape_default())?;
                 plain = at + c.len_utf8();
@@ -733,10 +762,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn error_text_copies_only_a_text_that_changes() {
+        let limit = "\u{e5}".repeat(ERROR_TEXT_CHARS);
+        let at = limit.as_ptr();
+        let out = error_text(limit);
+        assert_eq!(at, out.as_ptr());
+        assert_eq!(ERROR_TEXT_CHARS, out.chars().count());
+        assert_eq!("", error_text(String::new()));
+        assert_eq!("a\\nb", error_text("a\nb".into()));
+        assert_eq!("a\\u{2028}b", error_text("a\u{2028}b".into()));
+        let long = "\u{e5}".repeat(ERROR_TEXT_CHARS + 1);
+        assert_eq!(format!("{out}..."), error_text(long));
+    }
+
     // The `#[proptest]` macro writes paths that the lint finds too long.
     #[allow(unused_qualifications)]
     mod props {
-        use super::super::{ERROR_TEXT_CHARS, REMOTE_TEXT_CHARS, RemoteError, RemoteText};
+        use super::super::{
+            ERROR_TEXT_CHARS, REMOTE_TEXT_CHARS, RemoteError, RemoteText, error_text,
+        };
         use proptest::prelude::*;
         use test_strategy::proptest;
 
@@ -783,6 +828,17 @@ mod tests {
             let out = RemoteError(&format_args!("{a}{b}")).to_string();
             prop_assert_eq!(&expected, &out);
             prop_assert!(!out.chars().any(breaks));
+        }
+
+        /// A text of up to 400 characters, with or without characters that break a line.
+        fn mixed_or_clean() -> impl Strategy<Value = String> {
+            prop_oneof![text(400), "[^\\p{Cc}\u{2028}\u{2029}]{0,400}"]
+        }
+
+        #[proptest]
+        fn error_text_is_the_text_of_remote_error(#[strategy(mixed_or_clean())] text: String) {
+            let expected = RemoteError(&text).to_string();
+            prop_assert_eq!(expected, error_text(text));
         }
 
         #[proptest]

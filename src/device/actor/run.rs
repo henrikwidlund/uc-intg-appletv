@@ -10,7 +10,7 @@ use crate::device::state::{Dirty, Power};
 use crate::device::{Command, DeviceEvent, DeviceStatus};
 use crate::entities::{EntityKind, media_player, remote, select};
 use crate::errors::ServiceError;
-use crate::logging::{RemoteError, RemoteText};
+use crate::logging::RemoteText;
 use actix::prelude::*;
 use futures::future::Either;
 use log::{debug, info, warn};
@@ -317,10 +317,8 @@ impl AppleTvActor {
                 // The Remote does not want the device now.
                 if !act.want {
                     warn!(
-                        "[{}] {} failed: {} (device not wanted)",
-                        act.cfg.name,
-                        msg.cmd_id,
-                        RemoteError(&error)
+                        "[{}] {} failed: {error} (device not wanted)",
+                        act.cfg.name, msg.cmd_id
                     );
                     return fut::ready(()).boxed_local();
                 }
@@ -335,10 +333,8 @@ impl AppleTvActor {
                     }
                     if act.generation == generation {
                         warn!(
-                            "[{}] {} failed: {} (no new connection)",
-                            act.cfg.name,
-                            msg.cmd_id,
-                            RemoteError(&error)
+                            "[{}] {} failed: {error} (no new connection)",
+                            act.cfg.name, msg.cmd_id
                         );
                         return fut::ready(()).boxed_local();
                     }
@@ -357,19 +353,15 @@ impl AppleTvActor {
                             }
                             _ if !act.want => {
                                 warn!(
-                                    "[{}] {} failed: {} (device not wanted)",
-                                    act.cfg.name,
-                                    msg.cmd_id,
-                                    RemoteError(&error)
+                                    "[{}] {} failed: {error} (device not wanted)",
+                                    act.cfg.name, msg.cmd_id
                                 );
                                 return fut::ready(()).boxed_local();
                             }
                             Some(reason @ Skip::TooLate) => {
                                 warn!(
-                                    "[{}] {} failed: {} ({reason})",
-                                    act.cfg.name,
-                                    msg.cmd_id,
-                                    RemoteError(&error)
+                                    "[{}] {} failed: {error} ({reason})",
+                                    act.cfg.name, msg.cmd_id
                                 );
                                 return fut::ready(()).boxed_local();
                             }
@@ -386,10 +378,8 @@ impl AppleTvActor {
 
     /// Log the error of a command. `send_again`: it is sent once more, so it is only info.
     fn log_failure(&self, cmd_id: &str, e: &ServiceError, send_again: bool) {
-        let refusal = e.is_refusal();
-        // The error text can hold text from the Remote.
-        let e = RemoteError(e);
-        if refusal {
+        // The error text can hold text from the Remote. `Display` cuts and escapes it.
+        if e.is_refusal() {
             // The device refused it in its current state, or the item is gone, for example
             // from Up Next.
             info!("[{}] {cmd_id} not run: {e}", self.cfg.name);

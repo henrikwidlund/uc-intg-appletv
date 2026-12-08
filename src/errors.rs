@@ -8,6 +8,7 @@ use crate::logging::RemoteError;
 use actix::MailboxError;
 use log::error;
 use ratv::mrp::Command;
+use std::fmt;
 use std::io::ErrorKind;
 
 /// Text for a request that was not sent because the Apple TV does not read.
@@ -41,24 +42,45 @@ const fn command_name(command: Command) -> &'static str {
 }
 
 /// Errors returned to the Remote as WebSocket error responses.
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+///
+/// A text can hold text from the Remote. `Display` and `Debug` write each text through
+/// [`RemoteError`], so a log line with the error is short and on one line.
+#[derive(PartialEq, Eq, thiserror::Error, strum::IntoStaticStr)]
+#[cfg_attr(test, derive(strum::EnumIter))]
 pub enum ServiceError {
-    #[error("Internal server error: {0}")]
+    #[error("Internal server error: {}", RemoteError(.0))]
     InternalServerError(String),
-    #[error("Serialization error: {0}")]
+    #[error("Serialization error: {}", RemoteError(.0))]
     SerializationError(String),
-    #[error("Bad request: {0}")]
+    #[error("Bad request: {}", RemoteError(.0))]
     BadRequest(String),
-    #[error("Not found: {0}")]
+    #[error("Not found: {}", RemoteError(.0))]
     NotFound(String),
     #[error("Apple TV is not connected")]
     NotConnected,
-    #[error("Service unavailable: {0}")]
+    #[error("Service unavailable: {}", RemoteError(.0))]
     ServiceUnavailable(String),
     #[error("Timeout")]
     Timeout,
-    #[error("Not supported: {0}")]
+    #[error("Not supported: {}", RemoteError(.0))]
     NotSupported(String),
+}
+
+impl fmt::Debug for ServiceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The name of the variant.
+        let name: &'static str = self.into();
+        // No `_` arm, so a new variant must be added to one of the arms.
+        match self {
+            Self::InternalServerError(e)
+            | Self::SerializationError(e)
+            | Self::BadRequest(e)
+            | Self::NotFound(e)
+            | Self::ServiceUnavailable(e)
+            | Self::NotSupported(e) => write!(f, "{name}({})", RemoteError(e)),
+            Self::NotConnected | Self::Timeout => f.write_str(name),
+        }
+    }
 }
 
 impl From<std::io::Error> for ServiceError {
@@ -136,8 +158,8 @@ impl ServiceError {
 
 impl From<serde_json::Error> for ServiceError {
     fn from(e: serde_json::Error) -> Self {
-        // The text can hold text from the Remote.
-        Self::SerializationError(RemoteError(&e).to_string())
+        // The text can hold text from the Remote. `Display` cuts and escapes it.
+        Self::SerializationError(e.to_string())
     }
 }
 
@@ -182,6 +204,55 @@ impl From<ratv::Error> for ServiceError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::logging::breaks_line;
+    use strum::IntoEnumIterator;
+
+    #[test]
+    fn display_and_debug_are_short_and_on_one_line() {
+        assert_eq!("NotConnected", format!("{:?}", ServiceError::NotConnected));
+        assert_eq!(
+            "BadRequest(a)",
+            format!("{:?}", ServiceError::BadRequest("a".into()))
+        );
+        let long = format!("a\nb\u{2028}{}", "x".repeat(400));
+        for e in ServiceError::iter() {
+            // No `_` arm, so a new variant must be added here.
+            let e = match e {
+                ServiceError::InternalServerError(_) => {
+                    ServiceError::InternalServerError(long.clone())
+                }
+                ServiceError::SerializationError(_) => {
+                    ServiceError::SerializationError(long.clone())
+                }
+                ServiceError::BadRequest(_) => ServiceError::BadRequest(long.clone()),
+                ServiceError::NotFound(_) => ServiceError::NotFound(long.clone()),
+                ServiceError::ServiceUnavailable(_) => {
+                    ServiceError::ServiceUnavailable(long.clone())
+                }
+                ServiceError::NotSupported(_) => ServiceError::NotSupported(long.clone()),
+                e @ (ServiceError::NotConnected | ServiceError::Timeout) => {
+                    assert_ne!("", e.to_string());
+                    let name: &str = (&e).into();
+                    assert_eq!(name, format!("{e:?}"));
+                    continue;
+                }
+            };
+            let text = e.to_string();
+            assert!(!text.chars().any(breaks_line), "{text}");
+            assert!(text.contains(": a\\nb\\u{2028}x"), "{text}");
+            assert!(text.ends_with("x..."), "{text}");
+            assert!(text.len() < long.len(), "{text}");
+            let debug = format!("{e:?}");
+            assert!(!debug.chars().any(breaks_line), "{debug}");
+            let name: &str = (&e).into();
+            assert!(
+                debug.starts_with(&format!("{name}(a\\nb\\u{{2028}}x")),
+                "{debug}"
+            );
+            assert!(debug.ends_with("x...)"), "{debug}");
+            assert!(debug.len() < long.len(), "{debug}");
+        }
+    }
 
     #[test]
     fn timed_out_and_not_read() {

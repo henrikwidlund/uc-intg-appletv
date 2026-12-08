@@ -209,7 +209,8 @@ impl Handler<SetupDriverMsg> for Controller {
     type Result = Result<(), ServiceError>;
 
     fn handle(&mut self, msg: SetupDriverMsg, ctx: &mut Self::Context) -> Self::Result {
-        debug!("[{}] {:?}", msg.ws_id, msg.data);
+        let reconfigure = msg.data.reconfigure == Some(true);
+        debug!("[{}] setup driver, reconfigure: {reconfigure}", msg.ws_id);
         if self
             .sm_consume(&msg.ws_id, &operation_mode::Input::SetupDriverRequest, ctx)
             .is_err()
@@ -219,7 +220,6 @@ impl Handler<SetupDriverMsg> for Controller {
             ));
         }
         self.send_ack(&msg.ws_id, msg.ack);
-        let reconfigure = msg.data.reconfigure == Some(true);
         self.end_setup_flow();
         self.setup_owner = Some(msg.ws_id.as_str().into());
         let flow = self.setup_flow;
@@ -315,7 +315,7 @@ impl Controller {
         let Some((req_id, msg)) = ack else { return };
         match response_text(req_id, msg, Value::Null) {
             Ok(text) => self.send_r2_response(ws_id, SendWsMessage::Text(text)),
-            Err(e) => error!("[{ws_id}] setup response: {e:?}"),
+            Err(e) => error!("[{ws_id}] setup response: {e}"),
         }
     }
 
