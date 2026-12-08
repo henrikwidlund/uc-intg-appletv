@@ -1,0 +1,227 @@
+#!/usr/bin/env bash
+# Makes a release: moves the [Unreleased] section of CHANGELOG.md to the
+# given version, commits, tags and pushes main and the tag.
+#
+# Usage: tools/release.sh [--dry-run] 1.2.0   (or v1.2.0, 1.2.0-pre01)
+#
+# --dry-run shows the change to CHANGELOG.md and changes nothing. The checks
+# of the branch and the working tree only warn.
+#
+# For a stable version, the sections of its pre-releases (1.2.0-*) are merged
+# with [Unreleased] into one section, ordered by heading, and then removed.
+# The editor ($VISUAL, $EDITOR or vi) opens before the commit, so that you can
+# clean up the text. Save an empty section or exit the editor with an error
+# to stop. The script asks before it pushes.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+die() {
+    echo "error: $*" >&2
+    exit 1
+}
+
+dry_run=0
+if [ "${1:-}" = --dry-run ]; then
+    dry_run=1
+    shift
+fi
+[ $# -eq 1 ] || die "usage: tools/release.sh [--dry-run] <version>"
+version="${1#v}"
+tag="v$version"
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] ||
+    die "'$1' is not a version like 1.2.0 or 1.2.0-pre01"
+stable=1
+[[ "$version" == *-* ]] && stable=0
+
+changelog=CHANGELOG.md
+# Stops the release. In a dry run, only warns.
+check_failed() {
+    if [ "$dry_run" = 1 ]; then
+        echo "warning: $*" >&2
+    else
+        die "$*"
+    fi
+}
+[ "$(git branch --show-current)" = main ] || check_failed "not on main"
+[ -z "$(git status --porcelain)" ] || check_failed "the working tree has changes"
+git fetch --quiet origin main || die "git fetch of origin main failed"
+git merge-base --is-ancestor origin/main HEAD || check_failed "main is behind origin/main"
+! git rev-parse --quiet --verify "refs/tags/$tag" >/dev/null || die "tag $tag exists"
+[ -z "$(git ls-remote --tags origin "refs/tags/$tag")" ] || die "tag $tag exists on origin"
+grep -q '^## \[Unreleased\]' "$changelog" || die "$changelog has no [Unreleased] section"
+! grep -qF "## [$version]" "$changelog" || die "$changelog has a section for $version"
+
+# The repository URL, from the [Unreleased] link line.
+repo_url=$(sed -n 's|^\[Unreleased\]: \(.*\)/compare/.*|\1|p' "$changelog")
+[ -n "$repo_url" ] || die "$changelog has no [Unreleased] compare link"
+
+tmp=$(mktemp)
+trap 'rm -f "$tmp"' EXIT
+restore() {
+    if ! git diff --quiet HEAD -- "$changelog"; then
+        cp "$changelog" "$tmp"
+        echo "Stopped. Your $changelog text is in $tmp" >&2
+    else
+        rm -f "$tmp"
+    fi
+    git checkout --quiet HEAD -- "$changelog"
+}
+awk -v version="$version" -v stable="$stable" -v date="$(date +%F)" -v url="$repo_url" '
+    function flush_links() {
+        if (links_done) return
+        links_done = 1
+        print "[Unreleased]: " url "/compare/v" version "...HEAD"
+        print "[" version "]: " url "/releases/tag/v" version
+    }
+    # Adds one line to the bucket of the current heading. Blank lines at the
+    # start and end of each part are dropped.
+    function add(line,    b) {
+        b = heading
+        if (line ~ /^[[:space:]]*$/) {
+            if (b in text) blanks[b]++
+            return
+        }
+        if (!(b in text)) {
+            text[b] = ""
+            order[++n_order] = b
+        } else {
+            if (blanks[b] > 0 && !new_part[b]) text[b] = text[b] "\n"
+            text[b] = text[b] "\n"
+        }
+        text[b] = text[b] line
+        blanks[b] = 0
+        new_part[b] = 0
+    }
+    function start_part(    k) {
+        heading = ""
+        for (k in text) new_part[k] = 1
+    }
+    BEGIN { state = "head" }
+
+    /^\[[^]]+\]: / {
+        name = substr($0, 2, index($0, "]") - 2)
+        if (name == "Unreleased") next
+        if (stable && index(name, version "-") == 1) next
+        if (state == "merge") {
+            print_merged()
+            state = "other"
+        }
+        flush_links()
+        print
+        next
+    }
+
+    /^## \[/ {
+        name = substr($0, 5, index($0, "]") - 5)
+        if (name == "Unreleased") {
+            state = "merge"
+            start_part()
+            next
+        }
+        if (stable && index(name, version "-") == 1) {
+            state = "merge"
+            pres[++n_pres] = name
+            start_part()
+            next
+        }
+        if (state != "other") print_merged()
+        state = "other"
+        print
+        next
+    }
+
+    state == "merge" {
+        if ($0 ~ /^### /) {
+            heading = substr($0, 5)
+            if (heading in text) new_part[heading] = 1
+            next
+        }
+        add($0)
+        next
+    }
+    { print }
+
+    function print_merged(    i, j, h, known, n_known, done) {
+        if (merged) return
+        merged = 1
+        if (n_order == 0) {
+            print "error: no notes to release" > "/dev/stderr"
+            failed = 1
+            exit 1
+        }
+        print "## [Unreleased]"
+        print ""
+        print "## [" version "] - " date
+        print ""
+        if (n_pres == 1) {
+            print "The notes of the pre-release `" pres[1] "` are in the [GitHub releases](" url "/releases)."
+            print ""
+        } else if (n_pres > 1) {
+            print "The notes of the pre-releases `" pres[n_pres] "` to `" pres[1] "` are in the [GitHub releases](" url "/releases)."
+            print ""
+        }
+        if ("" in text) {
+            print text[""]
+            print ""
+        }
+        n_known = split("Added Changed Deprecated Removed Fixed Security", known, " ")
+        for (i = 1; i <= n_known; i++) {
+            h = known[i]
+            if (h in text) {
+                print "### " h
+                print ""
+                print text[h]
+                print ""
+                done[h] = 1
+            }
+        }
+        for (j = 1; j <= n_order; j++) {
+            h = order[j]
+            if (h == "" || h in done) continue
+            print "### " h
+            print ""
+            print text[h]
+            print ""
+        }
+    }
+
+    END {
+        if (failed) exit 1
+        if (state != "other") print_merged()
+        flush_links()
+    }
+' "$changelog" >"$tmp"
+
+if [ "$dry_run" = 1 ]; then
+    git --no-pager diff --no-index -- "$changelog" "$tmp" || true
+    echo "Dry run: nothing changed. A release would commit 'Release $tag', add tag $tag and push."
+    exit 0
+fi
+
+trap restore EXIT
+cp "$tmp" "$changelog"
+
+"${VISUAL:-${EDITOR:-vi}}" "$changelog" || die "editor exited with an error"
+
+# The same check as the release notes step in .github/workflows/build.yml.
+awk -v head="## [$version]" '
+    /^## \[/ { if (found) exit; if (index($0, head) == 1) { found = 1; next } }
+    /^\[[^]]+\]: / { next }
+    found
+' "$changelog" | grep -q '[^[:space:]]' || die "the section for $version is empty"
+
+git --no-pager diff --stat -- "$changelog"
+git add -- "$changelog"
+git commit --quiet -m "Release $tag"
+trap - EXIT
+rm -f "$tmp"
+git tag "$tag"
+echo "Made commit $(git rev-parse --short HEAD) and tag $tag."
+
+read -r -p "Push main and $tag to origin? Type y and Enter to push, Enter alone to stop: " answer
+if [ "$answer" != y ]; then
+    echo "Not pushed. To push: git push --atomic origin main refs/tags/$tag"
+    echo "To undo: git tag -d $tag && git reset --hard HEAD~1"
+    exit 0
+fi
+git push --atomic origin main "refs/tags/$tag"
