@@ -85,8 +85,8 @@ Some checks in detail:
   second connection tries to set it: ratv must refuse it in less than 500 ms with `NotListed`,
   and the rate must not change.
 - If MRP or Companion of the second connection is closed, checks that need content (`playback`,
-  `languages`, `artwork`, `wake_command`, `wake_artwork`, `screensaver_play`, `speed`,
-  `unlisted`, `home_playing`, `wake_home`) and `third_party` turn the Apple TV on and open the
+  `languages`, `artwork`, `wake_command`, `wake_artwork`, `wake_flicker`, `screensaver_play`,
+  `speed`, `unlisted`, `home_playing`, `wake_home`) and `third_party` turn the Apple TV on and open the
   second connection again. If the new connection fails, `screensaver_play`, `speed`, `unlisted`
   and `third_party` skip, and the other checks add a note to the result and compare less. Other
   errors fail the check. `power`, `siri_wake` and `siri_direct` do not open the second connection

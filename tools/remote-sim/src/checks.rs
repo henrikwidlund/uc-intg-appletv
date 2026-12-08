@@ -2894,6 +2894,36 @@ pub async fn wake_artwork(ctx: &mut Ctx) -> Check {
     Ok(format!("connected after {took} ms, {image}{later}, {note}"))
 }
 
+/// Parts of driver log lines when the item or the playback state is cleared.
+const ITEM_CLEARED: [&str; 2] = ["] item: None / None / None", " -> None at rate "];
+
+/// A standby and wake does not clear the item: once while the video plays, once while it is
+/// paused.
+pub async fn wake_flicker(ctx: &mut Ctx) -> Check {
+    need_content(ctx, Content::Video, PlaybackSeen::Driver).await?;
+    stable_playback(ctx).await?;
+    let mut notes = Vec::new();
+    for state in ["PLAYING", "PAUSED"] {
+        set_play_state(ctx, state).await?;
+        remote_sleep(ctx).await?;
+        let mark = ctx.driver.log_len();
+        ctx.client.send_event("exit_standby").await?;
+        let took = wait_joined(ctx, mark, Instant::now(), 15).await?;
+        // Late clears and the first MRP values.
+        ctx.client.listen(3).await?;
+        let log = driver_log(&ctx.driver, mark);
+        let cleared = log.lines_with(&ITEM_CLEARED);
+        ensure!(
+            cleared.is_empty(),
+            "{state}: cleared after the wake: {}",
+            cleared.join(" | ")
+        );
+        notes.push(format!("{state}: no clear, connected after {took} ms"));
+    }
+    set_play_state(ctx, "PLAYING").await?;
+    Ok(notes.join(", "))
+}
+
 /// Set the rate on the Apple TV, like the speed menu of the player. If tvOS refuses
 /// (`CommandFailed`) or ignores it, ask the owner to choose it on the TV. No second connection,
 /// a second connection without MRP or a rate that the app does not list (ratv does not send it)
