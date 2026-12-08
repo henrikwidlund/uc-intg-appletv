@@ -10,6 +10,17 @@ use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 
+/// The files and folders that go into the build. A change in one of them runs this script again
+/// and sets the dirty flag.
+const BUILD_INPUTS: [&str; 6] = [
+    "build.rs",
+    "Cargo.toml",
+    "Cargo.lock",
+    ".cargo",
+    "src",
+    "resources",
+];
+
 fn main() {
     rerun_if_git_changed();
 
@@ -61,12 +72,10 @@ fn get_git_version() -> Option<String> {
 /// Any `rerun-if-changed` turns off the default check of all package files, so the files used by
 /// this script and `built` are listed too.
 fn rerun_if_git_changed() {
-    println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=Cargo.toml");
-    println!("cargo:rerun-if-changed=Cargo.lock");
-    // Changed source files, for the dirty flag. Cargo checks all files in a folder.
-    println!("cargo:rerun-if-changed=src");
-    println!("cargo:rerun-if-changed=resources");
+    // Changed files, for the dirty flag. Cargo checks all files in a folder.
+    for path in BUILD_INPUTS {
+        println!("cargo:rerun-if-changed={path}");
+    }
     println!("cargo:rerun-if-env-changed=UC_VERSION");
     println!("cargo:rerun-if-env-changed=UC_RELEASE_DATE");
 
@@ -110,10 +119,12 @@ fn rerun_if_exists(path: &Path) {
 }
 
 fn is_git_dirty() -> bool {
-    // Check if there are any uncommitted changes. `git diff` compares the content, so files that
-    // were touched but not changed are not dirty. It does not write the index.
+    // Check if there are any uncommitted changes in the build inputs. `git diff` compares the
+    // content, so files that were touched but not changed are not dirty. It does not write the
+    // index.
     Command::new("git")
         .args(["--no-optional-locks", "diff", "--quiet", "HEAD", "--"])
+        .args(BUILD_INPUTS)
         .status()
         .is_ok_and(|s| s.code() == Some(1))
 }
