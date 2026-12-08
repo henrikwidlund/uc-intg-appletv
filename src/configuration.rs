@@ -6,7 +6,6 @@
 
 use crate::{APP_VERSION, built_info};
 use serde::de::value::{self, StrDeserializer};
-use std::collections::HashMap;
 use std::env;
 use std::io;
 use std::path::PathBuf;
@@ -36,8 +35,6 @@ pub const ENV_CLIENT_NAME: &str = "UC_CLIENT_NAME";
 
 const DEF_INTERFACE: &str = "0.0.0.0";
 pub const DEF_HTTP_PORT: u16 = 9090;
-const DEF_DRIVER_ID: &str = "appletv_rs";
-const DEF_DRIVER_NAME: &str = "Apple TV (Rust)";
 
 /// Compiled-in driver metadata in JSON format.
 const DRIVER_METADATA: &str = include_str!("../resources/driver.json");
@@ -154,12 +151,6 @@ pub fn get_driver_metadata() -> Result<IntegrationDriverUpdate, io::Error> {
             )
         })?;
 
-    if driver.driver_id.is_none() {
-        driver.driver_id = Some(DEF_DRIVER_ID.into());
-    }
-    if driver.name.as_ref().is_none_or(HashMap::is_empty) {
-        driver.name = Some(HashMap::from([("en".into(), DEF_DRIVER_NAME.into())]));
-    }
     driver.token = None;
     driver.version = Some(APP_VERSION.to_string());
     // Set by the release build.
@@ -239,7 +230,9 @@ mod tests {
     #[test]
     fn driver_metadata_is_valid() {
         let driver = get_driver_metadata().expect("valid driver.json");
-        assert_eq!(Some(DEF_DRIVER_ID), driver.driver_id.as_deref());
+        assert_eq!(Some("appletv_rs"), driver.driver_id.as_deref());
+        let name = driver.name.as_ref().and_then(|n| n.get("en"));
+        assert_eq!(Some("Apple TV (Rust)"), name.map(String::as_str));
         assert!(driver.setup_data_schema.is_some());
         if let Some(date) = built_info::RELEASE_DATE {
             let set = driver.release_date.map(|d| d.to_string());
