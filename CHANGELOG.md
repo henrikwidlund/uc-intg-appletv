@@ -12,6 +12,8 @@ their notes only on GitHub.
 
 ## [Unreleased]
 
+## [0.0.4-pre01] - 2026-12-09
+
 ### Fixed
 
 - The progress bar shows the right position after an item starts again or a new item starts.
@@ -109,6 +111,7 @@ The notes of the pre-releases `0.0.3-pre01` to `0.0.3-pre02` are in the [GitHub 
 - Dependency updates that fix known vulnerabilities.
 - The Docker build leaves out local configuration and pairing credentials.
 
-[Unreleased]: https://github.com/henrikwidlund/uc-intg-appletv/compare/v0.0.3...HEAD
+[Unreleased]: https://github.com/henrikwidlund/uc-intg-appletv/compare/v0.0.4-pre01...HEAD
+[0.0.4-pre01]: https://github.com/henrikwidlund/uc-intg-appletv/releases/tag/v0.0.4-pre01
 [0.0.3]: https://github.com/henrikwidlund/uc-intg-appletv/releases/tag/v0.0.3
 [0.0.2]: https://github.com/henrikwidlund/uc-intg-appletv/releases/tag/v0.0.2
