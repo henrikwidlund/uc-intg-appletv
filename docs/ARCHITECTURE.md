@@ -215,8 +215,9 @@ sequenceDiagram
 - The actor also reads the lists of apps, accounts and AirPlay devices every 5 minutes, and reads
   the state again at a `Connect` while it is connected.
 - The controller compares the attributes with its cache (`diff`), sends only the changed ones as
-  `entity_change` and stores them in the cache (`apply_changes`). `media_position_updated_at` is
-  sent only with a new position, duration or state.
+  `entity_change` and stores them in the cache (`apply_changes`). A position from the actor is
+  always sent, also when it is equal to the cache, with `media_position_updated_at`: the Remote
+  counts on from the last position while playing.
 - The answer of `get_entity_states` holds the subscribed entities, or all entities when the Remote
   has no subscriptions. The entities left out of the answer are marked stale.
 - A Remote in standby gets no `entity_change`. After the Remote read the entity states, an entity

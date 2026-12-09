@@ -12,6 +12,10 @@ their notes only on GitHub.
 
 ## [Unreleased]
 
+### Fixed
+
+- The progress bar shows the right position after an item starts again or a new item starts.
+
 ## [0.0.3] - 2026-12-09
 
 The notes of the pre-releases `0.0.3-pre01` to `0.0.3-pre02` are in the [GitHub releases](https://github.com/henrikwidlund/uc-intg-appletv/releases).

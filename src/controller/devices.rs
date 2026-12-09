@@ -32,6 +32,9 @@ use uc_api::ws::{EventCategory, WsMessage};
 /// Attribute that changes with each position update.
 const POSITION_UPDATED_AT: &str = "media_position_updated_at";
 
+/// Attribute with the playback position in seconds.
+const MEDIA_POSITION: &str = "media_position";
+
 /// `entity_change` data. Borrows the attributes, so that they are not copied to serialize them.
 #[derive(Serialize)]
 pub(super) struct EntityChangeRef<'a> {
@@ -790,7 +793,7 @@ impl Controller {
                 send |= !s.standby && wants;
                 tracked |= s.keeps(wants);
             }
-            // After this, `attrs` holds only the changed attributes.
+            // After this, `attrs` holds only the attributes to send.
             let cache = self.entities.get(&entity_id);
             let any = if let Some(cache) = cache {
                 diff(cache, &mut attrs)
@@ -878,31 +881,23 @@ impl Controller {
     }
 }
 
-/// Attributes that give the position timestamp a new value when they change.
-const POSITION_ATTRIBUTES: [&str; 3] = ["media_position", "media_duration", "state"];
-
-/// Keep in `attrs` only the attributes that differ from the cache. Returns whether anything
-/// changed. The caller stores `attrs` in the cache.
+/// Keep in `attrs` only the attributes to send: the ones that differ from the cache, and a
+/// position. Returns whether attributes are left. The caller stores `attrs` in the cache.
+///
+/// A position is always kept and gets its time. The Remote counts on from the last position
+/// while playing, so the cached position is not the position that the Remote shows.
 fn diff(cache: &Map<String, Value>, attrs: &mut Map<String, Value>) -> bool {
-    let differs = |name: &str, value: &Value| cache.get(name) != Some(value);
-    // The Remote counts on from the timestamp while playing, so a resume needs a new one.
-    let new_position = POSITION_ATTRIBUTES
-        .iter()
-        .any(|name| attrs.get(*name).is_some_and(|value| differs(name, value)));
-    let mut any = false;
+    let position = attrs.contains_key(MEDIA_POSITION);
     attrs.retain(|name, value| {
         if name == POSITION_UPDATED_AT {
-            // The timestamp is only sent with a new position, duration or state.
-            if new_position {
+            if position {
                 *value = media_player::position_timestamp().into();
             }
-            return new_position;
+            return position;
         }
-        let changed = differs(name, value);
-        any |= changed;
-        changed
+        name == MEDIA_POSITION || cache.get(name) != Some(value)
     });
-    any
+    !attrs.is_empty()
 }
 
 /// True for a select or sensor: each `entity_change` of it has the `state`, if the cache has
@@ -929,7 +924,7 @@ fn add_cached_state(kind: EntityKind, cache: &Map<String, Value>, attrs: &mut Ma
 /// The first attributes of an entity: a position gets its time, so that the Remote counts on
 /// from the start.
 fn stamp_first_position(attrs: &mut Map<String, Value>) {
-    if attrs.contains_key(POSITION_UPDATED_AT) && attrs.contains_key("media_position") {
+    if attrs.contains_key(POSITION_UPDATED_AT) && attrs.contains_key(MEDIA_POSITION) {
         attrs.insert(
             POSITION_UPDATED_AT.into(),
             media_player::position_timestamp().into(),
@@ -1213,8 +1208,8 @@ mod tests {
         }
     }
 
-    /// [`diff`], then store the changes in the cache as `apply_changes` does. Returns whether
-    /// anything changed, and the changed attributes.
+    /// [`diff`], then store the attributes in the cache as `apply_changes` does. Returns the
+    /// result of `diff` and the attributes to send.
     fn merge(cache: &mut Map<String, Value>, attrs: Value) -> (bool, Map<String, Value>) {
         let mut attrs = map(attrs);
         let any = diff(cache, &mut attrs);
@@ -1242,15 +1237,17 @@ mod tests {
     }
 
     #[test]
-    fn position_timestamp_only_with_new_position() {
-        let mut cache = map(json!({ "media_position": 1 }));
+    fn position_is_sent_with_timestamp_when_equal_to_the_cache() {
+        let mut cache = map(json!({ "media_position": 0, "media_duration": 200 }));
+        // The same item starts again: the position is the cached one.
         let (any, changed) = merge(
             &mut cache,
-            json!({ "media_position": 1, POSITION_UPDATED_AT: null }),
+            json!({ "media_position": 0, POSITION_UPDATED_AT: null }),
         );
-        assert!(!any, "only a timestamp is no change");
-        assert!(changed.is_empty(), "{changed:?}");
-        assert_eq!(vec!["media_position"], keys(&cache));
+        assert!(any);
+        assert!(cache[POSITION_UPDATED_AT].is_string());
+        assert_eq!(vec!["media_position", POSITION_UPDATED_AT], keys(&changed));
+        assert!(changed[POSITION_UPDATED_AT].is_string());
         let (any, changed) = merge(
             &mut cache,
             json!({ "media_position": 2, POSITION_UPDATED_AT: null }),
@@ -1258,29 +1255,34 @@ mod tests {
         assert!(any);
         assert_eq!(vec!["media_position", POSITION_UPDATED_AT], keys(&changed));
         assert!(changed[POSITION_UPDATED_AT].is_string());
-        assert_eq!(changed, cache);
     }
 
     #[test]
-    fn position_timestamp_with_new_state() {
+    fn position_is_sent_with_new_state() {
         let mut cache = map(json!({ "state": "PAUSED", "media_position": 130 }));
         let (_, changed) = merge(
             &mut cache,
             json!({ "state": "PLAYING", "media_position": 130, POSITION_UPDATED_AT: null }),
         );
-        assert_eq!(vec![POSITION_UPDATED_AT, "state"], keys(&changed));
+        assert_eq!(
+            vec!["media_position", POSITION_UPDATED_AT, "state"],
+            keys(&changed)
+        );
         assert!(changed[POSITION_UPDATED_AT].is_string());
     }
 
     #[test]
-    fn position_timestamp_with_new_duration() {
+    fn position_is_sent_with_new_duration_and_no_timestamp_without_position() {
         let mut cache = map(json!({ "media_duration": 100, "media_position": 130 }));
         let (_, changed) = merge(
             &mut cache,
             json!({ "media_duration": 200, "media_position": 130, POSITION_UPDATED_AT: null }),
         );
-        assert_eq!(vec!["media_duration", POSITION_UPDATED_AT], keys(&changed));
-        // Another attribute does not give a new timestamp.
+        assert_eq!(
+            vec!["media_duration", "media_position", POSITION_UPDATED_AT],
+            keys(&changed)
+        );
+        // No timestamp without a position.
         let (any, changed) = merge(
             &mut cache,
             json!({ "media_title": "Song", POSITION_UPDATED_AT: null }),
@@ -1546,7 +1548,7 @@ mod tests {
         use super::map;
         use crate::config_store::DeviceConfig;
         use crate::config_store::tests::device;
-        use crate::controller::devices::{Device, STATES_WAIT, Trigger};
+        use crate::controller::devices::{Device, POSITION_UPDATED_AT, STATES_WAIT, Trigger};
         use crate::controller::test_util::{TestRemote, new_controller, test_dir};
         use crate::controller::{
             Controller, R2EventMsg, R2RequestMsg, R2Session, R2SessionDisconnect,
@@ -1634,6 +1636,29 @@ mod tests {
 
         fn settling(controller: &Controller, key: &str) -> bool {
             controller.devices[key].settling
+        }
+
+        /// The Remote counts the position on, so it also needs a position that is equal to the
+        /// cached one.
+        #[actix::test]
+        async fn a_position_equal_to_the_cache_is_sent() {
+            let mut controller = new_controller("position-equal");
+            let mut ctx = Context::new();
+            add_idle_device(&mut controller, "A");
+            let remote = subscribed_remote(&mut controller, "a", &[PLAYER]);
+            let attrs = json!({ "media_position": 0, POSITION_UPDATED_AT: null });
+            for _ in 0..2 {
+                let event = states(&controller, &[PLAYER], &attrs);
+                controller.handle(event, &mut ctx);
+            }
+            let got = got(&remote).await;
+            assert_eq!(2, got.len(), "{got:?}");
+            for event in &got {
+                assert_eq!("entity_change", event["msg"]);
+                let attrs = &event["msg_data"]["attributes"];
+                assert_eq!(json!(0), attrs["media_position"]);
+                assert!(attrs[POSITION_UPDATED_AT].is_string(), "{attrs:?}");
+            }
         }
 
         /// A power change comes between the status and the connection states: the request waits
