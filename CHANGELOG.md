@@ -12,13 +12,9 @@ their notes only on GitHub.
 
 ## [Unreleased]
 
-## [0.0.3-pre02] - 2026-12-09
+## [0.0.3] - 2026-12-09
 
-### Fixed
-
-- The artist, the album and the image do not blink when the Remote wakes.
-
-## [0.0.3-pre01] - 2026-12-09
+The notes of the pre-releases `0.0.3-pre01` to `0.0.3-pre02` are in the [GitHub releases](https://github.com/henrikwidlund/uc-intg-appletv/releases).
 
 ### Changed
 
@@ -30,6 +26,7 @@ their notes only on GitHub.
 
 ### Fixed
 
+- The artist, the album and the image do not blink when the Remote wakes.
 - A setup that starts right after a canceled setup is not stopped.
 - The media player does not show an empty state for a moment when the Remote wakes.
 
@@ -108,7 +105,6 @@ their notes only on GitHub.
 - Dependency updates that fix known vulnerabilities.
 - The Docker build leaves out local configuration and pairing credentials.
 
-[Unreleased]: https://github.com/henrikwidlund/uc-intg-appletv/compare/v0.0.3-pre02...HEAD
-[0.0.3-pre02]: https://github.com/henrikwidlund/uc-intg-appletv/releases/tag/v0.0.3-pre02
-[0.0.3-pre01]: https://github.com/henrikwidlund/uc-intg-appletv/releases/tag/v0.0.3-pre01
+[Unreleased]: https://github.com/henrikwidlund/uc-intg-appletv/compare/v0.0.3...HEAD
+[0.0.3]: https://github.com/henrikwidlund/uc-intg-appletv/releases/tag/v0.0.3
 [0.0.2]: https://github.com/henrikwidlund/uc-intg-appletv/releases/tag/v0.0.2
