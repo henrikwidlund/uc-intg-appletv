@@ -362,13 +362,14 @@ impl Snapshot {
         Dirty::NONE
     }
 
-    /// Copy only the fields that Companion gives, while MRP connects. The other fields keep
-    /// their values until MRP sends them, or until [`Self::update_now_playing`] clears them.
+    /// Copy only the fields that Companion gives, while MRP connects or before its first value.
+    /// The other fields keep their values until MRP sends them, or until
+    /// [`Self::update_now_playing`] clears them.
     /// A new title clears the fields of the item before. An empty title, or no title and no
     /// state, means that nothing plays. No title with a state keeps the current item: Companion
     /// has no title before its first full update. For the same item, a missing duration or
     /// captions value keeps the known one. The actor does not pass a value with no title and no
-    /// state while MRP joins.
+    /// state while MRP joins or before the first MRP value.
     pub fn update_companion_now_playing(&mut self, np: &NowPlaying) -> Dirty {
         let mut d = Dirty::NONE;
         // `None`: the title is not in this update.

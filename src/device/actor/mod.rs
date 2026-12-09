@@ -218,6 +218,10 @@ pub struct AppleTvActor {
     /// Set while MRP connects after a connect with Companion only. Holds the end of the
     /// command wait for it, see [`MRP_JOIN_WAIT`].
     mrp_join: watch::Sender<Option<tokio::time::Instant>>,
+    /// MRP is open in the handle and its first now playing value is not used yet. Until then the
+    /// channel holds Companion data at most. Ends with [`Self::waits_first_mrp`], after the first
+    /// state wait, or when MRP closes.
+    mrp_first: bool,
     /// The artwork needs MRP. It is fetched when MRP connects.
     artwork_after_mrp: bool,
     np: Option<watch::Receiver<NowPlaying>>,
@@ -314,6 +318,7 @@ impl AppleTvActor {
             companion_gen: 0,
             mrp_gen: 0,
             mrp_join: watch::Sender::new(None),
+            mrp_first: false,
             artwork_after_mrp: false,
             np: None,
             volume: None,
@@ -460,6 +465,7 @@ impl AppleTvActor {
         self.stale_config = false;
         self.missing_network_end = None;
         self.end_mrp_join();
+        self.mrp_first = false;
         self.artwork_after_mrp = false;
         self.refreshing = None;
         // No `..`: a new timer field must be handled here. The reconnect timer stays.

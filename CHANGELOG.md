@@ -12,6 +12,10 @@ their notes only on GitHub.
 
 ## [Unreleased]
 
+### Fixed
+
+- The artist, the album and the image do not blink when the Remote wakes.
+
 ## [0.0.3-pre01] - 2026-12-09
 
 ### Changed

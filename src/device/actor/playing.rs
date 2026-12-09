@@ -235,6 +235,7 @@ impl AppleTvActor {
             }
             return Dirty::NONE;
         }
+        let companion_only = self.joining() || self.waits_first_mrp();
         let Some(rx) = &self.np else {
             return Dirty::NONE;
         };
@@ -250,11 +251,12 @@ impl AppleTvActor {
             );
         }
         let (state, rate) = (self.s.state, self.s.rate);
-        let dirty = if self.joining() {
+        let dirty = if companion_only {
             let np = rx.borrow();
             // Companion alone has no title and no state for a paused item, and for a playing
-            // item before its first event. Such a value does not show that nothing plays. The
-            // update at the end of the join uses the value.
+            // item before its first event. Such a value does not show that nothing plays. A
+            // later update uses the value: after the first MRP value, after the first state
+            // wait, or when the join fails.
             if np.title.is_none() && np.state.is_none() {
                 return Dirty::NONE;
             }
@@ -264,6 +266,16 @@ impl AppleTvActor {
         };
         self.log_playback(state, rate);
         self.apply_now_playing(dirty, ctx)
+    }
+
+    /// Returns `true` while MRP is open and ratv does not have its first now playing value. The
+    /// channel then holds Companion data at most: no artist, album or artwork id. Ends
+    /// [`Self::mrp_first`] when ratv has the value.
+    fn waits_first_mrp(&mut self) -> bool {
+        if self.mrp_first && self.tv.as_ref().is_some_and(AppleTv::now_playing_known) {
+            self.mrp_first = false;
+        }
+        self.mrp_first
     }
 
     /// Log a change of the playback state or rate. `state` and `rate` are the values before.
@@ -949,6 +961,47 @@ mod tests {
                     tx.send_replace(NowPlaying::default());
                     assert!(act.update_now_playing(ctx).any(Dirty::METADATA));
                     assert_eq!(None, act.s.title, "after the join");
+                },
+            ))
+            .await
+            .expect("send");
+    }
+
+    /// Before the first MRP value, a Companion value for the same title keeps the MRP fields, and
+    /// a value with no title and no state keeps the item. After it, the same values replace them.
+    #[actix::test]
+    async fn companion_value_keeps_the_mrp_fields_before_the_first_mrp_value() {
+        let actor = idle_actor("first-mrp", None);
+        actor
+            .send(RunCtx(
+                |act: &mut AppleTvActor, ctx: &mut Context<AppleTvActor>| {
+                    let mut old = NowPlaying::default();
+                    old.title = Some("old".into());
+                    old.artist = Some("band".into());
+                    old.state = Some(PlaybackState::Playing);
+                    let (tx, rx) = watch::channel(old);
+                    act.np = Some(rx);
+                    act.update_now_playing(ctx);
+                    assert_eq!(Some("band"), act.s.artist.as_deref());
+
+                    let mut companion = NowPlaying::default();
+                    companion.title = Some("old".into());
+                    companion.state = Some(PlaybackState::Playing);
+
+                    act.mrp_first = true;
+                    tx.send_replace(companion.clone());
+                    assert_eq!(Dirty::NONE, act.update_now_playing(ctx), "same title");
+                    assert_eq!(Some("band"), act.s.artist.as_deref());
+                    tx.send_replace(NowPlaying::default());
+                    assert_eq!(Dirty::NONE, act.update_now_playing(ctx), "empty value");
+                    assert_eq!(Some("old"), act.s.title.as_deref());
+                    assert!(act.mrp_first, "no handle that knows now playing");
+
+                    act.mrp_first = false;
+                    tx.send_replace(companion);
+                    assert!(act.update_now_playing(ctx).any(Dirty::METADATA));
+                    assert_eq!(None, act.s.artist, "after the first MRP value");
+                    assert_eq!(Some("old"), act.s.title.as_deref());
                 },
             ))
             .await

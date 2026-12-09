@@ -303,6 +303,7 @@ impl AppleTvActor {
         }
 
         let mrp_open = tv.is_open(Protocol::Mrp);
+        self.mrp_first = mrp_open && !tv.now_playing_known();
         self.tv = Some(tv);
         self.check_no_player(ctx);
         // Before the status: a command that waits for the connect then waits for MRP too.
@@ -335,7 +336,8 @@ impl AppleTvActor {
         if mrp_open && self.artwork_after_mrp {
             dirty |= self.update_artwork(ctx);
         }
-        self.first_state_wait(np_known, ctx);
+        // Before the first MRP value, the channel has only Companion data: the wait for ratv runs.
+        self.first_state_wait(np_known && !self.mrp_first, ctx);
         self.emit(dirty);
         // After the connection states. `read_power` above can send a power change before them.
         self.settled();
@@ -367,6 +369,7 @@ impl AppleTvActor {
         // The volume has no such check, and MRP alone may never make now playing known.
         ctx.run_later(FIRST_STATE_WAIT, move |act, ctx| {
             if act.generation == generation {
+                act.mrp_first = false;
                 let dirty = act.update_now_playing(ctx) | act.update_volume();
                 act.emit(dirty);
             }
@@ -469,6 +472,7 @@ impl AppleTvActor {
             Protocol::Mrp => {
                 // Results of requests to the closed client are not used.
                 self.mrp_gen += 1;
+                self.mrp_first = false;
                 self.expected_mute = None;
                 // A running fast forward or rewind would block the retry of MRP.
                 self.seek = None;
@@ -1196,6 +1200,37 @@ mod tests {
         assert!(kept().await.expect("send"), "connect runs");
         let _ = step(&actor, Step::Close).await;
         assert!(!kept().await.expect("send"), "close clears the handle");
+    }
+
+    /// `close`, a lost MRP and the end of the first state wait end `mrp_first`.
+    #[actix::test]
+    async fn mrp_first_ends_on_close_mrp_loss_and_first_state_wait() {
+        tokio::time::pause();
+        let actor = idle_actor("mrp-first", None);
+        let set = || actor.send(Run(|act: &mut AppleTvActor| act.mrp_first = true));
+        let get = || actor.send(Run(|act: &mut AppleTvActor| act.mrp_first));
+
+        set().await.unwrap();
+        let _ = step(&actor, Step::Close).await;
+        assert!(!get().await.unwrap(), "close");
+
+        set().await.unwrap();
+        actor
+            .send(Run(|act: &mut AppleTvActor| {
+                let _ = act.clear_protocol_state(Protocol::Mrp);
+            }))
+            .await
+            .unwrap();
+        assert!(!get().await.unwrap(), "MRP lost");
+
+        set().await.unwrap();
+        let _ = step(&actor, Step::FirstStateWait).await;
+        // Part of the time check: before the end of `FIRST_STATE_WAIT`.
+        tokio::time::sleep(FIRST_STATE_WAIT / 2).await;
+        assert!(get().await.unwrap(), "the wait runs");
+        // Part of the time check: after the end of `FIRST_STATE_WAIT`.
+        tokio::time::sleep(FIRST_STATE_WAIT).await;
+        assert!(!get().await.unwrap(), "the wait ended");
     }
 
     #[actix::test]
