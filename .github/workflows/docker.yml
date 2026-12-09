@@ -26,6 +26,8 @@ jobs:
     # Only a commit on main gets an image.
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    # A step that hangs fails the job at this limit, not at the 6 hour default.
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -57,6 +59,8 @@ jobs:
           - platform: linux/arm64
             runner: ubuntu-26.04-arm
     runs-on: ${{ matrix.runner }}
+    # A step that hangs fails the job at this limit, not at the 6 hour default.
+    timeout-minutes: 30
     permissions:
       contents: read
 
@@ -128,6 +132,8 @@ jobs:
     if: github.event_name != 'pull_request'
     needs: build
     runs-on: ubuntu-latest
+    # A step that hangs fails the job at this limit, not at the 6 hour default.
+    timeout-minutes: 30
     permissions:
       contents: read
       id-token: write
