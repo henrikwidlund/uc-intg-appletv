@@ -2897,8 +2897,26 @@ pub async fn wake_artwork(ctx: &mut Ctx) -> Check {
 /// Parts of driver log lines when the item or the playback state is cleared.
 const ITEM_CLEARED: [&str; 2] = ["] item: None / None / None", " -> None at rate "];
 
-/// A standby and wake does not clear the item: once while the video plays, once while it is
-/// paused.
+/// Start of the item text in a driver log line.
+const ITEM_LINE: &str = "] item: ";
+
+/// The first two item log lines in `lines` that have the same title and not the same text: the
+/// fields of one item changed. The title ends at the first `") / "`.
+fn item_blink<'a>(lines: &[&'a str]) -> Option<(&'a str, &'a str)> {
+    let item = |l: &'a str| l.split_once(ITEM_LINE).map(|(_, item)| item);
+    let title = |item: &'a str| item.split_once("\") / ").map(|(title, _)| title);
+    let items: Vec<&str> = lines.iter().filter_map(|l| item(l)).collect();
+    items.iter().enumerate().find_map(|(i, a)| {
+        let t = title(a)?;
+        items[i + 1..]
+            .iter()
+            .find(|b| title(b) == Some(t) && *b != a)
+            .map(|b| (*a, *b))
+    })
+}
+
+/// A standby and wake does not clear the item, and does not change the fields of the same item:
+/// once while the video plays, once while it is paused.
 pub async fn wake_flicker(ctx: &mut Ctx) -> Check {
     need_content(ctx, Content::Video, PlaybackSeen::Driver).await?;
     stable_playback(ctx).await?;
@@ -2918,10 +2936,30 @@ pub async fn wake_flicker(ctx: &mut Ctx) -> Check {
             "{state}: cleared after the wake: {}",
             cleared.join(" | ")
         );
+        if let Some((a, b)) = item_blink(&log.lines_with(&[ITEM_LINE])) {
+            return Err(Fail::new(format!(
+                "{state}: the item changed after the wake: {a} | {b}"
+            )));
+        }
         notes.push(format!("{state}: no clear, connected after {took} ms"));
     }
     set_play_state(ctx, "PLAYING").await?;
     Ok(notes.join(", "))
+}
+
+#[cfg(test)]
+mod item_blink_tests {
+    use super::item_blink;
+
+    #[test]
+    fn same_title_with_other_fields_is_a_blink() {
+        let short = r#"[t] [A] item: Some("x") / None / None, artwork id None"#;
+        let full = r#"[t] [A] item: Some("x") / Some("b") / Some("c"), artwork id Some("u")"#;
+        let other = r#"[t] [A] item: Some("y") / None / None, artwork id None"#;
+        assert!(item_blink(&[short, full]).is_some());
+        assert!(item_blink(&[full, other, "[t] [A] no item"]).is_none());
+        assert!(item_blink(&[full, full]).is_none());
+    }
 }
 
 /// Set the rate on the Apple TV, like the speed menu of the player. If tvOS refuses
