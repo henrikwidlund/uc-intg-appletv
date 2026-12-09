@@ -366,7 +366,7 @@ impl AppleTvActor {
             );
             self.timers.first_state = Some(handle);
         }
-        // The volume has no such check, and MRP alone may never make now playing known.
+        // The volume has no such check, and ratv may not know now playing within the wait.
         ctx.run_later(FIRST_STATE_WAIT, move |act, ctx| {
             if act.generation == generation {
                 act.mrp_first = false;
