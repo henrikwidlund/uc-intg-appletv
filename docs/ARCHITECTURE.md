@@ -217,7 +217,8 @@ sequenceDiagram
 - The controller compares the attributes with its cache (`diff`), sends only the changed ones as
   `entity_change` and stores them in the cache (`apply_changes`). A position from the actor is
   always sent, also when it is equal to the cache, with `media_position_updated_at`: the Remote
-  counts on from the last position while playing.
+  counts on from the last position while playing. A new item also makes the actor send the
+  position, also when no position field changed.
 - The answer of `get_entity_states` holds the subscribed entities, or all entities when the Remote
   has no subscriptions. The entities left out of the answer are marked stale.
 - A Remote in standby gets no `entity_change`. After the Remote read the entity states, an entity
