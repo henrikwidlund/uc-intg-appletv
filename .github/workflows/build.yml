@@ -64,15 +64,15 @@ jobs:
       # The section of CHANGELOG.md with the version of the tag, without the heading.
       - name: Release notes
         env:
-          TAG: ${{ github.ref_name }}
+          VERSION: ${{ github.ref_name }}
         run: |
-          version="${TAG#v}"
-          awk -v v="$version" '
-            index($0, "## [" v "]") == 1 { found = 1; next }
-            found && /^## \[/ { exit }
+          version="${VERSION#v}"
+          # The same awk as in tools/release.sh.
+          awk -v head="## [$version]" '
+            /^## \[/ { if (found) exit; if (index($0, head) == 1) { found = 1; next } }
             # Link lines like `[1.0.0]: https://...` are not part of a section.
             /^\[[^]]+\]: / { next }
-            found { print }
+            found
           ' CHANGELOG.md > release-notes.md
           if ! grep -q '[^[:space:]]' release-notes.md; then
             echo "::error::CHANGELOG.md has no section for $version"
