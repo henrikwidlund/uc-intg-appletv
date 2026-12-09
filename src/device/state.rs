@@ -32,6 +32,8 @@ impl Dirty {
     pub const POWER: Self = Self(1 << 1);
     pub const PLAYBACK: Self = Self(1 << 2);
     pub const METADATA: Self = Self(1 << 3);
+    /// The position changed, or a new item started: the Remote needs the position of the new
+    /// item.
     pub const POSITION: Self = Self(1 << 4);
     pub const ARTWORK: Self = Self(1 << 5);
     pub const VOLUME: Self = Self(1 << 6);
@@ -249,6 +251,8 @@ impl Snapshot {
         let item_changed =
             self.title != np.title || self.artist != np.artist || self.album != np.album;
         if item_changed {
+            // The Remote counts on from the position of the item before: send the position.
+            d |= Dirty::POSITION;
             self.item_seq = self.item_seq.wrapping_add(1);
             let now = Instant::now();
             self.prev_item_lasted = self.item_started.map(|t| now - t);
@@ -386,7 +390,8 @@ impl Snapshot {
             self.prev_item_lasted = self.item_started.map(|t| now - t);
             self.item_started = Some(now);
             self.title = title.flatten().cloned();
-            d |= Dirty::METADATA | self.clear_item_fields();
+            // The Remote counts on from the position of the item before: send the position.
+            d |= Dirty::METADATA | Dirty::POSITION | self.clear_item_fields();
         }
         let had_state = self.state.is_some();
         update!(d, Dirty::PLAYBACK, self.state, np.state);
@@ -915,8 +920,12 @@ mod tests {
         let mut s = Snapshot::default();
         let mut np = NowPlaying::default();
         np.title = Some("Song".into());
-        // A new item without an artwork id: ask the Apple TV for the image.
-        assert_eq!(Dirty::METADATA | Dirty::ARTWORK, s.update_now_playing(&np));
+        // A new item without an artwork id: ask the Apple TV for the image. A new item also
+        // marks the position.
+        assert_eq!(
+            Dirty::METADATA | Dirty::ARTWORK | Dirty::POSITION,
+            s.update_now_playing(&np)
+        );
         assert_eq!(Dirty::NONE, s.update_now_playing(&np));
 
         np.state = Some(PlaybackState::Playing);
@@ -924,6 +933,25 @@ mod tests {
         let d = s.update_now_playing(&np);
         assert!(d.any(Dirty::PLAYBACK) && d.any(Dirty::POSITION));
         assert!(!d.any(Dirty::METADATA));
+    }
+
+    /// A new item marks the position, also when no position field changed.
+    #[test]
+    fn new_item_marks_the_position() {
+        let mut s = Snapshot::default();
+        let mut np = NowPlaying::default();
+        np.title = Some("One".into());
+        s.update_now_playing(&np);
+        np.title = Some("Two".into());
+        assert!(s.update_now_playing(&np).any(Dirty::POSITION));
+        assert!(!s.update_now_playing(&np).any(Dirty::POSITION), "same item");
+
+        let mut comp = NowPlaying::default();
+        comp.title = Some("Three".into());
+        let d = s.update_companion_now_playing(&comp);
+        assert!(d.any(Dirty::POSITION));
+        let d = s.update_companion_now_playing(&comp);
+        assert!(!d.any(Dirty::POSITION), "same item");
     }
 
     #[test]
