@@ -6294,6 +6294,18 @@ mod tests {
                 ("src/main.rs", include_str!("../../../src/main.rs")),
             ),
             ("CLOSED", format!("\"[{{}}{}\"", CLOSED[0]), actor),
+            ("ITEM_LINE", format!("{ITEM_LINE}{{:?}} / "), actor),
+            // The values come from the `Debug` output of `None`.
+            (
+                "ITEM_CLEARED",
+                ITEM_CLEARED[0].replace("None", "{:?}"),
+                actor,
+            ),
+            (
+                "ITEM_CLEARED",
+                ITEM_CLEARED[1].replace("None", "{:?}"),
+                actor,
+            ),
             (
                 "BAD_CONFIG",
                 format!("CONFIG_FILE: &str = \"{config_file}\";"),
