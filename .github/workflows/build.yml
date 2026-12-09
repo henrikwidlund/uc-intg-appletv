@@ -200,16 +200,16 @@ jobs:
             runner: ubuntu-26.04-arm
             target: aarch64-unknown-linux-musl
             bin_ext: ""
-          - os: macos
-            arch: amd64
-            runner: macos-15-intel
-            target: x86_64-apple-darwin
-            bin_ext: ""
-          - os: macos
-            arch: arm64
-            runner: xcode-27
-            target: aarch64-apple-darwin
-            bin_ext: ""
+#          - os: macos
+#            arch: amd64
+#            runner: macos-15-intel
+#            target: x86_64-apple-darwin
+#            bin_ext: ""
+#          - os: macos
+#            arch: arm64
+#            runner: xcode-27
+#            target: aarch64-apple-darwin
+#            bin_ext: ""
           - os: windows
             arch: amd64
             runner: windows-latest
