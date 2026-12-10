@@ -59,8 +59,18 @@ Some checks in detail:
   must not clear now playing. It needs MRP and Companion of the second connection, and skips
   without them or if no screensaver shows within 5 s. If the screensaver still shows at the end,
   it presses BACK once.
+- `item_position` sends `next` two times. Each `entity_change` of the media player with the new
+  title must have `media_position` and a new `media_position_updated_at`, also when the position
+  is the same as before, for example 0. If the playing app has no next item, it asks you to start
+  music with more than one song. It skips if no new title shows within 15 s.
 - `wake_home` pauses the video and presses Home. Then it checks that the driver shows no old item
   after a wake onto the Home Screen.
+- `sleep_clear` pauses the video, sends `off` and waits up to 180 s until the second connection
+  shows the Apple TV asleep. Then it sends `on`. The driver must log the wake clear and the state
+  read after the wake, clear the title and keep it cleared for 3 s. PLAY must bring the title
+  back. Then it pauses the video and presses Home: with nothing playing on the Home Screen, the
+  driver must show no artist and no album. At the end it opens the app again. It needs the
+  Companion connection of the second connection, and skips with `--no-power`.
 - `siri_wake` tests Siri at wake in the _Auto_ mode. Siri over MRP gave no answer on tvOS 27.2.1
   in tests, so the check does not use it.
 - `siri_direct` sends the same audio to Siri through ratv directly, without the driver. This
@@ -85,12 +95,13 @@ Some checks in detail:
   second connection tries to set it: ratv must refuse it in less than 500 ms with `NotListed`,
   and the rate must not change.
 - If MRP or Companion of the second connection is closed, checks that need content (`playback`,
-  `languages`, `artwork`, `wake_command`, `wake_artwork`, `wake_flicker`, `screensaver_play`,
-  `speed`, `unlisted`, `home_playing`, `wake_home`) and `third_party` turn the Apple TV on and open the
-  second connection again. If the new connection fails, `screensaver_play`, `speed`, `unlisted`
-  and `third_party` skip, and the other checks add a note to the result and compare less. Other
-  errors fail the check. `power`, `siri_wake` and `siri_direct` do not open the second connection
-  again: they need its Companion connection, which stays open in standby.
+  `item_position`, `languages`, `artwork`, `wake_command`, `wake_artwork`, `wake_flicker`,
+  `screensaver_play`, `speed`, `unlisted`, `home_playing`, `wake_home`, `sleep_clear`) and
+  `third_party` turn the Apple TV on and open the second connection again. If the new connection
+  fails, `screensaver_play`, `speed`, `unlisted` and `third_party` skip, and the other checks add a
+  note to the result and compare less. Other errors fail the check. `power`, `siri_wake` and
+  `siri_direct` do not open the second connection again: they need its Companion connection,
+  which stays open in standby.
 - While MRP of the second connection is closed, a check does not compare the playback state, the
   rate, now playing and the volume with it. The result then has the note "the second connection
   has no MRP".
@@ -107,6 +118,7 @@ Some checks in detail:
 Some checks ask on the terminal:
 
 - To start the right video when it is missing.
+- To start music with a next item (`item_position`).
 - To choose a speed on the TV when tvOS does not take it from the second connection.
 - To start a video in the Apple TV app when the playing app lists shuffle and repeat, or no
   commands.
@@ -149,8 +161,8 @@ The time of a step includes the time you need to answer.
   end it runs `restore_power` and `log`, unless `--skip` names them.
 - If `setup`, `entities` or `states` fails, only `restore_power` and `log` run after it.
 - With `--skip setup`, `entities` fails, because the driver has no device.
-- `--no-power` skips the `power` check. `restore_power` still turns the Apple TV off at the end if
-  it was off at the start. To keep the Apple TV on, add `--skip restore_power`.
+- `--no-power` skips the `power` and `sleep_clear` checks. `restore_power` still turns the Apple
+  TV off at the end if it was off at the start. To keep the Apple TV on, add `--skip restore_power`.
 
 ## Stop a run with Ctrl-C or another signal
 

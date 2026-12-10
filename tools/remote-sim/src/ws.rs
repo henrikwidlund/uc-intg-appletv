@@ -63,6 +63,9 @@ pub struct Client {
     assistant: VecDeque<Value>,
     /// Entities that had the state `UNAVAILABLE` in an `entity_change` event.
     unavailable: Vec<String>,
+    /// The entity of [`Self::watch`] and the attributes of its `entity_change` events that
+    /// [`Self::wait_change`] did not read yet.
+    watched: Option<(String, VecDeque<Map<String, Value>>)>,
 }
 
 /// Settings of the main client: it does not reconnect, so a closed connection fails the check.
@@ -99,6 +102,7 @@ impl Client {
             setup: VecDeque::new(),
             assistant: VecDeque::new(),
             unavailable: Vec::new(),
+            watched: None,
         };
         // The driver sends the authentication answer at once.
         client
@@ -192,6 +196,11 @@ impl Client {
                 if let (Some(id), Some(attrs)) =
                     (data["entity_id"].as_str(), data["attributes"].as_object())
                 {
+                    if let Some((watched, kept)) = &mut self.watched
+                        && watched == id
+                    {
+                        kept.push_back(attrs.clone());
+                    }
                     if attrs.get("state").and_then(Value::as_str) == Some("UNAVAILABLE")
                         && !self.unavailable.iter().any(|u| u == id)
                     {
@@ -242,6 +251,42 @@ impl Client {
         loop {
             if let Some(event) = self.assistant.pop_front() {
                 return Ok(Some(event));
+            }
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+            self.pump(deadline).await?;
+        }
+    }
+
+    /// Keep the attributes of each `entity_change` event of `entity` from now on, also the events
+    /// that come while a request waits for its response. Ends the watch of another entity.
+    pub fn watch(&mut self, entity: &str) {
+        self.watched = Some((entity.to_owned(), VecDeque::new()));
+    }
+
+    /// End the watch of [`Self::watch`] and drop the kept events.
+    pub fn unwatch(&mut self) {
+        self.watched = None;
+    }
+
+    /// Wait for an `entity_change` event of the watched entity whose attributes `accept` takes.
+    /// Kept events that `accept` does not take are dropped. Returns the attributes, or `None`
+    /// after `secs` or without a watch.
+    pub async fn wait_change(
+        &mut self,
+        secs: u64,
+        accept: impl Fn(&Map<String, Value>) -> bool,
+    ) -> Result<Option<Map<String, Value>>, Fail> {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        loop {
+            let Some((_, kept)) = &mut self.watched else {
+                return Ok(None);
+            };
+            while let Some(attrs) = kept.pop_front() {
+                if accept(&attrs) {
+                    return Ok(Some(attrs));
+                }
             }
             if Instant::now() >= deadline {
                 return Ok(None);

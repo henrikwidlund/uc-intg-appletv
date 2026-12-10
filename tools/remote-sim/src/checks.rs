@@ -1,11 +1,11 @@
 // Copyright (c) 2026 Henrik Widlund
 // SPDX-License-Identifier: MPL-2.0
 
-//! The checks. Some ask the owner on the terminal: to start the right video, to choose a speed
-//! that tvOS does not take from the second connection, whether Siri answered, and to restart the
-//! Apple TV. Without a terminal they do not ask. `siri_direct` compares Siri through ratv
-//! directly with Siri through the driver. `tools/manual_test.sh` has the steps that are not
-//! checked here yet.
+//! The checks. Some ask the owner on the terminal: to start the right video or music with a next
+//! item, to choose a speed that tvOS does not take from the second connection, whether Siri
+//! answered, and to restart the Apple TV. Without a terminal they do not ask. `siri_direct`
+//! compares Siri through ratv directly with Siri through the driver. `tools/manual_test.sh` has
+//! the steps that are not checked here yet.
 
 use crate::driver::log::{DriverLog, LogTail, RawLog, driver_log, has_any, log_after};
 use crate::driver::{Driver, LogMark, RustLog};
@@ -2031,6 +2031,107 @@ fn position(ctx: &Ctx) -> Option<f64> {
 /// ignore such a command right after a change.
 const TOGGLE_SETTLE_MS: u64 = 700;
 
+/// Attribute with the time of `media_position`.
+const POSITION_UPDATED_AT: &str = "media_position_updated_at";
+
+/// Longest wait in s for the new title after `next`.
+const NEXT_ITEM_SECS: u64 = 15;
+
+/// `next` two times. Each `entity_change` with a new title must have `media_position` and a new
+/// `media_position_updated_at`, also when the position is the same as before, for example 0.
+pub async fn item_position(ctx: &mut Ctx) -> Check {
+    need_content(ctx, Content::Playing, PlaybackSeen::Driver).await?;
+    need_next(ctx).await?;
+    let mp = ctx.mp();
+    ctx.client.watch(&mp);
+    let mut notes = Vec::with_capacity(2);
+    let mut result = Ok(());
+    for _ in 0..2 {
+        match next_item_position(ctx, &mp).await {
+            Ok(note) => notes.push(note),
+            Err(e) => {
+                result = Err(e);
+                break;
+            }
+        }
+    }
+    ctx.client.unwatch();
+    result?;
+    Ok(notes.join(", "))
+}
+
+/// Skips if the app that plays does not list the next track command, after the owner was asked
+/// to start content with a next item. Goes on if it is not known: no command list or no second
+/// connection with MRP.
+async fn need_next(ctx: &mut Ctx) -> Result<(), Fail> {
+    let listed =
+        |ctx: &Ctx| compare_oracle(ctx).and_then(|o| o.listed(ratv::mrp::Command::NextTrack));
+    if listed(ctx) != Some(false) {
+        return Ok(());
+    }
+    let keys = Ask::Action {
+        done: "it plays",
+        skip: SKIP_CHECK,
+    };
+    let text = "The app that plays has no next item. Start music with more than one song, for \
+                example an album in the Music app, and wait until it plays.";
+    let answer = ask(ctx, keys, text).await?;
+    if answer != Answer::Done {
+        return Err(Fail::skip(format!(
+            "{}: no content with a next item",
+            answer.not_done("not started (no input)")
+        )));
+    }
+    // Time for now playing of the new item.
+    ctx.client.listen(3).await?;
+    if listed(ctx) == Some(false) {
+        return Err(Fail::skip("the app that plays has no next item"));
+    }
+    driver_plays(ctx, PlaybackSeen::Driver).await
+}
+
+/// Send `next` and check the `entity_change` with the new title. Needs [`Client::watch`] of
+/// `mp`. Returns a note.
+///
+/// [`Client::watch`]: crate::ws::Client::watch
+async fn next_item_position(ctx: &mut Ctx, mp: &str) -> Result<String, Fail> {
+    let title = ctx.client.text(mp, "media_title");
+    let stamp = ctx.client.text(mp, POSITION_UPDATED_AT);
+    let before = position(ctx);
+    mp_command(ctx, "next", json!({})).await?;
+    let new_title = |attrs: &serde_json::Map<String, Value>| {
+        attrs
+            .get("media_title")
+            .and_then(Value::as_str)
+            .is_some_and(|t| !t.is_empty() && t != title)
+    };
+    let Some(attrs) = ctx.client.wait_change(NEXT_ITEM_SECS, new_title).await? else {
+        return Err(Fail::skip(format!(
+            "no new title {NEXT_ITEM_SECS} s after next, title {title:?}: the app may have no \
+             next item"
+        )));
+    };
+    let shown = attrs["media_title"].as_str().unwrap_or_default();
+    let at = attrs.get("media_position").and_then(Value::as_f64);
+    let Some(at) = at else {
+        return Err(Fail::new(format!(
+            "the entity_change with the new title {shown:?} has no media_position: {attrs:?}"
+        )));
+    };
+    let new_stamp = attrs.get(POSITION_UPDATED_AT).and_then(Value::as_str);
+    ensure!(
+        new_stamp.is_some_and(|s| s != stamp),
+        "the entity_change with the new title {shown:?} has {POSITION_UPDATED_AT} {new_stamp:?}, \
+         before next {stamp:?}"
+    );
+    let same = if before == Some(at) {
+        ", same position as before"
+    } else {
+        ""
+    };
+    Ok(format!("{shown:?} at {at} s with a new time{same}"))
+}
+
 pub async fn playback(ctx: &mut Ctx) -> Check {
     need_content(ctx, Content::Movie, PlaybackSeen::DriverOrOracle).await?;
     let standby = matches!(mp_state(ctx).as_str(), "STANDBY" | "OFF");
@@ -3782,6 +3883,169 @@ async fn wait_home(ctx: &mut Ctx, mark: LogMark) -> Result<String, Fail> {
             "Home Screen {seen} ms after HOME, item not known: {NO_ORACLE_MRP}"
         )),
     }
+}
+
+/// Driver log line when the Apple TV wakes and the driver reads now playing again.
+const WOKE_READ_AGAIN: &str = "the Apple TV woke: reading the state again";
+
+/// Longest wait in s until the second connection shows the Apple TV asleep after `off`.
+const SLEEP_SECS: u64 = 180;
+
+/// Time in s that the wake clear must hold after the title is cleared.
+const WAKE_HOLD_SECS: u64 = 3;
+
+/// A paused video, then `off` until the Apple TV sleeps, then `on`. The driver sees the wake on
+/// the same Companion connection: it clears the paused item, reads the state again, and the
+/// title stays cleared. PLAY brings the item back. Then the video is paused and HOME is pressed:
+/// with nothing playing on the Home Screen, artist and album are empty. Skips with `--no-power`
+/// and without the Companion connection of the second connection, which shows the sleep.
+pub async fn sleep_clear(ctx: &mut Ctx) -> Check {
+    if ctx.opt.no_power {
+        return Err(Fail::skip("--no-power"));
+    }
+    need_content(ctx, Content::Playing, PlaybackSeen::Driver).await?;
+    if !oracle(ctx)?.has_companion() {
+        return Err(Fail::skip(
+            "the second connection has no Companion: the sleep of the Apple TV is not seen",
+        ));
+    }
+    let before = stable_playback(ctx).await?;
+    let mp = ctx.mp();
+    let app = ctx.client.text(&mp, "source");
+    if app.is_empty() {
+        return Err(Fail::skip("the driver shows no app"));
+    }
+    let result = sleep_clear_steps(ctx).await;
+    open_again(ctx, app, &before, result).await
+}
+
+/// The part of [`sleep_clear`] after the content check. It leaves the Apple TV on the Home
+/// Screen when it gets past HOME.
+async fn sleep_clear_steps(ctx: &mut Ctx) -> Check {
+    ensure_playing(ctx).await?;
+    set_play_state(ctx, "PAUSED").await?;
+    let mp = ctx.mp();
+    let title = ctx.client.text(&mp, "media_title");
+    if title.is_empty() {
+        return Err(Fail::skip("the driver shows no title before the sleep"));
+    }
+    let sleep_mark = ctx.driver.log_len();
+    mp_command(ctx, "off", json!({})).await?;
+    ctx.client.wait_text(&mp, "state", 15, "OFF").await?;
+    let asleep = wait_asleep(ctx).await?;
+    let mark = ctx.driver.log_len();
+    mp_command(ctx, "on", json!({})).await?;
+    ctx.client.wait_attr(&mp, "state", 15, is_on_state).await?;
+    let start = Instant::now();
+    if let Err(e) = wait_log(ctx, mark, WAKE_CLEAR, 10).await {
+        let closed = driver_log(&ctx.driver, sleep_mark)
+            .lines_with(&CLOSED[..2])
+            .join(" | ");
+        if !closed.is_empty() {
+            return Err(Fail::skip(format!(
+                "the Companion connection of the driver closed during the sleep, so the wake \
+                 is not on the same connection: {closed}"
+            )));
+        }
+        if compare_oracle(ctx).is_some_and(|o| o.playback_state() == Some(PlaybackState::Playing)) {
+            return Err(Fail::skip("the item plays after the wake"));
+        }
+        return Err(e);
+    }
+    wait_log(ctx, mark, WOKE_READ_AGAIN, 10).await?;
+    ctx.client
+        .wait_attr(&mp, "media_title", 5, |v| cleared(Some(v)))
+        .await?;
+    let cleared_ms = start.elapsed().as_millis();
+    // The answers of the state read and an MRP join must not show the paused item again.
+    let hold = Instant::now() + Duration::from_secs(WAKE_HOLD_SECS);
+    while Instant::now() < hold {
+        ctx.client.listen_ms(200).await?;
+        ensure!(
+            cleared(ctx.client.attr(&mp, "media_title")),
+            "the driver shows {:?} again after the wake clear",
+            ctx.client.text(&mp, "media_title")
+        );
+    }
+    let start = Instant::now();
+    mp_command(ctx, "PLAY", json!({})).await?;
+    ctx.client
+        .wait_text(&mp, "media_title", 15, &title)
+        .await
+        .map_err(|e| Fail::new(format!("PLAY after the wake clear: {}", e.msg)))?;
+    let back = start.elapsed().as_millis();
+    let home = home_artist_album(ctx).await?;
+    Ok(format!(
+        "asleep {asleep} ms after off, {title:?} cleared {cleared_ms} ms after the wake and \
+         stayed cleared {WAKE_HOLD_SECS} s, back {back} ms after PLAY, {home}"
+    ))
+}
+
+/// Wait until the second connection shows the Apple TV asleep. Returns the ms of the wait.
+async fn wait_asleep(ctx: &mut Ctx) -> Result<u128, Fail> {
+    crate::out(format_args!(
+        "  Waits up to {SLEEP_SECS} s until the second connection shows the Apple TV asleep."
+    ));
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(SLEEP_SECS);
+    while oracle(ctx)?.power().await? != AttentionState::Asleep {
+        ensure!(
+            Instant::now() < deadline,
+            "the Apple TV is not asleep {SLEEP_SECS} s after off"
+        );
+        ctx.client.listen_ms(1000).await?;
+    }
+    Ok(start.elapsed().as_millis())
+}
+
+/// Pause, press HOME and wait until the Home Screen shows with nothing playing. Then the driver
+/// must show no artist and no album within 5 s. Skips if the Home Screen does not show in 10 s.
+/// Returns a note.
+async fn home_artist_album(ctx: &mut Ctx) -> Result<String, Fail> {
+    let mp = ctx.mp();
+    let artist = ctx.client.text(&mp, "media_artist");
+    let album = ctx.client.text(&mp, "media_album");
+    set_play_state(ctx, "PAUSED").await?;
+    let mark = ctx.driver.log_len();
+    press(ctx, "HOME").await?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut tail = LogTail::new(mark);
+    loop {
+        let clear = tail.read(&ctx.driver).contains(HOME_CLEAR);
+        if clear || ctx.oracle.as_ref().is_some_and(Oracle::home_screen) {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(Fail::skip(format!(
+                "no Home Screen 10 s after HOME: no clear in the driver log and no Home Screen \
+                 on the second connection (media control flags {})",
+                ctx.oracle
+                    .as_ref()
+                    .map_or_else(|| "none".to_owned(), flags_text)
+            )));
+        }
+        ctx.client.listen_ms(200).await?;
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let left: Vec<String> = ["media_artist", "media_album"]
+            .into_iter()
+            .filter(|a| !cleared(ctx.client.attr(&mp, a)))
+            .map(|a| format!("{a} {:?}", ctx.client.text(&mp, a)))
+            .collect();
+        if left.is_empty() {
+            break;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "5 s after the Home Screen the driver shows {}",
+            left.join(", ")
+        );
+        ctx.client.listen_ms(200).await?;
+    }
+    Ok(format!(
+        "Home Screen: artist and album empty (before HOME {artist:?} / {album:?})"
+    ))
 }
 
 /// Text that `say` speaks for the Siri checks.
@@ -6152,11 +6416,22 @@ mod tests {
         let debug_log = DEBUG_ON.strip_suffix(" on").unwrap();
         assert_eq!(Some(debug_log), DEBUG_OFF.strip_suffix(" off"));
         let config_file = BAD_CONFIG.strip_suffix(".bad-").unwrap();
+        let (woke, read_again) = WOKE_READ_AGAIN.split_once(": ").unwrap();
         let mut texts = vec![
             ("PAIRING_INVALID", format!("] {PAIRING_INVALID}, "), actor),
             ("NO_PLAYER_CHECK", format!("] {NO_PLAYER_CHECK}, "), actor),
             ("HOME_CLEAR", format!("] {HOME_CLEAR} ("), actor),
             ("WAKE_CLEAR", format!("] {WAKE_CLEAR} ("), actor),
+            (
+                "WOKE_READ_AGAIN",
+                format!("refresh(ctx, \"{woke}\")"),
+                actor,
+            ),
+            (
+                "WOKE_READ_AGAIN",
+                format!("] {{why}}: {read_again}\""),
+                actor,
+            ),
             ("HOME_LEFT", format!("] {HOME_LEFT}\""), actor),
             ("HOME_CLOSED", format!("] {HOME_CLOSED}\""), actor),
             (

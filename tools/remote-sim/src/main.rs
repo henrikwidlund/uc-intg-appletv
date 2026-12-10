@@ -41,7 +41,7 @@ use std::time::{Duration, Instant};
 use ws::Client;
 
 /// All steps in the order of [`run`].
-const STEPS: [&str; 43] = [
+const STEPS: [&str; 45] = [
     "metadata",
     "setup_input",
     "setup",
@@ -56,6 +56,7 @@ const STEPS: [&str; 43] = [
     "simple_commands",
     "app_select",
     "volume",
+    "item_position",
     "playback",
     "languages",
     "artwork",
@@ -67,6 +68,7 @@ const STEPS: [&str; 43] = [
     "unlisted",
     "home_playing",
     "wake_home",
+    "sleep_clear",
     "third_party",
     "siri_wake",
     "siri_direct",
@@ -1323,6 +1325,8 @@ async fn middle_steps(ctx: &mut Ctx) {
     ctx.step("simple_commands", checks::simple_commands).await;
     ctx.step("app_select", checks::app_select).await;
     ctx.step("volume", checks::volume).await;
+    // Needs content with a next item. Before `playback`, which asks for the movie again.
+    ctx.step("item_position", checks::item_position).await;
     ctx.step("playback", checks::playback).await;
     ctx.step("languages", checks::languages).await;
     ctx.step("artwork", checks::artwork).await;
@@ -1334,6 +1338,7 @@ async fn middle_steps(ctx: &mut Ctx) {
     ctx.step("unlisted", checks::unlisted).await;
     ctx.step("home_playing", checks::home_playing).await;
     ctx.step("wake_home", checks::wake_home).await;
+    ctx.step("sleep_clear", checks::sleep_clear).await;
     // Needs a person, so only with `--only third_party`.
     ctx.step("third_party", checks::third_party).await;
     // Siri can cover the video, so it runs after the other checks that need playback.
