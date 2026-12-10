@@ -39,8 +39,8 @@ Contents:
   Context Menu, Play/Pause hold, App Switcher, Control Center, Screensaver, like and dislike,
   app list, audio outputs, browse (apps and Up Next) and play media.
   It shows title, artist, album, artwork, position, duration and media type.
-- **Remote**: buttons, hold, repeat and button sequences. It has a UI page with App Switcher,
-  Screensaver, Control Center and Guide.
+- **Remote**: on, off and toggle, buttons, hold, repeat and button sequences. It has a UI page
+  with App Switcher, Screensaver, Control Center and Guide.
 - **Selects**: app, audio output, audio language, subtitles, account, chapter, Up Next, playback
   speed, shuffle and repeat.
 - **Sensors**: app, audio output, audio language, subtitles, playback speed, shuffle and repeat
@@ -172,6 +172,12 @@ The driver reads these environment variables:
 | `UC_API_MSG_TRACING`       | off                 | Log WebSocket text messages: `all`, `in` or `out`. Needs debug log level.  |
 | `RUST_LOG`                 | `info`              | Log level, for example `info,uc_intg_appletv=debug`.                       |
 
+Without `UC_CLIENT_NAME` and without a usable host name, the name is `Remote`. A
+`UC_INTEGRATION_HTTP_PORT` value that is not a port number writes a warning to the log at start.
+An empty value gives the default with no warning. A `UC_SETUP_TIMEOUT` value that is not a number
+of seconds, also an empty value, writes a warning when a setup starts. In both cases the default
+value is used.
+
 `config.json` contains the pairing keys. On Linux and macOS, only the owner can read it.
 The folder also holds `settings.json` (debug log and Siri protocol) and the cache files. Artwork
 is kept in memory only. A `config.json` that cannot be read is moved to `config.json.bad-<time>`.
@@ -187,10 +193,12 @@ trust.
 ### Docker
 
 Tags publish the image `henrikwidlund/uc-intg-appletv` on Docker Hub, for amd64 and arm64.
+Each release has an image tag with its version, for example `0.0.3`. The image tag `latest` is
+the newest stable release.
 
 ```shell
 docker run -d --name uc-intg-appletv --network host \
-  -v uc-intg-appletv:/data henrikwidlund/uc-intg-appletv
+  -v uc-intg-appletv:/data henrikwidlund/uc-intg-appletv:latest
 ```
 
 - The configuration is in `/data`. Keep `UC_CONFIG_HOME` at `/data`.
@@ -220,6 +228,8 @@ docker run -d --name uc-intg-appletv --network host \
   a speed change. Only speeds up to 2x are listed.
 - Fast-forward and rewind depend on the app. In Disney+ they skip forward and back instead.
   HBO Max and Netflix do not support them. Skip works in all three.
+- For remote commands, `repeat` is at most 20, `hold` at most 10 seconds and `delay` at most
+  5 seconds. A higher value is lowered to the limit.
 - A button sequence (`send_cmd_sequence`) can have at most 200 presses: the number of entries in
   `sequence` times the repeat value that the driver uses. A sequence with more presses is refused.
 - A new command for the Apple TV ends a button sequence, a repeat or a hold that still runs. The

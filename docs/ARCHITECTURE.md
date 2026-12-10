@@ -122,6 +122,30 @@ stateDiagram-v2
   changes and the setup ends with an error.
 - A first setup through discovery and `reset` replace all devices, but only when an Apple TV
   is paired. Restore always replaces all devices.
+- One Remote at a time runs the setup (`setup_owner`). Input from another Remote is refused. When
+  the Remote of the setup disconnects, the setup is aborted.
+- The first page of a first setup and the `ConfigMode` page also set the debug log and the Siri
+  mode. They are saved in `settings.json` at once. A new Siri mode goes to each actor
+  (`SiriModeChanged`).
+- Discovery (`discovery::scan_apple_tvs`) is a multicast mDNS scan of 3 s. With an IP address,
+  that host is asked first. If it does not answer, the multicast scan keeps only the devices
+  with that address. The list shows the Apple TVs that are not configured. A first setup
+  and `reset` show all.
+- Pairing (`pair`) calls ratv `pair` with the endpoints of the found Apple TV. The Apple TV then
+  shows a PIN with 4 digits, and `PinPrompt::finish` checks it. The result of an aborted setup
+  is not saved.
+- `Configure` links the device to an Apple TV on the network (its ids), and sets an optional IP
+  address and the `global_volume` option.
+- Backup shows the devices as JSON with `version` 1 (`backup_json`). It holds the pairing keys.
+  Restore checks the pasted text strictly (`parse_backup`). Invalid text shows the page again.
+  The text is not logged and not shown in the error.
+- After the write, the controller changes the devices (`apply_after_save`). A new device gets a
+  new actor with empty lists. A device that is paired again or configured keeps its actor and
+  gets the new configuration (`UpdateConfig`). A removed device's actor stops and deletes its
+  cache file. Restore stops all actors and starts new ones with empty lists.
+- Pairing again keeps the key, id and name of the device. A first setup and `reset` keep them
+  for the configured device that matches the paired Apple TV (`matching_config`). The entity ids
+  then stay the same.
 
 ## Device connection
 
@@ -168,6 +192,53 @@ stateDiagram-v2
   error.
 - While one device is in `AuthError`, the driver device state is `ERROR`.
 
+## Missing protocol
+
+A connect can end with only Companion or only MRP open, and one protocol can close while the
+other stays open (`protocol_lost`). The code is in `src/device/actor/connect.rs`.
+
+- The actor logs what is not available (`lost_features`), clears the state of the missing
+  protocol and calls `start_missing`. With the MRP join, MRP is not logged or cleared at the
+  connect: the first try is the join, and a failed join logs and clears MRP.
+- `start_missing` tries at once, then after each wait in `MISSING_RETRY_STEPS`: 1, 2, 5, 10 and
+  30 s. The last wait repeats. A try that still runs, or the wait of a `Disconnect`, does not use
+  up a step.
+- A try (`retry_missing_at`) calls ratv `connect_missing` at the known endpoints. When the device
+  refuses it or an endpoint is not known, it scans for the device (`discovery::find`) and tries
+  at the found endpoints. A scan can change the address, ids or name in the configuration.
+- When it connects, `use_handle` takes the new handle. The open protocols stay connected, and a
+  Companion that stays open keeps its requests and events. The steps start again at the first
+  wait. When all protocols are open, no more tries are made.
+- No try runs while a Siri session runs or a fast forward or rewind is active: a new handle
+  starts the tasks of the connection again. The MRP join is not skipped.
+- While the network is not ready, a try runs every 50 ms, up to 3 s.
+- A pairing error stops the tries (`stop_missing`) until the next connect.
+
+## Entities
+
+`src/entities/` builds the entities of one Apple TV. Each device has every entity of
+`EntityKind::all()`: a media player, a remote, a voice assistant, the selects (`SelectKind`) and
+the sensors (`SensorKind`).
+
+- `mod.rs`: the entity kinds and ids (`<type>.<key>[.<suffix>]`, the key has 12 characters),
+  `definitions` and `attributes`. The controller calls `definitions` for `available_entities`.
+  `AppleTvActor::emit` calls `attributes` for the entities that the `Dirty` flags touch.
+- `media_player.rs`: definition with features and simple commands, `state`, `attributes`, and
+  `command`, which maps a command to an `Action`.
+- `remote.rs`: definition with buttons and UI page, `state`, and `command`, which gives a
+  `RemoteRun` (actions, repeat, delay). The command names use the media player mapping. Limits:
+  repeat 20 (`MAX_REPEAT`), hold 10 s (`MAX_HOLD_MS`), delay 5 s (`MAX_DELAY_MS`), 200 presses in
+  a sequence (`MAX_PRESSES`).
+- `select.rs`: options, current option, and `command`, which gives a `SelectOp`.
+  `device/commands.rs` uses `options`, `current` and `resolve` to find the option to set.
+- `sensor.rs`: definition (binary for `IsLive` and `VolumeControl`) and `attributes`. Seven
+  sensors show the current option of a select.
+- `voice.rs`: definition with the audio format, and the state: `ON` with Siri, `OFF` when
+  connected without Siri, else `UNAVAILABLE`.
+- `AppleTvActor::parse` (`device/actor/run.rs`) calls the `command` functions. They check the
+  parameters without device state. `Planner` in `device/commands.rs` turns each `Action` into
+  calls with the device state.
+
 ## Entity command
 
 ```mermaid
@@ -200,12 +271,93 @@ sequenceDiagram
   hold. `stop_send` or a new command for the device ends the long runs that run or
   wait. The new command then runs. A single command always runs to its end. A voice command
   does not end a run.
+- `stop_send`, a command with invalid parameters and an unknown voice command are answered at
+  once, before a connect starts. A command that is refused there does not end a run.
+- Each device has one command lock (`cmd_lock`). A command takes it at once when the device is
+  connected, no other command waits and no command runs. Else it waits for the connect and then
+  for the lock, in the order of the commands. A long run holds the lock to its end. A stop ends
+  its wait or its run and frees the lock. A stopped run releases held keys.
+- The calls of a command are planned when it has the lock, so a toggle sees the result of the
+  command before it.
+- A command that waits is not sent after a `Disconnect` or a reconnect for a new configuration.
+  A command that took the lock while connected counts as running: the `Disconnect` waits for it,
+  up to 2 s.
+- When nothing of a command was sent when it ran (no connection, or the first call failed
+  before it was sent), it keeps the lock, waits 200 ms (`SEND_AGAIN_DELAY`), waits for a new
+  connect and is sent once more. This happens only when a new connection can help, the device
+  is wanted and less than 10 s (`COMMAND_MAX_WAIT`) have passed since the command came.
 - Shuffle and repeat that the app does not list are refused before the result, while MRP is open,
   now playing is known and no other command waits or runs. When nothing plays after Home, there
   is no list: the command is accepted and the error is only logged.
 - Voice commands answer through the controller with `DeviceEvent::Accepted`, so the result comes
   before the assistant events. One exception: when the device is removed before the answer, the
   error event of the voice session can come first.
+
+## Siri voice
+
+```mermaid
+sequenceDiagram
+    participant R as Remote
+    participant C as Controller
+    participant D as AppleTvActor
+    participant T as Apple TV (ratv)
+
+    R->>C: entity_command voice_start (session_id)
+    C->>D: Command
+    D-->>C: DeviceEvent::Accepted
+    C-->>R: result
+    D->>T: start Siri
+    D->>C: DeviceEvent::Assistant: Ready
+    C->>R: assistant_event
+    R->>C: binary VoiceData (R2AudioChunkMsg)
+    C->>D: AudioChunk
+    D->>T: audio
+    Note over R,D: Audio that comes before the start of Siri waits in a queue.
+    R->>C: binary VoiceEnd (empty chunk)
+    C->>D: AudioChunk
+    D->>T: finish
+    D->>C: DeviceEvent::Assistant: Finished or Error
+    C->>R: assistant_event
+```
+
+- The WebSocket connection decodes the binary protobuf messages (`handle_binary_message`). The
+  audio must be PCM, 16 bit signed, mono, 16 kHz (`VOICE_SAMPLE_RATE`). A `VoiceBegin` with
+  another format ends that session at once. `VoiceEnd` sends an empty chunk, the end marker.
+- The controller keeps the device of each session in `voice_sessions`, by Remote connection and
+  session id. Each Remote counts its own ids. The entry is made at `voice_start`, before the
+  command goes to the actor, so the audio that follows finds the device. Audio of an unknown
+  session is dropped.
+- The entry ends with the last assistant event (`Finished` or `Error`), when the `voice_start`
+  fails, when the Remote disconnects, and when the device is removed or gets a new actor. In the
+  last case the Remote gets an error event (`DEVICE_STOPPED`).
+- Assistant events go only to the Remote that started the session, and not while it is in
+  standby. Siri shows its answer on the TV. No text or speech goes back to the Remote.
+- The actor has one session (`siri`). A new `voice_start` that is accepted replaces it: a
+  replaced session that has not started Siri does not start it. `voice_start` starts a connect
+  if needed. When no connect runs, it needs a connection with the protocol of the Siri mode
+  (`siri_available`), else it fails at once.
+- The Siri mode is a driver setting (`SiriMode`): `Auto` uses ratv `start_siri`, `Mrp` uses MRP
+  only. The session waits for the connect and the MRP join as described in Device connection.
+- ratv allows one Siri session. A session waits up to 15 s (`SIRI_WAIT`) for the one before to
+  end (`siri_lock`). Up to 256 chunks (`SIRI_QUEUE`) wait while Siri starts. More are dropped.
+- Siri ends at the end marker, when no audio comes for 10 s (`SIRI_AUDIO_TIMEOUT`), when the
+  Apple TV ends Siri, or when the session is replaced. An end marker before any audio gives the
+  error "no audio from the Remote".
+- A `Disconnect` or a reconnect for a new configuration during the wait before the start gives
+  the error `SIRI_CLOSED`. A pairing error gives `PAIRING_INVALID`.
+
+## Browse
+
+- `browse_media` works only for the media player entity. The actor answers from its `Snapshot`
+  (`device/browse.rs`), with no request to the Apple TV.
+- The root `Apple TV` has two folders: `Apps` (the app list) and `Up Next` (the queue of now
+  playing). Up Next items without an id are left out. Another `media_id` gives `NotFound`.
+- A page below 1 counts as page 1. The page size is kept in 1 to 100 (`MAX_LIMIT`).
+- `search_media` is not supported.
+- `play_media` is a media player command and runs in the command queue. `queue:<id>` plays the
+  Up Next item at its index (`Call::PlayQueueItem`). `app:<bundle id>`, or a bundle id without
+  the prefix, launches the app (`Call::LaunchApp`). The media player says that these ids are
+  stable (`StableIdSupport`).
 
 ## State changes
 
