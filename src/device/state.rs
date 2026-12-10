@@ -371,10 +371,17 @@ impl Snapshot {
     /// [`Self::update_now_playing`] clears them.
     /// A new title clears the fields of the item before. An empty title, or no title and no
     /// state, means that nothing plays. No title with a state keeps the current item: Companion
-    /// has no title before its first full update. For the same item, a missing duration or
-    /// captions value keeps the known one. The actor does not pass a value with no title and no
-    /// state while MRP joins or before the first MRP value.
+    /// has no title before its first full update. For the same item, a missing duration,
+    /// position or captions value keeps the known one. For the same item without a position, a
+    /// missing rate keeps the known one, and a new rate applies from now: the known position is
+    /// counted up to now first. The actor does not pass a value with no title and no state while
+    /// MRP joins or before the first MRP value.
     pub fn update_companion_now_playing(&mut self, np: &NowPlaying) -> Dirty {
+        self.update_companion_now_playing_at(np, super::now())
+    }
+
+    /// [`Self::update_companion_now_playing`] at the MRP time `now`.
+    fn update_companion_now_playing_at(&mut self, np: &NowPlaying, now: f64) -> Dirty {
         let mut d = Dirty::NONE;
         // `None`: the title is not in this update.
         let title = match &np.title {
@@ -386,9 +393,9 @@ impl Snapshot {
         let new_item = title.is_some_and(|t| self.title.as_ref() != t);
         if new_item {
             self.item_seq = self.item_seq.wrapping_add(1);
-            let now = Instant::now();
-            self.prev_item_lasted = self.item_started.map(|t| now - t);
-            self.item_started = Some(now);
+            let started = Instant::now();
+            self.prev_item_lasted = self.item_started.map(|t| started - t);
+            self.item_started = Some(started);
             self.title = title.flatten().cloned();
             // The Remote counts on from the position of the item before: send the position.
             d |= Dirty::METADATA | Dirty::POSITION | self.clear_item_fields();
@@ -414,15 +421,25 @@ impl Snapshot {
                 duration
             );
         }
-        update!(d, Dirty::POSITION, self.elapsed, np.elapsed);
-        update!(
-            d,
-            Dirty::POSITION,
-            self.elapsed_timestamp,
-            np.elapsed_timestamp
-        );
         // ratv already matches the rate to the state.
-        update!(d, Dirty::POSITION | Dirty::RATE, self.rate, np.rate);
+        if new_item || np.elapsed.is_some() {
+            update!(d, Dirty::POSITION, self.elapsed, np.elapsed);
+            update!(
+                d,
+                Dirty::POSITION,
+                self.elapsed_timestamp,
+                np.elapsed_timestamp
+            );
+            update!(d, Dirty::POSITION | Dirty::RATE, self.rate, np.rate);
+        } else if np.rate.is_some() && self.rate != np.rate {
+            // The known position is counted up to now, so that the new rate applies from now.
+            if let Some(at) = self.position(now) {
+                self.elapsed = Some(at);
+                self.elapsed_timestamp = Some(now);
+            }
+            self.rate = np.rate;
+            d |= Dirty::POSITION | Dirty::RATE;
+        }
         if new_item || np.captions_enabled.is_some() {
             update!(
                 d,
@@ -1163,6 +1180,84 @@ mod tests {
         comp.app = None;
         s.update_now_playing(&comp);
         assert_eq!(s.app, None);
+    }
+
+    #[test]
+    fn companion_update_without_position_keeps_the_position() {
+        let mut s = Snapshot::default();
+        let mut comp = NowPlaying::default();
+        comp.title = Some("Song".into());
+        comp.state = Some(PlaybackState::Playing);
+        comp.rate = Some(1.0);
+        comp.elapsed = Some(100.0);
+        comp.elapsed_timestamp = Some(1000.0);
+        comp.duration = Some(300.0);
+        s.update_companion_now_playing_at(&comp, 1000.0);
+
+        // Only the state and the rate changed: the position is counted up to now and stays
+        // there while paused.
+        comp.state = Some(PlaybackState::Paused);
+        comp.rate = Some(0.0);
+        comp.elapsed = None;
+        comp.elapsed_timestamp = None;
+        comp.duration = None;
+        let d = s.update_companion_now_playing_at(&comp, 1010.0);
+        assert!(d.any(Dirty::PLAYBACK) && d.any(Dirty::POSITION) && d.any(Dirty::RATE));
+        assert_eq!(Some(110.0), s.elapsed);
+        assert_eq!(Some(1010.0), s.elapsed_timestamp);
+        assert_eq!(Some(110.0), s.position(1050.0));
+        assert_eq!(Some(300.0), s.duration);
+
+        // Playing again: the position counts on from the pause.
+        comp.state = Some(PlaybackState::Playing);
+        comp.rate = Some(1.0);
+        s.update_companion_now_playing_at(&comp, 1060.0);
+        assert_eq!(Some(115.0), s.position(1065.0));
+
+        // The same value again changes nothing.
+        assert_eq!(
+            Dirty::NONE,
+            s.update_companion_now_playing_at(&comp, 1070.0)
+        );
+
+        // No rate either: the position and the rate stay.
+        comp.rate = None;
+        assert_eq!(
+            Dirty::NONE,
+            s.update_companion_now_playing_at(&comp, 1080.0)
+        );
+        assert_eq!(Some(1.0), s.rate);
+        assert_eq!(Some(130.0), s.position(1080.0));
+
+        // A position from Companion is used.
+        comp.elapsed = Some(5.0);
+        comp.elapsed_timestamp = Some(1080.0);
+        comp.rate = Some(1.0);
+        s.update_companion_now_playing_at(&comp, 1080.0);
+        assert_eq!(Some(5.0), s.position(1080.0));
+
+        // A position without a timestamp is used as it is.
+        comp.elapsed = Some(7.0);
+        comp.elapsed_timestamp = None;
+        s.update_companion_now_playing_at(&comp, 1090.0);
+        assert_eq!(Some(7.0), s.position(1100.0));
+
+        // A new rate then applies from now.
+        comp.elapsed = None;
+        comp.rate = Some(0.5);
+        s.update_companion_now_playing_at(&comp, 1100.0);
+        assert_eq!(Some(9.5), s.position(1105.0));
+
+        // No known position: a new rate is taken, and the position stays unknown.
+        let mut s = Snapshot::default();
+        comp.elapsed = None;
+        s.update_companion_now_playing_at(&comp, 1000.0);
+        comp.rate = Some(0.0);
+        let d = s.update_companion_now_playing_at(&comp, 1010.0);
+        assert!(d.any(Dirty::RATE));
+        assert_eq!(Some(0.0), s.rate);
+        assert_eq!(None, s.elapsed);
+        assert_eq!(None, s.position(1010.0));
     }
 
     #[test]
