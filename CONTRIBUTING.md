@@ -72,9 +72,11 @@ The repository has two lock files: `Cargo.lock` and `tools/remote-sim/Cargo.lock
 `tools/remote-sim` is its own workspace, so `cargo update` in the root does not update its lock
 file.
 
-Run `tools/update-locks.sh` to update both. The script gives its arguments to each `cargo update`
-call, for example `tools/update-locks.sh -p serde_json`. A crate that you give with `-p` must be
-in both lock files, or the script stops with an error.
+Run `tools/update-locks.sh` to update both. Each lock file gets only the crates it has, for
+example `tools/update-locks.sh -p serde_json` or `tools/update-locks.sh serde_json`. A lock file
+that has none of them is not updated. Each crate must be in at least one lock file, else the
+script fails. The script accepts only a few `cargo update` options; the comment at the top of the
+script lists them.
 
 ## Testing with real devices
 
