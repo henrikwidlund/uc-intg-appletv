@@ -257,7 +257,7 @@ pub struct DriverSettings {
 #[repr(u8)]
 pub enum SiriMode {
     /// Companion, as the iPhone remote sends it. MRP if Companion is not connected.
-    /// Also loads the names `mrp_paced` and `mrp_paced_delay` of older settings files.
+    /// The names `mrp_paced` and `mrp_paced_delay` in a settings file also load as this mode.
     #[default]
     #[serde(alias = "mrp_paced", alias = "mrp_paced_delay")]
     Auto,
@@ -699,7 +699,7 @@ pub(crate) mod tests {
             assert_eq!(t, SiriMode::from_u8(t as u8));
         }
         assert_eq!(None, SiriMode::from_id("fast"));
-        // Older settings files have no Siri mode, or the Siri timing of v0.0.2-pre03.
+        // A settings file without `siri_mode`, or with `siri_timing`, loads as `Auto`.
         let old: DriverSettings =
             serde_json::from_str(r#"{"debug_log":true,"siri_timing":"paced_delay"}"#)
                 .expect("json");

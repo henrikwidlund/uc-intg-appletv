@@ -12,7 +12,7 @@ use std::time::Duration;
 
 /// Time for a multicast scan.
 const SCAN_TIMEOUT: Duration = Duration::from_secs(3);
-/// Time for a unicast scan to a known address.
+/// Time for a unicast scan to the last known address of a configured device.
 const UNICAST_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Scan for Apple TV devices. With an address, that host is asked first.
