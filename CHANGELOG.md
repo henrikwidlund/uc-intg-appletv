@@ -12,6 +12,10 @@ their notes only on GitHub.
 
 ## [Unreleased]
 
+### Fixed
+
+- A video in the Apple TV app showed as paused.
+
 ## [0.0.4-pre01] - 2026-12-09
 
 ### Fixed
