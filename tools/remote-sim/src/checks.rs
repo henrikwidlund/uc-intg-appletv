@@ -15,7 +15,7 @@ use crate::{Check, Ctx, Fail};
 use actix_ws_client::{DisconnectReason, WebSocketConfig};
 use ratv::companion::AttentionState;
 use ratv::mrp::{PlaybackState, same_rate};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -3016,36 +3016,125 @@ fn item_blink<'a>(lines: &[&'a str]) -> Option<(&'a str, &'a str)> {
     })
 }
 
+/// Position in s before the standby above which a position 0 after the wake fails.
+const WAKE_ZERO_MIN_POSITION: f64 = 5.0;
+
+/// The first media player `entity_change` in `changes` that sets `media_position` or
+/// `media_duration` to 0 while an item plays or is paused (title not empty before and after the
+/// change). Position 0 counts only if `position` before the standby was more than
+/// [`WAKE_ZERO_MIN_POSITION`], duration 0 only if `duration` was not 0. `title` and `state` are
+/// the values before the first change. Each change has the ms since the wake. Returns the text.
+fn zero_after_wake(
+    changes: &[(u128, Map<String, Value>)],
+    mut title: String,
+    mut state: String,
+    position: Option<f64>,
+    duration: Option<f64>,
+) -> Option<String> {
+    let num = |attrs: &Map<String, Value>, key| attrs.get(key).and_then(Value::as_f64);
+    for (ms, attrs) in changes {
+        let had_title = !title.is_empty();
+        if let Some(t) = attrs.get("media_title") {
+            title = t.as_str().unwrap_or_default().to_owned();
+        }
+        if let Some(s) = attrs.get("state").and_then(Value::as_str) {
+            s.clone_into(&mut state);
+        }
+        if !had_title || title.is_empty() {
+            continue;
+        }
+        let zero_position = num(attrs, "media_position") == Some(0.0)
+            && position.is_some_and(|p| p > WAKE_ZERO_MIN_POSITION);
+        let zero_duration =
+            num(attrs, "media_duration") == Some(0.0) && duration.is_some_and(|d| d != 0.0);
+        let (key, before) = match (zero_position, zero_duration) {
+            (true, _) => ("media_position", position),
+            (_, true) => ("media_duration", duration),
+            _ => continue,
+        };
+        let before = before.unwrap_or_default();
+        return Some(format!(
+            "{key} 0 {ms} ms after the wake, state {state}, {before} s before the standby"
+        ));
+    }
+    None
+}
+
 /// A standby and wake does not clear the item, and does not change the fields of the same item:
-/// once while the video plays, once while it is paused.
+/// once while the video plays, once while it is paused. No `entity_change` after the wake sets the
+/// position or duration of the item to 0 (see [`zero_after_wake`]).
 pub async fn wake_flicker(ctx: &mut Ctx) -> Check {
     need_content(ctx, Content::Video, PlaybackSeen::Driver).await?;
     stable_playback(ctx).await?;
-    let mut notes = Vec::new();
+    let mp = ctx.mp();
+    let app = ctx.client.text(&mp, "source");
+    ctx.client.watch(&mp);
+    let mut notes = vec![format!("app {app:?}")];
+    let mut result = Ok(());
     for state in ["PLAYING", "PAUSED"] {
-        set_play_state(ctx, state).await?;
-        remote_sleep(ctx).await?;
-        let mark = ctx.driver.log_len();
-        ctx.client.send_event("exit_standby").await?;
-        let took = wait_joined(ctx, mark, Instant::now(), 15).await?;
-        // Late clears and the first MRP values.
-        ctx.client.listen(3).await?;
-        let log = driver_log(&ctx.driver, mark);
-        let cleared = log.lines_with(&ITEM_CLEARED);
-        ensure!(
-            cleared.is_empty(),
-            "{state}: cleared after the wake: {}",
-            cleared.join(" | ")
-        );
-        if let Some((a, b)) = item_blink(&log.lines_with(&[ITEM_LINE])) {
-            return Err(Fail::new(format!(
-                "{state}: the item changed after the wake: {a} | {b}"
-            )));
+        match wake_without_flicker(ctx, &mp, state).await {
+            Ok(note) => notes.push(note),
+            Err(e) => {
+                result = Err(e);
+                break;
+            }
         }
-        notes.push(format!("{state}: no clear, connected after {took} ms"));
     }
+    ctx.client.unwatch();
+    result.map_err(|mut e| {
+        e.msg = format!("app {app:?}, {}", e.msg);
+        e
+    })?;
     set_play_state(ctx, "PLAYING").await?;
     Ok(notes.join(", "))
+}
+
+/// One standby and wake of [`wake_flicker`] in `state`. Needs [`Client::watch`] of `mp`.
+/// Returns a note.
+///
+/// [`Client::watch`]: crate::ws::Client::watch
+async fn wake_without_flicker(ctx: &mut Ctx, mp: &str, state: &str) -> Result<String, Fail> {
+    set_play_state(ctx, state).await?;
+    let position = position(ctx);
+    let duration = ctx
+        .client
+        .attr(mp, "media_duration")
+        .and_then(Value::as_f64);
+    remote_sleep(ctx).await?;
+    let title = ctx.client.text(mp, "media_title");
+    let state_before = ctx.client.text(mp, "state");
+    ctx.client.take_changes();
+    let mark = ctx.driver.log_len();
+    ctx.client.send_event("exit_standby").await?;
+    let woke = Instant::now();
+    let took = wait_joined(ctx, mark, woke, 15).await?;
+    // Late clears and the first MRP values.
+    ctx.client.listen(3).await?;
+    let log = driver_log(&ctx.driver, mark);
+    let cleared = log.lines_with(&ITEM_CLEARED);
+    ensure!(
+        cleared.is_empty(),
+        "{state}: cleared after the wake: {}",
+        cleared.join(" | ")
+    );
+    if let Some((a, b)) = item_blink(&log.lines_with(&[ITEM_LINE])) {
+        return Err(Fail::new(format!(
+            "{state}: the item changed after the wake: {a} | {b}"
+        )));
+    }
+    let changes: Vec<_> = ctx
+        .client
+        .take_changes()
+        .into_iter()
+        .map(|(at, attrs)| (at.saturating_duration_since(woke).as_millis(), attrs))
+        .collect();
+    if let Some(text) = zero_after_wake(&changes, title, state_before, position, duration) {
+        return Err(Fail::new(format!("{state}: {text}")));
+    }
+    Ok(format!(
+        "{state}: no clear, no position or duration 0 in {} changes, connected after {took} ms",
+        changes.len()
+    ))
 }
 
 #[cfg(test)]
@@ -3060,6 +3149,64 @@ mod item_blink_tests {
         assert!(item_blink(&[short, full]).is_some());
         assert!(item_blink(&[full, other, "[t] [A] no item"]).is_none());
         assert!(item_blink(&[full, full]).is_none());
+    }
+}
+
+#[cfg(test)]
+mod zero_after_wake_tests {
+    use super::zero_after_wake;
+    use serde_json::{Map, Value, json};
+
+    fn change(ms: u128, v: Value) -> (u128, Map<String, Value>) {
+        let Value::Object(attrs) = v else {
+            unreachable!("test data is an object")
+        };
+        (ms, attrs)
+    }
+
+    fn check(changes: &[(u128, Map<String, Value>)]) -> Option<String> {
+        zero_after_wake(
+            changes,
+            "x".to_owned(),
+            "PLAYING".to_owned(),
+            Some(60.0),
+            Some(600.0),
+        )
+    }
+
+    #[test]
+    fn zero_position_or_duration_with_a_title_fails() {
+        let pos = [change(
+            120,
+            json!({ "media_position": 0, "state": "PAUSED" }),
+        )];
+        assert_eq!(
+            check(&pos).as_deref(),
+            Some("media_position 0 120 ms after the wake, state PAUSED, 60 s before the standby")
+        );
+        let dur = [change(80, json!({ "media_duration": 0.0 }))];
+        assert_eq!(
+            check(&dur).as_deref(),
+            Some("media_duration 0 80 ms after the wake, state PLAYING, 600 s before the standby")
+        );
+    }
+
+    #[test]
+    fn zero_without_a_title_or_short_position_passes() {
+        let cleared = [change(
+            10,
+            json!({ "media_title": "", "media_position": 0 }),
+        )];
+        assert!(check(&cleared).is_none());
+        let new = [
+            change(10, json!({ "media_title": "" })),
+            change(20, json!({ "media_title": "x", "media_position": 0 })),
+        ];
+        assert!(check(&new).is_none());
+        let pos = [change(10, json!({ "media_position": 0 }))];
+        let early = zero_after_wake(&pos, "x".to_owned(), String::new(), Some(4.0), Some(0.0));
+        assert!(early.is_none());
+        assert!(check(&[change(10, json!({ "media_position": 61 }))]).is_none());
     }
 }
 

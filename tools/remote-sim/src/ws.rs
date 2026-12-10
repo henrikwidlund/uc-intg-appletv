@@ -47,6 +47,9 @@ impl WebSocketMessageHandler for Bridge {
     }
 }
 
+/// Receive time and attributes of an `entity_change` event.
+pub type Change = (Instant, Map<String, Value>);
+
 pub struct Client {
     /// The only address of the client: dropping it closes the connection and stops the client.
     ws: Addr<GenericWebSocketClient<Bridge>>,
@@ -63,9 +66,9 @@ pub struct Client {
     assistant: VecDeque<Value>,
     /// Entities that had the state `UNAVAILABLE` in an `entity_change` event.
     unavailable: Vec<String>,
-    /// The entity of [`Self::watch`] and the attributes of its `entity_change` events that
-    /// [`Self::wait_change`] did not read yet.
-    watched: Option<(String, VecDeque<Map<String, Value>>)>,
+    /// The entity of [`Self::watch`] and the receive time and attributes of its `entity_change`
+    /// events that were not read yet.
+    watched: Option<(String, VecDeque<Change>)>,
 }
 
 /// Settings of the main client: it does not reconnect, so a closed connection fails the check.
@@ -199,7 +202,7 @@ impl Client {
                     if let Some((watched, kept)) = &mut self.watched
                         && watched == id
                     {
-                        kept.push_back(attrs.clone());
+                        kept.push_back((Instant::now(), attrs.clone()));
                     }
                     if attrs.get("state").and_then(Value::as_str) == Some("UNAVAILABLE")
                         && !self.unavailable.iter().any(|u| u == id)
@@ -270,6 +273,15 @@ impl Client {
         self.watched = None;
     }
 
+    /// The kept events of [`Self::watch`] with their receive times, oldest first, without a wait.
+    /// Empty without a watch.
+    pub fn take_changes(&mut self) -> Vec<Change> {
+        self.watched
+            .as_mut()
+            .map(|(_, kept)| kept.drain(..).collect())
+            .unwrap_or_default()
+    }
+
     /// Wait for an `entity_change` event of the watched entity whose attributes `accept` takes.
     /// Kept events that `accept` does not take are dropped. Returns the attributes, or `None`
     /// after `secs` or without a watch.
@@ -283,7 +295,7 @@ impl Client {
             let Some((_, kept)) = &mut self.watched else {
                 return Ok(None);
             };
-            while let Some(attrs) = kept.pop_front() {
+            while let Some((_, attrs)) = kept.pop_front() {
                 if accept(&attrs) {
                     return Ok(Some(attrs));
                 }

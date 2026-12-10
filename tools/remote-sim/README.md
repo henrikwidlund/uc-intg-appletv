@@ -63,6 +63,10 @@ Some checks in detail:
   title must have `media_position` and a new `media_position_updated_at`, also when the position
   is the same as before, for example 0. If the playing app has no next item, it asks you to start
   music with more than one song. It skips if no new title shows within 15 s.
+- `wake_flicker` sends standby and wake while the video plays and while it is paused. It fails
+  if the driver clears the item or changes its fields, or if an `entity_change` in the 3 s after
+  the connect sets `media_position` to 0 (position before the standby more than 5 s) or
+  `media_duration` to 0 while a title shows. The result names the app that played.
 - `wake_home` pauses the video and presses Home. Then it checks that the driver shows no old item
   after a wake onto the Home Screen.
 - `sleep_clear` pauses the video, sends `off` and waits up to 180 s until the second connection
