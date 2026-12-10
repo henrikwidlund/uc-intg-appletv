@@ -9,8 +9,10 @@
 # given crates is not updated. Without crates, all crates in both lock
 # files are updated. The script fails when a lock file is missing or a
 # crate is in no lock file. Only the name is checked: if a lock file has
-# the crate at another version, cargo fails and the script stops.
-# Cargo.lock may then already be updated.
+# the crate at another version, or at more than one version without
+# `@version`, cargo fails and the script stops. If the second
+# `cargo update` fails, Cargo.lock may already be updated. The value of
+# `-p`, `--package` and `--precise` must not start with `-`.
 #
 # Options, passed to each `cargo update` call that runs:
 #   -n, --dry-run       do not write the lock files
@@ -21,13 +23,19 @@
 #   -q, --quiet         less output
 # `--` is ignored. Other options are rejected.
 set -euo pipefail
-cd "$(dirname "$0")/.."
+CDPATH= cd -- "$(dirname -- "$0")/.."
 for lock in Cargo.lock tools/remote-sim/Cargo.lock; do
     [[ -f $lock ]] || { echo "$lock is missing" >&2; exit 1; }
 done
 
 # Succeeds when lock file $1 has a package named $2.
 has_crate() { grep -qxF "name = \"$2\"" "$1"; }
+
+# Fails unless option $1 has a value: $3 is the argument count, $4 the
+# next argument. $2 names the value in the error text.
+need_value() {
+    (($3 >= 2)) && [[ $4 != -* ]] || { echo "$1 needs $2" >&2; exit 1; }
+}
 
 opts=()
 root_crates=()
@@ -37,7 +45,7 @@ precise=0
 while (($#)); do
     case $1 in
         -p | --package)
-            (($# >= 2)) || { echo "$1 needs a crate name" >&2; exit 1; }
+            need_value "$1" "a crate name" $# "${2-}"
             spec=$2
             shift 2
             ;;
@@ -45,7 +53,7 @@ while (($#)); do
         -p=*) spec=${1#-p=}; shift ;;
         -p*) spec=${1#-p}; shift ;;
         --precise)
-            (($# >= 2)) || { echo "$1 needs a version" >&2; exit 1; }
+            need_value "$1" "a version" $# "${2-}"
             opts+=("$1" "$2")
             precise=1
             shift 2
