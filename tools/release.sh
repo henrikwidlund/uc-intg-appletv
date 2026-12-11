@@ -32,6 +32,11 @@ tag="v$version"
     die "'$1' is not a version like 1.2.0 or 1.2.0-pre01"
 stable=1
 [[ "$version" == *-* ]] && stable=0
+# The Remote accepts a version of at most 20 characters. Dev builds add g<hash> (pre-release)
+# or -g<hash> (stable) with at least 4 hash characters, see .github/workflows/build.yml.
+max_length=$((stable ? 14 : 15))
+[ ${#version} -le $max_length ] ||
+    die "'$version' is longer than $max_length characters, so dev builds after it do not fit the 20 characters the Remote accepts"
 
 changelog=CHANGELOG.md
 # Stops the release. In a dry run, only warns.

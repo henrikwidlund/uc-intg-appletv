@@ -371,10 +371,23 @@ pushed.
 `tools/release.sh [--dry-run] <version>` does these steps: it moves `[Unreleased]` in
 `CHANGELOG.md` to a section for the version, opens the editor, commits, adds the tag, and after a
 yes pushes `main` and the tag. `--dry-run` shows the change to `CHANGELOG.md` and changes no file.
+It stops when the version is longer than 15 characters (pre-release) or 14 characters (stable), so
+that dev builds after the tag fit in 20 characters.
 
-The version comes from the git tag. `UC_VERSION` replaces it, for a build without git data, for
-example in Docker. `UC_RELEASE_DATE` (`YYYY-MM-DD`) sets the release date; the release builds set
-it to the build date. Without it, the date of `resources/driver.json` is used.
+The version is `UC_VERSION` when it is set, without a leading `v`. The Docker workflow sets it to
+the image version, and the build of the Remote package sets it on each run. Without
+`UC_VERSION`, the version comes from `git describe` (the last version tag), or it is the commit
+hash if there is no tag. A build without git data has the version `<Cargo.toml version>-non-git`.
+
+The Remote accepts a version of at most 20 characters. On runs that are not tag runs, the build of
+the Remote package sets the version to `<tag>g<hash>` after a pre-release tag (for example
+`0.0.4-pre02g515633c`), or to `<tag>-g<hash>` after a stable tag (for example `0.0.4-g515633c`).
+The hash is cut to fit. The build fails when fewer than 4 hash characters fit.
+A tagged commit gets the tag. When `git describe` finds no version tag, the version is the commit
+hash. The native binaries keep the `git describe` version.
+
+`UC_RELEASE_DATE` (`YYYY-MM-DD`) sets the release date. The release and Docker workflows set it to
+the build date. Without it, the date of `resources/driver.json` is used.
 
 ### Development
 

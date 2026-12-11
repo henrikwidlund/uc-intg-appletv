@@ -95,24 +95,44 @@ jobs:
     # A step that hangs fails the job at this limit, not at the 6 hour default.
     timeout-minutes: 30
     env:
-      # The pushed tag on tag runs, else empty. build.rs uses it as the version when it is set.
+      # The pushed tag on tag runs, else empty. The Build step sets it to the version of the
+      # Remote package for build.rs.
       UC_VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # History of 200 should be more than enough to calculate commit count since last release tag.
+          # History of 200 commits, so git describe finds the last version tag.
           fetch-depth: 200
           persist-credentials: false
 
       - name: Set the version
         # Tag runs use the pushed tag. Other runs fetch all tags and use git describe.
+        # The Remote accepts a version of at most 20 characters. A commit after a tag gets
+        # <tag>g<hash> for a pre-release tag and <tag>-g<hash> for a stable tag, with the
+        # hash cut to fit. A tagged commit gets the tag. When git describe finds no version
+        # tag, the version is the commit hash.
         run: |
           if [ -n "$UC_VERSION" ]; then
             VERSION="$UC_VERSION"
           else
             git fetch origin +refs/tags/*:refs/tags/*
-            VERSION=$(git describe --match "v[0-9]*" --tags HEAD --always)
+            VERSION=$(git describe --match "v[0-9]*" --tags --long --always HEAD)
+            if [[ "$VERSION" =~ ^v(.+)-([0-9]+)-g([0-9a-f]+)$ ]]; then
+              tag="${BASH_REMATCH[1]}" count="${BASH_REMATCH[2]}" hash="${BASH_REMATCH[3]}"
+              if [ "$count" -eq 0 ]; then
+                VERSION="v$tag"
+              else
+                sep="-"
+                [[ "$tag" == *-* ]] && sep=""
+                fit=$((20 - ${#tag} - ${#sep} - 1))
+                if [ "$fit" -lt 4 ]; then
+                  echo "::error::Tag v$tag leaves fewer than 4 hash characters in a version of 20 characters"
+                  exit 1
+                fi
+                VERSION="v$tag${sep}g${hash:0:fit}"
+              fi
+            fi
           fi
           echo "VERSION=$VERSION" >> $GITHUB_ENV
           echo "ARTIFACT_NAME=${{ env.ARTIFACT_PREFIX }}-$VERSION-aarch64" >> $GITHUB_ENV
@@ -156,6 +176,8 @@ jobs:
           export CC_${{ env.TARGET_ID }}=$SDK/bin/${{ env.TARGET_TRIPLE }}-gcc
           export CXX_${{ env.TARGET_ID }}=$SDK/bin/${{ env.TARGET_TRIPLE }}-g++
           export AR_${{ env.TARGET_ID }}=$SDK/bin/${{ env.TARGET_TRIPLE }}-ar
+          # build.rs uses UC_VERSION, so the binary has the same version as driver.json.
+          export UC_VERSION="$VERSION"
           cargo build --locked --release --target=${{ env.TARGET }}
 
       - name: Package
