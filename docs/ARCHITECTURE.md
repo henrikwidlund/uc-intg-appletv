@@ -367,10 +367,17 @@ sequenceDiagram
 - The actor also reads the lists of apps, accounts and AirPlay devices every 5 minutes, and reads
   the state again at a `Connect` while it is connected.
 - The controller compares the attributes with its cache (`diff`), sends only the changed ones as
-  `entity_change` and stores them in the cache (`apply_changes`). A position from the actor is
-  always sent, also when it is equal to the cache, with `media_position_updated_at`: the Remote
-  counts on from the last position while playing. A new item also makes the actor send the
-  position, also when no position field changed.
+  `entity_change` and stores them in the cache (`apply_changes`). The Remote counts on from the
+  last position and `media_position_updated_at` while playing, also in standby. The actor sends
+  the position in whole seconds, rounded down. While playing, its time is the time at which the
+  Apple TV was at that second, so values in the same second give the same pair. A position and
+  time that are both equal to the cache are not sent. A position without a time gets the time of
+  now and is always sent. A new item also makes the actor send the position, also when no
+  position field changed; the controller still leaves out a pair equal to the cache.
+- After its wake-up the Remote does not count on from an old time: it shows the old position. So
+  each send from the cache (the answer of `get_entity_states`, a new subscription, the missed
+  states) counts a playing position on to now in whole seconds, and its time by the same seconds,
+  at most to the length. The cache keeps the pair of the actor.
 - The answer of `get_entity_states` holds the subscribed entities, or all entities when the Remote
   has no subscriptions. The entities left out of the answer are marked stale.
 - A Remote in standby gets no `entity_change`. After the Remote read the entity states, an entity

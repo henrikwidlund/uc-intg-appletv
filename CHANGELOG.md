@@ -12,6 +12,11 @@ their notes only on GitHub.
 
 ## [Unreleased]
 
+### Fixed
+
+- The progress bar on the Remote moves more smoothly and shows the right position after the
+  Remote wakes up.
+
 ## [0.0.4-pre02] - 2026-12-10
 
 ### Fixed

@@ -64,10 +64,10 @@ async fn alloc_position_emit() {
         }))
         .await
         .expect("send");
-    // The list of changes with the media player attributes, and the message to the
-    // controller.
+    // The list of changes with the media player attributes and the time text, and the message
+    // to the controller.
     assert!(
-        (1..=6).contains(&allocs.blocks) && allocs.bytes <= 1150,
+        (1..=7).contains(&allocs.blocks) && allocs.bytes <= 1150,
         "{allocs:?}"
     );
 }

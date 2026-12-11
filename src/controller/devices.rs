@@ -18,6 +18,7 @@ use bytestring::ByteString;
 use log::{Level, debug, info, log, warn};
 use serde::Serialize;
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,12 +36,16 @@ const POSITION_UPDATED_AT: &str = "media_position_updated_at";
 /// Attribute with the playback position in seconds.
 const MEDIA_POSITION: &str = "media_position";
 
+/// Attribute with the length of the item in seconds.
+const MEDIA_DURATION: &str = "media_duration";
+
 /// `entity_change` data. Borrows the attributes, so that they are not copied to serialize them.
+/// Only a counted position (see [`count_on_position`]) makes a copy.
 #[derive(Serialize)]
 pub(super) struct EntityChangeRef<'a> {
     entity_type: EntityType,
     entity_id: &'a str,
-    attributes: &'a Map<String, Value>,
+    attributes: Cow<'a, Map<String, Value>>,
 }
 
 /// Event, the same as [`WsMessage::event`] gives. Borrows the data, so that it is not copied to
@@ -305,16 +310,18 @@ impl Controller {
     }
 
     /// States of the subscribed entities, or of all entities without subscriptions.
-    /// Same order as [`Self::available_entities`].
+    /// Same order as [`Self::available_entities`]. A playing position is counted on, see
+    /// [`count_on_position`].
     pub(super) fn entity_states(&self, ws_id: &str) -> Vec<EntityChangeRef<'_>> {
         let session = self.sessions.get(ws_id);
+        let now = jiff::Timestamp::now();
         let mut states: Vec<EntityChangeRef<'_>> = self
             .entities
             .iter()
             .filter(|(id, _)| {
                 session.is_none_or(|s| s.subscribed_entities.is_empty() || s.wants(id))
             })
-            .filter_map(|(id, attrs)| entity_change(id, attrs))
+            .filter_map(|(id, attrs)| cached_change(id, attrs, now))
             .collect();
         states.sort_unstable_by(|a, b| {
             self.send_order((a.entity_type, a.entity_id), (b.entity_type, b.entity_id))
@@ -573,15 +580,17 @@ impl Controller {
         self.send_entities(ws_id, &missed);
     }
 
-    /// Send the current state of each entity in `ids`, in the order of [`Self::send_order`].
+    /// Send the current state of each entity in `ids`, in the order of [`Self::send_order`]. A
+    /// playing position is counted on, see [`count_on_position`].
     fn send_entities(&self, ws_id: &str, ids: &[String]) {
         if ids.is_empty() {
             return;
         }
+        let now = jiff::Timestamp::now();
         let mut changes: Vec<EntityChangeRef<'_>> = ids
             .iter()
             .filter_map(|id| self.entities.get_key_value(id))
-            .filter_map(|(id, attrs)| entity_change(id, attrs))
+            .filter_map(|(id, attrs)| cached_change(id, attrs, now))
             .collect();
         changes.sort_unstable_by(|a, b| {
             self.send_order((a.entity_type, a.entity_id), (b.entity_type, b.entity_id))
@@ -852,7 +861,7 @@ impl Controller {
         let Some(text) = entity_change_text(EntityChangeRef {
             entity_type: kind.entity_type(),
             entity_id,
-            attributes: attrs,
+            attributes: Cow::Borrowed(attrs),
         }) else {
             return;
         };
@@ -882,22 +891,107 @@ impl Controller {
 }
 
 /// Keep in `attrs` only the attributes to send: the ones that differ from the cache, and a
-/// position. Returns whether attributes are left. The caller stores `attrs` in the cache.
+/// position and time that are not both equal to the cache. Returns whether attributes are left.
+/// The caller stores `attrs` in the cache.
 ///
-/// A position is always kept and gets its time. The Remote counts on from the last position
-/// while playing, so the cached position is not the position that the Remote shows.
+/// A position without a time gets the time of now and is always kept. Without a position, the
+/// time is taken out: the Remote counts on from the position and time that it has.
 fn diff(cache: &Map<String, Value>, attrs: &mut Map<String, Value>) -> bool {
-    let position = attrs.contains_key(MEDIA_POSITION);
+    let position = attrs.contains_key(MEDIA_POSITION) && !same_position(cache, attrs);
     attrs.retain(|name, value| {
         if name == POSITION_UPDATED_AT {
-            if position {
+            if position && value.is_null() {
                 *value = media_player::position_timestamp().into();
             }
             return position;
         }
-        name == MEDIA_POSITION || cache.get(name) != Some(value)
+        if name == MEDIA_POSITION {
+            return position;
+        }
+        cache.get(name) != Some(value)
     });
     !attrs.is_empty()
+}
+
+/// True if `attrs` has the position and the time of the cache. A position without a time is never
+/// the same: it gets the time of now.
+fn same_position(cache: &Map<String, Value>, attrs: &Map<String, Value>) -> bool {
+    let same = |name| {
+        attrs
+            .get(name)
+            .is_some_and(|value| cache.get(name) == Some(value))
+    };
+    attrs.get(POSITION_UPDATED_AT).is_some_and(Value::is_string)
+        && same(POSITION_UPDATED_AT)
+        && same(MEDIA_POSITION)
+}
+
+/// The cached attributes of a playing media player with the position counted on to `now`, in
+/// whole seconds, for a send of the cache. After a wake-up the Remote does not count on from an
+/// old time: it shows the old position. The position grows by the whole seconds from
+/// `media_position_updated_at` to `now`, and the time by the same seconds, so the time stays in
+/// the last second. With a length (`media_duration` above 0), the position stops at the length,
+/// with the time at which it reached the length.
+///
+/// Only the copy that is sent has the counted pair: the cache keeps the pair of the actor. A
+/// Remote in standby is not marked as missed for a count. If the cache had the counted pair, a
+/// pair of the actor equal to it would not be sent to such a Remote after its wake-up.
+///
+/// The cached attributes are returned without a copy when the state is not `PLAYING`, the
+/// position is not a whole number of 0 or more, the time is not a valid text, the time is not
+/// at least 1 s before `now`, or the position is at or after the length.
+fn count_on_position(
+    attrs: &Map<String, Value>,
+    now: jiff::Timestamp,
+) -> Cow<'_, Map<String, Value>> {
+    match counted_pair(attrs, now) {
+        Some((position, time)) => {
+            let mut counted = attrs.clone();
+            // Both attributes are there: `counted_pair` read them.
+            if let Some(value) = counted.get_mut(MEDIA_POSITION) {
+                *value = position.into();
+            }
+            if let Some(value) = counted.get_mut(POSITION_UPDATED_AT) {
+                *value = media_player::position_text(time).into();
+            }
+            Cow::Owned(counted)
+        }
+        None => Cow::Borrowed(attrs),
+    }
+}
+
+/// The counted position and time of [`count_on_position`], or `None` if nothing is counted.
+fn counted_pair(
+    attrs: &Map<String, Value>,
+    now: jiff::Timestamp,
+) -> Option<(u64, jiff::Timestamp)> {
+    if attrs.get("state").and_then(Value::as_str) != Some("PLAYING") {
+        return None;
+    }
+    let position = attrs.get(MEDIA_POSITION).and_then(Value::as_u64)?;
+    let time = attrs
+        .get(POSITION_UPDATED_AT)
+        .and_then(Value::as_str)
+        .and_then(|text| text.parse::<jiff::Timestamp>().ok())?;
+    // `as_secs` rounds toward zero: whole seconds rounded down for a time in the past.
+    let elapsed = u64::try_from(now.duration_since(time).as_secs()).ok()?;
+    let duration = attrs
+        .get(MEDIA_DURATION)
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let step = if duration > 0 && position.saturating_add(elapsed) >= duration {
+        // Also 0 when the position is at or after the length.
+        duration.saturating_sub(position)
+    } else {
+        elapsed
+    };
+    if step == 0 {
+        return None;
+    }
+    let new_time = time
+        .checked_add(jiff::SignedDuration::from_secs(i64::try_from(step).ok()?))
+        .ok()?;
+    Some((position.saturating_add(step), new_time))
 }
 
 /// True for a select or sensor: each `entity_change` of it has the `state`, if the cache has
@@ -921,14 +1015,14 @@ fn add_cached_state(kind: EntityKind, cache: &Map<String, Value>, attrs: &mut Ma
     }
 }
 
-/// The first attributes of an entity: a position gets its time, so that the Remote counts on
-/// from the start.
+/// The first attributes of an entity: a position without a time gets the time of now, so that
+/// the Remote counts on from the start.
 fn stamp_first_position(attrs: &mut Map<String, Value>) {
-    if attrs.contains_key(POSITION_UPDATED_AT) && attrs.contains_key(MEDIA_POSITION) {
-        attrs.insert(
-            POSITION_UPDATED_AT.into(),
-            media_player::position_timestamp().into(),
-        );
+    if attrs.contains_key(MEDIA_POSITION)
+        && let Some(time) = attrs.get_mut(POSITION_UPDATED_AT)
+        && time.is_null()
+    {
+        *time = media_player::position_timestamp().into();
     }
 }
 
@@ -946,11 +1040,19 @@ const fn send_rank(ty: EntityType) -> u8 {
     }
 }
 
-fn entity_change<'a>(
+/// `entity_change` data of a cached entity. A media player has its position counted on to
+/// `now`, see [`count_on_position`].
+fn cached_change<'a>(
     entity_id: &'a str,
     attributes: &'a Map<String, Value>,
+    now: jiff::Timestamp,
 ) -> Option<EntityChangeRef<'a>> {
     let (_, kind) = EntityKind::parse(entity_id)?;
+    let attributes = if kind == EntityKind::MediaPlayer {
+        count_on_position(attributes, now)
+    } else {
+        Cow::Borrowed(attributes)
+    };
     Some(EntityChangeRef {
         entity_type: kind.entity_type(),
         entity_id,
@@ -1237,9 +1339,9 @@ mod tests {
     }
 
     #[test]
-    fn position_is_sent_with_timestamp_when_equal_to_the_cache() {
+    fn position_without_time_is_sent_when_equal_to_the_cache() {
         let mut cache = map(json!({ "media_position": 0, "media_duration": 200 }));
-        // The same item starts again: the position is the cached one.
+        // A position without a time is sent, also when it is equal to the cache.
         let (any, changed) = merge(
             &mut cache,
             json!({ "media_position": 0, POSITION_UPDATED_AT: null }),
@@ -1292,6 +1394,91 @@ mod tests {
     }
 
     #[test]
+    fn same_position_and_time_is_not_sent() {
+        let time = "2026-12-11T10:00:00.250000+00:00";
+        let mut cache = map(json!({ "state": "PLAYING", "media_position": 10 }));
+        let pair = json!({ "media_position": 10, POSITION_UPDATED_AT: time });
+        let (_, changed) = merge(&mut cache, pair.clone());
+        // The time of the actor is kept.
+        assert_eq!(map(pair.clone()), changed);
+        let (any, changed) = merge(&mut cache, pair);
+        assert!(!any, "{changed:?}");
+        let (_, changed) = merge(
+            &mut cache,
+            json!({ "state": "PAUSED", "media_position": 10, POSITION_UPDATED_AT: time }),
+        );
+        assert_eq!(map(json!({ "state": "PAUSED" })), changed);
+        let (_, changed) = merge(
+            &mut cache,
+            json!({ "media_position": 11, POSITION_UPDATED_AT: time }),
+        );
+        assert_eq!(vec!["media_position", POSITION_UPDATED_AT], keys(&changed));
+        let other = "2026-12-11T10:00:01.250000+00:00";
+        let (_, changed) = merge(
+            &mut cache,
+            json!({ "media_position": 11, POSITION_UPDATED_AT: other }),
+        );
+        assert_eq!(vec!["media_position", POSITION_UPDATED_AT], keys(&changed));
+    }
+
+    #[test]
+    fn cached_playing_position_is_counted_on() {
+        let now: jiff::Timestamp = "2026-12-11T10:00:05.900000Z".parse().expect("time");
+        let attrs = map(json!({
+            "state": "PLAYING",
+            "media_position": 10,
+            "media_duration": 100,
+            POSITION_UPDATED_AT: "2026-12-11T10:00:00.250000+00:00",
+        }));
+        let counted = count_on_position(&attrs, now);
+        assert_eq!(json!(15), counted["media_position"]);
+        assert_eq!(
+            json!("2026-12-11T10:00:05.250000+00:00"),
+            counted[POSITION_UPDATED_AT]
+        );
+        assert!(matches!(counted, Cow::Owned(_)));
+
+        // At most to the length, with the time at which it reached the length.
+        let mut short = attrs.clone();
+        short.insert("media_duration".into(), json!(12));
+        let counted = count_on_position(&short, now);
+        assert_eq!(json!(12), counted["media_position"]);
+        assert_eq!(
+            json!("2026-12-11T10:00:02.250000+00:00"),
+            counted[POSITION_UPDATED_AT]
+        );
+
+        // Not counted: less than 1 s, not playing, at the length, a time after now, no time.
+        let soon: jiff::Timestamp = "2026-12-11T10:00:01.200000Z".parse().expect("time");
+        assert!(matches!(count_on_position(&attrs, soon), Cow::Borrowed(_)));
+        let mut paused = attrs.clone();
+        paused.insert("state".into(), json!("PAUSED"));
+        assert!(matches!(count_on_position(&paused, now), Cow::Borrowed(_)));
+        let mut at_end = attrs.clone();
+        at_end.insert("media_duration".into(), json!(10));
+        assert!(matches!(count_on_position(&at_end, now), Cow::Borrowed(_)));
+        let early: jiff::Timestamp = "2026-12-11T09:59:00Z".parse().expect("time");
+        assert!(matches!(count_on_position(&attrs, early), Cow::Borrowed(_)));
+        let mut no_time = attrs.clone();
+        no_time.insert(POSITION_UPDATED_AT.into(), Value::Null);
+        assert!(matches!(count_on_position(&no_time, now), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn cached_media_player_is_counted_on() {
+        let now: jiff::Timestamp = "2026-12-11T10:00:05.900000Z".parse().expect("time");
+        let attrs = map(json!({
+            "state": "PLAYING",
+            "media_position": 10,
+            POSITION_UPDATED_AT: "2026-12-11T10:00:00.250000+00:00",
+        }));
+        let player = cached_change("media_player.x", &attrs, now).expect("change");
+        assert_eq!(json!(15), player.attributes["media_position"]);
+        let remote = cached_change("remote.x", &attrs, now).expect("change");
+        assert!(matches!(remote.attributes, Cow::Borrowed(_)));
+    }
+
+    #[test]
     fn first_position_gets_timestamp() {
         let mut attrs = map(json!({ "media_position": 5, POSITION_UPDATED_AT: null }));
         stamp_first_position(&mut attrs);
@@ -1300,6 +1487,12 @@ mod tests {
         let mut attrs = map(json!({ "state": "ON" }));
         stamp_first_position(&mut attrs);
         assert!(!attrs.contains_key(POSITION_UPDATED_AT));
+
+        // The time of the actor is kept.
+        let time = json!("2026-12-11T10:00:00.250000+00:00");
+        let mut attrs = map(json!({ "media_position": 5, POSITION_UPDATED_AT: time }));
+        stamp_first_position(&mut attrs);
+        assert_eq!(time, attrs[POSITION_UPDATED_AT]);
     }
 
     #[test]
@@ -1366,7 +1559,7 @@ mod tests {
         let b = map(json!({ "state": "PLAYING" }));
         let states: Vec<EntityChangeRef<'_>> = [("media_player.x", &a), ("remote.x", &b)]
             .into_iter()
-            .filter_map(|(id, attrs)| entity_change(id, attrs))
+            .filter_map(|(id, attrs)| cached_change(id, attrs, jiff::Timestamp::now()))
             .collect();
         let text = response_text(3, "entity_states", &states).expect("text");
         let own: Value = serde_json::from_str(&text).expect("json");
@@ -1426,7 +1619,7 @@ mod tests {
             let text = entity_change_text(EntityChangeRef {
                 entity_type: EntityType::MediaPlayer,
                 entity_id: "media_player.x",
-                attributes: &attrs,
+                attributes: Cow::Borrowed(&attrs),
             })
             .expect("text");
             cache.extend(attrs);
@@ -1461,7 +1654,7 @@ mod tests {
         let text = entity_change_text(EntityChangeRef {
             entity_type: EntityType::MediaPlayer,
             entity_id: "media_player.x",
-            attributes: &attrs,
+            attributes: Cow::Borrowed(&attrs),
         })
         .expect("text");
         let v: Value = serde_json::from_str(&text).expect("json");

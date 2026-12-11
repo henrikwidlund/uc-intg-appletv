@@ -11,6 +11,7 @@ use ratv::Key;
 use ratv::mrp::{MediaSubType, MediaType, PlaybackState, RepeatMode, ShuffleMode};
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
+use std::fmt::Write as _;
 use std::str::FromStr;
 use std::time::Duration;
 use uc_api::intg::AvailableIntgEntity;
@@ -219,12 +220,12 @@ fn position_attributes(
     dirty: Dirty,
     out: &mut Map<String, Value>,
 ) {
-    let pos = if off { None } else { s.position(now) };
-    set(
-        out,
-        Attr::MediaPosition,
-        pos.map_or(0, |p| p.round() as u64).into(),
-    );
+    let (pos, at) = if off {
+        (0, None)
+    } else {
+        position_pair(s, now)
+    };
+    set(out, Attr::MediaPosition, pos.into());
     // Not for a position change only: the duration stays the same.
     if dirty.any(Dirty::DURATION | Dirty::PLAYBACK | Dirty::POWER | Dirty::CONNECTION) {
         let duration = if off { None } else { s.duration };
@@ -234,15 +235,64 @@ fn position_attributes(
             duration.map_or(0, |d| d.round() as u64).into(),
         );
     }
-    // The controller sets the time only if it sends the position, see [`position_timestamp`].
-    set(out, Attr::MediaPositionUpdatedAt, Value::Null);
+    // Without a time, the controller sets the time of now, see [`position_timestamp`].
+    let at = at.and_then(cocoa_timestamp).map(position_text);
+    set(
+        out,
+        Attr::MediaPositionUpdatedAt,
+        at.map_or(Value::Null, Value::from),
+    );
+}
+
+/// Unix time of the MRP epoch (2001-01-01), see [`ratv::mrp::cocoa_time`].
+const COCOA_EPOCH_SECS: f64 = 978_307_200.0;
+
+/// Position in whole seconds, rounded down, at `now` (MRP time), and the MRP time at which the
+/// Apple TV was at that position. The Remote counts on from this pair while playing. Calls with
+/// the same snapshot give the same pair while the position stays in the same whole second.
+///
+/// A timestamp after `now` counts as `now`, as in [`ratv::mrp::position`].
+///
+/// - Rate above 0, with a timestamp: the time at which the position reached the whole second,
+///   at most `now`. At a duration, the time at which it reached the duration in whole seconds.
+/// - Rate 0 or below, or no rate, with a timestamp: the timestamp.
+/// - Without a timestamp: no time.
+///
+/// Without a position, the position is 0 with no time.
+fn position_pair(s: &Snapshot, now: f64) -> (u64, Option<f64>) {
+    let Some(pos) = s.position(now) else {
+        return (0, None);
+    };
+    let secs = pos.floor();
+    let at = match (s.elapsed, s.elapsed_timestamp.map(|ts| ts.min(now)), s.rate) {
+        (Some(elapsed), Some(ts), Some(rate)) if rate > 0.0 => {
+            Some(ts + (secs - elapsed) / f64::from(rate))
+        }
+        (_, Some(ts), _) => Some(ts),
+        _ => None,
+    };
+    let at = at.filter(|at| at.is_finite()).map(|at| at.min(now));
+    // `position` is finite and never below 0.
+    (secs as u64, at)
+}
+
+/// The time of `at` (MRP time), or `None` if it is out of range.
+fn cocoa_timestamp(at: f64) -> Option<jiff::Timestamp> {
+    let since_epoch = jiff::SignedDuration::try_from_secs_f64(at + COCOA_EPOCH_SECS).ok()?;
+    jiff::Timestamp::from_duration(since_epoch).ok()
 }
 
 /// Time for `media_position_updated_at`, like `2026-11-04T15:37:27.106292+00:00`.
+pub fn position_text(time: jiff::Timestamp) -> String {
+    let mut text = String::with_capacity(32);
+    // Writing to a `String` does not fail.
+    let _ = write!(text, "{}", time.strftime("%Y-%m-%dT%H:%M:%S%.6f+00:00"));
+    text
+}
+
+/// [`position_text`] of now.
 pub fn position_timestamp() -> String {
-    jiff::Timestamp::now()
-        .strftime("%Y-%m-%dT%H:%M:%S%.6f+00:00")
-        .to_string()
+    position_text(jiff::Timestamp::now())
 }
 
 fn shuffle_repeat_attributes(s: &Snapshot, out: &mut Map<String, Value>) {
@@ -545,6 +595,54 @@ fn param_f64(params: Option<&Map<String, Value>>, name: &str) -> Result<f64, Ser
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Position 10.25 s at MRP time 1000, duration 20 s.
+    fn at_10(rate: f32) -> Snapshot {
+        Snapshot {
+            elapsed: Some(10.25),
+            elapsed_timestamp: Some(1000.0),
+            rate: Some(rate),
+            duration: Some(20.0),
+            ..Snapshot::default()
+        }
+    }
+
+    #[test]
+    fn position_pair_has_the_time_of_the_whole_second() {
+        let s = at_10(1.0);
+        // At 10.75 and 10.95 s: 10 s, reached at 999.75.
+        assert_eq!((10, Some(999.75)), position_pair(&s, 1000.5));
+        assert_eq!((10, Some(999.75)), position_pair(&s, 1000.7));
+        assert_eq!((11, Some(1000.75)), position_pair(&s, 1000.8));
+        // At the duration: reached at 1009.75.
+        assert_eq!((20, Some(1009.75)), position_pair(&s, 1100.0));
+        // A timestamp after now counts as now: 10 s reached 0.25 s before.
+        assert_eq!((10, Some(989.75)), position_pair(&s, 990.0));
+        // 10.25 + 2 * 0.5 = 11.25 s, 11 s reached at 1000.375.
+        let fast = at_10(2.0);
+        assert_eq!((11, Some(1000.375)), position_pair(&fast, 1000.5));
+        let paused = at_10(0.0);
+        assert_eq!((10, Some(1000.0)), position_pair(&paused, 1050.0));
+        assert_eq!((10, Some(990.0)), position_pair(&paused, 990.0));
+        let no_time = Snapshot {
+            elapsed_timestamp: None,
+            ..at_10(1.0)
+        };
+        assert_eq!((10, None), position_pair(&no_time, 1050.0));
+        let nothing = Snapshot {
+            elapsed: None,
+            ..at_10(1.0)
+        };
+        assert_eq!((0, None), position_pair(&nothing, 1050.0));
+    }
+
+    #[test]
+    fn position_time_is_utc_text() {
+        let at = cocoa_timestamp(0.5).expect("time");
+        assert_eq!("2001-01-01T00:00:00.500000+00:00", position_text(at));
+        assert_eq!(None, cocoa_timestamp(f64::NAN));
+        assert_eq!(None, cocoa_timestamp(1e300));
+    }
 
     #[test]
     fn duration_and_live_sensor_only_when_the_duration_changes() {
