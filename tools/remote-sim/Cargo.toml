@@ -14,6 +14,9 @@ ratv = { git = "https://github.com/henrikwidlund/ratv", rev = "3c5b05d075ec1d13f
 # The WebSocket client of the Remote. Without TLS: the driver is on ws://.
 ucr-ws-client = { git = "https://github.com/unfoldedcircle/ucr-ws-client", rev = "5d44b6be8343e6c6825ccfc6b8d31d9e1704a532", default-features = false }
 serde_json = "1.0"
+# A plain WebSocket connection for the checks of pongs and close frames.
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 tokio = { version = "1.54", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
 # Writes the log of ratv for the second connection to `sim.log`.
 tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "std"] }

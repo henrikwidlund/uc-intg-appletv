@@ -10,7 +10,7 @@
 use crate::driver::log::{DriverLog, LogTail, RawLog, driver_log, has_any, log_after};
 use crate::driver::{Driver, LogMark, RustLog};
 use crate::oracle::{Content, Modes, MrpView, NO_ORACLE_MRP, Oracle, plays};
-use crate::ws::{Client, field_ids, field_value};
+use crate::ws::{Client, Raw, field_ids, field_value};
 use crate::{Check, Ctx, Fail};
 use ratv::companion::AttentionState;
 use ratv::mrp::{PlaybackState, same_rate};
@@ -5075,18 +5075,27 @@ fn cached_apps(ctx: &Ctx) -> Option<usize> {
     cache.get("apps")?.as_array().map(Vec::len)
 }
 
-/// The driver answers the pings of the Remote's client. The client pings every second and closes
-/// after 2 missed answers.
+/// Number of pings in [`ws_keepalive`], one each second.
+const KEEPALIVE_PINGS: u8 = 5;
+
+/// The driver answers each ping with a pong with the same data in less than 1 s.
 pub async fn ws_keepalive(ctx: &mut Ctx) -> Check {
-    let config = WebSocketConfig::builder()
-        .ping_interval(Duration::from_secs(1))
-        .max_missed_pongs(2u32)
-        .max_reconnect_attempts(0u32)
-        .build()?;
-    let mut client = Client::connect_with(ctx.driver.port, config).await?;
-    client.listen(5).await?;
-    ensure!(client.is_connected().await, "not connected after 5 s");
-    Ok("5 s with a ping every second".into())
+    let mut raw = Raw::connect(ctx.driver.port).await?;
+    let mut slowest = Duration::ZERO;
+    let mut took = Duration::ZERO;
+    for i in 0..KEEPALIVE_PINGS {
+        if i > 0 {
+            sleep(Duration::from_secs(1).saturating_sub(took)).await;
+        }
+        took = raw.ping(&[i], Duration::from_secs(1)).await?;
+        slowest = slowest.max(took);
+    }
+    // End like the Remote, so that the driver does not log a lost connection.
+    raw.close(1000, "", Duration::from_secs(1)).await?;
+    Ok(format!(
+        "{KEEPALIVE_PINGS} pings, one each second, slowest pong after {} ms",
+        slowest.as_millis()
+    ))
 }
 
 /// Time without messages in [`ws_idle`]. The driver closes after 40 s without a message.
@@ -5121,25 +5130,55 @@ const WS_CLOSE_FRAME: &str = "Remote closed connection";
 /// Driver log line of the controller when a Remote connection ends.
 const WS_DISCONNECTED: &str = "Remote disconnected";
 
-/// A Remote that closes the connection. The driver must read the close frame and end the session.
-/// This client waits until the driver closes the connection. The client of older Remote firmware
-/// closes the socket right after its close frame; the driver test
+/// Close code of [`ws_close`].
+const CLOSE_CODE: u16 = 4001;
+
+/// Close reason of [`ws_close`].
+const CLOSE_REASON: &str = "bye";
+
+/// A Remote that closes the connection. The driver must answer with the same close code and
+/// reason, read the close frame and end the session. This client waits for the close frame of the
+/// driver and does not close the socket first. The client of older Remote firmware closes the
+/// socket right after its close frame; the driver test
 /// `close_frame_before_end_of_connection_is_read` covers that case.
 pub async fn ws_close(ctx: &mut Ctx) -> Check {
     let mark = ctx.driver.log_len();
-    let client = Client::connect(ctx.driver.port).await?;
-    // The driver logs lines of a connection with its id as `[id]`.
+    let mut raw = Raw::connect(ctx.driver.port).await?;
+    // The driver logs lines of a connection with its id as `[id]`, for example
+    // `[127.0.0.1:52814#1]`, with the address of this client.
+    let addr = format!("{}#", raw.local_addr());
     let mut tail = LogTail::new(mark);
-    let log = tail.read(&ctx.driver);
-    let Some(id) = log.entries().find_map(|l| {
-        l.message
-            .split_once(WS_NEW)
-            .map(|(_, id)| format!("[{}]", id.trim()))
-    }) else {
-        return Err(Fail::new("the driver logged no new connection"));
+    let logged_by = Instant::now() + Duration::from_secs(3);
+    let id = loop {
+        let log = tail.read(&ctx.driver);
+        let found = log.entries().find_map(|l| {
+            l.message
+                .split_once(WS_NEW)
+                .map(|(_, id)| id.trim())
+                .filter(|id| id.starts_with(&addr))
+                .map(|id| format!("[{id}]"))
+        });
+        if let Some(id) = found {
+            break id;
+        }
+        ensure!(
+            Instant::now() < logged_by,
+            "the driver logged no new connection from {}",
+            raw.local_addr()
+        );
+        sleep(Duration::from_millis(100)).await;
     };
     let stopped = format!("{id}{WS_STOPPED}");
-    client.close().await;
+    let answer = raw
+        .close(CLOSE_CODE, CLOSE_REASON, Duration::from_secs(3))
+        .await?;
+    let echo = answer
+        .as_ref()
+        .map(|f| (u16::from(f.code), f.reason.as_str()));
+    ensure!(
+        echo == Some((CLOSE_CODE, CLOSE_REASON)),
+        "the driver answered the close {CLOSE_CODE} {CLOSE_REASON:?} with {answer:?}"
+    );
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         let log = tail.read(&ctx.driver);

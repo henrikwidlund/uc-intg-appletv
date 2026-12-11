@@ -1352,7 +1352,7 @@ async fn middle_steps(ctx: &mut Ctx) {
     ctx.step("abort_setup", checks::abort_setup).await;
     ctx.step("configure", checks::configure).await;
     ctx.step("backup_restore", checks::backup_restore).await;
-    // WebSocket behavior of the Remote's client.
+    // WebSocket behavior of the driver toward the Remote.
     ctx.step("ws_keepalive", checks::ws_keepalive).await;
     ctx.step("ws_idle", checks::ws_idle).await;
     ctx.step("ws_close", checks::ws_close).await;

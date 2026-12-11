@@ -2,17 +2,109 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! WebSocket client that acts as the Remote. It uses the WebSocket client of the Remote's core
-//! service (`ucr-ws-client`).
+//! service (`ucr-ws-client`). [`Raw`] is a plain connection for checks that need single frames.
 
 use crate::Fail;
+use futures_util::{SinkExt, StreamExt};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
+use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use ucr_ws_client::{
     DisconnectReason, HandlerAction, WebSocketConfig, WebSocketMessageHandler, WsClient,
 };
+
+/// A plain WebSocket connection to the driver. The client of the Remote hides pongs and close
+/// frames, so the checks of these frames use this connection. A ping of the driver is answered on
+/// the next read or send of a method.
+pub struct Raw {
+    ws: WebSocketStream<TcpStream>,
+    local: SocketAddr,
+}
+
+impl Raw {
+    pub async fn connect(port: u16) -> Result<Self, Fail> {
+        let tcp = TcpStream::connect(("127.0.0.1", port)).await?;
+        let local = tcp.local_addr()?;
+        let (ws, _) =
+            tokio_tungstenite::client_async(format!("ws://127.0.0.1:{port}/"), tcp).await?;
+        Ok(Self { ws, local })
+    }
+
+    /// The local address of the connection. The driver logs it in the id of the connection.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local
+    }
+
+    /// Send a ping with `data` and wait up to `wait` for the pong with the same data. Returns the
+    /// time until the pong. Other messages are skipped.
+    pub async fn ping(&mut self, data: &[u8], wait: Duration) -> Result<Duration, Fail> {
+        let start = Instant::now();
+        self.ws.send(Message::Ping(data.to_vec().into())).await?;
+        let deadline = start + wait;
+        loop {
+            match self.next(deadline).await? {
+                Some(Message::Pong(pong)) if pong == data => return Ok(start.elapsed()),
+                Some(Message::Close(frame)) => {
+                    return Err(Fail::new(format!(
+                        "the driver closed the connection before the pong: {frame:?}"
+                    )));
+                }
+                Some(_) => {}
+                None => {
+                    return Err(Fail::new(format!(
+                        "no pong with the data {data:?} in {} ms",
+                        wait.as_millis()
+                    )));
+                }
+            }
+        }
+    }
+
+    /// Send a close frame and wait up to `wait` for the close frame of the driver. Returns the
+    /// close frame of the driver: `None` if it has no code. Other messages are skipped.
+    pub async fn close(
+        &mut self,
+        code: u16,
+        reason: &str,
+        wait: Duration,
+    ) -> Result<Option<CloseFrame>, Fail> {
+        let frame = CloseFrame {
+            code: code.into(),
+            reason: reason.into(),
+        };
+        self.ws.send(Message::Close(Some(frame))).await?;
+        let deadline = Instant::now() + wait;
+        loop {
+            match self.next(deadline).await? {
+                Some(Message::Close(frame)) => return Ok(frame),
+                Some(_) => {}
+                None => {
+                    return Err(Fail::new(format!(
+                        "no close frame of the driver in {} ms",
+                        wait.as_millis()
+                    )));
+                }
+            }
+        }
+    }
+
+    /// The next message, or `None` at `deadline`. Fails if the connection ends.
+    async fn next(&mut self, deadline: Instant) -> Result<Option<Message>, Fail> {
+        let wait = deadline.saturating_duration_since(Instant::now());
+        match timeout(wait, self.ws.next()).await {
+            Err(_) => Ok(None),
+            Ok(Some(message)) => Ok(Some(message?)),
+            Ok(None) => Err(Fail::new("the connection ended")),
+        }
+    }
+}
 
 /// Longest time to wait for the answer to a request. The driver must answer in less than 10 s.
 const ANSWER_LIMIT: Duration = Duration::from_secs(15);
