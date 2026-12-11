@@ -16,6 +16,7 @@ their notes only on GitHub.
 
 - The progress bar on the Remote moves more smoothly and shows the right position after the
   Remote wakes up.
+- The subtitle list showed an Auto choice that did not work.
 
 ## [0.0.4-pre02] - 2026-12-10
 

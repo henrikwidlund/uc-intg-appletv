@@ -2376,7 +2376,7 @@ async fn sweep(ctx: &mut Ctx, kind: &str) -> Result<usize, Fail> {
 pub async fn languages(ctx: &mut Ctx) -> Check {
     need_content(ctx, Content::Movie, PlaybackSeen::Driver).await?;
     let swept_audio = sweep(ctx, "audio_language").await?;
-    // The Apple TV lists Auto only while it is current, so a sweep cannot set it back.
+    // The Apple TV does not list Auto, so a sweep cannot set it back.
     let auto = ctx.client.text(&ctx.select("subtitles"), "current_option") == "Auto";
     let subtitles = if auto {
         0

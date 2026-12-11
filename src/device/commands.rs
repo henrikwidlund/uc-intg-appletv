@@ -251,6 +251,11 @@ impl Planner<'_> {
         let options = select::options(s, kind);
         // Only next and previous read the current option.
         let current = match op {
+            SelectOp::Next { .. } | SelectOp::Previous { .. }
+                if kind == SelectKind::Subtitles && select::unlisted_auto(s) =>
+            {
+                options.first().cloned()
+            }
             SelectOp::Next { .. } | SelectOp::Previous { .. } => {
                 select::current(s, kind, super::now())
             }
@@ -969,7 +974,7 @@ mod tests {
             vec![Call::EnableLanguage(en.clone())],
             plan(&s, &mut None, &[Action::CycleSubtitle])
         );
-        s.subtitle_language = Some(en);
+        s.subtitle_language = Some(en.clone());
         assert_eq!(
             vec![Call::DisableSubtitles],
             plan(&s, &mut None, &[Action::CycleSubtitle])
@@ -993,6 +998,37 @@ mod tests {
         assert_eq!(
             vec![Call::EnableLanguage(option("en"))],
             plan(&s, &mut None, &[Action::CycleSubtitle])
+        );
+        // Auto that the list does not have: the first entry is next.
+        s.subtitle_languages = vec![en.clone()];
+        assert_eq!(
+            vec![Call::EnableLanguage(en.clone())],
+            plan(&s, &mut None, &[Action::CycleSubtitle])
+        );
+        // Select next and previous start from "Off", as the cycle does.
+        let select = |op| Action::Select(SelectKind::Subtitles, op);
+        for op in [
+            SelectOp::Next { cycle: false },
+            SelectOp::Next { cycle: true },
+            SelectOp::Previous { cycle: true },
+        ] {
+            assert_eq!(
+                vec![Call::EnableLanguage(en.clone())],
+                plan(&s, &mut None, &[select(op)])
+            );
+        }
+        let mut p = Planner {
+            s: &s,
+            seek: &mut None,
+            power: Power::Unknown,
+            muted: None,
+        };
+        assert_eq!(
+            Err(ServiceError::BadRequest("Invalid option".into())),
+            p.plan(
+                &select(SelectOp::Previous { cycle: false }),
+                &mut Vec::new()
+            )
         );
         s.subtitle_languages.clear();
         let mut p = Planner {

@@ -138,7 +138,8 @@ pub fn options(s: &Snapshot, kind: SelectKind) -> Vec<Cow<'_, str>> {
     }
 }
 
-/// Current option of a select.
+/// Current option of a select. For subtitles on an Auto that the list does not have, this is
+/// "Auto", which is not in the options unless a track has that name.
 pub fn current(s: &Snapshot, kind: SelectKind, now: f64) -> Option<Cow<'_, str>> {
     match kind {
         SelectKind::App => current_app(s),
@@ -156,16 +157,10 @@ pub fn current(s: &Snapshot, kind: SelectKind, now: f64) -> Option<Cow<'_, str>>
                 s.subtitle_language.as_ref(),
                 s.captions_enabled,
             ) {
-                Some(SubtitleState::Auto) => {
-                    let Some(i) = s
-                        .subtitle_languages
-                        .iter()
-                        .position(LanguageOption::is_auto)
-                    else {
-                        return Some(Cow::Borrowed(SUBTITLES_AUTO));
-                    };
-                    i + 1
-                }
+                Some(SubtitleState::Auto) => match auto_index(s) {
+                    Some(i) => i + 1,
+                    None => return Some(Cow::Borrowed(SUBTITLES_AUTO)),
+                },
                 Some(SubtitleState::Track(i)) => i + 1,
                 // Off, or on with a track that is not known.
                 Some(SubtitleState::Off) | None => return Some(Cow::Borrowed(SUBTITLES_OFF)),
@@ -304,6 +299,23 @@ fn chapter_names(s: &Snapshot) -> impl Iterator<Item = Cow<'_, str>> + Clone {
             .as_deref()
             .map_or_else(|| format!("Chapter {}", i + 1).into(), Cow::Borrowed)
     })
+}
+
+fn auto_index(s: &Snapshot) -> Option<usize> {
+    s.subtitle_languages
+        .iter()
+        .position(LanguageOption::is_auto)
+}
+
+/// True if subtitles are on Auto and the list does not have Auto. Next and previous then start
+/// from "Off", as the cycle command does.
+pub fn unlisted_auto(s: &Snapshot) -> bool {
+    subtitle_state(
+        &s.subtitle_languages,
+        s.subtitle_language.as_ref(),
+        s.captions_enabled,
+    ) == Some(SubtitleState::Auto)
+        && auto_index(s).is_none()
 }
 
 /// Subtitle names before they are made unique. "Off" comes first if there are subtitles. The
@@ -752,6 +764,20 @@ mod tests {
             Some(Cow::Borrowed("en")),
             current(&s, SelectKind::Subtitles, 0.0)
         );
+        assert!(!unlisted_auto(&s));
+
+        // Auto that the list does not have is shown as "Auto", which is not an option.
+        let s = Snapshot {
+            subtitle_languages: vec![option("en")],
+            subtitle_language: Some(option("__AUTO__")),
+            ..s
+        };
+        assert_eq!(opts(&["Off", "en"]), options(&s, SelectKind::Subtitles));
+        assert_eq!(
+            Some(Cow::Borrowed("Auto")),
+            current(&s, SelectKind::Subtitles, 0.0)
+        );
+        assert!(unlisted_auto(&s));
     }
 
     #[test]
