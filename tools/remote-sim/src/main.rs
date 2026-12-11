@@ -41,12 +41,13 @@ use std::time::{Duration, Instant};
 use ws::Client;
 
 /// All steps in the order of [`run`].
-const STEPS: [&str; 45] = [
+const STEPS: [&str; 46] = [
     "metadata",
     "setup_input",
     "setup",
     "entities",
     "states",
+    "position_sends",
     "values",
     "remote_ui",
     "standby",
@@ -1316,6 +1317,8 @@ async fn end_steps(ctx: &mut Ctx) {
 
 /// The checks between the base steps and the end steps.
 async fn middle_steps(ctx: &mut Ctx) {
+    // Right after `states`: it counts the sends of the driver start.
+    ctx.step("position_sends", checks::position_sends).await;
     ctx.step("values", checks::values).await;
     ctx.step("remote_ui", checks::remote_ui).await;
     ctx.step("standby", checks::standby).await;

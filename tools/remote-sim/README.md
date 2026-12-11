@@ -63,6 +63,21 @@ Some checks in detail:
   title must have `media_position` and a new `media_position_updated_at`, also when the position
   is the same as before, for example 0. If the playing app has no next item, it asks you to start
   music with more than one song. It skips if no new title shows within 15 s.
+- `position_sends` runs right after `states`. It counts the media player events with
+  `media_position_updated_at` (position sends).
+  - Start: from the driver start until 3 s after the driver log shows the full connect: at most
+    3 sends, and at most 1 with nothing new. Without a full connect in 30 s, the step goes on and
+    its result says so.
+  - Then it listens 10 s with no action: at most 1 send while the media player does not play, at
+    most 2 while it plays, and none with nothing new.
+  - If the media player is `PLAYING` or `PAUSED`, it sends PAUSE or PLAY, waits 3 s and listens
+    10 s more with the same limits for the other state. Then it sets the state back. With
+    nothing playing, this part is skipped.
+  - Nothing new: the same time and position as the send before it, or the same state and length
+    and, while `PLAYING` with a length, the same start (time minus position, within 1 ms); else
+    the same position, or while `PLAYING` the same start.
+  - A failure lists each send with its time after the window start, position, time, state and
+    length.
 - `wake_flicker` sends standby and wake while the video plays and while it is paused. It fails
   if the driver clears the item or changes its fields, or if an `entity_change` in the 3 s after
   the connect sets `media_position` to 0 (position before the standby more than 5 s) or

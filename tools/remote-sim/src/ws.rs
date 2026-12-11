@@ -69,6 +69,21 @@ pub struct Client {
     /// The entity of [`Self::watch`] and the receive time and attributes of its `entity_change`
     /// events that were not read yet.
     watched: Option<(String, VecDeque<Change>)>,
+    /// The `entity_change` events with `media_position_updated_at`, in the order they came.
+    position_sends: Vec<PositionSend>,
+}
+
+/// An `entity_change` event with `media_position_updated_at`. The values are those of the entity
+/// after the event.
+pub struct PositionSend {
+    pub entity: String,
+    /// When the event came.
+    pub at: Instant,
+    pub position: Option<f64>,
+    /// Empty if the time is not a text.
+    pub updated_at: String,
+    pub state: String,
+    pub duration: Option<f64>,
 }
 
 /// Settings of the main client: it does not reconnect, so a closed connection fails the check.
@@ -106,6 +121,7 @@ impl Client {
             assistant: VecDeque::new(),
             unavailable: Vec::new(),
             watched: None,
+            position_sends: Vec::new(),
         };
         // The driver sends the authentication answer at once.
         client
@@ -209,10 +225,23 @@ impl Client {
                     {
                         self.unavailable.push(id.to_owned());
                     }
-                    self.attrs
-                        .entry(id.to_owned())
-                        .or_default()
-                        .extend(attrs.clone());
+                    let merged = self.attrs.entry(id.to_owned()).or_default();
+                    merged.extend(attrs.clone());
+                    if let Some(updated_at) = attrs.get("media_position_updated_at") {
+                        let number = |name| merged.get(name).and_then(Value::as_f64);
+                        self.position_sends.push(PositionSend {
+                            entity: id.to_owned(),
+                            at: Instant::now(),
+                            position: number("media_position"),
+                            updated_at: updated_at.as_str().unwrap_or_default().to_owned(),
+                            state: merged
+                                .get("state")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned(),
+                            duration: number("media_duration"),
+                        });
+                    }
                 }
             }
             Some("driver_setup_change") => self.setup.push_back(data.clone()),
@@ -399,6 +428,13 @@ impl Client {
             }
         }
         Ok(())
+    }
+
+    /// The events with `media_position_updated_at` of `entity` so far, see [`PositionSend`].
+    pub fn position_sends(&self, entity: &str) -> impl Iterator<Item = &PositionSend> {
+        self.position_sends
+            .iter()
+            .filter(move |s| s.entity == entity)
     }
 
     /// Forget the cached states, for example after a mode change.
