@@ -12,6 +12,8 @@ their notes only on GitHub.
 
 ## [Unreleased]
 
+## [0.0.4-pre03] - 2026-12-11
+
 ### Fixed
 
 - The progress bar on the Remote moves more smoothly and shows the right position after the
@@ -123,7 +125,8 @@ The notes of the pre-releases `0.0.3-pre01` to `0.0.3-pre02` are in the [GitHub 
 - Dependency updates that fix known vulnerabilities.
 - The Docker build leaves out local configuration and pairing credentials.
 
-[Unreleased]: https://github.com/henrikwidlund/uc-intg-appletv/compare/v0.0.4-pre02...HEAD
+[Unreleased]: https://github.com/henrikwidlund/uc-intg-appletv/compare/v0.0.4-pre03...HEAD
+[0.0.4-pre03]: https://github.com/henrikwidlund/uc-intg-appletv/releases/tag/v0.0.4-pre03
 [0.0.4-pre02]: https://github.com/henrikwidlund/uc-intg-appletv/releases/tag/v0.0.4-pre02
 [0.0.4-pre01]: https://github.com/henrikwidlund/uc-intg-appletv/releases/tag/v0.0.4-pre01
 [0.0.3]: https://github.com/henrikwidlund/uc-intg-appletv/releases/tag/v0.0.3
