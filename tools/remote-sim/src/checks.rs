@@ -12,7 +12,6 @@ use crate::driver::{Driver, LogMark, RustLog};
 use crate::oracle::{Content, Modes, MrpView, NO_ORACLE_MRP, Oracle, plays};
 use crate::ws::{Client, field_ids, field_value};
 use crate::{Check, Ctx, Fail};
-use actix_ws_client::{DisconnectReason, WebSocketConfig};
 use ratv::companion::AttentionState;
 use ratv::mrp::{PlaybackState, same_rate};
 use serde_json::{Map, Value, json};
@@ -21,6 +20,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::sleep;
+use ucr_ws_client::{DisconnectReason, WebSocketConfig};
 
 mod sends;
 

@@ -2,19 +2,17 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! WebSocket client that acts as the Remote. It uses the WebSocket client of the Remote's core
-//! service (`actix-ws-client`).
+//! service (`ucr-ws-client`).
 
 use crate::Fail;
-use actix::{Actor, Addr};
-use actix_ws_client::{
-    Connect, Disconnect, DisconnectReason, GenericWebSocketClient, HandlerAction, IsConnected,
-    SendBinary, SendText, WebSocketConfig, WebSocketMessageHandler,
-};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
+use ucr_ws_client::{
+    DisconnectReason, HandlerAction, WebSocketConfig, WebSocketMessageHandler, WsClient,
+};
 
 /// Longest time to wait for the answer to a request. The driver must answer in less than 10 s.
 const ANSWER_LIMIT: Duration = Duration::from_secs(15);
@@ -51,8 +49,8 @@ impl WebSocketMessageHandler for Bridge {
 pub type Change = (Instant, Map<String, Value>);
 
 pub struct Client {
-    /// The only address of the client: dropping it closes the connection and stops the client.
-    ws: Addr<GenericWebSocketClient<Bridge>>,
+    /// The only handle of the client: dropping it closes the connection and stops the client.
+    ws: WsClient,
     inbound: mpsc::UnboundedReceiver<Inbound>,
     /// Why the connection closed. `None` until a close is read, and again when
     /// [`Self::wait_connected`] gets a new connection.
@@ -102,15 +100,10 @@ impl Client {
     /// Connect with the WebSocket client settings in `config`.
     pub async fn connect_with(port: u16, config: WebSocketConfig) -> Result<Self, Fail> {
         let (tx, inbound) = mpsc::unbounded_channel();
-        let ws = GenericWebSocketClient::new(
-            "remote-sim",
-            format!("ws://127.0.0.1:{port}/"),
-            config,
-            Bridge(tx),
-        )?
-        .start();
-        // Dropping the last address on an error stops the client.
-        ws.send(Connect).await??;
+        let ws = WsClient::builder("remote-sim", format!("ws://127.0.0.1:{port}/"), config)?
+            .spawn(Bridge(tx));
+        // Dropping the last handle on an error stops the client.
+        ws.connect().await?;
         let mut client = Self {
             ws,
             inbound,
@@ -142,7 +135,7 @@ impl Client {
                 return Ok(None);
             };
             match inbound {
-                // The client actor stopped.
+                // The client stopped.
                 None => self.closed = Some(DisconnectReason::ClosedLocally),
                 Some(Inbound::Closed(reason)) => self.closed = Some(reason),
                 Some(Inbound::Connected(_)) => {}
@@ -196,13 +189,13 @@ impl Client {
 
     /// True while the WebSocket client is connected.
     pub async fn is_connected(&self) -> bool {
-        self.ws.send(IsConnected).await.unwrap_or(false)
+        self.ws.is_connected().await
     }
 
     /// Close the connection with status 1000. Waits until the driver has closed the connection, at
     /// most the close timeout of the settings (5 s by default).
     pub async fn close(&self) {
-        let _ = self.ws.send(Disconnect).await;
+        self.ws.disconnect().await;
     }
 
     fn record(&mut self, message: &Value) {
@@ -251,12 +244,12 @@ impl Client {
     }
 
     pub async fn send(&mut self, value: Value) -> Result<(), Fail> {
-        self.ws.send(SendText::new(value.to_string())).await??;
+        self.ws.send_text(value.to_string()).await?;
         Ok(())
     }
 
     pub async fn send_binary(&mut self, data: Vec<u8>) -> Result<(), Fail> {
-        self.ws.send(SendBinary::new(data)).await??;
+        self.ws.send_binary(data).await?;
         Ok(())
     }
 

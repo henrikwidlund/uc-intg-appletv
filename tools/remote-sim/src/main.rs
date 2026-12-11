@@ -1021,8 +1021,7 @@ fn start_log(dir: &Path) {
     }
 }
 
-// The WebSocket client is an actix actor and needs an actix system.
-#[actix::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() {
     let opt = parse().unwrap_or_else(|e| exit(format_args!("{e}\n{USAGE}")));
     let Some(address) = opt.address else {
