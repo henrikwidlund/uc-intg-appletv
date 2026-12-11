@@ -427,7 +427,7 @@ impl Controller {
                 replace,
             } => {
                 let pin = values.get("pin").map_or("", |p| p.trim());
-                if pin.is_empty() {
+                if let Some(error) = pin_error(pin) {
                     return Err(InputError::Invalid(
                         Box::new(SetupState::Pin {
                             prompt,
@@ -436,7 +436,7 @@ impl Controller {
                             manual_address,
                             replace,
                         }),
-                        "Missing PIN".into(),
+                        error.into(),
                     ));
                 }
                 self.finish_pairing(
@@ -1500,6 +1500,18 @@ fn parse_address(value: Option<&str>) -> Result<Option<IpAddr>, &'static str> {
     }
 }
 
+/// Error text for a PIN that ratv refuses without a send. The error text does not contain the
+/// input.
+fn pin_error(pin: &str) -> Option<&'static str> {
+    if pin.is_empty() {
+        Some("Missing PIN")
+    } else if !pin.bytes().all(|b| b.is_ascii_digit()) {
+        Some("The PIN must have only digits")
+    } else {
+        None
+    }
+}
+
 fn parse_bool(values: &HashMap<String, String>, key: &str, default: bool) -> bool {
     values.get(key).map_or(default, |v| v == "true")
 }
@@ -1534,6 +1546,19 @@ fn setup_error(e: &ratv::Error) -> IntegrationSetupError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pin_error_refuses_empty_and_non_digit_pins() {
+        assert_eq!(Some("Missing PIN"), pin_error(""));
+        for pin in ["12a4", "12 4", "１２３４", "-123"] {
+            assert_eq!(
+                Some("The PIN must have only digits"),
+                pin_error(pin),
+                "{pin}"
+            );
+        }
+        assert_eq!(None, pin_error("0123"));
+    }
 
     #[test]
     fn restore_choice_page_says_what_a_first_setup_replaces() {

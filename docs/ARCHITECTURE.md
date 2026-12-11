@@ -132,8 +132,9 @@ stateDiagram-v2
   with that address. The list shows the Apple TVs that are not configured. A first setup
   and `reset` show all.
 - Pairing (`pair`) calls ratv `pair` with the endpoints of the found Apple TV. The Apple TV then
-  shows a PIN with 4 digits, and `PinPrompt::finish` checks it. The result of an aborted setup
-  is not saved.
+  shows a PIN with 4 digits. The driver refuses an empty PIN or one with a non-digit and shows
+  the page again. `PinPrompt::finish` sends the PIN to the Apple TV, which checks it. The
+  result of an aborted setup is not saved.
 - `Configure` links the device to an Apple TV on the network (its ids), and sets an optional IP
   address and the `global_volume` option.
 - Backup shows the devices as JSON with `version` 1 (`backup_json`). It holds the pairing keys.
