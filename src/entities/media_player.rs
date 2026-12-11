@@ -235,7 +235,8 @@ fn position_attributes(
             duration.map_or(0, |d| d.round() as u64).into(),
         );
     }
-    // Without a time, the controller sets the time of now, see [`position_timestamp`].
+    // Without a time, the controller sets the time of now when it sends the position, see
+    // [`position_timestamp`].
     let at = at.and_then(cocoa_timestamp).map(position_text);
     set(
         out,
@@ -248,8 +249,9 @@ fn position_attributes(
 const COCOA_EPOCH_SECS: f64 = 978_307_200.0;
 
 /// Position in whole seconds, rounded down, at `now` (MRP time), and the MRP time at which the
-/// Apple TV was at that position. The Remote counts on from this pair while playing. Calls with
-/// the same snapshot give the same pair while the position stays in the same whole second.
+/// Apple TV was at that position. The Remote counts on from this pair while playing with a length
+/// (`media_duration` above 0). Calls with the same snapshot give the same pair while the position
+/// stays in the same whole second.
 ///
 /// A timestamp after `now` counts as `now`, as in [`ratv::mrp::position`].
 ///

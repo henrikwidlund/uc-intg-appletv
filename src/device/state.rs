@@ -251,7 +251,8 @@ impl Snapshot {
         let item_changed =
             self.title != np.title || self.artist != np.artist || self.album != np.album;
         if item_changed {
-            // The Remote counts on from the position of the item before: send the position.
+            // The Remote shows, or counts on from, the position of the item before: send the
+            // position.
             d |= Dirty::POSITION;
             self.item_seq = self.item_seq.wrapping_add(1);
             let now = Instant::now();
@@ -397,7 +398,8 @@ impl Snapshot {
             self.prev_item_lasted = self.item_started.map(|t| started - t);
             self.item_started = Some(started);
             self.title = title.flatten().cloned();
-            // The Remote counts on from the position of the item before: send the position.
+            // The Remote shows, or counts on from, the position of the item before: send the
+            // position.
             d |= Dirty::METADATA | Dirty::POSITION | self.clear_item_fields();
         }
         let had_state = self.state.is_some();

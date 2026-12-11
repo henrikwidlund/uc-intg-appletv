@@ -369,16 +369,25 @@ sequenceDiagram
   the state again at a `Connect` while it is connected.
 - The controller compares the attributes with its cache (`diff`), sends only the changed ones as
   `entity_change` and stores them in the cache (`apply_changes`). The Remote counts on from the
-  last position and `media_position_updated_at` while playing, also in standby. The actor sends
-  the position in whole seconds, rounded down. While playing, its time is the time at which the
-  Apple TV was at that second, so values in the same second give the same pair. A position and
-  time that are both equal to the cache are not sent. A position without a time gets the time of
-  now and is always sent. A new item also makes the actor send the position, also when no
-  position field changed; the controller still leaves out a pair equal to the cache.
+  last position and `media_position_updated_at` while playing with a length (`media_duration`
+  above 0), also in standby. The actor sends the position in whole seconds, rounded down. While
+  playing, its time is the time at which the Apple TV was at that second, so values in the same
+  second give the same pair. A new item also makes the actor send the position, also when no
+  position field changed. A position without a time that is sent gets the time of now. The
+  controller leaves out a pair equal to the cache. With the same state and length as the cache
+  (or left out), it also leaves out a position that gives the Remote nothing new
+  (`same_position`):
+  - Playing with a length (the Remote counts on): a pair with the same start (time minus
+    position, up to 1 ms apart) as the cached pair.
+  - Not playing, or playing with a length of 0 or no length (live content): the same position,
+    with or without a time. While playing, also a pair with the same start.
 - After its wake-up the Remote does not count on from an old time: it shows the old position. So
   each send from the cache (the answer of `get_entity_states`, a new subscription, the missed
-  states) counts a playing position on to now in whole seconds, and its time by the same seconds,
-  at most to the length. The cache keeps the pair of the actor.
+  states) counts a playing position with a length on to now in whole seconds, and its time by the
+  same seconds, at most to the length. The cache keeps the pair of the actor. The counted pair has
+  the same start, so the next pair of the actor with that start is not sent. A Remote with
+  nothing missed gets the counted pair in the answer to its `get_entity_states` request, which
+  the Remote sends after each `connect` and `exit_standby`.
 - The answer of `get_entity_states` holds the subscribed entities, or all entities when the Remote
   has no subscriptions. The entities left out of the answer are marked stale.
 - A Remote in standby gets no `entity_change`. After the Remote read the entity states, an entity

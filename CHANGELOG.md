@@ -12,6 +12,10 @@ their notes only on GitHub.
 
 ## [Unreleased]
 
+### Changed
+
+- The driver sends fewer media player updates to the Remote.
+
 ## [0.0.4-pre03] - 2026-12-11
 
 ### Fixed
