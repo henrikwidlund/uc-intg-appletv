@@ -1161,7 +1161,7 @@ mod tests {
         );
     }
 
-    /// A WebSocket client over a plain TCP stream, for the close handshake.
+    /// A WebSocket client over a plain TCP stream, for tests that need raw frames.
     mod raw {
         use crate::test_support::WAIT_LIMIT;
         use std::io::{Read, Write};
@@ -1547,6 +1547,34 @@ mod tests {
         let mut expected = 4000u16.to_be_bytes().to_vec();
         expected.extend_from_slice(b"bye");
         assert_eq!(expected, answer);
+        handle.stop(false).await;
+    }
+
+    #[actix::test]
+    async fn ping_is_answered_with_a_pong_with_the_same_payload() {
+        let (addr, handle) = start_server(controller("ws-ping"));
+
+        // Empty, short and the longest payload of a control frame (125 bytes).
+        let payloads: [&[u8]; 3] = [b"", b"first", &[0x5a; 125]];
+        let pongs = tokio::task::spawn_blocking(move || {
+            let mut s = raw::connect(addr);
+            let mut pongs = Vec::new();
+            for payload in payloads {
+                raw::send(&mut s, 0x9, payload);
+                // Skip other frames, for example the authentication message.
+                loop {
+                    let (opcode, answer) = raw::read(&mut s);
+                    if opcode == 0xA {
+                        pongs.push(answer);
+                        break;
+                    }
+                }
+            }
+            pongs
+        })
+        .await
+        .expect("client");
+        assert_eq!(payloads.map(<[u8]>::to_vec).to_vec(), pongs);
         handle.stop(false).await;
     }
 
