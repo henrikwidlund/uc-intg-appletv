@@ -947,6 +947,16 @@ mod tests {
         assert_eq!(64, conn.voice.bytes);
     }
 
+    /// An event category that a newer Remote can send is read, not refused.
+    #[test]
+    fn unknown_event_category_is_read() {
+        let msg = |text: &str| serde_json::from_str::<WsMessage>(text).expect(text);
+        let event = msg(r#"{"kind":"event","msg":"x","cat":"NEW"}"#);
+        assert_eq!(Route::Event, route(&event));
+        let req = msg(r#"{"kind":"req","id":5,"msg":"get_version","cat":"NEW"}"#);
+        assert_eq!(Route::Request(5), route(&req));
+    }
+
     #[test]
     fn route_needs_id_for_a_response() {
         let msg = |text: &str| serde_json::from_str::<WsMessage>(text).expect("json");
@@ -1026,18 +1036,18 @@ mod tests {
                 .map(|m| serde_json::to_value(m).expect("json"))
         };
         let resp =
-            response(r#"{"kind":"req","id":5,"msg":"get_version","cat":"x"}"#).expect("response");
+            response(r#"{"kind":"req","id":5,"msg":"get_version","ts":"x"}"#).expect("response");
         assert_eq!(5, resp["req_id"]);
         assert_eq!(400, resp["code"]);
         assert_eq!("BAD_REQUEST", resp["msg_data"]["code"]);
         // An escaped kind is read too.
-        let resp = response(r#"{"kind":"r\u0065q","id":6,"cat":"x"}"#).expect("escaped");
+        let resp = response(r#"{"kind":"r\u0065q","id":6,"ts":"x"}"#).expect("escaped");
         assert_eq!(6, resp["req_id"]);
-        assert!(response(r#"{"kind":"event","id":5,"cat":"x"}"#).is_none());
-        assert!(response(r#"{"kind":"req","cat":"x"}"#).is_none());
-        assert!(response(r#"{"id":5,"cat":"x"}"#).is_none());
-        assert!(response(r#"{"kind":5,"id":5,"cat":"x"}"#).is_none());
-        assert!(response(r#"{"kind":null,"id":5,"cat":"x"}"#).is_none());
+        assert!(response(r#"{"kind":"event","id":5,"ts":"x"}"#).is_none());
+        assert!(response(r#"{"kind":"req","ts":"x"}"#).is_none());
+        assert!(response(r#"{"id":5,"ts":"x"}"#).is_none());
+        assert!(response(r#"{"kind":5,"id":5,"ts":"x"}"#).is_none());
+        assert!(response(r#"{"kind":null,"id":5,"ts":"x"}"#).is_none());
         assert!(response("{not json").is_none());
     }
 
@@ -1080,8 +1090,8 @@ mod tests {
 
     #[test]
     fn request_id_of_invalid_message() {
-        // `cat` is not a valid event category, so `WsMessage` cannot parse it.
-        let text = r#"{"kind":"req","id":5,"msg":"get_version","cat":"x"}"#;
+        // `ts` is not a valid time, so `WsMessage` cannot parse it.
+        let text = r#"{"kind":"req","id":5,"msg":"get_version","ts":"x"}"#;
         assert!(serde_json::from_str::<WsMessage>(text).is_err());
         let id: RequestId = serde_json::from_str(text).expect("id");
         assert_eq!((true, Some(5)), (id.is_req, id.id));
@@ -1398,9 +1408,9 @@ mod tests {
                 "[1,",
                 "[]",
                 // A JSON object of an unknown form: not counted. With an id: an error response.
-                r#"{"kind":"event","cat":"x"}"#,
-                r#"{"kind":"req","cat":"x"}"#,
-                r#"{"kind":"req","id":8,"msg":"x","cat":"x"}"#,
+                r#"{"kind":"event","ts":"x"}"#,
+                r#"{"kind":"req","ts":"x"}"#,
+                r#"{"kind":"req","id":8,"msg":"x","ts":"x"}"#,
                 // Valid with an id: a response.
                 r#"{"kind":"req","id":7,"msg":"get_driver_version"}"#,
                 // The 4th message that is not a JSON object.

@@ -18,7 +18,7 @@ mdns-sd = ["dep:mdns-sd"]
 sensitive-logs = ["ratv/sensitive-logs"]
 
 [dependencies]
-uc_api = { git = "https://github.com/unfoldedcircle/api-model-rs", rev = "336beb1", features = ["prost"] }
+uc_api = { git = "https://github.com/unfoldedcircle/api-model-rs", tag = "v0.24.0", features = ["prost"] }
 ratv = { git = "https://github.com/henrikwidlund/ratv", rev = "3c5b05d075ec1d13f3b5193c12196acb9475a5bb", features = ["opus"] }
 
 # WebSocket server

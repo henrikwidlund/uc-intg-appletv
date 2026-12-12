@@ -246,6 +246,38 @@ mod tests {
         assert!(entity_ids(Some(json!({ "entity_ids": "a" }))).is_err());
     }
 
+    /// Setup data with a key that a newer Remote can add is read. With both answer keys,
+    /// `input_values` is used.
+    #[test]
+    fn setup_data_with_more_keys_is_read() {
+        use uc_api::intg::IntegrationSetup;
+
+        let read = |data: Value| {
+            R2RequestMsg {
+                ws_id: "a".into(),
+                req_id: 1,
+                request: R2Request::SetDriverUserData,
+                msg_data: Some(data),
+            }
+            .deserialize::<IntegrationSetup>()
+        };
+        for data in [
+            json!({ "input_values": { "pin": "1234" }, "new": 1 }),
+            json!({ "input_values": { "pin": "1234" }, "confirm": true }),
+        ] {
+            let read = read(data.clone());
+            assert!(
+                matches!(read, Ok(IntegrationSetup::InputValues(_))),
+                "{data}"
+            );
+        }
+        let data = json!({ "confirm": true, "new": 1 });
+        assert!(
+            matches!(read(data.clone()), Ok(IntegrationSetup::Confirm(true))),
+            "{data}"
+        );
+    }
+
     /// The error for bad setup data has no value of the data.
     #[actix::test]
     async fn bad_setup_data_error_has_no_value() {

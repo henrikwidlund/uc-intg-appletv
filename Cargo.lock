@@ -2474,8 +2474,8 @@ dependencies = [
 
 [[package]]
 name = "uc_api"
-version = "0.21.0"
-source = "git+https://github.com/unfoldedcircle/api-model-rs?rev=336beb1#336beb185a1192d18adc9de706d9bdf17a18a330"
+version = "0.24.0"
+source = "git+https://github.com/unfoldedcircle/api-model-rs?tag=v0.24.0#7bfbaeb0e916f7924a49483951fd7c32239f1c30"
 dependencies = [
  "chrono",
  "once_cell",
