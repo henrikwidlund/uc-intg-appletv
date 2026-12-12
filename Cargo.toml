@@ -9,10 +9,10 @@ authors = ["Henrik Widlund"]
 publish = false
 
 [features]
-default = ["mdns-sd"]
+default = ["mdns"]
 # mDNS service publishing. The Remote needs it to find the driver.
 # Pure Rust, works on all platforms and in cross builds.
-mdns-sd = ["dep:mdns-sd"]
+mdns = ["dep:mdns-sd"]
 # Trace logs with the full Apple TV messages, and debug logs with the fields of MRP messages during
 # Siri. They can hold text input and account names: only for tests, never in a release.
 sensitive-logs = ["ratv/sensitive-logs"]
@@ -56,6 +56,11 @@ log = "0.4"
 mdns-sd = { version = "0.22", optional = true }
 
 [dev-dependencies]
+# The Integration API server, for now only in the tests. A commit of `main`: no release has the
+# crate yet.
+ucr-integration = { git = "https://github.com/unfoldedcircle/integration-rust-library", rev = "57352b85013c00522ebf4938f656b9e5230c74f6", default-features = false }
+# Plays the Remote in tests of the driver on ucr-integration.
+ucr-integration-testing = { git = "https://github.com/unfoldedcircle/integration-rust-library", rev = "57352b85013c00522ebf4938f656b9e5230c74f6" }
 # Paused time in tests.
 tokio = { version = "1.54", features = ["rt", "test-util"] }
 # Counts the allocations of the calling thread in the `alloc_` tests. It sets the global allocator

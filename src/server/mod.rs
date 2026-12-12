@@ -5,17 +5,17 @@
 //! Server modules of the integration driver: WebSocket, artwork route and mDNS advertisement.
 
 mod artwork;
-#[cfg(feature = "mdns-sd")]
+#[cfg(feature = "mdns")]
 mod mdns;
 mod ws;
 
 pub use artwork::{ArtworkStore, artwork_index};
-#[cfg(feature = "mdns-sd")]
+#[cfg(feature = "mdns")]
 pub use mdns::publish_service;
 pub use ws::{Authentication, Shutdown, save_local_address, ws_index};
 
 /// Fallback if no mDNS library is enabled.
-#[cfg(not(feature = "mdns-sd"))]
+#[cfg(not(feature = "mdns"))]
 #[allow(clippy::unnecessary_wraps)]
 pub fn publish_service(
     _instance_name: impl AsRef<str>,

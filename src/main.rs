@@ -7,14 +7,19 @@
 //! Implements the Integration-API as a WebSocket server. The Apple TV devices are controlled
 //! with the `ratv` library.
 
+mod artwork;
 mod config_store;
 mod configuration;
 mod controller;
 mod device;
+mod driver;
 mod entities;
 mod errors;
 mod logging;
+#[cfg(test)]
+mod send_checks;
 mod server;
+mod setup;
 mod startup;
 #[cfg(test)]
 mod test_support;

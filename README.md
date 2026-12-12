@@ -474,8 +474,17 @@ its line or on the 3 lines above it: a deadline, a limit in paused time, and any
 `timeout`, a read timeout or an `elapsed() >` check outside an `assert`. Such a limit is one that
 the test checks, a time given to the code under test, or a limit of a fake.
 
-The test `waits_use_the_wait_limit` checks the forms that it can find and the labels of the sleeps
-(not whether the class is right). See `src/wait_limit_tests.rs`.
+Tests that talk to the driver as a Remote use `TestDriver` in `src/test_support.rs` and run in real
+time.
+
+- Only `TestDriver::remote` builds a Remote simulator. It gives the simulator `WAIT_LIMIT` for each
+  wait for a message.
+- `expect_silence` of the simulator waits a fixed time. It needs the label
+  `// Time for ... that must not come`, as a sleep of that class.
+
+The test `waits_use_the_wait_limit` checks the forms that it can find, the labels of the sleeps
+(not whether the class is right), and where a Remote simulator is built. See
+`src/wait_limit_tests.rs`.
 
 ### Device tests
 

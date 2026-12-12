@@ -37,7 +37,7 @@ const DEF_INTERFACE: &str = "0.0.0.0";
 pub const DEF_HTTP_PORT: u16 = 9090;
 
 /// Compiled-in driver metadata in JSON format.
-const DRIVER_METADATA: &str = include_str!("../resources/driver.json");
+pub(crate) const DRIVER_METADATA: &str = include_str!("../resources/driver.json");
 
 /// Driver settings.
 #[derive(Debug, Clone)]

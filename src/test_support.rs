@@ -1,20 +1,29 @@
 // Copyright (c) 2026 Henrik Widlund
 // SPDX-License-Identifier: MPL-2.0
 
-//! The wait helpers of the tests, see [`WAIT_LIMIT`].
+//! The wait helpers of the tests, see [`WAIT_LIMIT`], and [`TestDriver`], a driver of
+//! `ucr-integration` for tests that talk to it as a Remote.
 
+use crate::configuration::DRIVER_METADATA;
+use crate::startup::APP_VERSION;
 use std::fmt::Debug;
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+use ucr_integration::{DriverMetadata, Integration, IntegrationBuilder};
+use ucr_integration_testing::RemoteSimulator;
 
 /// Time limit of the wait-until loops of the tests: [`until`], [`until_with`], [`until_async`]
 /// and [`until_async_within`]. Also for `timeout(WAIT_LIMIT, ..)` and
-/// `set_read_timeout(Some(WAIT_LIMIT))` where no loop is needed, and as a `Duration` limit in real
-/// time given to the code under test that the test does not expect it to reach. A loaded CI
-/// machine with coverage can be many times slower than a local run. A deadline, a limit in paused
-/// time and any other limit in a `timeout`, a read timeout or an `elapsed() >` check outside an
-/// `assert` (a limit that the test checks, a time given to the code under test, or a limit of a
-/// fake) has its own value and a `// Own limit: <reason>` comment, see `wait_limit_tests.rs`. A
-/// time check in an `assert` needs no comment.
+/// `set_read_timeout(Some(WAIT_LIMIT))` where no loop is needed, for each wait for a message of the
+/// Remote simulator of [`TestDriver::remote`], and as a `Duration` limit in real time given to the
+/// code under test that the test does not expect it to reach. A loaded CI machine with coverage
+/// can be many times slower than a local run. A deadline, a limit in paused time and any other
+/// limit in a `timeout`, a read timeout or an `elapsed() >` check outside an `assert` (a limit that
+/// the test checks, a time given to the code under test, or a limit of a fake) has its own value
+/// and a `// Own limit: <reason>` comment, see `wait_limit_tests.rs`. A time check in an `assert`
+/// needs no comment.
 ///
 /// The helpers measure this limit in real time, so they also end with paused tokio time. With
 /// paused time, each poll moves the clock by [`POLL`], so timers of the code under test can fire
@@ -146,9 +155,78 @@ async fn wait<T: Debug>(
     }
 }
 
+/// A driver of `ucr-integration` that runs in the background on a free local port, with the
+/// metadata of `resources/driver.json`. It is not advertised with mDNS.
+///
+/// Tests with it run in real time: the waits of the Remote simulator and of the library use tokio
+/// time, so with paused time they can end while real socket IO is still under way.
+pub struct TestDriver {
+    addr: SocketAddr,
+    stop: oneshot::Sender<()>,
+    run: JoinHandle<Result<(), ucr_integration::Error>>,
+}
+
+impl TestDriver {
+    /// Starts the driver. `configure` sets a setup flow or other settings of the builder.
+    ///
+    /// The library reads its environment variables at the start: an invalid
+    /// `UC_INTEGRATION_HTTP_PORT`, `UC_INTEGRATION_INTERFACE` or `UC_SETUP_TIMEOUT` makes the start
+    /// fail, and a valid `UC_SETUP_TIMEOUT` or `UC_API_MSG_TRACING` is used.
+    pub async fn start(configure: impl FnOnce(IntegrationBuilder) -> IntegrationBuilder) -> Self {
+        let metadata = DriverMetadata::from_json(DRIVER_METADATA)
+            .expect("valid driver.json")
+            .with_version(APP_VERSION);
+        let builder = Integration::builder(metadata)
+            .listen(([127, 0, 0, 1], 0))
+            .mdns(false);
+        let integration = configure(builder).bind().await.expect("bind the driver");
+        let addr = integration.local_addr();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let run = tokio::spawn(integration.run_until(async {
+            let _ = stopped.await;
+        }));
+        Self { addr, stop, run }
+    }
+
+    /// A Remote that is connected and authenticated. Each of its waits for a message ends after
+    /// [`WAIT_LIMIT`]. Only this helper builds a [`RemoteSimulator`], see `wait_limit_tests.rs`.
+    pub async fn remote(&self) -> RemoteSimulator {
+        RemoteSimulator::builder(self.addr)
+            .timeout(WAIT_LIMIT)
+            .connect()
+            .await
+            .expect("connect to the driver")
+    }
+
+    /// Stops the driver and returns the result of its run. Close the Remotes first: the driver
+    /// waits up to 5 s for a Remote that is still connected.
+    pub async fn stop(self) -> Result<(), ucr_integration::Error> {
+        let _ = self.stop.send(());
+        tokio::time::timeout(WAIT_LIMIT, self.run)
+            .await
+            .expect("the driver stops in time")
+            .expect("the driver does not panic")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn test_driver_answers_with_the_driver_metadata() {
+        let driver = TestDriver::start(|builder| builder).await;
+        let mut remote = driver.remote().await;
+        let answer = remote
+            .request("get_driver_version", None)
+            .await
+            .expect("an answer");
+        assert_eq!(200, answer["code"]);
+        assert_eq!("Apple TV (Rust)", answer["msg_data"]["name"]);
+        assert_eq!(APP_VERSION, answer["msg_data"]["version"]["driver"]);
+        remote.close().await;
+        driver.stop().await.expect("a clean stop");
+    }
 
     #[tokio::test(start_paused = true)]
     #[should_panic(expected = "paused time moved")]
