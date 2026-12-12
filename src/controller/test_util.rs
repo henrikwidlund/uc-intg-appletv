@@ -7,14 +7,15 @@
 use crate::config_store::DriverSettings;
 use crate::configuration::{HeartbeatSettings, Settings};
 use crate::controller::{Controller, NewR2Session, SendWsMessage};
-use crate::device::AppleTvActor;
+use crate::device::{DeviceAddr, DeviceEvent};
 use crate::server::ArtworkStore;
 use crate::test_support::until;
-use actix::{Actor, Addr, Context, Handler, Message, Recipient};
+use actix::{Actor, Addr, Context, Handler, Message, MessageResult, Recipient};
 use serde_json::{Value, json};
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc;
 
 /// Collects all messages sent to a Remote, as JSON.
 struct Remote(Arc<Mutex<Vec<Value>>>);
@@ -51,13 +52,54 @@ impl Handler<Probe> for Controller {
 
 /// The actor of the device with this key.
 #[derive(Message)]
-#[rtype(result = "Option<Addr<AppleTvActor>>")]
-pub(crate) struct DeviceAddr(pub String);
+#[rtype(result = "Option<DeviceAddr>")]
+pub(crate) struct DeviceActor(pub String);
 
-impl Handler<DeviceAddr> for Controller {
-    type Result = Option<Addr<AppleTvActor>>;
-    fn handle(&mut self, msg: DeviceAddr, _: &mut Context<Self>) -> Self::Result {
+impl Handler<DeviceActor> for Controller {
+    type Result = Option<DeviceAddr>;
+    fn handle(&mut self, msg: DeviceActor, _: &mut Context<Self>) -> Self::Result {
         self.devices.get(msg.0.as_str()).map(|d| d.addr.clone())
+    }
+}
+
+/// The sender of the device events, which the device actors use.
+#[derive(Message)]
+#[rtype(result = "mpsc::UnboundedSender<DeviceEvent>")]
+struct DeviceEvents;
+
+impl Handler<DeviceEvents> for Controller {
+    type Result = MessageResult<DeviceEvents>;
+    fn handle(&mut self, _: DeviceEvents, _: &mut Context<Self>) -> Self::Result {
+        MessageResult(self.device_events.clone())
+    }
+}
+
+/// Device events that actix handles each time it polls the stream of device events.
+const EVENTS_PER_POLL: usize = 16;
+
+/// The sender of the device events, which the device actors use.
+pub(crate) async fn device_event_sender(
+    controller: &Addr<Controller>,
+) -> mpsc::UnboundedSender<DeviceEvent> {
+    controller.send(DeviceEvents).await.expect("send")
+}
+
+/// Send `events` as a device actor does, on the channel of the device events. Then wait with
+/// [`settle`] until the controller handled them. The events are sent after the controller
+/// handled the messages that were queued before this call.
+pub(crate) async fn device_events(
+    controller: &Addr<Controller>,
+    events: impl IntoIterator<Item = DeviceEvent>,
+    remotes: &[&TestRemote],
+) {
+    let tx = device_event_sender(controller).await;
+    let mut sent = 0_usize;
+    for event in events {
+        tx.send(event).expect("send");
+        sent += 1;
+    }
+    for _ in 0..sent.div_ceil(EVENTS_PER_POLL).max(1) {
+        settle(controller, remotes).await;
     }
 }
 
@@ -98,7 +140,7 @@ impl Handler<FlushStore> for Controller {
 }
 
 /// Wait until the actor has stopped, then until the store has done all queued file jobs.
-pub(crate) async fn wait_stopped(controller: &Addr<Controller>, actor: &Addr<AppleTvActor>) {
+pub(crate) async fn wait_stopped(controller: &Addr<Controller>, actor: &DeviceAddr) {
     until("the actor to stop", || !actor.connected()).await;
     controller.send(FlushStore).await.expect("send");
 }
@@ -182,6 +224,12 @@ pub(crate) async fn connect(controller: &Addr<Controller>, id: &str) -> TestRemo
 
 /// Wait until the controller handled all queued messages, and then until the Remotes handled
 /// all messages from the controller. Timers and spawned tasks are not waited for.
+///
+/// Device events come on a stream, not in the mailbox. Actix handles up to [`EVENTS_PER_POLL`]
+/// stream items each time it polls the stream, and it polls the stream at least once after the
+/// mailbox in each poll of the controller. So one call covers up to that many device events that
+/// were queued before the controller handled the probe. Use
+/// [`device_events`] to send device events.
 pub(crate) async fn settle(controller: &Addr<Controller>, remotes: &[&TestRemote]) {
     controller.send(Probe).await.expect("send");
     for remote in remotes {

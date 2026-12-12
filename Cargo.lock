@@ -2454,6 +2454,7 @@ dependencies = [
  "jiff 1.1.1",
  "log",
  "mdns-sd",
+ "pin-project-lite",
  "proptest",
  "prost",
  "ratv",

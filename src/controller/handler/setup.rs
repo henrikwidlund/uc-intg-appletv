@@ -510,8 +510,8 @@ impl Controller {
         info!("[{ws_id}] restoring {} device(s)", devices.len());
         let mut refs: Vec<&DeviceConfig> = devices.iter().collect();
         let save = self.store.save_devices(&mut refs);
-        self.apply_after_save(ws_id, save, ctx, move |act, ctx| {
-            act.restore_devices(devices, ctx);
+        self.apply_after_save(ws_id, save, ctx, move |act, _| {
+            act.restore_devices(devices);
         });
         Ok(())
     }
@@ -837,7 +837,7 @@ impl Controller {
 
     /// Replace all devices with the devices of a backup. The configuration is not saved.
     /// The subscriptions stay as the Remotes sent them.
-    fn restore_devices(&mut self, devices: Vec<DeviceConfig>, ctx: &Context<Self>) {
+    fn restore_devices(&mut self, devices: Vec<DeviceConfig>) {
         let keys: Vec<Arc<str>> = self.devices.keys().cloned().collect();
         for key in &keys {
             // A kept key keeps its stale entries: the new actor sends the state again.
@@ -850,7 +850,7 @@ impl Controller {
         self.entities.clear();
         // The old actors delete their cache files when they stop. Start with empty lists.
         for cfg in devices {
-            self.add_device(cfg, DeviceCache::default(), ctx);
+            self.add_device(cfg, DeviceCache::default());
         }
     }
 
@@ -1090,7 +1090,7 @@ impl Controller {
         configs.retain(|c| c.key != cfg.key);
         configs.push(&cfg);
         let save = self.store.save_devices(&mut configs);
-        self.apply_after_save(ws_id, save, ctx, move |act, ctx| {
+        self.apply_after_save(ws_id, save, ctx, move |act, _| {
             if replace_all {
                 act.forget_other_devices(&cfg.key);
             }
@@ -1098,7 +1098,7 @@ impl Controller {
                 device.update_config(cfg);
             } else {
                 // A new device starts with empty lists.
-                act.add_device(cfg, DeviceCache::default(), ctx);
+                act.add_device(cfg, DeviceCache::default());
             }
         });
     }
@@ -1854,7 +1854,8 @@ mod tests {
         use crate::controller::handler::setup::{SetDriverUserDataMsg, SetupDriverMsg};
         use crate::controller::operation_mode::{self, State};
         use crate::controller::test_util::{
-            DeviceAddr, FlushStore, connect, controller, settle, test_dir, wait_stopped,
+            DeviceActor, FlushStore, connect, controller, device_events, settle, test_dir,
+            wait_stopped,
         };
         use crate::controller::{Controller, R2EventMsg, R2RequestMsg, R2SessionDisconnect};
         use crate::device::DeviceEvent;
@@ -2206,7 +2207,7 @@ mod tests {
             assert_eq!(json!("ERROR"), event["state"]);
             assert_eq!(json!("OTHER"), event["error"]);
             // Nothing changed: the device is still configured.
-            let addr = controller.send(DeviceAddr(cfg.key.clone()));
+            let addr = controller.send(DeviceActor(cfg.key.clone()));
             assert!(addr.await.expect("send").is_some());
             let _ = std::fs::remove_dir_all(&dir);
         }
@@ -2239,7 +2240,7 @@ mod tests {
                 .expect("ok");
             let event = wait_stop(&events).await;
             assert_eq!(json!("ERROR"), event["state"]);
-            let addr = |key: &str| controller.send(DeviceAddr(key.into()));
+            let addr = |key: &str| controller.send(DeviceActor(key.into()));
             assert!(addr(&cfg.key).await.expect("send").is_some(), "kept");
             assert!(addr(&other.key).await.expect("send").is_none(), "not added");
             let _ = std::fs::remove_dir_all(&dir);
@@ -2278,7 +2279,7 @@ mod tests {
             let subscribed = || controller.send(Subscribed("a", entity_id.clone()));
             assert!(subscribed().await.expect("send"));
             let old = controller
-                .send(DeviceAddr(cfg.key.clone()))
+                .send(DeviceActor(cfg.key.clone()))
                 .await
                 .expect("send")
                 .expect("actor");
@@ -2499,7 +2500,7 @@ mod tests {
         /// Returns `true` if the controller has the device.
         async fn has_device(controller: &Addr<Controller>, key: &str) -> bool {
             controller
-                .send(DeviceAddr(key.into()))
+                .send(DeviceActor(key.into()))
                 .await
                 .expect("send")
                 .is_some()
@@ -2653,14 +2654,12 @@ mod tests {
             assert!(changed.global_volume, "no change before the write");
             changed.name = "Den".into();
             changed.address = Some(IpAddr::from([192, 0, 2, 7]));
-            controller
-                .send(DeviceEvent::Config {
-                    key,
-                    cfg: changed,
-                    version,
-                })
-                .await
-                .expect("send");
+            let config = DeviceEvent::Config {
+                key,
+                cfg: changed,
+                version,
+            };
+            device_events(&controller, [config], &[]).await;
             drop(hold);
             let event = wait_stop(&events).await;
             assert_eq!(json!("OK"), event["state"]);

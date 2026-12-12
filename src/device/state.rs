@@ -17,7 +17,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::{BitOr, BitOrAssign};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 /// Size of the requested artwork.
 pub const ARTWORK_SIZE: u32 = 480;

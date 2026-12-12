@@ -3,11 +3,11 @@
 
 //! Artwork of the current item: fetch, cache and URL.
 
-use super::{AppleTvActor, IntoSpan};
+use super::ctx::Handler;
+use super::{AppleTvActor, Ctx, IntoSpan};
 use crate::config_store::fnv1a;
 use crate::device::RemoteAddressChanged;
 use crate::device::state::{ARTWORK_SIZE, Dirty};
-use actix::prelude::*;
 use bytes::Bytes;
 use log::{debug, warn};
 use ratv::Protocol;
@@ -46,7 +46,7 @@ impl AppleTvActor {
     /// series name and artwork id.
     ///
     /// Returns [`Dirty::ARTWORK`] if the shown image was cleared here.
-    pub(super) fn update_artwork(&mut self, ctx: &mut Context<Self>) -> Dirty {
+    pub(super) fn update_artwork(&mut self, ctx: &mut Ctx<Self>) -> Dirty {
         self.artwork_seq += 1;
         self.artwork_after_mrp = false;
         // No URL means no file is shown: the file before must not pass to this item.
@@ -103,11 +103,10 @@ impl AppleTvActor {
         };
         // The Apple TV scales the image.
         ctx.spawn(
-            async move { tv.artwork(ARTWORK_SIZE, 0).await }
-                .into_span(self)
-                .map(move |result, act, _| {
-                    act.artwork_fetched(fetch, result.map(|a| a.map(|a| (a.data, a.mime_type))));
-                }),
+            async move { tv.artwork(ARTWORK_SIZE, 0).await }.into_span(self),
+            move |result, act, _| {
+                act.artwork_fetched(fetch, result.map(|a| a.map(|a| (a.data, a.mime_type))));
+            },
         );
         Dirty::NONE
     }
@@ -311,7 +310,7 @@ impl Handler<RemoteAddressChanged> for AppleTvActor {
 
     /// Show the shown image again with the new address. Without a URL before, use the image
     /// seen before for the item: its URL could not be built.
-    fn handle(&mut self, _: RemoteAddressChanged, _: &mut Self::Context) {
+    fn handle(&mut self, _: RemoteAddressChanged, _: &mut Ctx<Self>) {
         // With a listen address, the URL does not use the Remote address.
         if self.ctx.http_address.is_some() {
             return;
@@ -342,8 +341,9 @@ impl Handler<RemoteAddressChanged> for AppleTvActor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::device::DeviceAddr;
     use crate::device::actor::connect::Link;
-    use crate::device::actor::tests::{Run, idle_actor};
+    use crate::device::actor::tests::{Run, idle_actor, local};
     use crate::device::state::Power;
     use ratv::mrp::PlaybackState;
     use std::time::Duration;
@@ -405,150 +405,159 @@ mod tests {
     }
 
     /// A new item: build the artwork URL with the cached base and send the image.
-    #[actix::test]
+    #[tokio::test]
     async fn alloc_artwork_url() {
-        let actor = idle_actor("alloc-artwork", Some(IpAddr::from([192, 0, 2, 9])));
-        let allocs = actor
-            .send(Run(|act: &mut AppleTvActor| {
-                act.s.power = Power::On;
-                act.s.state = Some(PlaybackState::Playing);
-                let save = |act: &AppleTvActor, id: &str| {
-                    act.ctx.artwork.save(
-                        &act.key,
-                        id,
-                        Some("image/png"),
-                        Bytes::from_static(b"png"),
-                    )
-                };
-                let first = save(act, "art1");
-                assert!(act.show_file(first, 1));
-                let second = save(act, "art2");
-                let path = format!("/artwork/{}/{second}", act.key);
-                // The names are made before the measure: the actor keeps the shown name.
-                let mut names = vec![second; crate::util::alloc_count::RUNS as usize + 1];
-                let mut item = 1;
-                let allocs = crate::util::alloc_count::measure(|| {
-                    item += 1;
-                    let name = names.pop().expect("name");
-                    assert!(act.show_file(name, item));
-                })
-                .1;
-                let url = act.s.artwork_url.as_deref().expect("url");
-                assert!(
-                    url.starts_with("http://192.0.2.9:0/") && url.ends_with(&path),
-                    "{url}"
-                );
-                allocs
-            }))
-            .await
-            .expect("send");
-        // The URL, and the attributes and the event of the image.
-        assert!(allocs.blocks <= 9 && allocs.bytes <= 1320, "{allocs:?}");
+        local(async {
+            let actor = idle_actor("alloc-artwork", Some(IpAddr::from([192, 0, 2, 9])));
+            let allocs = actor
+                .send(Run(|act: &mut AppleTvActor| {
+                    act.s.power = Power::On;
+                    act.s.state = Some(PlaybackState::Playing);
+                    let save = |act: &AppleTvActor, id: &str| {
+                        act.ctx.artwork.save(
+                            &act.key,
+                            id,
+                            Some("image/png"),
+                            Bytes::from_static(b"png"),
+                        )
+                    };
+                    let first = save(act, "art1");
+                    assert!(act.show_file(first, 1));
+                    let second = save(act, "art2");
+                    let path = format!("/artwork/{}/{second}", act.key);
+                    // The names are made before the measure: the actor keeps the shown name.
+                    let mut names = vec![second; crate::util::alloc_count::RUNS as usize + 1];
+                    let mut item = 1;
+                    let allocs = crate::util::alloc_count::measure(|| {
+                        item += 1;
+                        let name = names.pop().expect("name");
+                        assert!(act.show_file(name, item));
+                    })
+                    .1;
+                    let url = act.s.artwork_url.as_deref().expect("url");
+                    assert!(
+                        url.starts_with("http://192.0.2.9:0/") && url.ends_with(&path),
+                        "{url}"
+                    );
+                    allocs
+                }))
+                .await
+                .expect("send");
+            // The URL, and the attributes and the event of the image.
+            assert!(allocs.blocks <= 9 && allocs.bytes <= 1320, "{allocs:?}");
+        })
+        .await;
     }
 
-    #[actix::test]
+    #[tokio::test]
     async fn cached_image_is_shown_until_mrp_connects() {
-        let actor = idle_actor("art-wait", Some(IpAddr::from([127, 0, 0, 1])));
-        let url = actor
-            .send(Run(|act: &mut AppleTvActor| {
-                act.s.title = Some("Movie".into());
-                act.s.item_seq = 2;
-                let key = act.s.item_key();
-                let name = act
-                    .ctx
-                    .artwork
-                    .save(&act.key, "art", Some("image/png"), Bytes::new());
-                act.item_art.remember(key, name);
-                // The image of a short item before is shown. The image of this item comes first.
-                act.s.artwork_url = Some("http://old".into());
-                act.s.artwork_item = 1;
-                act.s.prev_item_lasted = Some(Duration::from_millis(500));
-                assert!(act.s.keep_artwork(2));
-                assert_eq!(Dirty::NONE, act.wait_for_mrp_artwork(true, 2, key));
-                assert!(act.artwork_after_mrp);
-                assert_eq!(2, act.s.artwork_item);
-                assert!(!act.s.artwork_kept);
-                assert!(act.shown_file.is_some());
-                act.s.artwork_url.clone()
-            }))
-            .await
-            .expect("send");
-        let url = url.expect("cached image");
-        assert!(url.starts_with("http://127.0.0.1:0/artwork/"), "{url}");
-
-        let (no_key, not_kept, shown) = actor
-            .send(Run(|act: &mut AppleTvActor| {
-                let key = act.s.item_key();
-                let mut run = |keyed, item_key, url: &str, artwork_item| {
-                    act.s.artwork_url = Some(url.into());
-                    act.s.artwork_item = artwork_item;
-                    act.s.item_seq = 3;
-                    let dirty = act.wait_for_mrp_artwork(keyed, 3, item_key);
+        local(async {
+            let actor = idle_actor("art-wait", Some(IpAddr::from([127, 0, 0, 1])));
+            let url = actor
+                .send(Run(|act: &mut AppleTvActor| {
+                    act.s.title = Some("Movie".into());
+                    act.s.item_seq = 2;
+                    let key = act.s.item_key();
+                    let name =
+                        act.ctx
+                            .artwork
+                            .save(&act.key, "art", Some("image/png"), Bytes::new());
+                    act.item_art.remember(key, name);
+                    // The image of a short item before is shown. The image of this item comes first.
+                    act.s.artwork_url = Some("http://old".into());
+                    act.s.artwork_item = 1;
+                    act.s.prev_item_lasted = Some(Duration::from_millis(500));
+                    assert!(act.s.keep_artwork(2));
+                    assert_eq!(Dirty::NONE, act.wait_for_mrp_artwork(true, 2, key));
                     assert!(act.artwork_after_mrp);
-                    (dirty, act.s.artwork_url.clone())
-                };
-                (
-                    // An item without key gets no image from the cache.
-                    run(false, key, "http://old", 1),
-                    // No image is kept for the item.
-                    run(true, key ^ 1, "http://old", 1),
-                    // The item shows an image already.
-                    run(true, key, "http://this", 3),
-                )
-            }))
-            .await
-            .expect("send");
-        assert_eq!((Dirty::ARTWORK, None), no_key);
-        assert_eq!((Dirty::ARTWORK, None), not_kept);
-        assert_eq!((Dirty::NONE, Some("http://this".into())), shown);
+                    assert_eq!(2, act.s.artwork_item);
+                    assert!(!act.s.artwork_kept);
+                    assert!(act.shown_file.is_some());
+                    act.s.artwork_url.clone()
+                }))
+                .await
+                .expect("send");
+            let url = url.expect("cached image");
+            assert!(url.starts_with("http://127.0.0.1:0/artwork/"), "{url}");
+
+            let (no_key, not_kept, shown) = actor
+                .send(Run(|act: &mut AppleTvActor| {
+                    let key = act.s.item_key();
+                    let mut run = |keyed, item_key, url: &str, artwork_item| {
+                        act.s.artwork_url = Some(url.into());
+                        act.s.artwork_item = artwork_item;
+                        act.s.item_seq = 3;
+                        let dirty = act.wait_for_mrp_artwork(keyed, 3, item_key);
+                        assert!(act.artwork_after_mrp);
+                        (dirty, act.s.artwork_url.clone())
+                    };
+                    (
+                        // An item without key gets no image from the cache.
+                        run(false, key, "http://old", 1),
+                        // No image is kept for the item.
+                        run(true, key ^ 1, "http://old", 1),
+                        // The item shows an image already.
+                        run(true, key, "http://this", 3),
+                    )
+                }))
+                .await
+                .expect("send");
+            assert_eq!((Dirty::ARTWORK, None), no_key);
+            assert_eq!((Dirty::ARTWORK, None), not_kept);
+            assert_eq!((Dirty::NONE, Some("http://this".into())), shown);
+        })
+        .await;
     }
 
     /// Companion joins during an artwork fetch: the new handle keeps MRP, so the image is used.
     /// After a new MRP connection the result of an older fetch is not used.
-    #[actix::test]
+    #[tokio::test]
     async fn artwork_fetch_goes_on_when_companion_joins() {
-        let actor = idle_actor("art-join", Some(IpAddr::from([127, 0, 0, 1])));
-        let (joined, reconnected) = actor
-            .send(Run(|act: &mut AppleTvActor| {
-                let fetch = |act: &AppleTvActor| ArtworkFetch {
-                    mrp_gen: act.mrp_gen,
-                    seq: act.artwork_seq,
-                    id: Some("art".into()),
-                    item: act.s.item_seq,
-                    item_key: act.s.item_key(),
-                    keyed: true,
-                };
-                let image = || Ok(Some((Bytes::from_static(b"png"), Some("image/png".into()))));
-                act.s.title = Some("Movie".into());
-                act.s.item_seq = 2;
-                let running = fetch(act);
-                let generation = act.generation;
-                let link = Link::Missing {
-                    added: "Companion",
-                    keep_companion: false,
-                    keep_mrp: true,
-                };
-                assert_eq!(generation + 1, act.count_handle(link, true));
-                act.artwork_fetched(running, image());
-                let joined = act.s.artwork_url.take();
+        local(async {
+            let actor = idle_actor("art-join", Some(IpAddr::from([127, 0, 0, 1])));
+            let (joined, reconnected) = actor
+                .send(Run(|act: &mut AppleTvActor| {
+                    let fetch = |act: &AppleTvActor| ArtworkFetch {
+                        mrp_gen: act.mrp_gen,
+                        seq: act.artwork_seq,
+                        id: Some("art".into()),
+                        item: act.s.item_seq,
+                        item_key: act.s.item_key(),
+                        keyed: true,
+                    };
+                    let image = || Ok(Some((Bytes::from_static(b"png"), Some("image/png".into()))));
+                    act.s.title = Some("Movie".into());
+                    act.s.item_seq = 2;
+                    let running = fetch(act);
+                    let generation = act.generation;
+                    let link = Link::Missing {
+                        added: "Companion",
+                        keep_companion: false,
+                        keep_mrp: true,
+                    };
+                    assert_eq!(generation + 1, act.count_handle(link, true));
+                    act.artwork_fetched(running, image());
+                    let joined = act.s.artwork_url.take();
 
-                let running = fetch(act);
-                let link = Link::New {
-                    via: "test",
-                    join: None,
-                };
-                act.count_handle(link, true);
-                act.artwork_fetched(running, image());
-                (joined, act.s.artwork_url.clone())
-            }))
-            .await
-            .expect("send");
-        let joined = joined.expect("image used");
-        assert!(
-            joined.starts_with("http://127.0.0.1:0/artwork/"),
-            "{joined}"
-        );
-        assert_eq!(None, reconnected, "older MRP connection");
+                    let running = fetch(act);
+                    let link = Link::New {
+                        via: "test",
+                        join: None,
+                    };
+                    act.count_handle(link, true);
+                    act.artwork_fetched(running, image());
+                    (joined, act.s.artwork_url.clone())
+                }))
+                .await
+                .expect("send");
+            let joined = joined.expect("image used");
+            assert!(
+                joined.starts_with("http://127.0.0.1:0/artwork/"),
+                "{joined}"
+            );
+            assert_eq!(None, reconnected, "older MRP connection");
+        })
+        .await;
     }
 
     /// An MRP device error with `code` (1 to 127), as decoded from an answer of the Apple TV.
@@ -567,260 +576,278 @@ mod tests {
 
     /// The answer that no app plays keeps the shown image and its URL, also where an answer
     /// without image clears both.
-    #[actix::test]
+    #[tokio::test]
     async fn no_player_answer_keeps_the_image() {
-        let actor = idle_actor("art-no-player", None);
-        let (kept, cleared) = actor
-            .send(Run(|act: &mut AppleTvActor| {
-                let mut run = |result| {
-                    act.s.artwork_url = Some("http://shown".into());
-                    act.shown_file = Some("art.png".into());
-                    // The image belongs to an older item, and no rule keeps it.
+        local(async {
+            let actor = idle_actor("art-no-player", None);
+            let (kept, cleared) = actor
+                .send(Run(|act: &mut AppleTvActor| {
+                    let mut run = |result| {
+                        act.s.artwork_url = Some("http://shown".into());
+                        act.shown_file = Some("art.png".into());
+                        // The image belongs to an older item, and no rule keeps it.
+                        act.s.item_seq = 2;
+                        act.s.artwork_item = 1;
+                        assert_eq!(None, act.s.prev_item_lasted);
+                        let fetch = ArtworkFetch {
+                            mrp_gen: act.mrp_gen,
+                            seq: act.artwork_seq,
+                            id: None,
+                            item: act.s.item_seq,
+                            item_key: act.s.item_key(),
+                            keyed: true,
+                        };
+                        assert_eq!(None, act.cached_art(fetch.item_key));
+                        act.artwork_fetched(fetch, result);
+                        (act.s.artwork_url.clone(), act.shown_file.clone())
+                    };
+                    (run(Err(device_error(35))), run(Ok(None)))
+                }))
+                .await
+                .expect("send");
+            assert_eq!((Some("http://shown".into()), Some("art.png".into())), kept);
+            assert_eq!((None, None), cleared);
+        })
+        .await;
+    }
+
+    /// A failed fetch shows the image seen before for this item.
+    #[tokio::test]
+    async fn fetch_error_shows_the_cached_image() {
+        local(async {
+            let actor = idle_actor("art-error-cache", Some(IpAddr::from([127, 0, 0, 1])));
+            let (name, url, shown) = actor
+                .send(Run(|act: &mut AppleTvActor| {
+                    act.s.title = Some("Movie".into());
                     act.s.item_seq = 2;
+                    let key = act.s.item_key();
+                    let name =
+                        act.ctx
+                            .artwork
+                            .save(&act.key, "art", Some("image/png"), Bytes::new());
+                    act.item_art.remember(key, name.clone());
+                    act.s.artwork_url = Some("http://old".into());
+                    act.shown_file = Some("old.png".into());
                     act.s.artwork_item = 1;
-                    assert_eq!(None, act.s.prev_item_lasted);
                     let fetch = ArtworkFetch {
                         mrp_gen: act.mrp_gen,
                         seq: act.artwork_seq,
                         id: None,
-                        item: act.s.item_seq,
-                        item_key: act.s.item_key(),
+                        item: 2,
+                        item_key: key,
                         keyed: true,
                     };
-                    assert_eq!(None, act.cached_art(fetch.item_key));
-                    act.artwork_fetched(fetch, result);
-                    (act.s.artwork_url.clone(), act.shown_file.clone())
-                };
-                (run(Err(device_error(35))), run(Ok(None)))
-            }))
-            .await
-            .expect("send");
-        assert_eq!((Some("http://shown".into()), Some("art.png".into())), kept);
-        assert_eq!((None, None), cleared);
-    }
-
-    /// A failed fetch shows the image seen before for this item.
-    #[actix::test]
-    async fn fetch_error_shows_the_cached_image() {
-        let actor = idle_actor("art-error-cache", Some(IpAddr::from([127, 0, 0, 1])));
-        let (name, url, shown) = actor
-            .send(Run(|act: &mut AppleTvActor| {
-                act.s.title = Some("Movie".into());
-                act.s.item_seq = 2;
-                let key = act.s.item_key();
-                let name = act
-                    .ctx
-                    .artwork
-                    .save(&act.key, "art", Some("image/png"), Bytes::new());
-                act.item_art.remember(key, name.clone());
-                act.s.artwork_url = Some("http://old".into());
-                act.shown_file = Some("old.png".into());
-                act.s.artwork_item = 1;
-                let fetch = ArtworkFetch {
-                    mrp_gen: act.mrp_gen,
-                    seq: act.artwork_seq,
-                    id: None,
-                    item: 2,
-                    item_key: key,
-                    keyed: true,
-                };
-                act.artwork_fetched(fetch, Err(ratv::Error::Closed));
-                (name, act.s.artwork_url.clone(), act.shown_file.clone())
-            }))
-            .await
-            .expect("send");
-        let url = url.expect("cached image shown");
-        assert!(url.ends_with(&*name), "{url}");
-        assert_eq!(Some(name), shown);
+                    act.artwork_fetched(fetch, Err(ratv::Error::Closed));
+                    (name, act.s.artwork_url.clone(), act.shown_file.clone())
+                }))
+                .await
+                .expect("send");
+            let url = url.expect("cached image shown");
+            assert!(url.ends_with(&*name), "{url}");
+            assert_eq!(Some(name), shown);
+        })
+        .await;
     }
 
     /// A failed fetch without an image seen before clears the image of an older item and keeps
     /// the image of this item.
-    #[actix::test]
+    #[tokio::test]
     async fn fetch_error_clears_the_older_image() {
-        let actor = idle_actor("art-error", None);
-        let (older, same) = actor
-            .send(Run(|act: &mut AppleTvActor| {
-                let mut run = |artwork_item| {
-                    act.s.artwork_url = Some("http://shown".into());
-                    act.shown_file = Some("art.png".into());
-                    act.s.item_seq = 2;
-                    act.s.artwork_item = artwork_item;
-                    assert_eq!(None, act.s.prev_item_lasted);
-                    let fetch = ArtworkFetch {
-                        mrp_gen: act.mrp_gen,
-                        seq: act.artwork_seq,
-                        id: None,
-                        item: act.s.item_seq,
-                        item_key: act.s.item_key(),
-                        keyed: true,
+        local(async {
+            let actor = idle_actor("art-error", None);
+            let (older, same) = actor
+                .send(Run(|act: &mut AppleTvActor| {
+                    let mut run = |artwork_item| {
+                        act.s.artwork_url = Some("http://shown".into());
+                        act.shown_file = Some("art.png".into());
+                        act.s.item_seq = 2;
+                        act.s.artwork_item = artwork_item;
+                        assert_eq!(None, act.s.prev_item_lasted);
+                        let fetch = ArtworkFetch {
+                            mrp_gen: act.mrp_gen,
+                            seq: act.artwork_seq,
+                            id: None,
+                            item: act.s.item_seq,
+                            item_key: act.s.item_key(),
+                            keyed: true,
+                        };
+                        assert_eq!(None, act.cached_art(fetch.item_key));
+                        act.artwork_fetched(fetch, Err(ratv::Error::Closed));
+                        (act.s.artwork_url.clone(), act.shown_file.clone())
                     };
-                    assert_eq!(None, act.cached_art(fetch.item_key));
-                    act.artwork_fetched(fetch, Err(ratv::Error::Closed));
-                    (act.s.artwork_url.clone(), act.shown_file.clone())
-                };
-                (run(1), run(2))
-            }))
-            .await
-            .expect("send");
-        assert_eq!((None, None), older);
-        assert_eq!((Some("http://shown".into()), Some("art.png".into())), same);
+                    (run(1), run(2))
+                }))
+                .await
+                .expect("send");
+            assert_eq!((None, None), older);
+            assert_eq!((Some("http://shown".into()), Some("art.png".into())), same);
+        })
+        .await;
     }
 
-    #[actix::test]
+    #[tokio::test]
     async fn cached_image_without_url_clears_the_older_image() {
-        let actor = idle_actor("art-no-url", None);
-        let (dirty, url) = actor
-            .send(Run(|act: &mut AppleTvActor| {
-                // No local address for the artwork URL.
-                act.cfg.address = None;
-                act.s.title = Some("Movie".into());
-                act.s.item_seq = 2;
-                let key = act.s.item_key();
-                let name = act
-                    .ctx
-                    .artwork
-                    .save(&act.key, "art", Some("image/png"), Bytes::new());
-                act.item_art.remember(key, name);
-                act.s.artwork_url = Some("http://old".into());
-                act.s.artwork_item = 1;
-                let dirty = act.wait_for_mrp_artwork(true, 2, key);
-                assert!(act.artwork_after_mrp);
-                (dirty, act.s.artwork_url.clone())
-            }))
-            .await
-            .expect("send");
-        assert_eq!((Dirty::ARTWORK, None), (dirty, url));
-
-        let (older, current) = actor
-            .send(Run(|act: &mut AppleTvActor| {
-                let mut run = |url: &str, artwork_item| {
-                    act.s.artwork_url = Some(url.into());
-                    act.s.artwork_item = artwork_item;
-                    let dirty = act.save_artwork("art", None, Bytes::new(), (2, 7));
+        local(async {
+            let actor = idle_actor("art-no-url", None);
+            let (dirty, url) = actor
+                .send(Run(|act: &mut AppleTvActor| {
+                    // No local address for the artwork URL.
+                    act.cfg.address = None;
+                    act.s.title = Some("Movie".into());
+                    act.s.item_seq = 2;
+                    let key = act.s.item_key();
+                    let name =
+                        act.ctx
+                            .artwork
+                            .save(&act.key, "art", Some("image/png"), Bytes::new());
+                    act.item_art.remember(key, name);
+                    act.s.artwork_url = Some("http://old".into());
+                    act.s.artwork_item = 1;
+                    let dirty = act.wait_for_mrp_artwork(true, 2, key);
+                    assert!(act.artwork_after_mrp);
                     (dirty, act.s.artwork_url.clone())
-                };
-                (
-                    // An image of an older item is cleared.
-                    run("http://old", 1),
-                    // A CDN URL of this item stays.
-                    run("https://cdn", 2),
-                )
-            }))
-            .await
-            .expect("send");
-        assert_eq!((Dirty::ARTWORK, None), older);
-        assert_eq!((Dirty::NONE, Some("https://cdn".into())), current);
+                }))
+                .await
+                .expect("send");
+            assert_eq!((Dirty::ARTWORK, None), (dirty, url));
+
+            let (older, current) = actor
+                .send(Run(|act: &mut AppleTvActor| {
+                    let mut run = |url: &str, artwork_item| {
+                        act.s.artwork_url = Some(url.into());
+                        act.s.artwork_item = artwork_item;
+                        let dirty = act.save_artwork("art", None, Bytes::new(), (2, 7));
+                        (dirty, act.s.artwork_url.clone())
+                    };
+                    (
+                        // An image of an older item is cleared.
+                        run("http://old", 1),
+                        // A CDN URL of this item stays.
+                        run("https://cdn", 2),
+                    )
+                }))
+                .await
+                .expect("send");
+            assert_eq!((Dirty::ARTWORK, None), older);
+            assert_eq!((Dirty::NONE, Some("https://cdn".into())), current);
+        })
+        .await;
     }
 
-    #[actix::test]
+    #[tokio::test]
     async fn new_remote_address_rebuilds_the_artwork_url() {
-        let actor = idle_actor("art-remote", None);
-        let url = |actor: &Addr<AppleTvActor>| {
-            actor.send(Run(|act: &mut AppleTvActor| act.s.artwork_url.clone()))
-        };
-        actor
-            .send(Run(|act: &mut AppleTvActor| {
-                act.cfg.address = None;
-                act.s.state = Some(PlaybackState::Playing);
-                act.s.artwork_fetch = true;
-                act.s.title = Some("Movie".into());
-                act.s.item_seq = 1;
-                let key = act.s.item_key();
-                let name = act
-                    .ctx
-                    .artwork
-                    .save(&act.key, "art", Some("image/png"), Bytes::new());
-                act.item_art.remember(key, name.clone());
-                // No address yet: the image could not be shown.
-                assert!(!act.show_file(name, 1));
-                assert!(act.ctx.set_remote_ip(IpAddr::from([192, 0, 2, 20])));
-            }))
-            .await
-            .expect("send");
-        actor.send(RemoteAddressChanged).await.expect("send");
-        let first = url(&actor)
-            .await
-            .expect("send")
-            .expect("cached image shown");
-        assert!(first.starts_with("http://192.0.2.20:0/artwork/"), "{first}");
+        local(async {
+            let actor = idle_actor("art-remote", None);
+            let url = |actor: &DeviceAddr| {
+                actor.send(Run(|act: &mut AppleTvActor| act.s.artwork_url.clone()))
+            };
+            actor
+                .send(Run(|act: &mut AppleTvActor| {
+                    act.cfg.address = None;
+                    act.s.state = Some(PlaybackState::Playing);
+                    act.s.artwork_fetch = true;
+                    act.s.title = Some("Movie".into());
+                    act.s.item_seq = 1;
+                    let key = act.s.item_key();
+                    let name =
+                        act.ctx
+                            .artwork
+                            .save(&act.key, "art", Some("image/png"), Bytes::new());
+                    act.item_art.remember(key, name.clone());
+                    // No address yet: the image could not be shown.
+                    assert!(!act.show_file(name, 1));
+                    assert!(act.ctx.set_remote_ip(IpAddr::from([192, 0, 2, 20])));
+                }))
+                .await
+                .expect("send");
+            actor.send(RemoteAddressChanged).await.expect("send");
+            let first = url(&actor)
+                .await
+                .expect("send")
+                .expect("cached image shown");
+            assert!(first.starts_with("http://192.0.2.20:0/artwork/"), "{first}");
 
-        actor
-            .send(Run(|act: &mut AppleTvActor| {
-                // The shown image keeps its item and its kept flag.
-                act.s.artwork_item = 0;
-                act.s.artwork_kept = true;
-                assert!(act.ctx.set_remote_ip(IpAddr::from([192, 0, 2, 21])));
-            }))
-            .await
-            .expect("send");
-        actor.send(RemoteAddressChanged).await.expect("send");
-        let (second, item, kept) = actor
-            .send(Run(|act: &mut AppleTvActor| {
-                let s = &act.s;
-                (s.artwork_url.clone(), s.artwork_item, s.artwork_kept)
-            }))
-            .await
-            .expect("send");
-        let second = second.expect("image");
-        assert!(
-            second.starts_with("http://192.0.2.21:0/artwork/"),
-            "{second}"
-        );
-        assert_eq!((0, true), (item, kept));
+            actor
+                .send(Run(|act: &mut AppleTvActor| {
+                    // The shown image keeps its item and its kept flag.
+                    act.s.artwork_item = 0;
+                    act.s.artwork_kept = true;
+                    assert!(act.ctx.set_remote_ip(IpAddr::from([192, 0, 2, 21])));
+                }))
+                .await
+                .expect("send");
+            actor.send(RemoteAddressChanged).await.expect("send");
+            let (second, item, kept) = actor
+                .send(Run(|act: &mut AppleTvActor| {
+                    let s = &act.s;
+                    (s.artwork_url.clone(), s.artwork_item, s.artwork_kept)
+                }))
+                .await
+                .expect("send");
+            let second = second.expect("image");
+            assert!(
+                second.starts_with("http://192.0.2.21:0/artwork/"),
+                "{second}"
+            );
+            assert_eq!((0, true), (item, kept));
 
-        // A device URL is not a file of the driver: it stays.
-        actor
-            .send(Run(|act: &mut AppleTvActor| {
-                act.shown_file = None;
-                act.s.artwork_url = Some("https://cdn.example/a.jpg".into());
-                assert!(act.ctx.set_remote_ip(IpAddr::from([192, 0, 2, 22])));
-            }))
-            .await
-            .expect("send");
-        actor.send(RemoteAddressChanged).await.expect("send");
-        let cdn = url(&actor).await.expect("send");
-        assert_eq!(Some("https://cdn.example/a.jpg".into()), cdn);
+            // A device URL is not a file of the driver: it stays.
+            actor
+                .send(Run(|act: &mut AppleTvActor| {
+                    act.shown_file = None;
+                    act.s.artwork_url = Some("https://cdn.example/a.jpg".into());
+                    assert!(act.ctx.set_remote_ip(IpAddr::from([192, 0, 2, 22])));
+                }))
+                .await
+                .expect("send");
+            actor.send(RemoteAddressChanged).await.expect("send");
+            let cdn = url(&actor).await.expect("send");
+            assert_eq!(Some("https://cdn.example/a.jpg".into()), cdn);
 
-        // An IPv4 address that comes as IPv6 is stored as IPv4.
-        actor
-            .send(Run(|act: &mut AppleTvActor| {
-                let mapped = |ip: Ipv4Addr| IpAddr::V6(ip.to_ipv6_mapped());
-                let lan = Ipv4Addr::new(192, 0, 2, 23);
-                assert!(act.ctx.set_remote_ip(mapped(lan)));
-                assert_eq!(Some(IpAddr::V4(lan)), act.ctx.remote_ip());
-                assert!(!act.ctx.set_remote_ip(IpAddr::V4(lan)), "same address");
-                assert!(
-                    !act.ctx.set_remote_ip(mapped(Ipv4Addr::LOCALHOST)),
-                    "loopback"
-                );
-            }))
-            .await
-            .expect("send");
+            // An IPv4 address that comes as IPv6 is stored as IPv4.
+            actor
+                .send(Run(|act: &mut AppleTvActor| {
+                    let mapped = |ip: Ipv4Addr| IpAddr::V6(ip.to_ipv6_mapped());
+                    let lan = Ipv4Addr::new(192, 0, 2, 23);
+                    assert!(act.ctx.set_remote_ip(mapped(lan)));
+                    assert_eq!(Some(IpAddr::V4(lan)), act.ctx.remote_ip());
+                    assert!(!act.ctx.set_remote_ip(IpAddr::V4(lan)), "same address");
+                    assert!(
+                        !act.ctx.set_remote_ip(mapped(Ipv4Addr::LOCALHOST)),
+                        "loopback"
+                    );
+                }))
+                .await
+                .expect("send");
+        })
+        .await;
     }
 
-    #[actix::test]
+    #[tokio::test]
     async fn listen_address_ignores_the_remote_address() {
-        let actor = idle_actor("art-listen", Some(IpAddr::from([192, 0, 2, 9])));
-        let url = actor
-            .send(Run(|act: &mut AppleTvActor| {
-                let name = act
-                    .ctx
-                    .artwork
-                    .save(&act.key, "art", Some("image/png"), Bytes::new());
-                assert!(act.show_file(name, 1));
-                assert!(act.ctx.set_remote_ip(IpAddr::from([192, 0, 2, 20])));
-                act.s.artwork_url.clone()
-            }))
-            .await
-            .expect("send");
-        actor.send(RemoteAddressChanged).await.expect("send");
-        let after = actor
-            .send(Run(|act: &mut AppleTvActor| act.s.artwork_url.clone()))
-            .await
-            .expect("send");
-        assert_eq!(url, after);
-        let url = url.expect("image");
-        assert!(url.starts_with("http://192.0.2.9:0/artwork/"), "{url}");
+        local(async {
+            let actor = idle_actor("art-listen", Some(IpAddr::from([192, 0, 2, 9])));
+            let url = actor
+                .send(Run(|act: &mut AppleTvActor| {
+                    let name =
+                        act.ctx
+                            .artwork
+                            .save(&act.key, "art", Some("image/png"), Bytes::new());
+                    assert!(act.show_file(name, 1));
+                    assert!(act.ctx.set_remote_ip(IpAddr::from([192, 0, 2, 20])));
+                    act.s.artwork_url.clone()
+                }))
+                .await
+                .expect("send");
+            actor.send(RemoteAddressChanged).await.expect("send");
+            let after = actor
+                .send(Run(|act: &mut AppleTvActor| act.s.artwork_url.clone()))
+                .await
+                .expect("send");
+            assert_eq!(url, after);
+            let url = url.expect("image");
+            assert!(url.starts_with("http://192.0.2.9:0/artwork/"), "{url}");
+        })
+        .await;
     }
 }

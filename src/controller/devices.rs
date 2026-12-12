@@ -6,14 +6,14 @@
 use crate::config_store::{DeviceConfig, sort_list_order};
 use crate::controller::{Controller, R2AudioChunkMsg, R2RequestMsg, SendWsMessage, response_text};
 use crate::device::{
-    AppleTvActor, AudioChunk, Browse, Command, Connect, DeviceCache, DeviceEvent, DeviceStatus,
-    Disconnect, Reply, Stop, UpdateConfig,
+    AppleTvActor, AudioChunk, Browse, Command, Connect, DeviceAddr, DeviceCache, DeviceEvent,
+    DeviceStatus, Disconnect, Reply, Stop, UpdateConfig,
 };
 use crate::entities::{self, EntityKind, media_player};
 use crate::errors::ServiceError;
 use crate::logging::RemoteText;
 use crate::util::{DeserializeMsgData, return_fut_err};
-use actix::{Actor, Addr, AsyncContext, Context, Handler, Message, ResponseFuture, SpawnHandle};
+use actix::{AsyncContext, Context, Handler, Message, ResponseFuture, SpawnHandle, StreamHandler};
 use bytestring::ByteString;
 use log::{Level, debug, info, log, warn};
 use serde::Serialize;
@@ -129,7 +129,7 @@ pub(super) struct HeldStates {
 /// One configured Apple TV.
 pub(super) struct Device {
     pub cfg: DeviceConfig,
-    pub addr: Addr<AppleTvActor>,
+    pub addr: DeviceAddr,
     pub status: DeviceStatus,
     /// An awake Remote uses the device. Set by [`Controller::update_connections`].
     pub wanted: bool,
@@ -142,7 +142,7 @@ pub(super) struct Device {
 
 impl Device {
     /// A device that is not connected and not used.
-    pub const fn new(cfg: DeviceConfig, addr: Addr<AppleTvActor>) -> Self {
+    pub const fn new(cfg: DeviceConfig, addr: DeviceAddr) -> Self {
         Self {
             cfg,
             addr,
@@ -191,19 +191,14 @@ const fn connection_message(want: bool, was_wanted: bool, trigger: Trigger) -> O
 
 impl Controller {
     /// Start the actor of a device. `cache` holds the saved lists, or empty lists.
-    pub(super) fn add_device(
-        &mut self,
-        cfg: DeviceConfig,
-        cache: DeviceCache,
-        ctx: &Context<Self>,
-    ) {
+    pub(super) fn add_device(&mut self, cfg: DeviceConfig, cache: DeviceCache) {
         let key: Arc<str> = cfg.key.as_str().into();
         let addr = AppleTvActor::new(
             key.clone(),
             cfg.clone(),
             cache,
             self.device_ctx.clone(),
-            ctx.address().recipient(),
+            self.device_events.clone(),
         )
         .start();
         // Remove first: `insert` keeps the old key, and events are matched by the key instance.
@@ -706,8 +701,7 @@ impl Controller {
         let reply = (kind == EntityKind::VoiceAssistant).then_some(Reply { ws_id, req_id });
         let answered = reply.is_some();
         // Queued now, so a `voice_start` reaches the device before the audio that follows it.
-        // `addr` is a new clone, and a new address never waits: `send` queues the command at
-        // once, also when the mailbox is full.
+        // `send` queues the command at once: the channel of the device has no limit.
         let request = addr.send(Command {
             kind,
             cmd_id: command.cmd_id,
@@ -718,7 +712,7 @@ impl Controller {
         Box::pin(async move {
             let result = request
                 .await
-                .unwrap_or_else(|e| Err(ServiceError::from_device_mailbox(e)));
+                .unwrap_or_else(|e| Err(ServiceError::from_device_stopped(e)));
             if let Err(e) = result {
                 if let Some(session) = voice_session {
                     controller.do_send(EndVoiceSession(session));
@@ -760,15 +754,12 @@ impl Controller {
                     paging: data.paging.unwrap_or_default(),
                 })
                 .await
-                .map_err(ServiceError::from_device_mailbox)??;
+                .map_err(ServiceError::from_device_stopped)??;
             Ok(Some(WsMessage::response(req_id, resp_msg, result).into()))
         })
     }
 
-    fn device_for(
-        &self,
-        entity_id: &str,
-    ) -> Result<(Addr<AppleTvActor>, EntityKind), ServiceError> {
+    fn device_for(&self, entity_id: &str) -> Result<(DeviceAddr, EntityKind), ServiceError> {
         let (key, kind) = EntityKind::parse(entity_id).ok_or_else(|| {
             ServiceError::NotFound(format!("Unknown entity: {}", RemoteText(entity_id)))
         })?;
@@ -1173,10 +1164,19 @@ fn command_answer(
     Ok(Some(command_sent(req_id)))
 }
 
-impl Handler<DeviceEvent> for Controller {
-    type Result = ();
-
+/// The device events of all device actors, in the order they were sent. See
+/// [`Controller::device_events`].
+impl StreamHandler<DeviceEvent> for Controller {
     fn handle(&mut self, msg: DeviceEvent, ctx: &mut Self::Context) {
+        self.handle_device_event(msg, ctx);
+    }
+
+    /// Does not come: the controller keeps a sender.
+    fn finished(&mut self, _: &mut Self::Context) {}
+}
+
+impl Controller {
+    fn handle_device_event(&mut self, msg: DeviceEvent, ctx: &mut Context<Self>) {
         if let DeviceEvent::Changes { key, .. }
         | DeviceEvent::Config { key, .. }
         | DeviceEvent::Status { key, .. }
@@ -2115,9 +2115,9 @@ mod tests {
         use crate::controller::{
             Controller, R2EventMsg, R2RequestMsg, R2Session, R2SessionDisconnect,
         };
-        use crate::device::{AppleTvActor, DeviceCache, DeviceEvent, DeviceStatus};
+        use crate::device::{DeviceAddr, DeviceCache, DeviceEvent, DeviceStatus};
         use crate::entities::EntityKind;
-        use actix::{Actor, AsyncContext, Context, Handler};
+        use actix::{Actor, Context, Handler};
         use serde_json::{Value, json};
         use std::sync::Arc;
         use std::time::Duration;
@@ -2133,7 +2133,7 @@ mod tests {
                 key: key.into(),
                 ..device()
             };
-            let addr = Context::<AppleTvActor>::new().address();
+            let addr = DeviceAddr::closed();
             controller
                 .devices
                 .insert(key.into(), Device::new(cfg, addr));
@@ -2216,7 +2216,7 @@ mod tests {
             });
             for _ in 0..2 {
                 let event = states(&controller, &[PLAYER], &attrs);
-                controller.handle(event, &mut ctx);
+                controller.handle_device_event(event, &mut ctx);
             }
             let got = got(&remote).await;
             assert_eq!(2, got.len(), "{got:?}");
@@ -2242,30 +2242,30 @@ mod tests {
             controller.hold_states("a".into(), 7, "entity_states", &mut ctx);
 
             let event = status(&controller, DeviceStatus::Connecting);
-            controller.handle(event, &mut ctx);
+            controller.handle_device_event(event, &mut ctx);
             let event = status(&controller, DeviceStatus::Connected);
-            controller.handle(event, &mut ctx);
+            controller.handle_device_event(event, &mut ctx);
             let event = states(&controller, &ids[..1], &json!({ "state": "ON" }));
-            controller.handle(event, &mut ctx);
+            controller.handle_device_event(event, &mut ctx);
             assert!(
                 controller.waits_for_states("a"),
                 "not the end of the connect"
             );
             assert_eq!(1, controller.held_states.len());
             let event = states(&controller, &ids[1..], &json!({ "state": "ON" }));
-            controller.handle(event, &mut ctx);
+            controller.handle_device_event(event, &mut ctx);
             assert_eq!(1, controller.held_states.len());
             assert!(!controller.sessions["a"].states_read, "not answered");
             assert_eq!(Vec::<Value>::new(), got(&remote).await, "no event");
             let event = settled(&controller);
-            controller.handle(event, &mut ctx);
+            controller.handle_device_event(event, &mut ctx);
             assert!(!controller.waits_for_states("a"));
             assert!(controller.held_states.is_empty());
             assert!(controller.sessions["a"].states_read);
 
             // The answer has the new states, and no event came for them.
             let event = states(&controller, &ids[..1], &json!({ "state": "PLAYING" }));
-            controller.handle(event, &mut ctx);
+            controller.handle_device_event(event, &mut ctx);
             let got = got(&remote).await;
             assert_eq!(2, got.len(), "{got:?}");
             assert_eq!(json!(7), got[0]["req_id"]);
@@ -2287,9 +2287,9 @@ mod tests {
             let remote = subscribed_remote(&mut controller, "a", &[SELECT]);
             controller.hold_states("a".into(), 7, "entity_states", &mut ctx);
             let event = status(&controller, DeviceStatus::Connecting);
-            controller.handle(event, &mut ctx);
+            controller.handle_device_event(event, &mut ctx);
             let event = status(&controller, DeviceStatus::Disconnected);
-            controller.handle(event, &mut ctx);
+            controller.handle_device_event(event, &mut ctx);
             assert_eq!(
                 1,
                 controller.held_states.len(),
@@ -2297,7 +2297,7 @@ mod tests {
             );
             assert_eq!(Vec::<Value>::new(), got(&remote).await);
             let event = settled(&controller);
-            controller.handle(event, &mut ctx);
+            controller.handle_device_event(event, &mut ctx);
             assert!(controller.held_states.is_empty());
             let got = got(&remote).await;
             assert_eq!(1, got.len(), "{got:?}");
@@ -2321,15 +2321,15 @@ mod tests {
                 DeviceStatus::Connected,
             ] {
                 let event = status(&controller, step);
-                controller.handle(event, &mut ctx);
+                controller.handle_device_event(event, &mut ctx);
                 assert_eq!(1, controller.held_states.len(), "{step:?}");
             }
             let event = states(&controller, &ids, &json!({ "state": "ON" }));
-            controller.handle(event, &mut ctx);
+            controller.handle_device_event(event, &mut ctx);
             assert_eq!(1, controller.held_states.len());
             assert_eq!(Vec::<Value>::new(), got(&remote).await);
             let event = settled(&controller);
-            controller.handle(event, &mut ctx);
+            controller.handle_device_event(event, &mut ctx);
             let got = got(&remote).await;
             assert_eq!(1, got.len(), "{got:?}");
             assert_eq!("ON", got[0]["msg_data"][0]["attributes"]["state"]);
@@ -2394,7 +2394,7 @@ mod tests {
             let remote = subscribed_remote(&mut controller, "a", &ids);
             controller.hold_states("a".into(), 7, "entity_states", &mut ctx);
             let event = states(&controller, &ids, &json!({ "state": "ON" }));
-            controller.handle(event, &mut ctx);
+            controller.handle_device_event(event, &mut ctx);
             assert_eq!(Vec::<Value>::new(), got(&remote).await, "no event");
             let id = controller.held_states[0].id;
             controller.states_wait_over(id, &mut ctx);
@@ -2448,7 +2448,7 @@ mod tests {
             assert!(!settling(&controller, "A"));
             assert_eq!(1, controller.held_states.len());
             let event = settled(&controller);
-            controller.handle(event, &mut ctx);
+            controller.handle_device_event(event, &mut ctx);
             assert_eq!(1, controller.held_states.len(), "only the timer answers");
             assert_eq!(Vec::<Value>::new(), got(&remote).await);
             let id = controller.held_states[0].id;
@@ -2509,23 +2509,23 @@ mod tests {
             assert!(settling(&controller, "A"));
             for step in [DeviceStatus::Connecting, DeviceStatus::Connected] {
                 let event = status(&controller, step);
-                controller.handle(event, &mut ctx);
+                controller.handle_device_event(event, &mut ctx);
                 assert!(settling(&controller, "A"), "{step:?}");
             }
             let event = states(&controller, &[SELECT], &json!({ "state": "ON" }));
-            controller.handle(event, &mut ctx);
+            controller.handle_device_event(event, &mut ctx);
             assert!(settling(&controller, "A"));
             // From an actor that was replaced.
-            controller.handle(DeviceEvent::Settled { key: "A".into() }, &mut ctx);
+            controller.handle_device_event(DeviceEvent::Settled { key: "A".into() }, &mut ctx);
             assert!(settling(&controller, "A"));
             let event = settled(&controller);
-            controller.handle(event, &mut ctx);
+            controller.handle_device_event(event, &mut ctx);
             assert!(!settling(&controller, "A"));
             // A connected device starts no connect.
             controller.update_connections(Trigger::Wake);
             assert!(!settling(&controller, "A"));
             let event = status(&controller, DeviceStatus::Disconnected);
-            controller.handle(event, &mut ctx);
+            controller.handle_device_event(event, &mut ctx);
             controller.update_connections(Trigger::Wake);
             assert!(settling(&controller, "A"));
         }
@@ -2548,14 +2548,14 @@ mod tests {
             // A change of the connected device is sent to the held Remote.
             let attrs = json!({ "state": "ON", "current_option": "on" });
             let event = states(&controller, &ids[1..], &attrs);
-            controller.handle(event, &mut ctx);
+            controller.handle_device_event(event, &mut ctx);
             let event = status(&controller, DeviceStatus::Connected);
-            controller.handle(event, &mut ctx);
+            controller.handle_device_event(event, &mut ctx);
             let event = states(&controller, &ids[..1], &attrs);
-            controller.handle(event, &mut ctx);
+            controller.handle_device_event(event, &mut ctx);
             assert_eq!(2, controller.held_states.len());
             let event = settled(&controller);
-            controller.handle(event, &mut ctx);
+            controller.handle_device_event(event, &mut ctx);
             assert!(controller.held_states.is_empty());
 
             let got_a = got(&remote).await;
@@ -2614,7 +2614,7 @@ mod tests {
             assert!(controller.remove_device("A").is_some());
             assert_eq!(1, controller.held_states.len());
             // A late event of the removed actor.
-            controller.handle(old, &mut ctx);
+            controller.handle_device_event(old, &mut ctx);
             assert_eq!(1, controller.held_states.len());
             assert_eq!(Vec::<Value>::new(), got(&remote).await);
             let id = controller.held_states[0].id;
@@ -2642,12 +2642,12 @@ mod tests {
                 key: "A".into(),
                 ..device()
             };
-            controller.add_device(cfg, DeviceCache::default(), &ctx);
+            controller.add_device(cfg, DeviceCache::default());
             assert!(!settling(&controller, "A"), "no connect was asked for");
             assert!(!controller.waits_for_states("a"));
             assert_eq!(1, controller.held_states.len());
             // A late event of the replaced actor.
-            controller.handle(old, &mut ctx);
+            controller.handle_device_event(old, &mut ctx);
             assert_eq!(1, controller.held_states.len());
             assert_eq!(Vec::<Value>::new(), got(&remote).await);
             let id = controller.held_states[0].id;
@@ -2672,7 +2672,7 @@ mod tests {
             controller.unsubscribe("a", Some(&[SELECT.to_owned()]));
             assert!(settling(&controller, "A"));
             let event = settled(&controller);
-            controller.handle(event, &mut ctx);
+            controller.handle_device_event(event, &mut ctx);
             let first = got(&remote).await;
             assert_eq!(1, first.len(), "{first:?}");
             let answer = first[0]["msg_data"].as_array().expect("list");
@@ -2712,7 +2712,7 @@ mod tests {
             controller.subscribe("a", Some(vec![SELECT_B.into()]));
             assert!(settling(&controller, "B"));
             let event = settled(&controller);
-            controller.handle(event, &mut ctx);
+            controller.handle_device_event(event, &mut ctx);
             assert_eq!(
                 1,
                 controller.held_states.len(),
@@ -2720,9 +2720,9 @@ mod tests {
             );
             assert_eq!(Vec::<Value>::new(), got(&remote).await);
             let event = states(&controller, &[SELECT_B], &json!({ "state": "ON" }));
-            controller.handle(event, &mut ctx);
+            controller.handle_device_event(event, &mut ctx);
             let event = settled_of(&controller, "B");
-            controller.handle(event, &mut ctx);
+            controller.handle_device_event(event, &mut ctx);
             assert!(controller.held_states.is_empty());
             let got = got(&remote).await;
             assert_eq!(1, got.len(), "{got:?}");
@@ -2768,11 +2768,11 @@ mod tests {
                 (new, json!({ "x": 1 })),
             ] {
                 let event = states(&controller, &[id], &json!({ "x": 1 }));
-                controller.handle(event, &mut ctx);
+                controller.handle_device_event(event, &mut ctx);
                 assert_eq!(vec![expected], events(&remote, id).await, "{id}");
                 // Nothing changed.
                 let event = states(&controller, &[id], &json!({ "x": 1 }));
-                controller.handle(event, &mut ctx);
+                controller.handle_device_event(event, &mut ctx);
                 assert_eq!(1, events(&remote, id).await.len(), "{id}");
             }
             assert_eq!(map(json!({ "x": 1 })), controller.entities[new]);
@@ -2789,7 +2789,7 @@ mod tests {
         use crate::config_store::tests::device;
         use crate::controller::Controller;
         use crate::controller::test_util::{
-            DeviceAddr, connect, controller, settle, test_dir, wait_stopped,
+            DeviceActor, connect, controller, settle, test_dir, wait_stopped,
         };
         use crate::device::{DeviceCache, DeviceStatus, SaveCacheNow};
         use actix::{Context, Handler, Message, MessageResult};
@@ -2804,17 +2804,13 @@ mod tests {
 
         impl Handler<ReplaceAfterAuthError> for Controller {
             type Result = MessageResult<ReplaceAfterAuthError>;
-            fn handle(
-                &mut self,
-                _: ReplaceAfterAuthError,
-                ctx: &mut Context<Self>,
-            ) -> Self::Result {
+            fn handle(&mut self, _: ReplaceAfterAuthError, _: &mut Context<Self>) -> Self::Result {
                 let cfg = device();
                 let device = self.devices.get_mut(cfg.key.as_str()).expect("device");
                 device.status = DeviceStatus::AuthError;
                 self.update_device_state();
                 let before = self.device_state;
-                self.add_device(cfg, DeviceCache::default(), ctx);
+                self.add_device(cfg, DeviceCache::default());
                 MessageResult((before, self.device_state))
             }
         }
@@ -2860,14 +2856,14 @@ mod tests {
 
         impl Handler<SaveThenStop> for Controller {
             type Result = ();
-            fn handle(&mut self, msg: SaveThenStop, ctx: &mut Context<Self>) {
+            fn handle(&mut self, msg: SaveThenStop, _: &mut Context<Self>) {
                 let cfg = device();
                 let device = self.devices.get(cfg.key.as_str()).expect("device");
                 device.addr.do_send(SaveCacheNow);
                 if msg.remove {
                     self.remove_device(&cfg.key);
                 } else {
-                    self.add_device(cfg, DeviceCache::default(), ctx);
+                    self.add_device(cfg, DeviceCache::default());
                 }
             }
         }
@@ -2886,7 +2882,7 @@ mod tests {
                 .expect("write");
             let controller = controller(name);
             let actor = controller
-                .send(DeviceAddr(cfg.key.clone()))
+                .send(DeviceActor(cfg.key.clone()))
                 .await
                 .expect("send")
                 .expect("actor");
@@ -2928,14 +2924,14 @@ mod tests {
 
         impl Handler<Orders> for Controller {
             type Result = MessageResult<Orders>;
-            fn handle(&mut self, _: Orders, ctx: &mut Context<Self>) -> Self::Result {
+            fn handle(&mut self, _: Orders, _: &mut Context<Self>) -> Self::Result {
                 for (name, key) in [("living room", "B"), ("Kitchen", "A"), ("Living Room", "C")] {
                     let cfg = DeviceConfig {
                         name: name.into(),
                         key: key.into(),
                         ..device()
                     };
-                    self.add_device(cfg, DeviceCache::default(), ctx);
+                    self.add_device(cfg, DeviceCache::default());
                 }
                 let mut entities = [
                     (EntityType::VoiceAssistant, "voice_assistant.A"),

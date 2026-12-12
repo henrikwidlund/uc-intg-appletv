@@ -6,23 +6,23 @@
 use super::playing::POLL_INTERVAL;
 use super::siri::siri_available;
 use super::{
-    AppleTvActor, COMMAND_TIMEOUT_WINDOW, CONNECT_WAIT, CompanionEvent, IntoSpan,
+    AppleTvActor, COMMAND_TIMEOUT_WINDOW, CONNECT_WAIT, CompanionEvent, Ctx, IntoSpan,
     MAX_COMMAND_TIMEOUTS, MISSING_RETRY_STEPS, MRP_JOIN_WAIT, STALL_TIMEOUT, WatchChanged, changes,
-    replace_handle, spawn_stream,
+    replace_handle, spawn_message_stream,
 };
 use crate::config_store::DeviceConfig;
 use crate::device::state::{Dirty, Power};
 use crate::device::{DeviceEvent, DeviceStatus, discovery, pairing_not_valid};
 use crate::errors::network_down;
-use actix::prelude::*;
 use futures::StreamExt;
 use log::{debug, info, warn};
 use ratv::mrp::{NowPlaying, Volume};
 use ratv::{AppleTv, ClientOptions, Endpoints, Protocol};
 use std::net::IpAddr;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::watch;
+use tokio::time::Instant;
 use tokio_stream::wrappers::BroadcastStream;
 
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
@@ -58,7 +58,7 @@ pub(super) enum Link {
 /// Receivers that a command waits on while a connect or the MRP join runs.
 pub(super) struct ConnectWait {
     status: watch::Receiver<DeviceStatus>,
-    mrp_join: watch::Receiver<Option<tokio::time::Instant>>,
+    mrp_join: watch::Receiver<Option<Instant>>,
 }
 
 impl AppleTvActor {
@@ -82,7 +82,7 @@ impl AppleTvActor {
     /// Start the MRP join. Commands wait for it until [`MRP_JOIN_WAIT`] from now.
     fn start_mrp_join(&self) {
         self.mrp_join
-            .send_replace(Some(tokio::time::Instant::now() + MRP_JOIN_WAIT));
+            .send_replace(Some(Instant::now() + MRP_JOIN_WAIT));
     }
 
     /// End the MRP join. Returns `true` if it was running.
@@ -97,7 +97,7 @@ impl AppleTvActor {
         options
     }
 
-    fn connect(&mut self, ctx: &mut Context<Self>) {
+    fn connect(&mut self, ctx: &mut Ctx<Self>) {
         if !self.want
             || matches!(
                 self.status,
@@ -115,19 +115,19 @@ impl AppleTvActor {
         let known = self.endpoints;
         let start = Instant::now();
         let fut = connect_device(known, cfg, options);
-        let handle = ctx.spawn(fut.into_span(self).map(move |(cfg, result), act, ctx| {
-            // A result of an old attempt can still come when the connect ended in the same
-            // mailbox run as the close. What discovery found is valid also for an old attempt.
+        let handle = ctx.spawn(fut.into_span(self), move |(cfg, result), act, ctx| {
+            // What discovery found is valid also for an old attempt.
             if let Some(cfg) = cfg
                 && act.cfg_version == version
             {
                 act.set_config(cfg.clone());
-                act.controller.do_send(DeviceEvent::Config {
+                let _ = act.controller.send(DeviceEvent::Config {
                     key: act.key.clone(),
                     cfg,
                     version,
                 });
             }
+            // The rest of the result of an old attempt is not used.
             if act.attempt != attempt {
                 debug!(
                     "[{}] result of an old connect attempt ignored",
@@ -176,12 +176,12 @@ impl AppleTvActor {
                     act.connect_failed(ctx);
                 }
             }
-        }));
+        });
         self.timers.connect = Some(handle);
     }
 
     /// A connect failed because the pairing is not valid. No connect is tried again by itself.
-    pub(super) fn pairing_failed(&mut self, ctx: &mut Context<Self>) {
+    pub(super) fn pairing_failed(&mut self, ctx: &mut Ctx<Self>) {
         self.endpoints = None;
         self.lost_connection(ctx);
         self.set_status(DeviceStatus::AuthError);
@@ -191,7 +191,7 @@ impl AppleTvActor {
     }
 
     /// A connect failed for another reason. It is tried again later.
-    pub(super) fn connect_failed(&mut self, ctx: &mut Context<Self>) {
+    pub(super) fn connect_failed(&mut self, ctx: &mut Ctx<Self>) {
         self.lost_connection(ctx);
         if self.want {
             self.settled();
@@ -202,7 +202,7 @@ impl AppleTvActor {
     /// Tell the controller that a connect has ended and that the states of that end are sent,
     /// see [`DeviceEvent::Settled`].
     fn settled(&self) {
-        self.controller.do_send(DeviceEvent::Settled {
+        let _ = self.controller.send(DeviceEvent::Settled {
             key: self.key.clone(),
         });
     }
@@ -237,7 +237,7 @@ impl AppleTvActor {
 
     /// Use a new handle. `start` is the start of the connect. While MRP joins, the MRP state
     /// stays as it is.
-    fn on_connected(&mut self, tv: AppleTv, link: Link, start: Instant, ctx: &mut Context<Self>) {
+    fn on_connected(&mut self, tv: AppleTv, link: Link, start: Instant, ctx: &mut Ctx<Self>) {
         let generation = self.count_handle(link, tv.is_open(Protocol::Mrp));
         let now = Instant::now();
         let (join, keep_companion) = self.log_link(link, (now - start).as_millis());
@@ -270,7 +270,7 @@ impl AppleTvActor {
         }
 
         let rx = tv.now_playing();
-        let h = spawn_stream(
+        let h = spawn_message_stream(
             ctx,
             changes(rx.clone(), WatchChanged::NowPlaying(generation)),
         );
@@ -278,7 +278,8 @@ impl AppleTvActor {
         self.np = Some(rx);
         // `volume()` also returns the channel of a closed MRP client.
         if let Some(rx) = tv.volume().filter(|_| tv.is_open(Protocol::Mrp)) {
-            let h = spawn_stream(ctx, changes(rx.clone(), WatchChanged::Volume(generation)));
+            let h =
+                spawn_message_stream(ctx, changes(rx.clone(), WatchChanged::Volume(generation)));
             replace_handle(ctx, &mut self.timers.volume, h);
             self.volume = Some(rx);
         }
@@ -290,7 +291,7 @@ impl AppleTvActor {
                 companion_gen,
                 event: e.ok(),
             });
-            let h = spawn_stream(ctx, events);
+            let h = spawn_message_stream(ctx, events);
             replace_handle(ctx, &mut self.timers.companion, h);
             // ratv decides this once for each Companion connection.
             if !companion.refresh_checks_connection() {
@@ -353,16 +354,15 @@ impl AppleTvActor {
     /// Use now playing and the volume after [`FIRST_STATE_WAIT`], also without data. Without
     /// `np_known`, now playing is used as soon as ratv knows it: it can know it without a change
     /// of the channel, for example when Companion says that nothing plays.
-    pub(super) fn first_state_wait(&mut self, np_known: bool, ctx: &mut Context<Self>) {
+    pub(super) fn first_state_wait(&mut self, np_known: bool, ctx: &mut Ctx<Self>) {
         let generation = self.generation;
         if let Some(old) = self.timers.first_state.take() {
-            ctx.cancel_future(old);
+            ctx.cancel(old);
         }
         if !np_known && let Some(tv) = self.tv.clone() {
             let handle = ctx.spawn(
-                async move { tv.wait_now_playing_known(FIRST_STATE_WAIT).await }
-                    .into_span(self)
-                    .map(move |known, act, ctx| act.first_state_done(generation, known, ctx)),
+                async move { tv.wait_now_playing_known(FIRST_STATE_WAIT).await }.into_span(self),
+                move |known, act, ctx| act.first_state_done(generation, known, ctx),
             );
             self.timers.first_state = Some(handle);
         }
@@ -378,12 +378,7 @@ impl AppleTvActor {
 
     /// End of the wait of [`first_state_wait`](Self::first_state_wait) for `generation`.
     /// Does nothing for an older generation.
-    pub(super) fn first_state_done(
-        &mut self,
-        generation: u64,
-        known: bool,
-        ctx: &mut Context<Self>,
-    ) {
+    pub(super) fn first_state_done(&mut self, generation: u64, known: bool, ctx: &mut Ctx<Self>) {
         if self.generation != generation {
             return;
         }
@@ -405,7 +400,7 @@ impl AppleTvActor {
 
     /// Wait until one of the open protocols closes. When the other protocol is still open, it
     /// stays in use and the closed one is connected again.
-    fn watch_closed(&mut self, ctx: &mut Context<Self>) {
+    fn watch_closed(&mut self, ctx: &mut Ctx<Self>) {
         let Some(tv) = self.tv.clone() else { return };
         let generation = self.generation;
         let fut = async move {
@@ -414,45 +409,43 @@ impl AppleTvActor {
                 .await
                 .unwrap_or((Protocol::Companion, None))
         };
-        let handle = ctx.spawn(
-            fut.into_span(self)
-                .map(move |(protocol, reason), act, ctx| {
-                    if act.generation != generation {
-                        return;
-                    }
-                    act.timers.closed = None;
-                    let open = act.tv.as_ref().is_some_and(|tv| {
-                        tv.is_open(Protocol::Companion) || tv.is_open(Protocol::Mrp)
-                    });
-                    match (&reason, open) {
-                        (Some(e), true) => warn!(
-                            "[{}] {protocol:?} closed: {e}. {}",
-                            act.cfg.name,
-                            lost_features(protocol)
-                        ),
-                        (None, true) => warn!(
-                            "[{}] {protocol:?} closed. {}",
-                            act.cfg.name,
-                            lost_features(protocol)
-                        ),
-                        (Some(e), false) => warn!("[{}] connection closed: {e}", act.cfg.name),
-                        (None, false) => info!("[{}] connection closed", act.cfg.name),
-                    }
-                    if open {
-                        act.protocol_lost(protocol, ctx);
-                    } else {
-                        act.lost_connection(ctx);
-                        act.schedule_reconnect(ctx);
-                    }
-                }),
-        );
+        let handle = ctx.spawn(fut.into_span(self), move |(protocol, reason), act, ctx| {
+            if act.generation != generation {
+                return;
+            }
+            act.timers.closed = None;
+            let open = act
+                .tv
+                .as_ref()
+                .is_some_and(|tv| tv.is_open(Protocol::Companion) || tv.is_open(Protocol::Mrp));
+            match (&reason, open) {
+                (Some(e), true) => warn!(
+                    "[{}] {protocol:?} closed: {e}. {}",
+                    act.cfg.name,
+                    lost_features(protocol)
+                ),
+                (None, true) => warn!(
+                    "[{}] {protocol:?} closed. {}",
+                    act.cfg.name,
+                    lost_features(protocol)
+                ),
+                (Some(e), false) => warn!("[{}] connection closed: {e}", act.cfg.name),
+                (None, false) => info!("[{}] connection closed", act.cfg.name),
+            }
+            if open {
+                act.protocol_lost(protocol, ctx);
+            } else {
+                act.lost_connection(ctx);
+                act.schedule_reconnect(ctx);
+            }
+        });
         self.timers.closed = Some(handle);
     }
 
     /// One protocol closed and the other is still open. Show what is gone and connect it again.
     /// This is not an MRP join: commands do not wait, and the full update clears the MRP fields,
     /// because a lost MRP can stay lost.
-    fn protocol_lost(&mut self, protocol: Protocol, ctx: &mut Context<Self>) {
+    fn protocol_lost(&mut self, protocol: Protocol, ctx: &mut Ctx<Self>) {
         let Some(tv) = &self.tv else { return };
         let mut dirty = Dirty::NONE;
         let siri = siri_available(tv, self.ctx.siri_mode());
@@ -494,7 +487,7 @@ impl AppleTvActor {
     /// the first wait. At once, because after a restart of the device the connect is refused, and
     /// a scan finds the new port in about 2 s. `ep` is used for this try instead of the known
     /// endpoints.
-    pub(super) fn start_missing(&mut self, ep: Option<Endpoints>, ctx: &mut Context<Self>) {
+    pub(super) fn start_missing(&mut self, ep: Option<Endpoints>, ctx: &mut Ctx<Self>) {
         self.missing_step = 0;
         self.schedule_missing(ctx);
         self.retry_missing_at(ep, ctx);
@@ -502,9 +495,9 @@ impl AppleTvActor {
 
     /// Try the missing protocols after the next wait in [`MISSING_RETRY_STEPS`], then again. A
     /// running timer is stopped.
-    pub(super) fn schedule_missing(&mut self, ctx: &mut Context<Self>) {
+    pub(super) fn schedule_missing(&mut self, ctx: &mut Ctx<Self>) {
         if let Some(handle) = self.timers.missing.take() {
-            ctx.cancel_future(handle);
+            ctx.cancel(handle);
         }
         let wait = missing_retry_wait(self.missing_step);
         self.timers.missing = Some(ctx.run_later(wait, |act, ctx| {
@@ -523,7 +516,7 @@ impl AppleTvActor {
     /// keep their state.
     ///
     /// [`Disconnect`]: crate::device::Disconnect
-    pub(super) fn lost_connection(&mut self, ctx: &mut Context<Self>) {
+    pub(super) fn lost_connection(&mut self, ctx: &mut Ctx<Self>) {
         if !self.want {
             self.disconnect(ctx);
             return;
@@ -536,7 +529,7 @@ impl AppleTvActor {
         }
     }
 
-    fn schedule_reconnect(&mut self, ctx: &mut Context<Self>) {
+    fn schedule_reconnect(&mut self, ctx: &mut Ctx<Self>) {
         if !self.want {
             return;
         }
@@ -552,7 +545,7 @@ impl AppleTvActor {
 
     /// Connect again soon while the network is not ready. Returns `false` when the time for this
     /// is over.
-    fn network_retry(&mut self, ctx: &mut Context<Self>) -> bool {
+    fn network_retry(&mut self, ctx: &mut Ctx<Self>) -> bool {
         if !retry_window_open(&mut self.network_retry_end, Instant::now()) {
             warn!("[{}] network not ready", self.cfg.name);
             return false;
@@ -569,7 +562,7 @@ impl AppleTvActor {
     ///
     /// The connection can look open while one protocol does not answer.
     /// Commands that work do not reset the count, because they can use the other protocol.
-    pub(super) fn command_timed_out(&mut self, ctx: &mut Context<Self>) {
+    pub(super) fn command_timed_out(&mut self, ctx: &mut Ctx<Self>) {
         let now = Instant::now();
         if self.command_timeouts.len() == MAX_COMMAND_TIMEOUTS {
             self.command_timeouts.pop_front();
@@ -598,7 +591,7 @@ impl AppleTvActor {
     /// [`Disconnect`], keeps the connection.
     ///
     /// [`Disconnect`]: crate::device::Disconnect
-    pub(super) fn start_connect(&mut self, ctx: &mut Context<Self>) {
+    pub(super) fn start_connect(&mut self, ctx: &mut Ctx<Self>) {
         if !self.want && self.status == DeviceStatus::Connected {
             self.want_again(ctx);
             return;
@@ -609,7 +602,7 @@ impl AppleTvActor {
         }
         if self.status == DeviceStatus::Disconnected {
             if let Some(handle) = self.timers.reconnect.take() {
-                ctx.cancel_future(handle);
+                ctx.cancel(handle);
             }
             self.attempts = 0;
             // A running fast network retry keeps its end, so key presses cannot extend it.
@@ -623,7 +616,7 @@ impl AppleTvActor {
     /// address, pairing or device ids in the wait, connects again with the new values.
     ///
     /// [`Disconnect`]: crate::device::Disconnect
-    pub(super) fn want_again(&mut self, ctx: &mut Context<Self>) {
+    pub(super) fn want_again(&mut self, ctx: &mut Ctx<Self>) {
         self.want = true;
         if self.stale_config {
             self.reconnect_for_config(ctx);
@@ -638,11 +631,11 @@ impl AppleTvActor {
     /// change that does not run yet is not sent (see `run::Start::running`). A voice start from
     /// before that has not started Siri does not start it (see `siri::SiriFlags::closed`). A
     /// reconnect timer from before is stopped.
-    pub(super) fn reconnect_for_config(&mut self, ctx: &mut Context<Self>) {
+    pub(super) fn reconnect_for_config(&mut self, ctx: &mut Ctx<Self>) {
         info!("[{}] configuration changed, reconnecting", self.cfg.name);
         self.disconnects.fetch_add(1, Ordering::Relaxed);
         if let Some(handle) = self.timers.reconnect.take() {
-            ctx.cancel_future(handle);
+            ctx.cancel(handle);
         }
         self.lost_connection(ctx);
         self.attempts = 0;
@@ -657,12 +650,12 @@ impl AppleTvActor {
     /// until it ends, and no fast forward runs yet. The check holds only at the start: a fast
     /// forward that starts after the short wait can end through the new handle after the join.
     /// Later tries, after the join ended, are skipped as above.
-    fn retry_missing(&mut self, ctx: &mut Context<Self>) {
+    fn retry_missing(&mut self, ctx: &mut Ctx<Self>) {
         self.retry_missing_at(None, ctx);
     }
 
     /// [`Self::retry_missing`] with `ep` instead of the known endpoints, if set.
-    fn retry_missing_at(&mut self, ep: Option<Endpoints>, ctx: &mut Context<Self>) {
+    fn retry_missing_at(&mut self, ep: Option<Endpoints>, ctx: &mut Ctx<Self>) {
         // Not while a try runs, or in the wait of a `Disconnect`: the timer goes on, for a
         // `Connect` in the wait.
         if self.missing_running || !self.want {
@@ -714,7 +707,7 @@ impl AppleTvActor {
             let result = tv.connect_missing(&ep, &cfg.credentials, &options).await;
             (changed.then_some(cfg), ep, result)
         };
-        let handle = ctx.spawn(fut.into_span(self).map(move |(cfg, ep, result), act, ctx| {
+        let handle = ctx.spawn(fut.into_span(self), move |(cfg, ep, result), act, ctx| {
             // A newer try needs a new connection, so the slot does not hold the handle of a
             // newer try.
             act.timers.missing_try = None;
@@ -722,7 +715,7 @@ impl AppleTvActor {
                 && act.cfg_version == version
             {
                 act.set_config(cfg.clone());
-                act.controller.do_send(DeviceEvent::Config {
+                let _ = act.controller.send(DeviceEvent::Config {
                     key: act.key.clone(),
                     cfg,
                     version,
@@ -758,13 +751,13 @@ impl AppleTvActor {
                 }
                 Ok(None) => act.missing_network_end = None,
             }
-        }));
+        });
         self.timers.missing_try = Some(handle);
     }
 
     /// MRP did not connect after a connect with Companion only. Show what is missing and clear
     /// the MRP fields of now playing, as a connect without MRP does.
-    fn mrp_join_failed(&mut self, e: &ratv::Error, ctx: &mut Context<Self>) {
+    fn mrp_join_failed(&mut self, e: &ratv::Error, ctx: &mut Ctx<Self>) {
         let Some(tv) = &self.tv else { return };
         warn!(
             "[{}] MRP did not connect: {e}. {}",
@@ -793,7 +786,7 @@ impl AppleTvActor {
     /// Try the missing protocols again soon while the network is not ready, for example right
     /// after wake-up. When the time for this is over, the next try comes from
     /// [`Self::schedule_missing`].
-    fn missing_network_retry(&mut self, ctx: &mut Context<Self>) {
+    fn missing_network_retry(&mut self, ctx: &mut Ctx<Self>) {
         if !retry_window_open(&mut self.missing_network_end, Instant::now()) {
             debug!(
                 "[{}] network not ready, missing protocols are tried again later",
@@ -812,10 +805,10 @@ impl AppleTvActor {
 
     /// Stop connecting the missing protocols after a pairing error. Retries cannot fix the
     /// pairing. The next connect tries again. With `joined`, `mrp_join_failed` has logged it.
-    pub(super) fn stop_missing(&mut self, e: &ratv::Error, joined: bool, ctx: &mut Context<Self>) {
+    pub(super) fn stop_missing(&mut self, e: &ratv::Error, joined: bool, ctx: &mut Ctx<Self>) {
         self.missing_network_end = None;
         if let Some(handle) = self.timers.missing.take() {
-            ctx.cancel_future(handle);
+            ctx.cancel(handle);
         }
         if joined {
             info!("[{}] no more tries until the next connect", self.cfg.name);
@@ -831,7 +824,7 @@ impl AppleTvActor {
     /// Use a handle that has more protocols than the current one. `start` is the start of the
     /// connect. Both handles share the open protocols, so the old one is dropped without close.
     /// Requests and events of a Companion that stays open go on.
-    fn use_handle(&mut self, tv: AppleTv, start: Instant, ctx: &mut Context<Self>) {
+    fn use_handle(&mut self, tv: AppleTv, start: Instant, ctx: &mut Ctx<Self>) {
         let open = |tv: Option<&AppleTv>, p| tv.is_some_and(|tv| tv.is_open(p));
         let old = self.tv.as_ref();
         let keep_companion = open(old, Protocol::Companion) && open(Some(&tv), Protocol::Companion);
@@ -1129,7 +1122,7 @@ fn running_window(end: Option<Instant>, now: Instant) -> Option<Instant> {
 mod tests {
     use super::*;
     use crate::device::Connect;
-    use crate::device::actor::tests::{LONG, Run, Slot, Step, idle_actor, step, task};
+    use crate::device::actor::tests::{LONG, Run, Slot, Step, idle_actor, local, step, task};
     use std::collections::VecDeque;
     use std::net::SocketAddr;
 
@@ -1154,170 +1147,193 @@ mod tests {
         assert_eq!(Some(later + NETWORK_RETRY_TIMEOUT), end);
     }
 
-    #[actix::test]
+    #[tokio::test]
     async fn first_state_wait_stops_on_close_cancel_handle_and_restart() {
-        let actor = idle_actor("first state", None);
-        for (stop, what) in [
-            (Step::Close, "close"),
-            (Step::CancelTimers, "cancel_timers"),
-            (Step::HandleTimers, "a new handle"),
-            (Step::FirstStateWait, "a new wait"),
-        ] {
-            let flag = task(&actor, Slot::FirstState).await;
-            let _ = step(&actor, stop).await;
-            assert!(flag.load(Ordering::Relaxed), "{what} stops the wait");
-        }
+        local(async {
+            let actor = idle_actor("first state", None);
+            for (stop, what) in [
+                (Step::Close, "close"),
+                (Step::CancelTimers, "cancel_timers"),
+                (Step::HandleTimers, "a new handle"),
+                (Step::FirstStateWait, "a new wait"),
+            ] {
+                let flag = task(&actor, Slot::FirstState).await;
+                let _ = step(&actor, stop).await;
+                assert!(flag.load(Ordering::Relaxed), "{what} stops the wait");
+            }
+        })
+        .await;
     }
 
     /// Only `close` stops a running connect and a running try of the missing protocols.
-    #[actix::test]
+    #[tokio::test]
     async fn connect_and_missing_try_stop_only_on_close() {
-        let actor = idle_actor("connect tasks", None);
-        for slot in [Slot::Connect, Slot::MissingTry] {
-            let flag = task(&actor, slot).await;
-            let _ = step(&actor, Step::CancelTimers).await;
-            assert!(!flag.load(Ordering::Relaxed), "cancel_timers keeps it");
-            let _ = step(&actor, Step::HandleTimers).await;
-            assert!(!flag.load(Ordering::Relaxed), "a new handle keeps it");
-            let _ = step(&actor, Step::Close).await;
-            assert!(flag.load(Ordering::Relaxed), "close stops it");
-        }
-        let kept = actor
-            .send(Run(|a: &mut AppleTvActor| {
-                a.timers.connect.is_some() || a.timers.missing_try.is_some()
-            }))
-            .await
-            .expect("send");
-        assert!(!kept, "close clears the handles");
+        local(async {
+            let actor = idle_actor("connect tasks", None);
+            for slot in [Slot::Connect, Slot::MissingTry] {
+                let flag = task(&actor, slot).await;
+                let _ = step(&actor, Step::CancelTimers).await;
+                assert!(!flag.load(Ordering::Relaxed), "cancel_timers keeps it");
+                let _ = step(&actor, Step::HandleTimers).await;
+                assert!(!flag.load(Ordering::Relaxed), "a new handle keeps it");
+                let _ = step(&actor, Step::Close).await;
+                assert!(flag.load(Ordering::Relaxed), "close stops it");
+            }
+            let kept = actor
+                .send(Run(|a: &mut AppleTvActor| {
+                    a.timers.connect.is_some() || a.timers.missing_try.is_some()
+                }))
+                .await
+                .expect("send");
+            assert!(!kept, "close clears the handles");
+        })
+        .await;
     }
 
     /// A connect keeps its handle while it runs, and `close` clears it.
-    #[actix::test]
+    #[tokio::test]
     async fn running_connect_keeps_its_handle_until_close() {
-        let actor = idle_actor("connect-handle", None);
-        let kept = || actor.send(Run(|a: &mut AppleTvActor| a.timers.connect.is_some()));
-        actor.send(Connect).await.expect("send");
-        assert!(kept().await.expect("send"), "connect runs");
-        let _ = step(&actor, Step::Close).await;
-        assert!(!kept().await.expect("send"), "close clears the handle");
+        local(async {
+            let actor = idle_actor("connect-handle", None);
+            let kept = || actor.send(Run(|a: &mut AppleTvActor| a.timers.connect.is_some()));
+            actor.send(Connect).await.expect("send");
+            assert!(kept().await.expect("send"), "connect runs");
+            let _ = step(&actor, Step::Close).await;
+            assert!(!kept().await.expect("send"), "close clears the handle");
+        })
+        .await;
     }
 
     /// `close`, a lost MRP and the end of the first state wait end `mrp_first`.
-    #[actix::test]
+    #[tokio::test(start_paused = true)]
     async fn mrp_first_ends_on_close_mrp_loss_and_first_state_wait() {
-        tokio::time::pause();
-        let actor = idle_actor("mrp-first", None);
-        let set = || actor.send(Run(|act: &mut AppleTvActor| act.mrp_first = true));
-        let get = || actor.send(Run(|act: &mut AppleTvActor| act.mrp_first));
+        local(async {
+            let actor = idle_actor("mrp-first", None);
+            let set = || actor.send(Run(|act: &mut AppleTvActor| act.mrp_first = true));
+            let get = || actor.send(Run(|act: &mut AppleTvActor| act.mrp_first));
 
-        set().await.unwrap();
-        let _ = step(&actor, Step::Close).await;
-        assert!(!get().await.unwrap(), "close");
+            set().await.unwrap();
+            let _ = step(&actor, Step::Close).await;
+            assert!(!get().await.unwrap(), "close");
 
-        set().await.unwrap();
-        actor
-            .send(Run(|act: &mut AppleTvActor| {
-                let _ = act.clear_protocol_state(Protocol::Mrp);
-            }))
-            .await
-            .unwrap();
-        assert!(!get().await.unwrap(), "MRP lost");
+            set().await.unwrap();
+            actor
+                .send(Run(|act: &mut AppleTvActor| {
+                    let _ = act.clear_protocol_state(Protocol::Mrp);
+                }))
+                .await
+                .unwrap();
+            assert!(!get().await.unwrap(), "MRP lost");
 
-        set().await.unwrap();
-        let _ = step(&actor, Step::FirstStateWait).await;
-        // Part of the time check: before the end of `FIRST_STATE_WAIT`.
-        tokio::time::sleep(FIRST_STATE_WAIT / 2).await;
-        assert!(get().await.unwrap(), "the wait runs");
-        // Part of the time check: after the end of `FIRST_STATE_WAIT`.
-        tokio::time::sleep(FIRST_STATE_WAIT).await;
-        assert!(!get().await.unwrap(), "the wait ended");
+            set().await.unwrap();
+            let _ = step(&actor, Step::FirstStateWait).await;
+            // Part of the time check: before the end of `FIRST_STATE_WAIT`.
+            tokio::time::sleep(FIRST_STATE_WAIT / 2).await;
+            assert!(get().await.unwrap(), "the wait runs");
+            // Part of the time check: after the end of `FIRST_STATE_WAIT`.
+            tokio::time::sleep(FIRST_STATE_WAIT).await;
+            assert!(!get().await.unwrap(), "the wait ended");
+        })
+        .await;
     }
 
-    #[actix::test]
+    #[tokio::test]
     async fn first_state_done_ignores_old_generation() {
-        let actor = idle_actor("first state done", None);
-        let _flag = task(&actor, Slot::FirstState).await;
-        let _ = step(&actor, Step::FirstStateDoneOld).await;
-        let kept = actor
-            .send(Run(|a: &mut AppleTvActor| a.timers.first_state.is_some()))
-            .await
-            .expect("send");
-        assert!(kept, "an old wait does not touch the current one");
-        let _ = step(&actor, Step::FirstStateDone).await;
-        let kept = actor
-            .send(Run(|a: &mut AppleTvActor| a.timers.first_state.is_some()))
-            .await
-            .expect("send");
-        assert!(!kept, "the current wait clears its handle");
+        local(async {
+            let actor = idle_actor("first state done", None);
+            let _flag = task(&actor, Slot::FirstState).await;
+            let _ = step(&actor, Step::FirstStateDoneOld).await;
+            let kept = actor
+                .send(Run(|a: &mut AppleTvActor| a.timers.first_state.is_some()))
+                .await
+                .expect("send");
+            assert!(kept, "an old wait does not touch the current one");
+            let _ = step(&actor, Step::FirstStateDone).await;
+            let kept = actor
+                .send(Run(|a: &mut AppleTvActor| a.timers.first_state.is_some()))
+                .await
+                .expect("send");
+            assert!(!kept, "the current wait clears its handle");
+        })
+        .await;
     }
 
     /// Without a connection, `want_again` starts no retry and keeps the retry timer.
-    #[actix::test]
+    #[tokio::test]
     async fn want_again_keeps_the_retry_timer() {
-        let actor = idle_actor("want-again", None);
-        let retry = task(&actor, Slot::Missing).await;
-        let _ = step(&actor, Step::WantAgain).await;
-        let (want, running, timer) = actor
-            .send(Run(|act: &mut AppleTvActor| {
-                (act.want, act.missing_running, act.timers.missing.is_some())
-            }))
-            .await
-            .unwrap();
-        assert!(want);
-        assert!(!running, "no retry");
-        assert!(timer && !retry.load(Ordering::Relaxed), "timer kept");
+        local(async {
+            let actor = idle_actor("want-again", None);
+            let retry = task(&actor, Slot::Missing).await;
+            let _ = step(&actor, Step::WantAgain).await;
+            let (want, running, timer) = actor
+                .send(Run(|act: &mut AppleTvActor| {
+                    (act.want, act.missing_running, act.timers.missing.is_some())
+                }))
+                .await
+                .unwrap();
+            assert!(want);
+            assert!(!running, "no retry");
+            assert!(timer && !retry.load(Ordering::Relaxed), "timer kept");
+        })
+        .await;
     }
 
     /// Only [`MAX_COMMAND_TIMEOUTS`] timeouts in [`COMMAND_TIMEOUT_WINDOW`] close the connection.
-    #[actix::test]
+    #[tokio::test]
     async fn command_timeouts_reconnect_only_within_the_window() {
-        let actor = idle_actor("command-timeouts", None);
-        let count = async || {
+        local(async {
+            let actor = idle_actor("command-timeouts", None);
+            let count = async || {
+                actor
+                    .send(Run(|act: &mut AppleTvActor| act.command_timeouts.len()))
+                    .await
+                    .unwrap()
+            };
+            let _ = step(&actor, Step::CommandTimedOut).await;
+            let _ = step(&actor, Step::CommandTimedOut).await;
+            assert_eq!(2, count().await, "below the limit");
+            // The oldest timeout is out of the window.
             actor
-                .send(Run(|act: &mut AppleTvActor| act.command_timeouts.len()))
+                .send(Run(|act: &mut AppleTvActor| {
+                    let now = Instant::now();
+                    let old = now
+                        .checked_sub(COMMAND_TIMEOUT_WINDOW + Duration::from_secs(1))
+                        .expect("time before the window");
+                    act.command_timeouts = VecDeque::from([old, now]);
+                }))
                 .await
-                .unwrap()
-        };
-        let _ = step(&actor, Step::CommandTimedOut).await;
-        let _ = step(&actor, Step::CommandTimedOut).await;
-        assert_eq!(2, count().await, "below the limit");
-        // The oldest timeout is out of the window.
-        actor
-            .send(Run(|act: &mut AppleTvActor| {
-                let now = Instant::now();
-                let old = now
-                    .checked_sub(COMMAND_TIMEOUT_WINDOW + Duration::from_secs(1))
-                    .expect("time before the window");
-                act.command_timeouts = VecDeque::from([old, now]);
-            }))
-            .await
-            .unwrap();
-        let _ = step(&actor, Step::CommandTimedOut).await;
-        assert_eq!(MAX_COMMAND_TIMEOUTS, count().await, "no reconnect");
-        let generation = actor
-            .send(Run(|act: &mut AppleTvActor| act.generation))
-            .await
-            .unwrap();
-        let _ = step(&actor, Step::CommandTimedOut).await;
-        let after = actor
-            .send(Run(|act: &mut AppleTvActor| {
-                (act.command_timeouts.len(), act.generation)
-            }))
-            .await
-            .unwrap();
-        assert_eq!((0, generation + 1), after, "closed and cleared");
+                .unwrap();
+            let _ = step(&actor, Step::CommandTimedOut).await;
+            assert_eq!(MAX_COMMAND_TIMEOUTS, count().await, "no reconnect");
+            let generation = actor
+                .send(Run(|act: &mut AppleTvActor| act.generation))
+                .await
+                .unwrap();
+            let _ = step(&actor, Step::CommandTimedOut).await;
+            let after = actor
+                .send(Run(|act: &mut AppleTvActor| {
+                    (act.command_timeouts.len(), act.generation)
+                }))
+                .await
+                .unwrap();
+            assert_eq!((0, generation + 1), after, "closed and cleared");
+        })
+        .await;
     }
 
-    #[actix::test]
+    #[tokio::test]
     async fn stop_missing_ends_the_retries() {
-        let actor = idle_actor("stop-missing", None);
-        let retry = task(&actor, Slot::Missing).await;
-        assert!(!retry.load(Ordering::Relaxed));
-        assert!(
-            !step(&actor, Step::StopMissing).await,
-            "missing network end cleared"
-        );
-        assert!(retry.load(Ordering::Relaxed), "retry timer stopped");
+        local(async {
+            let actor = idle_actor("stop-missing", None);
+            let retry = task(&actor, Slot::Missing).await;
+            assert!(!retry.load(Ordering::Relaxed));
+            assert!(
+                !step(&actor, Step::StopMissing).await,
+                "missing network end cleared"
+            );
+            assert!(retry.load(Ordering::Relaxed), "retry timer stopped");
+        })
+        .await;
     }
 
     #[test]
@@ -1327,71 +1343,78 @@ mod tests {
         assert_eq!(Duration::from_secs(30), missing_retry_wait(usize::MAX));
     }
 
-    #[actix::test]
+    #[tokio::test(start_paused = true)]
     async fn running_missing_try_keeps_the_retry_step() {
-        tokio::time::pause();
-        let actor = idle_actor("missing-step", None);
-        let missing_step = || actor.send(Run(|act: &mut AppleTvActor| act.missing_step));
-        actor
-            .send(Run(|act: &mut AppleTvActor| {
-                act.want = true;
-                act.missing_running = true;
-            }))
-            .await
-            .unwrap();
-        actor.send(Step::ScheduleMissing).await.unwrap();
-        // Part of the time check: the first tick at 1 s comes while the try runs.
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        assert_eq!(0, missing_step().await.unwrap(), "try still runs");
-        actor
-            .send(Run(|act: &mut AppleTvActor| act.missing_running = false))
-            .await
-            .unwrap();
-        // The tick at 2 s uses up step 0. The next wait is 2 s.
-        // Part of the time check: 2.5 s, after the tick at 2 s.
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        assert_eq!(1, missing_step().await.unwrap());
-        // Part of the time check: 3.5 s, before the tick at 4 s.
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        assert_eq!(1, missing_step().await.unwrap());
-        // Part of the time check: 4.5 s, after the tick at 4 s.
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        assert_eq!(2, missing_step().await.unwrap());
+        local(async {
+            let actor = idle_actor("missing-step", None);
+            let missing_step = || actor.send(Run(|act: &mut AppleTvActor| act.missing_step));
+            actor
+                .send(Run(|act: &mut AppleTvActor| {
+                    act.want = true;
+                    act.missing_running = true;
+                }))
+                .await
+                .unwrap();
+            actor.send(Step::ScheduleMissing).await.unwrap();
+            // Part of the time check: the first tick at 1 s comes while the try runs.
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            assert_eq!(0, missing_step().await.unwrap(), "try still runs");
+            actor
+                .send(Run(|act: &mut AppleTvActor| act.missing_running = false))
+                .await
+                .unwrap();
+            // The tick at 2 s uses up step 0. The next wait is 2 s.
+            // Part of the time check: 2.5 s, after the tick at 2 s.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(1, missing_step().await.unwrap());
+            // Part of the time check: 3.5 s, before the tick at 4 s.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(1, missing_step().await.unwrap());
+            // Part of the time check: 4.5 s, after the tick at 4 s.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(2, missing_step().await.unwrap());
+        })
+        .await;
     }
 
-    #[actix::test]
+    #[tokio::test]
     async fn new_missing_retries_start_at_the_first_step() {
-        let actor = idle_actor("missing-restart", None);
-        let old_timer = task(&actor, Slot::Missing).await;
-        actor
-            .send(Run(|act: &mut AppleTvActor| act.missing_step = 4))
-            .await
-            .unwrap();
-        actor.send(Step::StartMissing).await.unwrap();
-        let step = actor.send(Run(|act: &mut AppleTvActor| {
-            (act.missing_step, act.timers.missing.is_some())
-        }));
-        assert_eq!((0, true), step.await.unwrap());
-        assert!(old_timer.load(Ordering::Relaxed), "old timer stopped");
+        local(async {
+            let actor = idle_actor("missing-restart", None);
+            let old_timer = task(&actor, Slot::Missing).await;
+            actor
+                .send(Run(|act: &mut AppleTvActor| act.missing_step = 4))
+                .await
+                .unwrap();
+            actor.send(Step::StartMissing).await.unwrap();
+            let step = actor.send(Run(|act: &mut AppleTvActor| {
+                (act.missing_step, act.timers.missing.is_some())
+            }));
+            assert_eq!((0, true), step.await.unwrap());
+            assert!(old_timer.load(Ordering::Relaxed), "old timer stopped");
+        })
+        .await;
     }
 
-    #[actix::test]
+    #[tokio::test(start_paused = true)]
     async fn missing_tick_in_the_disconnect_wait_keeps_the_retry_step() {
-        tokio::time::pause();
-        let actor = idle_actor("missing-step-wait", None);
-        actor.send(Step::ScheduleMissing).await.unwrap();
-        // Part of the time check: the first tick at 1 s comes in the disconnect wait.
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        let step = actor.send(Run(|act: &mut AppleTvActor| act.missing_step));
-        assert_eq!(0, step.await.unwrap(), "no step used without want");
-        actor
-            .send(Run(|act: &mut AppleTvActor| act.want = true))
-            .await
-            .unwrap();
-        // Part of the time check: 2.5 s, after the tick at 2 s.
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        let step = actor.send(Run(|act: &mut AppleTvActor| act.missing_step));
-        assert_eq!(1, step.await.unwrap());
+        local(async {
+            let actor = idle_actor("missing-step-wait", None);
+            actor.send(Step::ScheduleMissing).await.unwrap();
+            // Part of the time check: the first tick at 1 s comes in the disconnect wait.
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let step = actor.send(Run(|act: &mut AppleTvActor| act.missing_step));
+            assert_eq!(0, step.await.unwrap(), "no step used without want");
+            actor
+                .send(Run(|act: &mut AppleTvActor| act.want = true))
+                .await
+                .unwrap();
+            // Part of the time check: 2.5 s, after the tick at 2 s.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let step = actor.send(Run(|act: &mut AppleTvActor| act.missing_step));
+            assert_eq!(1, step.await.unwrap());
+        })
+        .await;
     }
 
     type ConnectOutcome = Result<&'static str, &'static str>;
@@ -1528,7 +1551,6 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn command_waits_for_mrp_join() {
-        use tokio::time::Instant as TokioInstant;
         let status = watch::Sender::new(DeviceStatus::Connecting);
         let join = watch::Sender::new(None);
         let wait = || {
@@ -1553,7 +1575,7 @@ mod tests {
         assert!(task.is_finished(), "connected with both protocols");
 
         // Own limit: the deadline of the MRP join does not come in the test.
-        join.send_replace(Some(TokioInstant::now() + LONG));
+        join.send_replace(Some(Instant::now() + LONG));
         let task = spawn(JoinWait::Deadline);
         settle().await;
         assert!(!task.is_finished(), "MRP join runs");
@@ -1563,7 +1585,7 @@ mod tests {
 
         // A stalled join holds commands until one end time, not a full wait per command.
         // Own limit: the end time of the join that the test checks.
-        let until = TokioInstant::now() + MRP_JOIN_WAIT;
+        let until = Instant::now() + MRP_JOIN_WAIT;
         join.send_replace(Some(until));
         let first = spawn(JoinWait::Deadline);
         // Part of the time check: the second command comes in the wait of the first one.
@@ -1587,7 +1609,7 @@ mod tests {
         assert!(full.is_finished(), "join ended");
 
         // A join that does not end holds Siri over MRP at most `CONNECT_WAIT`.
-        join.send_replace(Some(TokioInstant::now()));
+        join.send_replace(Some(Instant::now()));
         let full = spawn(JoinWait::Full);
         // Part of the time check: just before the end of `CONNECT_WAIT`.
         tokio::time::sleep(CONNECT_WAIT.saturating_sub(Duration::from_millis(1))).await;

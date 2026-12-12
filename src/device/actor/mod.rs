@@ -5,6 +5,7 @@
 
 mod artwork;
 mod connect;
+mod ctx;
 mod playing;
 mod run;
 mod siri;
@@ -15,13 +16,14 @@ use crate::config_store::DeviceConfig;
 use crate::device::commands::Seek;
 use crate::device::state::{AppInfo, Dirty, ItemArtwork, Power, Snapshot};
 use crate::device::{
-    Browse, Connect, DeviceContext, DeviceEvent, DeviceStatus, Disconnect, SiriModeChanged, Stop,
-    UpdateConfig, browse, discovery, now,
+    Browse, Connect, DeviceAddr, DeviceContext, DeviceEvent, DeviceMsg, DeviceStatus, Disconnect,
+    RemoteAddressChanged, SiriModeChanged, Stop, UpdateConfig, browse, discovery, now,
 };
 use crate::entities::{self, EntityKind};
 use crate::errors::ServiceError;
-use actix::prelude::*;
 use connect::Link;
+pub(crate) use ctx::Ctx;
+use ctx::{Handler, SpawnHandle};
 use futures::Stream;
 use log::{debug, info};
 use playing::HomeClear;
@@ -35,8 +37,10 @@ use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
-use tokio::sync::watch;
+use std::task::{Context, Poll};
+use std::time::Duration;
+use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
 use tracing::Instrument;
 
 /// Waits between tries to connect a missing protocol. The last wait repeats. Each try uses the
@@ -88,16 +92,14 @@ pub struct DeviceCache {
 }
 
 /// A watch channel has a new value.
-#[derive(Debug, Clone, Copy, Message)]
-#[rtype(result = "()")]
+#[derive(Debug, Clone, Copy)]
 enum WatchChanged {
     NowPlaying(u64),
     Volume(u64),
 }
 
 /// Companion event, or `None` if events were lost.
-#[derive(Debug, Message)]
-#[rtype(result = "()")]
+#[derive(Debug)]
 struct CompanionEvent {
     /// Value of [`AppleTvActor::companion_gen`] when the stream started.
     companion_gen: u64,
@@ -128,30 +130,22 @@ struct Timers {
     missing_try: Option<SpawnHandle>,
 }
 
-/// Like `add_message_stream`, but the returned handle can stop the stream.
-fn spawn_stream<M, S>(ctx: &mut Context<AppleTvActor>, stream: S) -> SpawnHandle
+/// Handle each item of the stream as a message. The returned handle can stop the stream.
+fn spawn_message_stream<M, S>(ctx: &mut Ctx<AppleTvActor>, stream: S) -> SpawnHandle
 where
-    S: futures::Stream<Item = M> + 'static,
-    M: Message + 'static,
+    S: Stream<Item = M> + 'static,
+    M: 'static,
     AppleTvActor: Handler<M>,
 {
-    ctx.spawn(
-        fut::wrap_stream(stream)
-            .map(|msg, act: &mut AppleTvActor, ctx| {
-                let _ = act.handle(msg, ctx);
-            })
-            .finish(),
-    )
+    ctx.spawn_stream(stream, |msg, act, ctx| {
+        let _ = act.handle(msg, ctx);
+    })
 }
 
-/// Makes an actor future of a future, like `into_actor`, that runs inside a new device log span.
-/// ratv puts its connection spans inside it.
+/// Runs a future inside a new device log span. ratv puts its connection spans inside it.
 trait IntoSpan: Future + Sized {
-    fn into_span(
-        self,
-        act: &AppleTvActor,
-    ) -> fut::future::FutureWrap<tracing::instrument::Instrumented<Self>, AppleTvActor> {
-        self.instrument(device_span(&act.cfg.name)).into_actor(act)
+    fn into_span(self, act: &AppleTvActor) -> tracing::instrument::Instrumented<Self> {
+        self.instrument(device_span(&act.cfg.name))
     }
 }
 
@@ -164,13 +158,9 @@ fn device_span(name: &str) -> tracing::Span {
 }
 
 /// Keep `new` in `slot` and stop the stream that was there.
-fn replace_handle(
-    ctx: &mut Context<AppleTvActor>,
-    slot: &mut Option<SpawnHandle>,
-    new: SpawnHandle,
-) {
+fn replace_handle(ctx: &mut Ctx<AppleTvActor>, slot: &mut Option<SpawnHandle>, new: SpawnHandle) {
     if let Some(old) = slot.replace(new) {
-        ctx.cancel_future(old);
+        ctx.cancel(old);
     }
 }
 
@@ -182,7 +172,7 @@ pub struct AppleTvActor {
     cfg_version: u64,
     key: Arc<str>,
     ctx: Arc<DeviceContext>,
-    controller: Recipient<DeviceEvent>,
+    controller: mpsc::UnboundedSender<DeviceEvent>,
     tv: Option<AppleTv>,
     s: Snapshot,
     status: DeviceStatus,
@@ -191,7 +181,7 @@ pub struct AppleTvActor {
     /// The controller or a command wants a connection. False while `Connected` only in the wait
     /// of a [`Disconnect`].
     want: bool,
-    /// Delete the cache file in [`Actor::stopped`]. Set by [`Stop`].
+    /// Delete the cache file in [`Self::stopped`]. Set by [`Stop`].
     remove_cache: bool,
     /// Number of reconnects scheduled since the last connect request, configuration change or
     /// stable connection. Sets the reconnect delay. Not the same as `attempt`.
@@ -217,7 +207,7 @@ pub struct AppleTvActor {
     mrp_gen: u64,
     /// Set while MRP connects after a connect with Companion only. Holds the end of the
     /// command wait for it, see [`MRP_JOIN_WAIT`].
-    mrp_join: watch::Sender<Option<tokio::time::Instant>>,
+    mrp_join: watch::Sender<Option<Instant>>,
     /// MRP is open in the handle and its first now playing value is not used yet. Until then the
     /// channel holds Companion data at most. Ends with [`Self::waits_first_mrp`], after the first
     /// state wait, or when MRP closes.
@@ -288,7 +278,7 @@ impl AppleTvActor {
         cfg: DeviceConfig,
         cache: DeviceCache,
         ctx: Arc<DeviceContext>,
-        controller: Recipient<DeviceEvent>,
+        controller: mpsc::UnboundedSender<DeviceEvent>,
     ) -> Self {
         let mut s = Snapshot {
             name: cfg.name.clone(),
@@ -380,7 +370,7 @@ impl AppleTvActor {
             })
             .collect();
         if !changes.is_empty() {
-            self.controller.do_send(DeviceEvent::Changes {
+            let _ = self.controller.send(DeviceEvent::Changes {
                 key: self.key.clone(),
                 changes,
             });
@@ -397,7 +387,7 @@ impl AppleTvActor {
         self.status = status;
         if *self.status_tx.borrow() != status {
             self.status_tx.send_replace(status);
-            self.controller.do_send(DeviceEvent::Status {
+            let _ = self.controller.send(DeviceEvent::Status {
                 key: self.key.clone(),
                 status,
             });
@@ -434,7 +424,7 @@ impl AppleTvActor {
     }
 
     /// Close the connection and stop all tasks of it.
-    fn close(&mut self, ctx: &mut Context<Self>) {
+    fn close(&mut self, ctx: &mut Ctx<Self>) {
         self.generation += 1;
         self.companion_gen += 1;
         self.mrp_gen += 1;
@@ -502,7 +492,7 @@ impl AppleTvActor {
         .into_iter()
         .flatten()
         {
-            ctx.cancel_future(handle);
+            ctx.cancel(handle);
         }
         // Dropping the handle closes the connection in the background, after running requests
         // that hold a clone end.
@@ -511,7 +501,7 @@ impl AppleTvActor {
 
     /// Cancel the timers of a handle that is replaced. The reconnect, chapter and screen timers,
     /// the Companion stream, a running connect and a running try of the missing protocols stay.
-    fn cancel_handle_timers(&mut self, ctx: &mut Context<Self>) {
+    fn cancel_handle_timers(&mut self, ctx: &mut Ctx<Self>) {
         // No `..`: a new timer field must be handled here. The Companion stream goes on if
         // Companion stays open.
         let Timers {
@@ -550,13 +540,13 @@ impl AppleTvActor {
         .into_iter()
         .flatten()
         {
-            ctx.cancel_future(handle);
+            ctx.cancel(handle);
         }
     }
 
     /// Cancel all timers and streams. A running connect and a running try of the missing
     /// protocols stay.
-    fn cancel_timers(&mut self, ctx: &mut Context<Self>) {
+    fn cancel_timers(&mut self, ctx: &mut Ctx<Self>) {
         // No `..`: a new timer field must be handled here.
         let Timers {
             reconnect,
@@ -591,7 +581,7 @@ impl AppleTvActor {
         .into_iter()
         .flatten()
         {
-            ctx.cancel_future(handle);
+            ctx.cancel(handle);
         }
     }
 }
@@ -607,14 +597,114 @@ fn changes<T: Send + Sync + 'static>(
     })
 }
 
-impl Actor for AppleTvActor {
-    type Context = Context<Self>;
+/// Messages that the actor loop handles in a row before it polls the futures, also when more
+/// messages are queued. The same limit as in actix.
+const MAX_MESSAGES_IN_A_ROW: usize = 256;
 
-    fn started(&mut self, _: &mut Self::Context) {
+/// Receive a message without the coop budget of the task, as the actix mailbox does. The actor
+/// loop limits the messages in a row.
+fn recv(
+    rx: &mut mpsc::UnboundedReceiver<DeviceMsg>,
+    cx: &mut Context<'_>,
+) -> Poll<Option<DeviceMsg>> {
+    std::pin::pin!(tokio::task::unconstrained(rx.recv())).poll(cx)
+}
+
+impl AppleTvActor {
+    /// Start the actor as a task on the current thread. Needs a [`tokio::task::LocalSet`], as
+    /// the actix runtime has.
+    pub fn start(self) -> DeviceAddr {
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::task::spawn_local(self.run(rx));
+        DeviceAddr::new(tx)
+    }
+
+    /// The actor loop. It schedules as actix does, see the table in the `ctx` module. It
+    /// handles one message or one callback at a time, with `&mut self`. No future runs while
+    /// it does. It handles up to [`MAX_MESSAGES_IN_A_ROW`] queued messages, then polls each
+    /// future and stream once and runs the callbacks of the ended futures and of each ready
+    /// stream item. After a full batch the task
+    /// yields to other tasks. The loop ends after [`Stop`], or when all addresses are dropped
+    /// and no future is left.
+    async fn run(mut self, mut rx: mpsc::UnboundedReceiver<DeviceMsg>) {
+        let mut ctx = Ctx::new();
+        self.started();
+        let mut open = true;
+        std::future::poll_fn(|cx| {
+            loop {
+                let mut batch = 0;
+                while open && batch < MAX_MESSAGES_IN_A_ROW && !ctx.stopping() {
+                    match recv(&mut rx, cx) {
+                        Poll::Ready(Some(msg)) => {
+                            self.dispatch(msg, &mut ctx);
+                            batch += 1;
+                        }
+                        // All addresses are dropped.
+                        Poll::Ready(None) => open = false,
+                        Poll::Pending => break,
+                    }
+                }
+                if ctx.stopping() {
+                    return Poll::Ready(());
+                }
+                let changed = ctx.poll_pass(&mut self, cx);
+                if ctx.stopping() {
+                    return Poll::Ready(());
+                }
+                if batch == MAX_MESSAGES_IN_A_ROW {
+                    // More messages can be queued. Other tasks run first.
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                // Without a start or cancel, the wakers of the futures and of the channel run
+                // the next pass.
+                if !changed {
+                    return if !open && ctx.is_idle() {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    };
+                }
+            }
+        })
+        .await;
+        self.stopped(&mut ctx);
+        // The receiver goes last, so `DeviceAddr::connected` is `false` only after the actor and
+        // its futures are dropped.
+        drop(ctx);
+        drop(self);
+        drop(rx);
+    }
+
+    /// Handle a message. A request gets its answer here.
+    fn dispatch(&mut self, msg: DeviceMsg, ctx: &mut Ctx<Self>) {
+        match msg {
+            DeviceMsg::Connect => self.handle(Connect, ctx),
+            DeviceMsg::Disconnect => self.handle(Disconnect, ctx),
+            DeviceMsg::SiriModeChanged => self.handle(SiriModeChanged, ctx),
+            DeviceMsg::RemoteAddressChanged => self.handle(RemoteAddressChanged, ctx),
+            DeviceMsg::Stop(msg) => self.handle(msg, ctx),
+            DeviceMsg::UpdateConfig(msg) => self.handle(msg, ctx),
+            DeviceMsg::Command(msg, reply) => {
+                let result = self.handle(msg, ctx);
+                if let Some(reply) = reply {
+                    let _ = reply.send(result);
+                }
+            }
+            DeviceMsg::Browse(msg, reply) => {
+                let _ = reply.send(self.handle(msg, ctx));
+            }
+            DeviceMsg::AudioChunk(msg) => self.handle(msg, ctx),
+            #[cfg(test)]
+            DeviceMsg::Run(f) => f(self, ctx),
+        }
+    }
+
+    fn started(&mut self) {
         self.emit(Dirty::ALL);
     }
 
-    fn stopped(&mut self, ctx: &mut Self::Context) {
+    fn stopped(&mut self, ctx: &mut Ctx<Self>) {
         // The session futures are dropped with the actor and send no end event. The controller
         // ends the voice sessions of a device when it stops the actor.
         self.close(ctx);
@@ -630,7 +720,7 @@ impl Actor for AppleTvActor {
 impl Handler<WatchChanged> for AppleTvActor {
     type Result = ();
 
-    fn handle(&mut self, msg: WatchChanged, ctx: &mut Self::Context) {
+    fn handle(&mut self, msg: WatchChanged, ctx: &mut Ctx<Self>) {
         let dirty = match msg {
             WatchChanged::NowPlaying(g) if g == self.generation => self.update_now_playing(ctx),
             WatchChanged::Volume(g) if g == self.generation => {
@@ -646,9 +736,9 @@ impl Handler<WatchChanged> for AppleTvActor {
 impl Handler<CompanionEvent> for AppleTvActor {
     type Result = ();
 
-    fn handle(&mut self, msg: CompanionEvent, ctx: &mut Self::Context) {
-        // An event can wait in the mailbox while Companion closes. It must not undo the reset in
-        // `protocol_lost`.
+    fn handle(&mut self, msg: CompanionEvent, ctx: &mut Ctx<Self>) {
+        // An event of the stream can come after the close of Companion is handled. It must not
+        // undo the reset in `protocol_lost`.
         if msg.companion_gen != self.companion_gen
             || !self
                 .tv
@@ -696,7 +786,7 @@ impl Handler<CompanionEvent> for AppleTvActor {
 impl Handler<Connect> for AppleTvActor {
     type Result = ();
 
-    fn handle(&mut self, _: Connect, ctx: &mut Self::Context) {
+    fn handle(&mut self, _: Connect, ctx: &mut Ctx<Self>) {
         // A Remote wants the device, for example after it woke. An open connection can have
         // missed changes, or the Apple TV does not answer on it.
         let connected = self.status == DeviceStatus::Connected;
@@ -710,13 +800,13 @@ impl Handler<Connect> for AppleTvActor {
 impl Handler<Disconnect> for AppleTvActor {
     type Result = ();
 
-    fn handle(&mut self, _: Disconnect, ctx: &mut Self::Context) {
+    fn handle(&mut self, _: Disconnect, ctx: &mut Ctx<Self>) {
         self.want = false;
         self.disconnects.fetch_add(1, Ordering::Relaxed);
         // The other timers stop at the end of the wait: a connect that is asked for during the
         // wait keeps the connection and needs them.
         if let Some(handle) = self.timers.reconnect.take() {
-            ctx.cancel_future(handle);
+            ctx.cancel(handle);
         }
         // Without a connection no command is being sent. `close` also stops a running connect.
         if self.status != DeviceStatus::Connected {
@@ -732,23 +822,22 @@ impl Handler<Disconnect> for AppleTvActor {
                 tokio::time::timeout(DISCONNECT_WAIT, lock.lock_owned())
                     .await
                     .ok()
-            }
-            .into_actor(self)
-            .map(move |guard, act, ctx| {
+            },
+            move |guard, act, ctx| {
                 drop(guard);
                 // A connect that was asked for meanwhile keeps the connection. A later
                 // `Disconnect` has its own wait.
                 if !act.want && act.disconnect_count() == disconnects {
                     act.disconnect(ctx);
                 }
-            }),
+            },
         );
     }
 }
 
 impl AppleTvActor {
     /// Close the connection that is not wanted anymore.
-    fn disconnect(&mut self, ctx: &mut Context<Self>) {
+    fn disconnect(&mut self, ctx: &mut Ctx<Self>) {
         self.cancel_timers(ctx);
         // Asked for, for example at standby: the entities keep their state. Only a lost
         // connection makes them unavailable.
@@ -764,7 +853,7 @@ impl AppleTvActor {
 impl Handler<SiriModeChanged> for AppleTvActor {
     type Result = ();
 
-    fn handle(&mut self, _: SiriModeChanged, _: &mut Self::Context) {
+    fn handle(&mut self, _: SiriModeChanged, _: &mut Ctx<Self>) {
         let Some(tv) = &self.tv else { return };
         // Like at connect: in MRP mode also true while MRP joins.
         let siri = siri_available(tv, self.ctx.siri_mode()) || self.joining();
@@ -778,7 +867,7 @@ impl Handler<SiriModeChanged> for AppleTvActor {
 impl Handler<Stop> for AppleTvActor {
     type Result = ();
 
-    fn handle(&mut self, msg: Stop, ctx: &mut Self::Context) {
+    fn handle(&mut self, msg: Stop, ctx: &mut Ctx<Self>) {
         self.want = false;
         self.remove_cache = msg.remove_cache;
         ctx.stop();
@@ -788,7 +877,7 @@ impl Handler<Stop> for AppleTvActor {
 impl Handler<UpdateConfig> for AppleTvActor {
     type Result = ();
 
-    fn handle(&mut self, msg: UpdateConfig, ctx: &mut Self::Context) {
+    fn handle(&mut self, msg: UpdateConfig, ctx: &mut Ctx<Self>) {
         let cfg = msg.0;
         let reconnect = cfg.credentials != self.cfg.credentials
             || cfg.address != self.cfg.address
@@ -814,7 +903,7 @@ impl Handler<UpdateConfig> for AppleTvActor {
 impl Handler<Browse> for AppleTvActor {
     type Result = Result<uc_api::intg::ws::BrowseMediaResponseMsgData, ServiceError>;
 
-    fn handle(&mut self, msg: Browse, _: &mut Self::Context) -> Self::Result {
+    fn handle(&mut self, msg: Browse, _: &mut Ctx<Self>) -> Self::Result {
         browse::browse(&self.s, msg.media_id.as_deref(), &msg.paging)
     }
 }

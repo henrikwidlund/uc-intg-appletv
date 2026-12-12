@@ -27,7 +27,9 @@ actix-web = { version = "4.20", default-features = false, features = ["macros"] 
 actix-ws = "0.4"
 bytes = "1.12"
 futures = { version = "0.3", default-features = false, features = ["std"] }
-tokio = { version = "1.54", features = ["macros", "signal", "sync", "time"] }
+# Pin projection for the futures of the device actor context.
+pin-project-lite = "0.2"
+tokio = { version = "1.54", features = ["macros", "rt", "signal", "sync", "time"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 prost = "0.14"
 
@@ -59,7 +61,7 @@ tokio = { version = "1.54", features = ["rt", "test-util"] }
 # Counts the allocations of the calling thread in the `alloc_` tests. It sets the global allocator
 # of the test build.
 allocation-counter = "0.8"
-# Property tests of Remote input, backups and the message trace.
+# Property tests of Remote input, backups, the message trace and the device actor scheduling.
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 # `#[proptest]` test functions, which rustfmt formats.
 test-strategy = "0.4"
@@ -102,7 +104,7 @@ missing_panics_doc = "allow"
 cast_possible_truncation = "allow"
 cast_precision_loss = "allow"
 cast_sign_loss = "allow"
-# Actix handlers take messages by value.
+# Actix and device actor handlers take messages by value.
 needless_pass_by_value = "allow"
 
 [profile.release]

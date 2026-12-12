@@ -17,7 +17,7 @@ use crate::config_store::{ConfigStore, DriverSettings};
 use crate::configuration::{DEF_SETUP_TIMEOUT_SEC, ENV_SETUP_TIMEOUT, Settings};
 use crate::controller::devices::{Device, HeldStates, VoiceSession};
 use crate::controller::handler::{AbortDriverSetup, SetupState};
-use crate::device::DeviceContext;
+use crate::device::{DeviceContext, DeviceEvent};
 use crate::errors::ServiceError;
 use crate::server::ArtworkStore;
 use actix::prelude::{Actor, Context, Recipient, SendError};
@@ -33,6 +33,8 @@ use std::net::IpAddr;
 use std::sync::atomic::AtomicU8;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::UnboundedReceiverStream;
 use uc_api::intg::{DeviceState, IntegrationDriverUpdate};
 use uc_api::ws::{EventCategory, WsMessage};
 
@@ -173,6 +175,11 @@ pub struct Controller {
     device_ctx: Arc<DeviceContext>,
     /// Configured Apple TVs by device key.
     devices: HashMap<Arc<str>, Device>,
+    /// Where the device actors send their events. One channel for all of them keeps the order
+    /// in which they were sent.
+    device_events: mpsc::UnboundedSender<DeviceEvent>,
+    /// The receiver of `device_events`, until the controller starts.
+    device_events_rx: Option<mpsc::UnboundedReceiver<DeviceEvent>>,
     /// Last sent attributes by entity id.
     entities: HashMap<String, serde_json::Map<String, serde_json::Value>>,
     /// Device of each active voice session, by Remote connection and its session id. Each
@@ -212,6 +219,7 @@ impl Controller {
             siri_mode: AtomicU8::new(driver_settings.siri_mode as u8),
             remote_ip: Mutex::default(),
         });
+        let (device_events, device_events_rx) = mpsc::unbounded_channel();
         Self {
             sessions: HashMap::default(),
             device_state: DeviceState::Connected,
@@ -227,6 +235,8 @@ impl Controller {
             driver_settings,
             device_ctx,
             devices: HashMap::default(),
+            device_events,
+            device_events_rx: Some(device_events_rx),
             entities: HashMap::default(),
             voice_sessions: HashMap::default(),
             held_states: Vec::new(),
@@ -395,9 +405,13 @@ impl Actor for Controller {
     type Context = Context<Self>;
 
     fn started(&mut self, ctx: &mut Self::Context) {
-        // A request waits when the mailbox is full. Remote events, responses, audio and device
-        // events are queued with `do_send`, which has no limit.
+        // A request waits when the mailbox is full. Remote events, responses and audio are queued
+        // with `do_send`, which has no limit. Device events come on their own channel, which has
+        // no limit either.
         ctx.set_mailbox_capacity(CONTROLLER_MAILBOX_CAPACITY);
+        if let Some(rx) = self.device_events_rx.take() {
+            ctx.add_stream(UnboundedReceiverStream::new(rx));
+        }
         let devices = self.store.load_devices();
         info!("{} configured Apple TV devices", devices.len());
         if !devices.is_empty() {
@@ -405,7 +419,7 @@ impl Actor for Controller {
         }
         for cfg in devices {
             let cache = self.store.load_cache(&cfg.key).unwrap_or_default();
-            self.add_device(cfg, cache, ctx);
+            self.add_device(cfg, cache);
         }
     }
 }
@@ -457,18 +471,19 @@ mod tests {
         use crate::config_store::tests::device;
         use crate::controller::devices::{Device, VoiceSession};
         use crate::controller::test_util::{
-            DeviceAddr, TestRemote, connect, controller, settle, test_dir, wait_stopped,
+            DeviceActor, TestRemote, connect, controller, device_event_sender, device_events,
+            settle, test_dir, wait_stopped,
         };
         use crate::controller::{
             Controller, R2AudioChunkMsg, R2EventMsg, R2RequestMsg, R2SessionDisconnect,
             SendWsMessage,
         };
         use crate::device::{
-            AppleTvActor, DeviceCache, DeviceEvent, DeviceStatus, Reply, hold_connect, holds_siri,
+            DeviceAddr, DeviceCache, DeviceEvent, DeviceStatus, Reply, hold_connect, holds_siri,
         };
         use crate::entities::EntityKind;
         use crate::errors::ServiceError;
-        use actix::{Addr, AsyncContext, Context, Handler, Message};
+        use actix::{Addr, Context, Handler, Message};
         use bytes::Bytes;
         use serde_json::{Map, Value, json};
         use std::sync::{Arc, Mutex};
@@ -486,7 +501,7 @@ mod tests {
             fn handle(&mut self, _: AddDevice, _: &mut Context<Self>) -> Option<Arc<str>> {
                 let cfg = device();
                 let key: Arc<str> = cfg.key.as_str().into();
-                let addr = Context::<AppleTvActor>::new().address();
+                let addr = DeviceAddr::closed();
                 self.devices.insert(key.clone(), Device::new(cfg, addr));
                 Some(key)
             }
@@ -567,9 +582,8 @@ mod tests {
                 key: key.clone(),
                 status: DeviceStatus::Connected,
             };
-            controller.send(connected).await.expect("send");
             let settled = DeviceEvent::Settled { key: key.clone() };
-            controller.send(settled).await.expect("send");
+            device_events(controller, [connected, settled], &[]).await;
         }
 
         /// One Remote with a device.
@@ -625,9 +639,9 @@ mod tests {
             };
             let name = || controller.send(DeviceName(key.clone()));
             let before = name().await.expect("send");
-            controller.do_send(config("Old", 1));
+            device_events(&controller, [config("Old", 1)], &[]).await;
             assert_eq!(before, name().await.expect("send"));
-            controller.do_send(config("New", 0));
+            device_events(&controller, [config("New", 0)], &[]).await;
             assert_eq!(Some("New".into()), name().await.expect("send"));
         }
 
@@ -687,14 +701,14 @@ mod tests {
             controller.do_send(AddVoiceSession(6, "a", key.clone()));
             controller.do_send(RemoveDevice(key.clone()));
             // A late event of the stopping actor is not sent.
-            controller.do_send(DeviceEvent::Assistant {
+            let late = DeviceEvent::Assistant {
                 ws_id: "a".into(),
                 event: AssistantEvent::Finished {
                     entity_id: EntityKind::VoiceAssistant.entity_id(&key),
                     session_id: 6,
                 },
-            });
-            settle(&controller, &[&a]).await;
+            };
+            device_events(&controller, [late], &[&a]).await;
             assert_eq!(vec![(6, "error".to_owned())], assistant_event_types(&a));
             assert!(!has_voice_session(&controller, "a", 6).await);
         }
@@ -707,15 +721,13 @@ mod tests {
 
         impl Handler<StartDevice> for Controller {
             type Result = ();
-            fn handle(&mut self, msg: StartDevice, ctx: &mut Context<Self>) {
-                self.add_device(msg.0, DeviceCache::default(), ctx);
+            fn handle(&mut self, msg: StartDevice, _: &mut Context<Self>) {
+                self.add_device(msg.0, DeviceCache::default());
             }
         }
 
         /// A controller with Remote "a" and a running actor for [`device`].
-        async fn with_actor(
-            name: &str,
-        ) -> (Addr<Controller>, String, Addr<AppleTvActor>, TestRemote) {
+        async fn with_actor(name: &str) -> (Addr<Controller>, String, DeviceAddr, TestRemote) {
             let _ = std::fs::remove_dir_all(test_dir(name));
             let controller = controller(name);
             let a = connect(&controller, "a").await;
@@ -726,13 +738,10 @@ mod tests {
         }
 
         /// Run [`StartDevice`] and return the new actor.
-        async fn start_device(
-            controller: &Addr<Controller>,
-            cfg: DeviceConfig,
-        ) -> Addr<AppleTvActor> {
+        async fn start_device(controller: &Addr<Controller>, cfg: DeviceConfig) -> DeviceAddr {
             let key = cfg.key.clone();
             controller.send(StartDevice(cfg)).await.expect("send");
-            let actor = controller.send(DeviceAddr(key)).await.expect("send");
+            let actor = controller.send(DeviceActor(key)).await.expect("send");
             actor.expect("actor")
         }
 
@@ -741,7 +750,7 @@ mod tests {
         async fn voice_start(
             controller: &Addr<Controller>,
             key: &str,
-            actor: &Addr<AppleTvActor>,
+            actor: &DeviceAddr,
             session_id: u32,
         ) {
             let result = controller
@@ -781,7 +790,7 @@ mod tests {
         async fn remove_and_settle(
             controller: &Addr<Controller>,
             key: &str,
-            actor: &Addr<AppleTvActor>,
+            actor: &DeviceAddr,
             a: &TestRemote,
         ) {
             controller
@@ -1018,14 +1027,14 @@ mod tests {
                     );
                 }
             }
-            controller.do_send(DeviceEvent::Assistant {
+            let finished = DeviceEvent::Assistant {
                 ws_id: "a".into(),
                 event: AssistantEvent::Finished {
                     entity_id: "voice_assistant.other".into(),
                     session_id: 9,
                 },
-            });
-            settle(&controller, &[&a]).await;
+            };
+            device_events(&controller, [finished], &[&a]).await;
             assert_eq!(1, assistant_events(&a).len());
             assert_eq!(None, device().await.expect("send"));
 
@@ -1084,10 +1093,12 @@ mod tests {
                     event,
                 }
             };
-            controller.do_send(event("b", "voice_assistant.y", false));
-            controller.do_send(event("a", "voice_assistant.x", false));
-            controller.do_send(event("b", "voice_assistant.y", true));
-            settle(&controller, &[&a, &b]).await;
+            let events = [
+                event("b", "voice_assistant.y", false),
+                event("a", "voice_assistant.x", false),
+                event("b", "voice_assistant.y", true),
+            ];
+            device_events(&controller, events, &[&a, &b]).await;
             assert_eq!(
                 vec![json!({ "type": "ready", "entity_id": "voice_assistant.x", "session_id": 9 })],
                 assistant_events(&a)
@@ -1166,18 +1177,18 @@ mod tests {
             controller.do_send(AddVoiceSession(1, "a", "x".into()));
             // The device sends these in this order: the reply when Siri started, then the
             // events of the session.
-            controller.do_send(DeviceEvent::Accepted(Reply {
+            let accepted = DeviceEvent::Accepted(Reply {
                 ws_id: "a".into(),
                 req_id: 7,
-            }));
-            controller.do_send(DeviceEvent::Assistant {
+            });
+            let finished = DeviceEvent::Assistant {
                 ws_id: "a".into(),
                 event: AssistantEvent::Finished {
                     entity_id: "voice_assistant.x".into(),
                     session_id: 1,
                 },
-            });
-            settle(&controller, &[&a]).await;
+            };
+            device_events(&controller, [accepted, finished], &[&a]).await;
             let reply = position(&a, |m| m["req_id"] == 7 && m["code"] == 200);
             let event = position(&a, |m| m["msg"] == "assistant_event");
             assert!(reply.is_some());
@@ -1200,12 +1211,14 @@ mod tests {
                     session_id,
                 },
             };
-            controller.do_send(finished("a", 2));
-            controller.do_send(finished("c", 3));
-            // Unknown, or ended by the event before.
-            controller.do_send(finished("a", 4));
-            controller.do_send(finished("a", 2));
-            settle(&controller, &[&a, &b, &c]).await;
+            let events = [
+                finished("a", 2),
+                finished("c", 3),
+                // Unknown, or ended by the event before.
+                finished("a", 4),
+                finished("a", 2),
+            ];
+            device_events(&controller, events, &[&a, &b, &c]).await;
             let events = |r: &TestRemote| -> Vec<Value> {
                 r.lock()
                     .expect("lock")
@@ -1244,13 +1257,16 @@ mod tests {
             );
             end_connect(&controller, &key).await;
 
+            let events = device_event_sender(&controller).await;
             let response = controller.send(R2RequestMsg {
                 ws_id: "a".into(),
                 req_id: 7,
                 request: R2Request::GetEntityStates,
                 msg_data: None,
             });
-            controller.do_send(change(&key, "ON"));
+            // Queued behind the request: actix handles stream items after the mailbox in the
+            // same poll.
+            events.send(change(&key, "ON")).expect("send");
             assert!(
                 response.await.expect("send").expect("ok").is_none(),
                 "the controller sends the response itself"
@@ -1281,10 +1297,7 @@ mod tests {
         async fn entity_states_request_during_a_connect_gets_the_new_states() {
             let (controller, key, a) = single("states-hold").await;
             let player = EntityKind::MediaPlayer.entity_id(&key);
-            controller
-                .send(change(&key, "UNAVAILABLE"))
-                .await
-                .expect("send");
+            device_events(&controller, [change(&key, "UNAVAILABLE")], &[]).await;
             subscribe(&controller, "a", &player).await;
             let response = controller.send(R2RequestMsg {
                 ws_id: "a".into(),
@@ -1300,13 +1313,10 @@ mod tests {
                 key: key.clone(),
                 status: DeviceStatus::Connected,
             };
-            controller.send(connected).await.expect("send");
-            controller.send(change(&key, "ON")).await.expect("send");
-            settle(&controller, &[&a]).await;
+            device_events(&controller, [connected, change(&key, "ON")], &[&a]).await;
             assert_eq!(None, position(&a, |m| m["req_id"] == 7), "held");
             let settled = DeviceEvent::Settled { key: key.clone() };
-            controller.send(settled).await.expect("send");
-            settle(&controller, &[&a]).await;
+            device_events(&controller, [settled], &[&a]).await;
             let response = a
                 .lock()
                 .expect("lock")
@@ -1333,12 +1343,7 @@ mod tests {
                 key: key.clone(),
                 status: DeviceStatus::Disconnected,
             };
-            controller.send(disconnected).await.expect("send");
-            controller
-                .send(change(&key, "PLAYING"))
-                .await
-                .expect("send");
-            settle(&controller, &[&a]).await;
+            device_events(&controller, [disconnected, change(&key, "PLAYING")], &[&a]).await;
             let before = a.lock().expect("lock").len();
 
             let response = controller.send(R2RequestMsg {
@@ -1348,13 +1353,11 @@ mod tests {
                 msg_data: None,
             });
             assert!(response.await.expect("send").expect("ok").is_none());
-            controller.send(change(&key, "PAUSED")).await.expect("send");
-            settle(&controller, &[&a]).await;
+            device_events(&controller, [change(&key, "PAUSED")], &[&a]).await;
             assert_eq!(before, a.lock().expect("lock").len(), "held, no event");
 
             let settled = DeviceEvent::Settled { key: key.clone() };
-            controller.send(settled).await.expect("send");
-            settle(&controller, &[&a]).await;
+            device_events(&controller, [settled], &[&a]).await;
             let sent = a.lock().expect("lock")[before..].to_vec();
             assert_eq!(1, sent.len(), "{sent:?}");
             assert_eq!(json!(9), sent[0]["req_id"]);
@@ -1400,12 +1403,8 @@ mod tests {
             }
             end_connect(&controller, &key).await;
             event(&controller, "a", R2Event::EnterStandby).await;
-            controller.send(change(&key, "ON")).await.expect("send");
-            controller
-                .send(change(&key, "PLAYING"))
-                .await
-                .expect("send");
-            settle(&controller, &[&a, &b]).await;
+            let events = [change(&key, "ON"), change(&key, "PLAYING")];
+            device_events(&controller, events, &[&a, &b]).await;
             (controller, key, a, b)
         }
 
@@ -1494,14 +1493,11 @@ mod tests {
             request(&controller, "a", R2Request::GetEntityStates).await;
             subscribe(&controller, "a", &player).await;
             event(&controller, "a", R2Event::EnterStandby).await;
-            controller
-                .send(change(&key, "PLAYING"))
-                .await
-                .expect("send");
-            controller
-                .send(change_of(&key, EntityKind::Remote, "ON"))
-                .await
-                .expect("send");
+            let events = [
+                change(&key, "PLAYING"),
+                change_of(&key, EntityKind::Remote, "ON"),
+            ];
+            device_events(&controller, events, &[]).await;
             event(&controller, "a", R2Event::ExitStandby).await;
             settle(&controller, &[&a]).await;
             assert_eq!(1, changes(&a, &player).len());
@@ -1521,10 +1517,12 @@ mod tests {
             let remote = EntityKind::Remote.entity_id(&key);
             request(&controller, "a", R2Request::GetEntityStates).await;
             subscribe(&controller, "a", &player).await;
-            controller
-                .send(change_of(&key, EntityKind::Remote, "ON"))
-                .await
-                .expect("send");
+            device_events(
+                &controller,
+                [change_of(&key, EntityKind::Remote, "ON")],
+                &[],
+            )
+            .await;
             let response = controller
                 .send(R2RequestMsg {
                     ws_id: "a".into(),
@@ -1564,11 +1562,7 @@ mod tests {
                 key: key.clone(),
                 changes: vec![(EntityKind::MediaPlayer, attrs)],
             };
-            controller.send(first).await.expect("send");
-            controller
-                .send(change(&key, "PLAYING"))
-                .await
-                .expect("send");
+            device_events(&controller, [first, change(&key, "PLAYING")], &[]).await;
             request(&controller, "a", R2Request::GetEntityStates).await;
             settle(&controller, &[&a]).await;
             assert_eq!(Vec::<Value>::new(), changes(&a, &player), "no event");
@@ -1597,10 +1591,7 @@ mod tests {
             subscribe(&controller, "a", &player).await;
             end_connect(&controller, &key).await;
             event(&controller, "a", R2Event::EnterStandby).await;
-            controller
-                .send(change(&key, "PLAYING"))
-                .await
-                .expect("send");
+            device_events(&controller, [change(&key, "PLAYING")], &[]).await;
             request(&controller, "a", R2Request::GetEntityStates).await;
             request(&controller, "a", R2Request::GetDriverVersion).await;
             // A wake-up event sends missed states also when the Remote is awake.
@@ -1634,13 +1625,11 @@ mod tests {
                 Some(200),
                 response.map(|r| r["code"].clone()).and_then(|c| c.as_u64())
             );
-            controller.send(change(&key, "ON")).await.expect("send");
-            settle(&controller, &[&a]).await;
+            device_events(&controller, [change(&key, "ON")], &[&a]).await;
             assert_eq!(1, changes(&a, &player).len(), "still subscribed to all");
 
             request(&controller, "a", R2Request::UnsubscribeEvents).await;
-            controller.send(change(&key, "OFF")).await.expect("send");
-            settle(&controller, &[&a]).await;
+            device_events(&controller, [change(&key, "OFF")], &[&a]).await;
             assert_eq!(
                 1,
                 changes(&a, &player).len(),
@@ -1654,10 +1643,7 @@ mod tests {
             let player = EntityKind::MediaPlayer.entity_id(&key);
             request(&controller, "a", R2Request::SubscribeEvents).await;
             event(&controller, "a", R2Event::EnterStandby).await;
-            controller
-                .send(change(&key, "PLAYING"))
-                .await
-                .expect("send");
+            device_events(&controller, [change(&key, "PLAYING")], &[]).await;
             event(&controller, "a", R2Event::ExitStandby).await;
             settle(&controller, &[&a]).await;
             assert_eq!(Vec::<Value>::new(), changes(&a, &player));

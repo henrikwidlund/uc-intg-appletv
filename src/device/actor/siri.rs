@@ -4,13 +4,13 @@
 //! Siri voice sessions.
 
 use super::connect::{JoinWait, connect_ended};
+use super::ctx::Handler;
 use super::run::not_connected;
-use super::{AppleTvActor, IntoSpan, PAIRING_INVALID};
+use super::{AppleTvActor, Ctx, IntoSpan, PAIRING_INVALID};
 use crate::config_store::SiriMode;
 use crate::device::{AudioChunk, DeviceEvent, DeviceStatus};
 use crate::entities::{EntityKind, media_player};
 use crate::errors::ServiceError;
-use actix::prelude::*;
 use bytes::Bytes;
 use log::{debug, info, warn};
 use ratv::{AppleTv, Protocol};
@@ -194,7 +194,7 @@ impl AppleTvActor {
         &mut self,
         params: Option<&Map<String, Value>>,
         remote: Option<&Arc<str>>,
-        ctx: &mut Context<Self>,
+        ctx: &mut Ctx<Self>,
     ) -> Result<(), ServiceError> {
         let session_id = voice_session_id(params)?;
         // The assistant events go to this Remote.
@@ -246,7 +246,7 @@ impl AppleTvActor {
                 return Ok(no.chunks());
             }
             let mut siri = start_siri(&tv, mode).await?;
-            controller.do_send(DeviceEvent::Assistant {
+            let _ = controller.send(DeviceEvent::Assistant {
                 ws_id: ready_ws,
                 event: AssistantEvent::Ready {
                     entity_id: ready_id,
@@ -286,26 +286,25 @@ impl AppleTvActor {
         } else {
             JoinWait::Deadline
         };
-        let start = connect_ended(connecting, join_wait)
-            .into_actor(self)
-            .then(move |(), act, _| fut(act.tv.clone()).into_span(act));
-        ctx.spawn(start.map(move |result, act, _| {
-            // Compare the session, not the id: the Remote can use the same id again.
-            let current = act.siri.as_ref().map(|s| &s.flags);
-            if current.is_some_and(|r| Arc::ptr_eq(r, &ended)) {
-                act.drop_siri(SiriDrop::Done);
-            } else if act
-                .siri
-                .as_ref()
-                .is_some_and(|s| s.session_id == session_id && s.ws_id == ws_id)
-            {
-                // The new session of this Remote with this id sends the end event.
-                return;
-            }
-            let event = act.siri_end_event(entity_id, session_id, result, &ended);
-            act.controller
-                .do_send(DeviceEvent::Assistant { ws_id, event });
-        }));
+        ctx.spawn(connect_ended(connecting, join_wait), move |(), act, ctx| {
+            let session = fut(act.tv.clone()).into_span(act);
+            ctx.spawn(session, move |result, act, _| {
+                // Compare the session, not the id: the Remote can use the same id again.
+                let current = act.siri.as_ref().map(|s| &s.flags);
+                if current.is_some_and(|r| Arc::ptr_eq(r, &ended)) {
+                    act.drop_siri(SiriDrop::Done);
+                } else if act
+                    .siri
+                    .as_ref()
+                    .is_some_and(|s| s.session_id == session_id && s.ws_id == ws_id)
+                {
+                    // The new session of this Remote with this id sends the end event.
+                    return;
+                }
+                let event = act.siri_end_event(entity_id, session_id, result, &ended);
+                let _ = act.controller.send(DeviceEvent::Assistant { ws_id, event });
+            });
+        });
         Ok(())
     }
 }
@@ -431,7 +430,7 @@ fn auth_error_text(
 impl Handler<AudioChunk> for AppleTvActor {
     type Result = ();
 
-    fn handle(&mut self, msg: AudioChunk, _: &mut Self::Context) {
+    fn handle(&mut self, msg: AudioChunk, _: &mut Ctx<Self>) {
         let Some(siri) = &mut self.siri else {
             debug!(
                 "[{}] audio for unknown session {}",
@@ -462,10 +461,10 @@ impl Handler<AudioChunk> for AppleTvActor {
 mod tests {
     use super::*;
     use crate::device::actor::tests::{
-        AssistantEvents, Events, Run, Step, command, idle_actor, idle_actor_with, new_address,
+        AssistantEvents, Run, Step, command, idle_actor, idle_actor_with, local, new_address,
         status_and_want, step,
     };
-    use crate::device::{Connect, Disconnect};
+    use crate::device::{Connect, DeviceAddr, Disconnect};
 
     /// A missing `session_id` and one with a wrong type or value give different texts.
     #[test]
@@ -499,39 +498,42 @@ mod tests {
 
     /// Audio of another Remote with the same session id is not taken, and its end marker does
     /// not end the session.
-    #[actix::test]
+    #[tokio::test]
     async fn siri_audio_of_another_remote_is_not_taken() {
-        let actor = idle_actor("siri-two-remotes", None);
-        let _queue = actor
-            .send(Run(|act: &mut AppleTvActor| {
-                act.new_siri_session("a".into(), 5)
-            }))
-            .await
-            .unwrap();
-        let chunk = |ws_id: &str, data: &'static [u8]| AudioChunk {
-            ws_id: ws_id.into(),
-            session_id: 5,
-            data: Bytes::from_static(data),
-        };
-        let got_audio = || {
-            actor.send(Run(|act: &mut AppleTvActor| {
-                act.siri.as_ref().map(|s| s.got_audio)
-            }))
-        };
-        actor.send(chunk("b", b"pcm")).await.unwrap();
-        actor.send(chunk("b", b"")).await.unwrap();
-        assert_eq!(Some(false), got_audio().await.unwrap(), "other Remote");
-        actor.send(chunk("a", b"pcm")).await.unwrap();
-        assert_eq!(Some(true), got_audio().await.unwrap());
-        actor.send(chunk("a", b"")).await.unwrap();
-        assert_eq!(None, got_audio().await.unwrap(), "ended");
+        local(async {
+            let actor = idle_actor("siri-two-remotes", None);
+            let _queue = actor
+                .send(Run(|act: &mut AppleTvActor| {
+                    act.new_siri_session("a".into(), 5)
+                }))
+                .await
+                .unwrap();
+            let chunk = |ws_id: &str, data: &'static [u8]| AudioChunk {
+                ws_id: ws_id.into(),
+                session_id: 5,
+                data: Bytes::from_static(data),
+            };
+            let got_audio = || {
+                actor.send(Run(|act: &mut AppleTvActor| {
+                    act.siri.as_ref().map(|s| s.got_audio)
+                }))
+            };
+            actor.send(chunk("b", b"pcm")).await.unwrap();
+            actor.send(chunk("b", b"")).await.unwrap();
+            assert_eq!(Some(false), got_audio().await.unwrap(), "other Remote");
+            actor.send(chunk("a", b"pcm")).await.unwrap();
+            assert_eq!(Some(true), got_audio().await.unwrap());
+            actor.send(chunk("a", b"")).await.unwrap();
+            assert_eq!(None, got_audio().await.unwrap(), "ended");
+        })
+        .await;
     }
 
     /// An actor with a running connect, and a voice start of Remote "a" that waits for it. The
     /// result of the connect itself is not used: the test ends the connect.
-    async fn waiting_voice_start(name: &str) -> (Addr<AppleTvActor>, Addr<AssistantEvents>) {
-        let events = AssistantEvents::default().start();
-        let actor = idle_actor_with(name, None, events.clone().recipient());
+    async fn waiting_voice_start(name: &str) -> (DeviceAddr, AssistantEvents) {
+        let (events, tx) = AssistantEvents::new();
+        let actor = idle_actor_with(name, None, tx);
         let mut cmd = command(
             EntityKind::VoiceAssistant,
             "voice_start",
@@ -554,10 +556,10 @@ mod tests {
     }
 
     /// The one assistant event of the session.
-    async fn one_event(events: &Addr<AssistantEvents>) -> (String, String) {
+    async fn one_event(events: &mut AssistantEvents) -> (String, String) {
         let mut all = crate::test_support::until_async(
             "the end event of the session",
-            async || events.send(Events).await.unwrap(),
+            async || events.all(),
             |all| !all.is_empty(),
         )
         .await;
@@ -567,168 +569,207 @@ mod tests {
 
     /// A voice start waits for the connect, and the connect fails: the session goes on to the
     /// start of Siri, which needs a connection.
-    #[actix::test]
+    #[tokio::test]
     async fn waiting_voice_start_goes_on_when_the_connect_ends() {
-        let (actor, events) = waiting_voice_start("siri-connect-end").await;
-        let _ = step(&actor, Step::ConnectFailed).await;
-        let event = one_event(&events).await;
-        assert_eq!(("a".into(), "Apple TV is not connected".into()), event);
+        local(async {
+            let (actor, mut events) = waiting_voice_start("siri-connect-end").await;
+            let _ = step(&actor, Step::ConnectFailed).await;
+            let event = one_event(&mut events).await;
+            assert_eq!(("a".into(), "Apple TV is not connected".into()), event);
+        })
+        .await;
     }
 
-    #[actix::test]
+    #[tokio::test]
     async fn waiting_voice_start_tells_to_pair_when_the_pairing_fails() {
-        let (actor, events) = waiting_voice_start("siri-pairing").await;
-        let _ = step(&actor, Step::PairingFailed).await;
-        assert_eq!(
-            ("a".into(), PAIRING_INVALID.into()),
-            one_event(&events).await
-        );
+        local(async {
+            let (actor, mut events) = waiting_voice_start("siri-pairing").await;
+            let _ = step(&actor, Step::PairingFailed).await;
+            assert_eq!(
+                ("a".into(), PAIRING_INVALID.into()),
+                one_event(&mut events).await
+            );
+        })
+        .await;
     }
 
     /// A new configuration closes the connection: Siri is not started on the next one, and the
     /// Remote of the session gets an error.
-    #[actix::test]
+    #[tokio::test]
     async fn waiting_voice_start_ends_at_a_config_reconnect() {
-        let (actor, events) = waiting_voice_start("siri-config").await;
-        actor.send(new_address()).await.unwrap();
-        // The connect with the new configuration ends.
-        let _ = step(&actor, Step::ConnectFailed).await;
-        assert_eq!(("a".into(), SIRI_CLOSED.into()), one_event(&events).await);
+        local(async {
+            let (actor, mut events) = waiting_voice_start("siri-config").await;
+            actor.send(new_address()).await.unwrap();
+            // The connect with the new configuration ends.
+            let _ = step(&actor, Step::ConnectFailed).await;
+            assert_eq!(
+                ("a".into(), SIRI_CLOSED.into()),
+                one_event(&mut events).await
+            );
+        })
+        .await;
     }
 
     /// The same when all audio came before the new configuration: the actor has let go of the
     /// session, and its future still waits.
-    #[actix::test]
+    #[tokio::test]
     async fn waiting_voice_start_with_all_audio_ends_at_a_config_reconnect() {
-        let (actor, events) = waiting_voice_start("siri-config-audio").await;
-        for data in [&b"pcm!"[..], b""] {
-            let chunk = AudioChunk {
-                ws_id: "a".into(),
-                session_id: 5,
-                data: Bytes::from_static(data),
-            };
-            actor.send(chunk).await.unwrap();
-        }
-        let dropped = actor.send(Run(|act: &mut AppleTvActor| act.siri.is_none()));
-        assert!(dropped.await.unwrap(), "all audio came");
-        actor.send(new_address()).await.unwrap();
-        let _ = step(&actor, Step::ConnectFailed).await;
-        assert_eq!(("a".into(), SIRI_CLOSED.into()), one_event(&events).await);
+        local(async {
+            let (actor, mut events) = waiting_voice_start("siri-config-audio").await;
+            for data in [&b"pcm!"[..], b""] {
+                let chunk = AudioChunk {
+                    ws_id: "a".into(),
+                    session_id: 5,
+                    data: Bytes::from_static(data),
+                };
+                actor.send(chunk).await.unwrap();
+            }
+            let dropped = actor.send(Run(|act: &mut AppleTvActor| act.siri.is_none()));
+            assert!(dropped.await.unwrap(), "all audio came");
+            actor.send(new_address()).await.unwrap();
+            let _ = step(&actor, Step::ConnectFailed).await;
+            assert_eq!(
+                ("a".into(), SIRI_CLOSED.into()),
+                one_event(&mut events).await
+            );
+        })
+        .await;
     }
 
-    #[actix::test]
+    #[tokio::test]
     async fn waiting_voice_start_ends_at_a_disconnect() {
-        let (actor, events) = waiting_voice_start("siri-disconnect").await;
-        actor.send(Disconnect).await.unwrap();
-        assert_eq!(("a".into(), SIRI_CLOSED.into()), one_event(&events).await);
-        assert_eq!(
-            (DeviceStatus::Disconnected, false),
-            status_and_want(&actor).await
-        );
+        local(async {
+            let (actor, mut events) = waiting_voice_start("siri-disconnect").await;
+            actor.send(Disconnect).await.unwrap();
+            assert_eq!(
+                ("a".into(), SIRI_CLOSED.into()),
+                one_event(&mut events).await
+            );
+            assert_eq!(
+                (DeviceStatus::Disconnected, false),
+                status_and_want(&actor).await
+            );
+        })
+        .await;
     }
 
     /// A `Disconnect` and a `Connect` in one mailbox run: the new connect is not the one that
     /// the session waited for.
-    #[actix::test]
+    #[tokio::test]
     async fn waiting_voice_start_ends_at_a_disconnect_and_connect() {
-        let (actor, events) = waiting_voice_start("siri-disconnect-connect").await;
-        actor.do_send(Disconnect);
-        actor.do_send(Connect);
-        let _ = step(&actor, Step::ConnectFailed).await;
-        assert_eq!(("a".into(), SIRI_CLOSED.into()), one_event(&events).await);
+        local(async {
+            let (actor, mut events) = waiting_voice_start("siri-disconnect-connect").await;
+            actor.do_send(Disconnect);
+            actor.do_send(Connect);
+            let _ = step(&actor, Step::ConnectFailed).await;
+            assert_eq!(
+                ("a".into(), SIRI_CLOSED.into()),
+                one_event(&mut events).await
+            );
+        })
+        .await;
     }
 
     /// What `no_start` gives for a session dropped with `Done`, a closed one, a replaced one and
     /// one that ended without audio.
-    #[actix::test]
+    #[tokio::test]
     async fn dropped_siri_session_tells_if_it_may_start() {
-        let actor = idle_actor("siri-drop", None);
-        let reasons = actor
-            .send(Run(|act: &mut AppleTvActor| {
-                let session = |act: &mut AppleTvActor| act.new_siri_session("a".into(), 1).1;
-                let done = session(act);
-                act.drop_siri(SiriDrop::Done);
-                // The session future does this after a wait before the start.
-                let closed = session(act);
-                let count = act.disconnect_count();
-                assert_eq!(None, closed.no_start_after_wait(&act.disconnects, count));
-                act.disconnects.fetch_add(1, Ordering::Relaxed);
-                assert_eq!(
-                    Some(NoStart::Closed),
-                    closed.no_start_after_wait(&act.disconnects, count)
-                );
-                let replaced = session(act);
-                let aborted = session(act);
-                act.siri.as_mut().expect("session").note_chunk(true);
-                let active = [done, closed, replaced, aborted].map(|f| f.no_start());
-                (active, act.siri.is_some())
-            }))
-            .await
-            .unwrap();
-        let expected = [
-            None,
-            Some(NoStart::Closed),
-            Some(NoStart::Replaced),
-            Some(NoStart::NoAudio),
-        ];
-        assert_eq!((expected, true), reasons);
+        local(async {
+            let actor = idle_actor("siri-drop", None);
+            let reasons = actor
+                .send(Run(|act: &mut AppleTvActor| {
+                    let session = |act: &mut AppleTvActor| act.new_siri_session("a".into(), 1).1;
+                    let done = session(act);
+                    act.drop_siri(SiriDrop::Done);
+                    // The session future does this after a wait before the start.
+                    let closed = session(act);
+                    let count = act.disconnect_count();
+                    assert_eq!(None, closed.no_start_after_wait(&act.disconnects, count));
+                    act.disconnects.fetch_add(1, Ordering::Relaxed);
+                    assert_eq!(
+                        Some(NoStart::Closed),
+                        closed.no_start_after_wait(&act.disconnects, count)
+                    );
+                    let replaced = session(act);
+                    let aborted = session(act);
+                    act.siri.as_mut().expect("session").note_chunk(true);
+                    let active = [done, closed, replaced, aborted].map(|f| f.no_start());
+                    (active, act.siri.is_some())
+                }))
+                .await
+                .unwrap();
+            let expected = [
+                None,
+                Some(NoStart::Closed),
+                Some(NoStart::Replaced),
+                Some(NoStart::NoAudio),
+            ];
+            assert_eq!((expected, true), reasons);
+        })
+        .await;
     }
 
     /// A `voice_start` that fails its checks leaves the running session as it is.
-    #[actix::test]
+    #[tokio::test]
     async fn failed_voice_start_keeps_the_running_session() {
-        let actor = idle_actor("siri-failed-start", None);
-        let (_queue, flags) = actor
-            .send(Run(|act: &mut AppleTvActor| {
-                // No connect starts in this state, so the start fails. The test sets the state
-                // by hand, because it cannot hold a connection.
-                act.status = DeviceStatus::AuthError;
-                act.new_siri_session("a".into(), 5)
-            }))
-            .await
-            .unwrap();
-        let mut cmd = command(
-            EntityKind::VoiceAssistant,
-            "voice_start",
-            serde_json::json!({ "session_id": 5 }),
-        );
-        cmd.reply = Some(crate::device::Reply {
-            ws_id: "a".into(),
-            req_id: 1,
-        });
-        assert!(actor.send(cmd).await.unwrap().is_err());
-        let kept = actor
-            .send(Run(move |act: &mut AppleTvActor| {
-                let same = act
-                    .siri
-                    .as_ref()
-                    .is_some_and(|s| Arc::ptr_eq(&s.flags, &flags));
-                same && !flags.replaced.load(Ordering::Relaxed)
-            }))
-            .await
-            .unwrap();
-        assert!(kept);
+        local(async {
+            let actor = idle_actor("siri-failed-start", None);
+            let (_queue, flags) = actor
+                .send(Run(|act: &mut AppleTvActor| {
+                    // No connect starts in this state, so the start fails. The test sets the state
+                    // by hand, because it cannot hold a connection.
+                    act.status = DeviceStatus::AuthError;
+                    act.new_siri_session("a".into(), 5)
+                }))
+                .await
+                .unwrap();
+            let mut cmd = command(
+                EntityKind::VoiceAssistant,
+                "voice_start",
+                serde_json::json!({ "session_id": 5 }),
+            );
+            cmd.reply = Some(crate::device::Reply {
+                ws_id: "a".into(),
+                req_id: 1,
+            });
+            assert!(actor.send(cmd).await.unwrap().is_err());
+            let kept = actor
+                .send(Run(move |act: &mut AppleTvActor| {
+                    let same = act
+                        .siri
+                        .as_ref()
+                        .is_some_and(|s| Arc::ptr_eq(&s.flags, &flags));
+                    same && !flags.replaced.load(Ordering::Relaxed)
+                }))
+                .await
+                .unwrap();
+            assert!(kept);
+        })
+        .await;
     }
 
     /// A voice command with an invalid parameter, an unknown name or no Remote starts no connect.
-    #[actix::test]
+    #[tokio::test]
     async fn invalid_voice_command_does_not_connect() {
-        let actor = idle_actor("voice-invalid", None);
-        for cmd_id in ["voice_start", "voice_end"] {
-            let cmd = command(EntityKind::VoiceAssistant, cmd_id, Value::Null);
-            assert!(actor.send(cmd).await.unwrap().is_err(), "{cmd_id}");
-        }
-        // No Remote to send the assistant events to.
-        let params = serde_json::json!({ "session_id": 1 });
-        let cmd = command(EntityKind::VoiceAssistant, "voice_start", params);
-        assert!(matches!(
-            actor.send(cmd).await.unwrap(),
-            Err(ServiceError::InternalServerError(_))
-        ));
-        assert_eq!(
-            (DeviceStatus::Disconnected, false),
-            status_and_want(&actor).await
-        );
+        local(async {
+            let actor = idle_actor("voice-invalid", None);
+            for cmd_id in ["voice_start", "voice_end"] {
+                let cmd = command(EntityKind::VoiceAssistant, cmd_id, Value::Null);
+                assert!(actor.send(cmd).await.unwrap().is_err(), "{cmd_id}");
+            }
+            // No Remote to send the assistant events to.
+            let params = serde_json::json!({ "session_id": 1 });
+            let cmd = command(EntityKind::VoiceAssistant, "voice_start", params);
+            assert!(matches!(
+                actor.send(cmd).await.unwrap(),
+                Err(ServiceError::InternalServerError(_))
+            ));
+            assert_eq!(
+                (DeviceStatus::Disconnected, false),
+                status_and_want(&actor).await
+            );
+        })
+        .await;
     }
 
     #[test]

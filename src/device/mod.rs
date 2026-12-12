@@ -10,19 +10,19 @@ pub mod discovery;
 pub mod state;
 
 #[cfg(test)]
-pub(crate) use actor::tests::{hold_connect, holds_siri};
+pub(crate) use actor::tests::{TestFn, hold_connect, holds_siri};
 pub use actor::{AppleTvActor, DeviceCache};
 
 use crate::config_store::{ConfigStore, DeviceConfig, SiriMode};
 use crate::entities::EntityKind;
 use crate::errors::ServiceError;
 use crate::server::ArtworkStore;
-use actix::Message;
 use bytes::Bytes;
 use serde_json::{Map, Value};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use tokio::sync::{mpsc, oneshot};
 use uc_api::intg::AssistantEvent;
 use uc_api::intg::ws::BrowseMediaResponseMsgData;
 use uc_api::model::Paging;
@@ -110,8 +110,7 @@ pub enum DeviceStatus {
 }
 
 /// Event from a device actor to the controller.
-#[derive(Debug, Message)]
-#[rtype(result = "()")]
+#[derive(Debug)]
 pub enum DeviceEvent {
     /// Attributes that might have changed, per entity.
     Changes {
@@ -146,29 +145,24 @@ pub enum DeviceEvent {
 }
 
 /// Connect, and stay connected. If connected, read the state again.
-#[derive(Debug, Message)]
-#[rtype(result = "()")]
+#[derive(Debug)]
 pub struct Connect;
 
 /// Disconnect, and stay disconnected until the next `Connect` or command. When connected, waits
 /// up to 2 s for a command that is running.
-#[derive(Debug, Message)]
-#[rtype(result = "()")]
+#[derive(Debug)]
 pub struct Disconnect;
 
 /// The Siri mode in [`DeviceContext`] changed.
-#[derive(Debug, Message)]
-#[rtype(result = "()")]
+#[derive(Debug)]
 pub struct SiriModeChanged;
 
 /// The Remote address in [`DeviceContext`] changed: build the artwork URL again.
-#[derive(Debug, Message)]
-#[rtype(result = "()")]
+#[derive(Debug)]
 pub struct RemoteAddressChanged;
 
 /// Disconnect and stop the actor.
-#[derive(Debug, Message)]
-#[rtype(result = "()")]
+#[derive(Debug)]
 pub struct Stop {
     /// Delete the cache file when the actor stops, after its last save.
     pub remove_cache: bool,
@@ -176,18 +170,15 @@ pub struct Stop {
 
 /// Save the cache file now.
 #[cfg(test)]
-#[derive(Debug, Message)]
-#[rtype(result = "()")]
+#[derive(Debug)]
 pub struct SaveCacheNow;
 
 /// New configuration of the device.
-#[derive(Debug, Message)]
-#[rtype(result = "()")]
+#[derive(Debug)]
 pub struct UpdateConfig(pub DeviceConfig);
 
 /// Entity command. Answered after the parameters are checked; the command runs later.
-#[derive(Debug, Message)]
-#[rtype(result = "Result<(), ServiceError>")]
+#[derive(Debug)]
 pub struct Command {
     pub kind: EntityKind,
     pub cmd_id: String,
@@ -206,22 +197,140 @@ pub struct Reply {
 }
 
 /// Browse the apps and the Up Next queue.
-#[derive(Debug, Message)]
-#[rtype(result = "Result<BrowseMediaResponseMsgData, ServiceError>")]
+#[derive(Debug)]
 pub struct Browse {
     pub media_id: Option<String>,
     pub paging: Paging,
 }
 
 /// PCM audio for a Siri session. Empty data ends the session.
-#[derive(Debug, Message)]
-#[rtype(result = "()")]
+#[derive(Debug)]
 pub struct AudioChunk {
     /// The Remote connection that sends the audio.
     pub ws_id: Arc<str>,
     /// Session id of that Remote.
     pub session_id: u32,
     pub data: Bytes,
+}
+
+/// Message to a device actor. The actor handles one message at a time, in the order they came.
+pub enum DeviceMsg {
+    Connect,
+    Disconnect,
+    SiriModeChanged,
+    RemoteAddressChanged,
+    Stop(Stop),
+    UpdateConfig(UpdateConfig),
+    /// With the channel for the answer, if the sender wants it.
+    Command(Command, Option<oneshot::Sender<Result<(), ServiceError>>>),
+    Browse(
+        Browse,
+        oneshot::Sender<Result<BrowseMediaResponseMsgData, ServiceError>>,
+    ),
+    AudioChunk(AudioChunk),
+    /// Runs the function on the actor.
+    #[cfg(test)]
+    Run(TestFn),
+}
+
+macro_rules! device_msg_from {
+    ($($name:ident),*) => {
+        $(impl From<$name> for DeviceMsg {
+            fn from(_: $name) -> Self {
+                Self::$name
+            }
+        })*
+    };
+    ($($name:ident($inner:ident)),*) => {
+        $(impl From<$inner> for DeviceMsg {
+            fn from(msg: $inner) -> Self {
+                Self::$name(msg)
+            }
+        })*
+    };
+}
+
+device_msg_from!(Connect, Disconnect, SiriModeChanged, RemoteAddressChanged);
+device_msg_from!(
+    Stop(Stop),
+    UpdateConfig(UpdateConfig),
+    AudioChunk(AudioChunk)
+);
+
+impl From<Command> for DeviceMsg {
+    fn from(msg: Command) -> Self {
+        Self::Command(msg, None)
+    }
+}
+
+/// A message with an answer, see [`DeviceAddr::send`].
+pub trait Request {
+    type Reply;
+
+    /// The message, with the channel for the answer.
+    fn into_msg(self, reply: oneshot::Sender<Self::Reply>) -> DeviceMsg;
+}
+
+impl Request for Command {
+    type Reply = Result<(), ServiceError>;
+
+    fn into_msg(self, reply: oneshot::Sender<Self::Reply>) -> DeviceMsg {
+        DeviceMsg::Command(self, Some(reply))
+    }
+}
+
+impl Request for Browse {
+    type Reply = Result<BrowseMediaResponseMsgData, ServiceError>;
+
+    fn into_msg(self, reply: oneshot::Sender<Self::Reply>) -> DeviceMsg {
+        DeviceMsg::Browse(self, reply)
+    }
+}
+
+/// The device actor has stopped: a message was not handled, or its answer did not come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceStopped;
+
+/// Address of a device actor. Clones send to the same actor. The channel has no limit, so a
+/// message is queued at once.
+#[derive(Clone)]
+pub struct DeviceAddr {
+    tx: mpsc::UnboundedSender<DeviceMsg>,
+}
+
+impl DeviceAddr {
+    pub(crate) const fn new(tx: mpsc::UnboundedSender<DeviceMsg>) -> Self {
+        Self { tx }
+    }
+
+    /// Queue a message. It is dropped if the actor has stopped.
+    pub fn do_send(&self, msg: impl Into<DeviceMsg>) {
+        let _ = self.tx.send(msg.into());
+    }
+
+    /// Queue a message now and return its answer. The message is queued before the returned
+    /// future runs, so it keeps its place before later messages.
+    pub fn send<M: Request>(
+        &self,
+        msg: M,
+    ) -> impl Future<Output = Result<M::Reply, DeviceStopped>> + use<M> {
+        let (reply, answer) = oneshot::channel();
+        // A stopped actor drops the message, and with it the reply channel.
+        let _ = self.tx.send(msg.into_msg(reply));
+        async move { answer.await.map_err(|_| DeviceStopped) }
+    }
+
+    /// `false` when the actor has stopped.
+    #[cfg(test)]
+    pub(crate) fn connected(&self) -> bool {
+        !self.tx.is_closed()
+    }
+
+    /// An address without an actor. Messages to it are dropped.
+    #[cfg(test)]
+    pub(crate) fn closed() -> Self {
+        Self::new(mpsc::unbounded_channel().0)
+    }
 }
 
 #[cfg(test)]

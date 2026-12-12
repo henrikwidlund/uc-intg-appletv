@@ -40,6 +40,14 @@ flowchart LR
   sends `disconnect` or leaves.
 - Device actors push changed attributes. The controller compares them with its cache and sends
   `entity_change` events to the Remotes that subscribed to the entity and are not in standby.
+- The controller is an actix actor. Each device actor is a Tokio task on the same thread, with no
+  actix (`device/actor/ctx.rs`). It handles one message, or the callback of one ended future or
+  timer or of one stream item, at a time. It schedules them as actix does: up to 256 queued
+  messages, then one pass over its futures and streams, which runs the callbacks of the ended
+  futures and of each ready stream item. The table in `ctx.rs` lists the
+  rules. A canceled timer never runs its callback. The controller sends with `DeviceAddr`.
+- All device actors send their `DeviceEvent`s on one channel, which the controller reads as a
+  stream. So they are not in FIFO order with the messages from the Remotes.
 - `config.json` holds the devices and pairing keys, `settings.json` the setup options. A
   `cache_<device>.json` file per device holds the app list and the audio outputs.
 - `config_store` writes the files on one background thread, so the actors do not wait for the

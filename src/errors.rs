@@ -4,6 +4,7 @@
 
 //! Service error with conversions from common errors.
 
+use crate::device::DeviceStopped;
 use crate::logging::RemoteError;
 use actix::MailboxError;
 use log::error;
@@ -105,7 +106,7 @@ impl From<std::io::Error> for ServiceError {
     }
 }
 
-/// For a message to a device actor, use [`ServiceError::from_device_mailbox`].
+/// Error of a message to an actix actor.
 impl From<MailboxError> for ServiceError {
     fn from(e: MailboxError) -> Self {
         Self::InternalServerError(format!("Internal message error: {e}"))
@@ -145,14 +146,9 @@ impl ServiceError {
     }
 
     /// Error for a message to a device actor that was not handled.
-    pub fn from_device_mailbox(e: MailboxError) -> Self {
-        match e {
-            // The device actor is stopped: the device was removed or replaced.
-            MailboxError::Closed => {
-                Self::NotFound("The Apple TV was removed or reconfigured".into())
-            }
-            MailboxError::Timeout => Self::Timeout,
-        }
+    pub fn from_device_stopped(_: DeviceStopped) -> Self {
+        // The device actor is stopped: the device was removed or replaced.
+        Self::NotFound("The Apple TV was removed or reconfigured".into())
     }
 }
 
@@ -375,11 +371,7 @@ mod tests {
         ));
         assert_eq!(
             ServiceError::NotFound("The Apple TV was removed or reconfigured".into()),
-            ServiceError::from_device_mailbox(MailboxError::Closed)
-        );
-        assert_eq!(
-            ServiceError::Timeout,
-            ServiceError::from_device_mailbox(MailboxError::Timeout)
+            ServiceError::from_device_stopped(DeviceStopped)
         );
     }
 
