@@ -1368,9 +1368,9 @@ pub async fn power(ctx: &mut Ctx) -> Check {
 
 // ---------------------------------------------------------------- commands
 
-/// Driver log line when `stop_send` or a new command stops a running `send_cmd`.
-// Not "not sent: stopped by stop_send": that is a waiting command, not the running one.
-const SEND_STOPPED: &str = "send_cmd stopped by stop_send";
+/// Driver log line when a new command stops a running `send_cmd`.
+// Not "not sent: stopped by a new command": that is a waiting command, not the running one.
+const SEND_STOPPED: &str = "send_cmd stopped by a new command";
 
 pub async fn remote_commands(ctx: &mut Ctx) -> Check {
     turn_on(ctx).await?;
@@ -1396,7 +1396,7 @@ pub async fn remote_commands(ctx: &mut Ctx) -> Check {
     );
     // A new command ends a run, so each run gets time to end.
     ctx.client.listen_ms(800).await?;
-    // A long run stops at `stop_send`.
+    // A long run stops at the next command. `stop_send` is not offered.
     let mark = ctx.driver.log_len();
     ctx.client
         .command_ok(
@@ -1407,9 +1407,9 @@ pub async fn remote_commands(ctx: &mut Ctx) -> Check {
         )
         .await?;
     ctx.client.listen_ms(1500).await?;
-    ctx.client
-        .command_ok("remote", &remote, "stop_send", json!({}))
-        .await?;
+    let code = command_code(ctx, "remote", &remote, "stop_send", json!({})).await?;
+    ensure!(code == 501, "stop_send: code {code}");
+    press(ctx, "CURSOR_RIGHT").await?;
     wait_log(ctx, mark, SEND_STOPPED, 3).await?;
     ctx.client
         .command_ok(
@@ -1442,7 +1442,7 @@ pub async fn remote_commands(ctx: &mut Ctx) -> Check {
     ensure!(code == 400, "unknown command: code {code}");
     press(ctx, "HOME").await?;
     Ok(format!(
-        "repeat 3 answered after {repeat} ms, stop_send stops a run, unknown command gives 400"
+        "repeat 3 answered after {repeat} ms, stop_send gives 501, a new command stops a run, unknown command gives 400"
     ))
 }
 
