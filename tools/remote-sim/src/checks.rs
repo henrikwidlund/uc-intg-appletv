@@ -3463,11 +3463,12 @@ fn mode_params(name: &str, before: Modes) -> (Value, Value) {
 }
 
 /// Check the response to the media player command `name` that the app does not list: code 501,
-/// NOT_IMPLEMENTED and "The app does not support {name}", in less than [`REFUSE_LIMIT`].
+/// NOT_IMPLEMENTED and "not implemented: The app does not support {name}" (the library adds the
+/// prefix), in less than [`REFUSE_LIMIT`].
 /// Returns the time in ms.
 fn refusal(name: &str, response: &Value, took: Duration) -> Result<u128, Fail> {
     let data = &response["msg_data"];
-    let expected = format!("The app does not support {name}");
+    let expected = format!("not implemented: The app does not support {name}");
     ensure!(
         response["code"] == 501 && data["code"] == "NOT_IMPLEMENTED" && data["message"] == expected,
         "{name}: code {}, {data}, expected 501 NOT_IMPLEMENTED {expected:?}",
@@ -5423,10 +5424,10 @@ async fn restore_settings(path: &std::path::Path, before: Option<&[u8]>) -> Resu
 const RUST_LOG_USED: &str = "RUST_LOG is used instead";
 
 /// Driver log line when the setup turns the debug log on.
-const DEBUG_ON: &str = "] debug log on";
+const DEBUG_ON: &str = "debug log on";
 
 /// Driver log line when the setup turns the debug log off.
-const DEBUG_OFF: &str = "] debug log off";
+const DEBUG_OFF: &str = "debug log off";
 
 /// Driver log line at the start when the debug log option is on.
 const DEBUG_AT_START: &str = "Debug log is on";
@@ -6428,7 +6429,11 @@ mod tests {
     fn refusal_needs_code_text_and_time() {
         let fast = Duration::from_millis(20);
         let response = |code, error, message| json!({ "code": code, "msg_data": { "code": error, "message": message } });
-        let ok = response(501, "NOT_IMPLEMENTED", "The app does not support shuffle");
+        let ok = response(
+            501,
+            "NOT_IMPLEMENTED",
+            "not implemented: The app does not support shuffle",
+        );
         assert_eq!(
             20,
             refusal("shuffle", &ok, fast).map_err(|e| e.msg).unwrap()
@@ -6571,8 +6576,6 @@ mod tests {
         let (mode, auto) = SIRI_AUTO.split_once(' ').unwrap();
         let debug_log = DEBUG_ON.strip_suffix(" on").unwrap();
         assert_eq!(Some(debug_log), DEBUG_OFF.strip_suffix(" off"));
-        // The `]` ends the target of the log line.
-        let debug_log = debug_log.strip_prefix("] ").unwrap();
         let config_file = BAD_CONFIG.strip_suffix(".bad-").unwrap();
         let (woke, read_again) = WOKE_READ_AGAIN.split_once(": ").unwrap();
         let (not_done, not_connected) = NOT_CONNECTED.split_once(": ").unwrap();
