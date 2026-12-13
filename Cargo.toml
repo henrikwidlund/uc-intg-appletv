@@ -95,9 +95,6 @@ multiple_crate_versions = "allow"
 significant_drop_tightening = "allow"
 # Needs `repository` and other fields that are not set.
 cargo_common_metadata = "allow"
-# The device actors and the device manager run as local tasks on the main thread. Their futures do
-# not need to be `Send`.
-future_not_send = "allow"
 module_name_repetitions = "allow"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"

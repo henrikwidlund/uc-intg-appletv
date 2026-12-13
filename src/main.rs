@@ -46,6 +46,8 @@ async fn main() -> io::Result<()> {
     tokio::task::LocalSet::new().run_until(run()).await
 }
 
+// Holds the manager, which is not `Send`.
+#[allow(clippy::future_not_send)]
 async fn run() -> io::Result<()> {
     let settings = Settings::from_env();
     let loaded = config_store::load_settings(&settings.config_home);

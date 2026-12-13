@@ -184,6 +184,8 @@ pub struct Manager {
     configs_rx: mpsc::UnboundedReceiver<ConfigChanged>,
 }
 
+// The manager runs as a local task: `StartActor` is not `Send`.
+#[allow(clippy::future_not_send)]
 impl Manager {
     /// A manager without devices. `start_actor` starts each device actor, see
     /// [`start_apple_tv`].
@@ -703,6 +705,7 @@ mod tests {
     impl Running {
         /// Writes `devices` to `config.json` in a new directory for `name`, then starts a
         /// driver and a manager that loads them. Run it on a `LocalSet`.
+        #[allow(clippy::future_not_send)]
         async fn start(
             name: &str,
             devices: &[&DeviceConfig],

@@ -3,6 +3,9 @@
 
 //! Actor for one Apple TV: connection, state updates and commands.
 
+// The actor runs as a local task and holds values that are not `Send`.
+#![allow(clippy::future_not_send)]
+
 mod artwork;
 mod connect;
 mod ctx;
