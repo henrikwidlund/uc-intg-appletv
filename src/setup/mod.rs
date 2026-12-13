@@ -6,7 +6,7 @@
 //! settings.
 //!
 //! [`AppleTvSetup`] runs the pages one after the other on a [`SetupContext`]. It reads and
-//! changes the devices and settings of the driver through a [`SetupHost`], and finds and pairs
+//! changes the devices and settings of the driver through a [`ManagerHost`], and finds and pairs
 //! Apple TVs through a [`Network`]. The library runs one flow at a time and ends a flow that
 //! takes longer than the setup timeout.
 
@@ -14,13 +14,13 @@ mod pages;
 
 use crate::config_store::{DeviceConfig, DriverSettings, backup_json, device_key, parse_backup};
 use crate::device::{discovery, pairing_not_valid};
+use crate::driver::manager::ManagerHost;
 use crate::errors::NOT_SENT;
 use log::{error, info, warn};
 use ratv::discovery::{Address, Device};
 use ratv::{Credentials, Endpoints, PairOptions, PinPrompt};
 use std::io;
 use std::net::IpAddr;
-use std::sync::Arc;
 use tracing::Instrument;
 use ucr_integration::setup::{
     Form, InputValues, SetupContext, SetupError, SetupErrorKind, SetupFlow,
@@ -34,35 +34,7 @@ pub struct HostState {
     pub settings: DriverSettings,
 }
 
-/// The part of the driver that keeps the devices and the settings. The setup flow reads and
-/// changes them only through this trait.
-pub trait SetupHost: Send + Sync + 'static {
-    /// The configured devices and the settings.
-    fn state(&self) -> impl Future<Output = HostState> + Send;
-
-    /// Use the new settings and save them. Only a changed value has an effect: a new debug log
-    /// setting changes the log filter, a new Siri mode goes to the devices. A failed save is only
-    /// logged.
-    fn change_settings(&self, settings: DriverSettings) -> impl Future<Output = ()> + Send;
-
-    /// Write the list that [`DeviceChange::saved_list`] gives for the devices in memory, then
-    /// change the devices in memory to match it, and queue one more save of them: a device can
-    /// have queued an older list during the write. On an error nothing changes. A library
-    /// error after the write is only logged, and the devices in memory are then saved as they
-    /// are. When the driver stops, the written list stays for the next start, unless a device
-    /// queued an older list during the write.
-    ///
-    /// The setup flow calls it on a task of its own: it runs to its end also when the setup is
-    /// aborted or the flow is dropped during the write, so that memory and disk stay the same. So two calls can run at
-    /// the same time: the task of an aborted setup can still run when the next setup saves.
-    /// Connect the changed devices here: the flow can end with the abort before the write ends.
-    fn save_then_apply(
-        &self,
-        change: DeviceChange,
-    ) -> impl Future<Output = Result<(), SaveError>> + Send;
-}
-
-/// Why [`SetupHost::save_then_apply`] changed nothing.
+/// Why [`ManagerHost::save_then_apply`] changed nothing.
 #[derive(Debug)]
 pub enum SaveError {
     /// The device of a [`DeviceChange::Remove`] or [`DeviceChange::Configure`] is not
@@ -519,18 +491,18 @@ enum PairTarget {
 }
 
 /// The setup flow of the driver. See the module documentation.
-pub struct AppleTvSetup<H, N = Ratv> {
-    host: Arc<H>,
+pub struct AppleTvSetup<N = Ratv> {
+    host: ManagerHost,
     network: N,
 }
 
-impl<H: SetupHost, N: Network> AppleTvSetup<H, N> {
-    pub const fn new(host: Arc<H>, network: N) -> Self {
+impl<N: Network> AppleTvSetup<N> {
+    pub const fn new(host: ManagerHost, network: N) -> Self {
         Self { host, network }
     }
 }
 
-impl<H: SetupHost, N: Network> SetupFlow for AppleTvSetup<H, N> {
+impl<N: Network> SetupFlow for AppleTvSetup<N> {
     fn run(&self, ctx: SetupContext) -> impl Future<Output = Result<(), SetupError>> + Send {
         Flow {
             ctx,
@@ -542,13 +514,13 @@ impl<H: SetupHost, N: Network> SetupFlow for AppleTvSetup<H, N> {
 }
 
 /// One run of the setup flow.
-struct Flow<'a, H, N> {
+struct Flow<'a, N> {
     ctx: SetupContext,
-    host: &'a Arc<H>,
+    host: &'a ManagerHost,
     network: &'a N,
 }
 
-impl<H: SetupHost, N: Network> Flow<'_, H, N> {
+impl<N: Network> Flow<'_, N> {
     async fn run(mut self) -> Result<(), SetupError> {
         if self.ctx.reconfigure() {
             self.config_mode().await
@@ -590,21 +562,15 @@ impl<H: SetupHost, N: Network> Flow<'_, H, N> {
             .ok_or_else(|| SetupErrorKind::NotFound.into())
     }
 
-    /// Use and save the settings of a page with the debug log and Siri mode fields.
-    async fn change_settings(&self, values: &InputValues, current: DriverSettings) {
-        let settings = page_settings(values, current);
-        if settings != current {
-            self.host.change_settings(settings).await;
-        }
-    }
-
     /// First setup: restore a backup or continue with the discovery. Both replace the
     /// configured devices, but only when they end with a write.
     async fn first_setup(&mut self) -> Result<(), SetupError> {
         let state = self.host.state().await;
         let form = pages::restore_choice(state.settings, state.devices.len());
         let values = self.ctx.ask(form).await?;
-        self.change_settings(&values, state.settings).await;
+        self.host
+            .change_settings(page_settings(&values, state.settings))
+            .await;
         if values.checked("restore_from_backup") {
             self.restore().await
         } else {
@@ -635,7 +601,9 @@ impl<H: SetupHost, N: Network> Flow<'_, H, N> {
                 Ok((action, backup, values))
             })
             .await?;
-        self.change_settings(&values, state.settings).await;
+        self.host
+            .change_settings(page_settings(&values, state.settings))
+            .await;
         let key = values.get("choice").unwrap_or_default();
         // `check_config_action` has checked that the device of these actions was configured when
         // the page was shown. Configure and Pair read it again, Remove fails at save time.
@@ -819,12 +787,12 @@ impl<H: SetupHost, N: Network> Flow<'_, H, N> {
         .await
     }
 
-    /// Write the change and use it, on a task of its own, see [`SetupHost::save_then_apply`].
+    /// Write the change and use it, on a task of its own, see [`ManagerHost::save_then_apply`].
     async fn save(&self, change: DeviceChange) -> Result<(), SetupError> {
         // An abort that came at an earlier await saves nothing. No await comes between this
         // check and the spawn.
         or_abort(&self.ctx, async {}).await?;
-        let host = Arc::clone(self.host);
+        let host = self.host.clone();
         // The task logs the result: it also ends after an abort.
         let write = tokio::spawn(async move {
             match host.save_then_apply(change).await {

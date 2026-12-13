@@ -84,7 +84,7 @@ async fn run() -> io::Result<()> {
     let network = Ratv {
         client_name: settings.client_name.clone(),
     };
-    let flow = AppleTvSetup::new(Arc::new(host), network);
+    let flow = AppleTvSetup::new(host, network);
     let integration = Integration::builder(metadata)
         .setup(flow)
         .bind()

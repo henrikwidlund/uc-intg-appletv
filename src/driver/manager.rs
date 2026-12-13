@@ -4,9 +4,9 @@
 //! The device manager: the configured Apple TVs, their device actors and their devices in
 //! `ucr-integration`.
 //!
-//! The manager runs as a local task, see [`Manager::run`]. It is the [`SetupHost`] of the setup
-//! flow through [`ManagerHost`], and saves the configuration that a device actor finds on the
-//! network ([`ConfigChanged`]).
+//! The manager runs as a local task, see [`Manager::run`]. The setup flow reads and changes the
+//! devices and settings through [`ManagerHost`]. The manager also saves the configuration that a
+//! device actor finds on the network ([`ConfigChanged`]).
 //!
 //! Each device has one actor at a time. A restore gives a device a new actor with an empty
 //! cache; its library device, entities and subscriptions stay. The command and voice handlers
@@ -24,7 +24,7 @@ use crate::entities::{
     EntityKind, SelectKind, SensorKind, media_player, remote, select, sensor, voice,
 };
 use crate::logging;
-use crate::setup::{DeviceChange, HostState, SaveError, SetupHost};
+use crate::setup::{DeviceChange, HostState, SaveError};
 use log::{info, warn};
 use std::collections::HashMap;
 use std::io;
@@ -99,7 +99,7 @@ impl Device {
     }
 }
 
-/// A request of the setup flow, see [`SetupHost`].
+/// A request of the setup flow, see [`ManagerHost`].
 enum HostRequest {
     State(oneshot::Sender<HostState>),
     ChangeSettings(DriverSettings, oneshot::Sender<()>),
@@ -113,7 +113,8 @@ enum HostRequest {
     Apply(DeviceChange, oneshot::Sender<bool>),
 }
 
-/// The [`SetupHost`] of the setup flow: sends each request to the [`Manager`].
+/// The handle of the setup flow to the [`Manager`], which keeps the devices and the settings. The
+/// setup flow reads and changes them only through it.
 #[derive(Clone)]
 pub struct ManagerHost {
     requests: mpsc::UnboundedSender<HostRequest>,
@@ -135,20 +136,41 @@ impl ManagerHost {
         self.requests.send(request(reply)).ok()?;
         answer.await.ok()
     }
-}
 
-impl SetupHost for ManagerHost {
-    async fn state(&self) -> HostState {
+    /// The configured devices and the settings. No devices and the default settings when the
+    /// manager has stopped.
+    pub async fn state(&self) -> HostState {
         self.ask(HostRequest::State).await.unwrap_or_default()
     }
 
-    async fn change_settings(&self, settings: DriverSettings) {
+    /// Use the new settings and save them. Only a changed value has an effect: a new debug log
+    /// setting changes the log filter, a new Siri mode goes to the devices. A failed save is only
+    /// logged.
+    pub async fn change_settings(&self, settings: DriverSettings) {
         let _ = self
             .ask(|reply| HostRequest::ChangeSettings(settings, reply))
             .await;
     }
 
-    async fn save_then_apply(&self, change: DeviceChange) -> Result<(), SaveError> {
+    /// Write the list that [`DeviceChange::saved_list`] gives for the devices in memory, then
+    /// change the devices in memory to match it, and queue one more save of them: a device can
+    /// have queued an older list during the write. On an error nothing changes. A library
+    /// error after the write is only logged, and the devices in memory are then saved as they
+    /// are. When the driver stops, the written list stays for the next start, unless a device
+    /// queued an older list during the write.
+    ///
+    /// The setup flow calls it on a task of its own: it runs to its end also when the setup is
+    /// aborted or the flow is dropped during the write, so that memory and disk stay the same.
+    /// So two calls can run at the same time: the task of an aborted setup can still run when
+    /// the next setup saves. The devices in memory change here, not in the flow: the flow can
+    /// end with the abort before the write ends.
+    ///
+    /// # Errors
+    ///
+    /// [`SaveError::UnknownDevice`] for a change of a device that is not configured, and
+    /// [`SaveError::Write`] for a failed write, or when the driver stopped before the write
+    /// started.
+    pub async fn save_then_apply(&self, change: DeviceChange) -> Result<(), SaveError> {
         let (change, wait) = self
             .ask(|reply| HostRequest::Save(change, reply))
             .await
@@ -265,7 +287,7 @@ impl Manager {
         }
     }
 
-    /// Use the new settings and save them, see [`SetupHost::change_settings`].
+    /// Use the new settings and save them, see [`ManagerHost::change_settings`].
     fn change_settings(&mut self, settings: DriverSettings) {
         if settings == self.settings {
             return;
@@ -307,7 +329,7 @@ impl Manager {
     }
 
     /// Change the devices in memory to match the written list of `change`, then queue one more
-    /// save, unless the driver stops. See [`SetupHost::save_then_apply`] for why.
+    /// save, unless the driver stops. See [`ManagerHost::save_then_apply`] for why.
     async fn apply(&mut self, change: DeviceChange) -> Result<(), Error> {
         let result = self.change_devices(change).await;
         if !matches!(result, Err(Error::Stopped)) {
@@ -591,7 +613,7 @@ async fn redefine(entities: &Entities, cfg: &DeviceConfig) -> Result<(), Error> 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::artwork::ArtworkStore;
     use crate::config_store::device_key;
@@ -602,25 +624,25 @@ mod tests {
     use crate::entities::voice::VOICE_SAMPLE_RATE;
     use crate::entities::{Change, entity_name};
     use crate::errors::ServiceError;
-    use crate::setup::{AppleTvSetup, DeviceOptions, Ratv};
+    use crate::setup::{AppleTvSetup, DeviceOptions, Network, Ratv};
     use crate::test_support::{AT_ONCE, TestDriver, WAIT_LIMIT, until, until_async, until_with};
     use serde_json::{Value, json};
     use std::cell::RefCell;
     use std::path::PathBuf;
     use std::rc::Rc;
-    use std::sync::atomic::AtomicU8;
+    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
     use std::time::Instant;
     use uc_api::intg::AssistantEvent;
     use ucr_integration_testing::RemoteSimulator;
 
     /// A fake actor that the manager started.
-    struct Started {
-        key: Arc<str>,
+    pub(crate) struct Started {
+        pub(crate) key: Arc<str>,
         /// The cache as JSON.
         cache: Value,
         rx: mpsc::UnboundedReceiver<DeviceMsg>,
         events: mpsc::UnboundedSender<DeviceEvent>,
-        configs: mpsc::UnboundedSender<ConfigChanged>,
+        pub(crate) configs: mpsc::UnboundedSender<ConfigChanged>,
     }
 
     impl Started {
@@ -642,10 +664,10 @@ mod tests {
         }
     }
 
-    type Actors = Rc<RefCell<Vec<Started>>>;
+    pub(crate) type Actors = Rc<RefCell<Vec<Started>>>;
 
     /// Starts fake actors and keeps them in the returned list.
-    fn fake_actors() -> (Actors, StartActor) {
+    pub(crate) fn fake_actors() -> (Actors, StartActor) {
         let actors = Actors::default();
         let list = actors.clone();
         let start: StartActor = Box::new(move |start: ActorStart| {
@@ -673,18 +695,54 @@ mod tests {
         }
     }
 
+    /// Counts the requests of the setup flow before the manager gets them, and can hold them, see
+    /// [`forward`].
+    #[derive(Default)]
+    pub(crate) struct Probe {
+        /// The number of [`HostRequest::Save`] requests.
+        pub(crate) saves: AtomicUsize,
+        /// While `true`, a [`HostRequest::State`] request waits, and each request after it waits
+        /// too.
+        pub(crate) hold_state: watch::Sender<bool>,
+        /// The number of [`HostRequest::State`] requests that waited.
+        pub(crate) state_waits: AtomicUsize,
+    }
+
+    /// Sends each request of `from` to the manager behind `to`, and updates `probe`. Ends when
+    /// all senders of `from` are gone, so the manager ends too, or when the manager has stopped.
+    async fn forward(mut from: HostRequests, to: ManagerHost, probe: Arc<Probe>) {
+        while let Some(request) = from.0.recv().await {
+            match request {
+                HostRequest::State(_) if *probe.hold_state.borrow() => {
+                    probe.state_waits.fetch_add(1, Ordering::Relaxed);
+                    let mut hold = probe.hold_state.subscribe();
+                    let _ = hold.wait_for(|on| !on).await;
+                }
+                HostRequest::Save(..) => {
+                    probe.saves.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+            if to.requests.send(request).is_err() {
+                break;
+            }
+        }
+    }
+
     /// A driver with a running manager and the setup flow.
-    struct Running {
-        driver: TestDriver,
-        host: ManagerHost,
-        dir: PathBuf,
-        store: ConfigStore,
+    pub(crate) struct Running {
+        pub(crate) driver: TestDriver,
+        /// Sends to the manager through [`forward`].
+        pub(crate) host: ManagerHost,
+        pub(crate) probe: Arc<Probe>,
+        pub(crate) dir: PathBuf,
+        pub(crate) store: ConfigStore,
         ctx: Arc<DeviceContext>,
     }
 
     impl Running {
-        /// Writes `devices` to `config.json` in a new directory for `name`, then starts a
-        /// driver and a manager that loads them. Run it on a `LocalSet`.
+        /// Like [`Self::start_with`], with the setup flow on the network of ratv. The name gets
+        /// the prefix `manager-`.
         #[allow(clippy::future_not_send)]
         async fn start(
             name: &str,
@@ -692,10 +750,26 @@ mod tests {
             files: &[(&str, &str)],
             start: StartActor,
         ) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "uc-intg-appletv-manager-{name}-{}",
-                std::process::id()
-            ));
+            let network = Ratv {
+                client_name: "test".into(),
+            };
+            let name = format!("manager-{name}");
+            Self::start_with(&name, devices, files, start, network).await
+        }
+
+        /// Writes `devices` to `config.json` in a new directory for `name`, then starts a
+        /// driver with the setup flow on `network`, and a manager that loads the devices. Run
+        /// it on a `LocalSet`.
+        #[allow(clippy::future_not_send)]
+        pub(crate) async fn start_with(
+            name: &str,
+            devices: &[&DeviceConfig],
+            files: &[(&str, &str)],
+            start: StartActor,
+            network: impl Network,
+        ) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("uc-intg-appletv-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).expect("dir");
             for (file, text) in files {
@@ -717,19 +791,20 @@ mod tests {
                 siri_mode: AtomicU8::new(0),
             });
             let (host, requests) = host();
-            let network = Ratv {
-                client_name: "test".into(),
-            };
-            let flow = AppleTvSetup::new(Arc::new(host.clone()), network);
+            let (to_manager, manager_requests) = super::host();
+            let flow = AppleTvSetup::new(host.clone(), network);
             let driver = TestDriver::start_with(|builder| builder.setup(flow)).await;
             let settings = DriverSettings::default();
             let manager = Manager::new(driver.handle().clone(), ctx.clone(), settings, start)
                 .await
                 .expect("load the devices");
-            tokio::task::spawn_local(manager.run(requests));
+            tokio::task::spawn_local(manager.run(manager_requests));
+            let probe = Arc::<Probe>::default();
+            tokio::task::spawn_local(forward(requests, to_manager, probe.clone()));
             Self {
                 driver,
                 host,
+                probe,
                 dir,
                 store,
                 ctx,
