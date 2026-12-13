@@ -173,6 +173,40 @@ async fn events_of_a_connect_end(name: &str, want: bool, connected: bool, end: S
     take_seen(&mut events)
 }
 
+/// The status tells whether the connection is wanted. A disconnect that is asked for after a
+/// lost connection sends `Disconnected` again, not wanted.
+#[tokio::test]
+async fn status_tells_whether_the_connection_is_wanted() {
+    local(async {
+        use DeviceStatus::{Connected, Disconnected};
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let actor = idle_actor_with("status-wanted", None, tx);
+        let connected = Run(|act: &mut AppleTvActor| {
+            act.want = true;
+            act.set_status(Connected);
+        });
+        actor.send(connected).await.expect("send");
+        step(&actor, Step::LostConnection).await;
+        actor.send(Disconnect).await.expect("send");
+        actor.send(Disconnect).await.expect("send");
+        let statuses: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|msg| match msg {
+                DeviceEvent::Status { status, wanted, .. } => Some((status, wanted)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            vec![
+                (Connected, true),
+                (Disconnected, true),
+                (Disconnected, false)
+            ],
+            statuses
+        );
+    })
+    .await;
+}
+
 /// A failed connect ends with `Settled`, after the status and the states. A device that was
 /// not connected sends no states.
 #[tokio::test]

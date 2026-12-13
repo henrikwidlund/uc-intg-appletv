@@ -301,8 +301,8 @@ fn position_attributes(
             duration.map_or(0, |d| d.round() as u64).into(),
         );
     }
-    // Without a time, the controller sets the time of now when it sends the position, see
-    // [`position_timestamp`].
+    // Without a time, the controller or the position pre-filter of the link sets the time of
+    // now when it sends the position, see [`position_text`].
     let at = at.and_then(cocoa_timestamp).map(position_text);
     set(
         out,

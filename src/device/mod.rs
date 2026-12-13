@@ -101,17 +101,22 @@ pub enum DeviceEvent {
         /// Number of [`UpdateConfig`] messages the actor has handled.
         version: u64,
     },
+    /// The connection status changed. Also sent when the status stays
+    /// [`DeviceStatus::Disconnected`] and `wanted` changes: a disconnect was asked for after the
+    /// connection was lost.
     Status {
         key: Arc<str>,
         status: DeviceStatus,
+        /// A connection is wanted: a Remote or a command asked for it, and no disconnect was asked
+        /// for since. With [`DeviceStatus::Disconnected`], `true` means that the connection was
+        /// lost, could not be made, or is made again for a new configuration.
+        wanted: bool,
     },
     /// A connect has ended while a connection is wanted, with or without a connection, and the
     /// states of the connection that the actor has at that time are sent. Also sent when a
     /// missing protocol connects later. The controller answers held `get_entity_states` requests
     /// then.
-    Settled {
-        key: Arc<str>,
-    },
+    Settled { key: Arc<str> },
 }
 
 /// Connect, and stay connected. If connected, read the state again.

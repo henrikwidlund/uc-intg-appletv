@@ -579,6 +579,7 @@ mod tests {
             let connected = DeviceEvent::Status {
                 key: key.clone(),
                 status: DeviceStatus::Connected,
+                wanted: true,
             };
             let settled = DeviceEvent::Settled { key: key.clone() };
             device_events(controller, [connected, settled], &[]).await;
@@ -1568,6 +1569,7 @@ mod tests {
             let connected = DeviceEvent::Status {
                 key: key.clone(),
                 status: DeviceStatus::Connected,
+                wanted: true,
             };
             device_events(&controller, [connected, change(&key, "ON")], &[&a]).await;
             assert_eq!(None, position(&a, |m| m["req_id"] == 7), "held");
@@ -1598,6 +1600,7 @@ mod tests {
             let disconnected = DeviceEvent::Status {
                 key: key.clone(),
                 status: DeviceStatus::Disconnected,
+                wanted: false,
             };
             device_events(&controller, [disconnected, change(&key, "PLAYING")], &[&a]).await;
             let before = a.lock().expect("lock").len();

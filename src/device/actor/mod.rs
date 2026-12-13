@@ -180,6 +180,8 @@ pub struct AppleTvActor {
     /// The controller or a command wants a connection. False while `Connected` only in the wait
     /// of a [`Disconnect`].
     want: bool,
+    /// The `wanted` value of the last [`DeviceEvent::Status`].
+    shown_want: bool,
     /// Delete the cache file in [`Self::stopped`]. Set by [`Stop`].
     remove_cache: bool,
     /// Number of reconnects scheduled since the last connect request, configuration change or
@@ -302,6 +304,7 @@ impl AppleTvActor {
             status: DeviceStatus::Disconnected,
             status_tx: watch::Sender::new(DeviceStatus::Disconnected),
             want: false,
+            shown_want: false,
             remove_cache: false,
             attempts: 0,
             attempt: 0,
@@ -387,14 +390,21 @@ impl AppleTvActor {
         self.disconnects.load(Ordering::Relaxed)
     }
 
-    /// Set the status and show it, if the shown status is different.
+    /// Set the status and show it, if the shown status is different. `Disconnected` is shown
+    /// again when [`Self::want`] changed, so that a disconnect that is asked for after a lost
+    /// connection is seen.
     fn set_status(&mut self, status: DeviceStatus) {
         self.status = status;
-        if *self.status_tx.borrow() != status {
+        let changed = *self.status_tx.borrow() != status;
+        if changed {
             self.status_tx.send_replace(status);
+        }
+        if changed || (status == DeviceStatus::Disconnected && self.shown_want != self.want) {
+            self.shown_want = self.want;
             let _ = self.controller.send(DeviceEvent::Status {
                 key: self.key.clone(),
                 status,
+                wanted: self.want,
             });
         }
     }

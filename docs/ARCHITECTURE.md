@@ -393,10 +393,10 @@ sequenceDiagram
   above 0), also in standby. The actor sends the position in whole seconds, rounded down. While
   playing, its time is the time at which the Apple TV was at that second, so values in the same
   second give the same pair. A new item also makes the actor send the position, also when no
-  position field changed. A position without a time that is sent gets the time of now. The
-  controller leaves out a pair equal to the cache. With the same state and length as the cache
-  (or left out), it also leaves out a position that gives the Remote nothing new
-  (`same_position`):
+  position field changed. A position without a time that is sent gets the time of now. A new
+  state or length always sends the pair. With the same state and length as the cache (or left
+  out), the controller leaves out a pair equal to the cache, and also a position that gives the
+  Remote nothing new (`same_position`):
   - Playing with a length (the Remote counts on): a pair with the same start (time minus
     position, up to 1 ms apart) as the cached pair.
   - Not playing, or playing with a length of 0 or no length (live content): the same position,
