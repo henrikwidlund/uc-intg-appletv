@@ -610,7 +610,7 @@ mod tests {
         status_and_want, step, task,
     };
     use crate::device::{Connect, DeviceAddr, Disconnect, UpdateConfig, VoiceStart, VoiceToken};
-    use crate::entities::command::tests::Library;
+    use crate::entities::command::Library;
     use crate::test_support::until_async_within;
     use ratv::mrp::NowPlaying;
     use serde_json::Value;

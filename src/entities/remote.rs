@@ -6,10 +6,9 @@
 use crate::config_store::DeviceConfig;
 use crate::device::state::{Power, Snapshot};
 use crate::entities::media_player::{self, Action, SimpleCommand};
-use crate::entities::{EntityKind, entity_name};
+use crate::entities::{EntityKind, entity_name, not_supported};
 use crate::errors::ServiceError;
 use crate::logging::RemoteText;
-use std::str::FromStr;
 use std::time::Duration;
 use uc_api::intg::IntgRemoteCommand;
 use ucr_integration::entity as lib;
@@ -21,17 +20,11 @@ const MAX_REPEAT: u64 = 20;
 /// repeat count that is used. Each command counts, also one that is no key. The device command
 /// lock is held for the whole run. A new command for the device ends the run.
 const MAX_PRESSES: u64 = 200;
-/// Longest hold time of a key in milliseconds. The device command lock is held for this time.
-/// A new command for the device ends the hold.
-const MAX_HOLD_MS: u64 = 10_000;
-/// [`MAX_HOLD_MS`] as a duration.
-const MAX_HOLD: Duration = Duration::from_millis(MAX_HOLD_MS);
-/// Longest pause between commands in milliseconds.
-const MAX_DELAY_MS: u64 = 5_000;
-/// [`MAX_DELAY_MS`] as a duration.
-const MAX_DELAY: Duration = Duration::from_millis(MAX_DELAY_MS);
-/// Longest command name that is made lowercase. All media player command names fit.
-const MAX_COMMAND_LEN: usize = 32;
+/// Longest hold time of a key. The device command lock is held for this time. A new command for
+/// the device ends the hold.
+const MAX_HOLD: Duration = Duration::from_secs(10);
+/// Longest pause between commands.
+const MAX_DELAY: Duration = Duration::from_secs(5);
 
 /// Media player commands offered as simple commands of the remote.
 const MEDIA_PLAYER_COMMANDS: &[&str] = &[
@@ -166,72 +159,82 @@ impl RemoteRun {
     }
 }
 
-/// Map a remote command of the library. The library has checked the parameters and limits them
-/// to its own maximums. This applies the limits of this driver and the `repeat: 4` rule, see
-/// [`limit_repeat`].
-pub fn run(cmd: lib::RemoteCommand) -> Result<RemoteRun, ServiceError> {
+/// Map a remote command of the library to its name for the log and its run. The library has
+/// checked the parameters and limits them to its own maximums. This applies the limits of this
+/// driver and the `repeat: 4` rule, see [`limit_repeat`]. The name is the command id, or
+/// `"unknown"` for a command that this driver does not know.
+pub fn parse(cmd: lib::RemoteCommand) -> (&'static str, Result<RemoteRun, ServiceError>) {
+    use IntgRemoteCommand as W;
     use lib::RemoteCommand as C;
-    let single = RemoteRun::once;
-    match cmd {
-        C::On => Ok(single(Action::On)),
-        C::Off => Ok(single(Action::Off)),
-        C::Toggle => Ok(single(Action::Toggle)),
+    let single = |action| Ok(RemoteRun::once(action));
+    let (wire, run): (&'static W, _) = match cmd {
+        C::On => (&W::On, single(Action::On)),
+        C::Off => (&W::Off, single(Action::Off)),
+        C::Toggle => (&W::Toggle, single(Action::Toggle)),
         C::Send {
             command,
             repeat,
             delay,
             hold,
             ..
-        } => Ok(RemoteRun {
-            actions: vec![with_hold(map_command(&command)?, hold.min(MAX_HOLD))],
-            repeat: limit_repeat(u64::from(repeat)),
-            delay: delay.unwrap_or_default().min(MAX_DELAY),
-        }),
+        } => (&W::SendCmd, send(&command, repeat, delay, hold)),
         C::SendSequence {
             sequence,
             repeat,
             delay,
             hold,
             ..
-        } => {
-            let repeat = limit_repeat(u64::from(repeat));
-            let presses = (sequence.len() as u64).saturating_mul(repeat);
-            if presses > MAX_PRESSES {
-                return Err(ServiceError::BadRequest(format!(
-                    "Sequence too long: {presses} presses, the limit is {MAX_PRESSES}"
-                )));
-            }
-            let hold = hold.min(MAX_HOLD);
-            let actions = sequence
-                .iter()
-                .map(|c| map_command(c).map(|a| with_hold(a, hold)))
-                .collect::<Result<_, _>>()?;
-            Ok(RemoteRun {
-                actions,
-                repeat,
-                delay: delay.unwrap_or_default().min(MAX_DELAY),
-            })
-        }
-        other => Err(ServiceError::NotSupported(command_name(&other).into())),
-    }
-}
-
-/// Name of a remote command of the library, for the log: the command id. `"unknown"` for a
-/// command that this driver does not know.
-pub fn command_name(cmd: &lib::RemoteCommand) -> &'static str {
-    use lib::RemoteCommand as C;
-    let wire: &'static IntgRemoteCommand = match cmd {
-        C::On => &IntgRemoteCommand::On,
-        C::Off => &IntgRemoteCommand::Off,
-        C::Toggle => &IntgRemoteCommand::Toggle,
-        C::Send { .. } => &IntgRemoteCommand::SendCmd,
-        C::SendSequence { .. } => &IntgRemoteCommand::SendCmdSequence,
-        _ => return "unknown",
+        } => (
+            &W::SendCmdSequence,
+            send_sequence(&sequence, repeat, delay, hold),
+        ),
+        _ => return not_supported("unknown"),
     };
-    wire.as_ref()
+    (wire.as_ref(), run)
 }
 
-/// Map a command name: simple commands as they are, media player commands in lower case.
+/// The run of `send_cmd`.
+fn send(
+    command: &str,
+    repeat: u32,
+    delay: Option<Duration>,
+    hold: Duration,
+) -> Result<RemoteRun, ServiceError> {
+    Ok(RemoteRun {
+        actions: vec![with_hold(map_command(command)?, hold.min(MAX_HOLD))],
+        repeat: limit_repeat(u64::from(repeat)),
+        delay: delay.unwrap_or_default().min(MAX_DELAY),
+    })
+}
+
+/// The run of `send_cmd_sequence`, with at most [`MAX_PRESSES`] presses.
+fn send_sequence(
+    sequence: &[String],
+    repeat: u32,
+    delay: Option<Duration>,
+    hold: Duration,
+) -> Result<RemoteRun, ServiceError> {
+    let repeat = limit_repeat(u64::from(repeat));
+    let presses = (sequence.len() as u64).saturating_mul(repeat);
+    if presses > MAX_PRESSES {
+        return Err(ServiceError::BadRequest(format!(
+            "Sequence too long: {presses} presses, the limit is {MAX_PRESSES}"
+        )));
+    }
+    let hold = hold.min(MAX_HOLD);
+    let actions = sequence
+        .iter()
+        .map(|c| map_command(c).map(|a| with_hold(a, hold)))
+        .collect::<Result<_, _>>()?;
+    Ok(RemoteRun {
+        actions,
+        repeat,
+        delay: delay.unwrap_or_default().min(MAX_DELAY),
+    })
+}
+
+/// Map a command name: a simple command, or a media player command in any case, see
+/// [`media_player::named`].
 fn map_command(command: &str) -> Result<Action, ServiceError> {
     if command.starts_with("remote.") {
         return Err(ServiceError::BadRequest(format!(
@@ -239,18 +242,7 @@ fn map_command(command: &str) -> Result<Action, ServiceError> {
             RemoteText(command)
         )));
     }
-    if SimpleCommand::from_str(command).is_ok() {
-        return media_player::named(command);
-    }
-    // Lowercase on the stack. A longer name is not a known command.
-    let mut buf = [0u8; MAX_COMMAND_LEN];
-    let Some(lower) = buf.get_mut(..command.len()) else {
-        return media_player::named(command);
-    };
-    lower.copy_from_slice(command.as_bytes());
-    lower.make_ascii_lowercase();
-    // Only ASCII letters changed, so the bytes are still UTF-8.
-    media_player::named(std::str::from_utf8(lower).unwrap_or(command))
+    media_player::named(command)
 }
 
 /// The repeat count that is used: 0 is 1, at most [`MAX_REPEAT`]. The Remote sends 4 for a held
@@ -291,7 +283,7 @@ mod tests {
 
     /// The run of a command that the library takes.
     fn typed(cmd_id: &str, params: Value) -> Result<RemoteRun, ServiceError> {
-        run(library(cmd_id, params).expect("the library takes the command"))
+        parse(library(cmd_id, params).expect("the library takes the command")).1
     }
 
     /// The error of the library for a command that it refuses.
@@ -408,20 +400,6 @@ mod tests {
     }
 
     #[test]
-    fn command_names_fit_the_lowercase_buffer() {
-        use strum::VariantNames;
-        let longest = uc_api::MediaPlayerCommand::VARIANTS
-            .iter()
-            .map(|n| n.len())
-            .max();
-        assert!(longest.is_some_and(|n| n <= MAX_COMMAND_LEN), "{longest:?}");
-        assert!(map_command("CURSOR_UP").is_ok());
-        assert!(map_command("Cursor_Up").is_ok());
-        assert!(map_command(&"A".repeat(MAX_COMMAND_LEN + 1)).is_err());
-        assert!(map_command("CURSOR_ÜP").is_err());
-    }
-
-    #[test]
     fn command_names_are_the_command_ids() {
         for (cmd_id, params) in [
             ("on", json!({})),
@@ -431,7 +409,7 @@ mod tests {
             ("send_cmd_sequence", json!({ "sequence": ["HOME"] })),
         ] {
             let cmd = library(cmd_id, params).expect("the library takes the command");
-            assert_eq!(cmd_id, command_name(&cmd));
+            assert_eq!(cmd_id, parse(cmd).0);
         }
     }
 
@@ -535,7 +513,7 @@ mod tests {
     }
 
     /// The library limits hold and delay to 10 s. This driver limits the delay to
-    /// [`MAX_DELAY_MS`].
+    /// [`MAX_DELAY`].
     #[test]
     fn hold_and_delay_are_limited() {
         let p = json!({ "command": "CURSOR_ENTER", "hold": 60_000, "delay": 60_000 });
@@ -646,13 +624,19 @@ mod tests {
             let p = json!({ "sequence": ["HOME", entry] });
             assert_eq!(invalid("sequence"), refused("send_cmd_sequence", p));
         }
-        // An unknown name keeps its own text.
+        // An unknown name keeps its own text, in lowercase, and is not supported.
         let p = json!({ "sequence": ["HOME", "no_command"] });
         assert_eq!(
-            Err(ServiceError::BadRequest(
+            Err(ServiceError::NotSupported(
                 "Unknown command: \"no_command\"".into()
             )),
             typed("send_cmd_sequence", p)
+        );
+        assert_eq!(
+            Err(ServiceError::NotSupported(
+                "Unknown command: \"not_a_command\"".into()
+            )),
+            typed("send_cmd", json!({ "command": "NOT_A_COMMAND" }))
         );
     }
 
@@ -732,7 +716,7 @@ mod tests {
     // The `#[proptest]` macro writes paths that the lint finds too long.
     #[allow(unused_qualifications)]
     mod props {
-        use super::super::{Action, MAX_DELAY, MAX_HOLD, MAX_REPEAT, run};
+        use super::super::{Action, MAX_DELAY, MAX_HOLD, MAX_REPEAT, parse};
         use super::{library, params};
         use crate::entities::media_player::SimpleCommand;
         use proptest::prelude::*;
@@ -805,7 +789,7 @@ mod tests {
             p.insert("repeat".into(), repeat);
             p.insert("delay".into(), delay);
             p.insert("hold".into(), hold);
-            if let Ok(Ok(run)) = library(cmd_id, Value::from(p)).map(run) {
+            if let Ok(Ok(run)) = library(cmd_id, Value::from(p)).map(|cmd| parse(cmd).1) {
                 prop_assert!((1..=MAX_REPEAT).contains(&run.repeat));
                 prop_assert!(run.delay <= MAX_DELAY);
                 for action in &run.actions {
@@ -841,7 +825,7 @@ mod tests {
                 Value::Null
             };
             if let Ok(cmd) = library(&cmd_id, p) {
-                let _ = run(cmd);
+                let _ = parse(cmd);
             }
         }
 
@@ -853,7 +837,7 @@ mod tests {
         ) {
             let names: Vec<&str> = commands.iter().map(AsRef::as_ref).collect();
             let cmd = library("send_cmd_sequence", json!({ "sequence": names })).expect("sequence");
-            let run = run(cmd).expect("sequence");
+            let run = parse(cmd).1.expect("sequence");
             prop_assert_eq!(names.len(), run.actions.len());
         }
     }

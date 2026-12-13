@@ -866,7 +866,7 @@ pub(super) fn new_address() -> UpdateConfig {
 /// A command with checked parameters, as a handler sends it. Panics on a command that the
 /// library or the parse refuses.
 pub(super) fn command(kind: EntityKind, cmd_id: &str, params: Value) -> Command {
-    let (name, run) = entities::command::tests::typed(kind, cmd_id, params);
+    let (name, run) = entities::command::typed(kind, cmd_id, params);
     Command {
         kind,
         name,

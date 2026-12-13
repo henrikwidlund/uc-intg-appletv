@@ -5,7 +5,7 @@
 
 use crate::config_store::DeviceConfig;
 use crate::device::state::{Dirty, Power, Snapshot};
-use crate::entities::{EntityKind, SelectKind, entity_name, select};
+use crate::entities::{EntityKind, SelectKind, entity_name, not_supported, select};
 use crate::errors::ServiceError;
 use crate::logging::RemoteText;
 use ratv::Key;
@@ -472,19 +472,31 @@ impl Action {
     }
 }
 
+/// Longest command name that is made lowercase. All media player command ids fit.
+const MAX_COMMAND_LEN: usize = 32;
+
 /// Map the name of a media player command without parameters to an action: a simple command,
-/// or a command id of the Integration API. A command that needs a parameter gives "Missing
-/// parameter: {name}". The remote entity sends its commands by name.
-pub fn named(cmd_id: &str) -> Result<Action, ServiceError> {
-    if let Ok(simple) = SimpleCommand::from_str(cmd_id) {
+/// or a command id of the Integration API in any case. A command that needs a parameter gives
+/// "Missing parameter: " with the name of the parameter, an unknown name is not supported (501).
+/// The remote entity sends its commands by name.
+pub fn named(name: &str) -> Result<Action, ServiceError> {
+    if let Ok(simple) = SimpleCommand::from_str(name) {
         return Ok(simple_command(simple));
     }
+    // Lowercase on the stack. A longer name is not a known command.
+    let mut buf = [0u8; MAX_COMMAND_LEN];
+    let cmd_id = buf.get_mut(..name.len()).map_or(name, |lower| {
+        lower.copy_from_slice(name.as_bytes());
+        lower.make_ascii_lowercase();
+        // Only ASCII letters changed, so the bytes are still UTF-8.
+        std::str::from_utf8(lower).unwrap_or(name)
+    });
     let cmd = Cmd::from_str(cmd_id).map_err(|_| {
-        ServiceError::BadRequest(format!("Unknown command: {}", RemoteText(cmd_id)))
+        ServiceError::NotSupported(format!("Unknown command: {}", RemoteText(cmd_id)))
     })?;
-    let missing = |name: &str| {
+    let missing = |param: &str| {
         Err(ServiceError::BadRequest(format!(
-            "Missing parameter: {name}"
+            "Missing parameter: {param}"
         )))
     };
     let action = match cmd {
@@ -529,137 +541,106 @@ pub fn named(cmd_id: &str) -> Result<Action, ServiceError> {
     Ok(action)
 }
 
-/// Map a media player command of the library to an action. The library has checked the
-/// parameters. A simple command that this driver does not have is not supported (501), as the
-/// library answers an unknown command id.
-pub fn action(cmd: lib::MediaPlayerCommand) -> Result<Action, ServiceError> {
+/// Map a media player command of the library to its name for the log and its action. The
+/// library has checked the parameters.
+///
+/// The name is the command id, or the name of a simple command: `"simple"` for a simple command
+/// that this driver does not have, `"digit"` for a digit above 9, and `"unknown"` for a command
+/// that this driver does not know. A command without an action here is not supported (501), as
+/// the library answers an unknown command id.
+pub fn parse(cmd: lib::MediaPlayerCommand) -> (&'static str, Result<Action, ServiceError>) {
     use lib::MediaPlayerCommand as C;
-    Ok(match cmd {
-        C::On => Action::On,
-        C::Off => Action::Off,
-        C::Toggle => Action::Toggle,
-        C::PlayPause => Action::PlayPause,
-        C::Stop => Action::Stop,
-        C::Previous => Action::Previous,
-        C::Next => Action::Next,
-        C::FastForward => Action::FastForwardBegin,
-        C::Rewind => Action::RewindBegin,
-        C::Seek { position, .. } => Action::Seek(f64::from(position)),
-        C::Volume(volume) => Action::Volume(volume),
-        C::VolumeUp => Action::VolumeUp,
-        C::VolumeDown => Action::VolumeDown,
-        C::MuteToggle => Action::MuteToggle,
-        C::Mute => Action::Mute(true),
-        C::Unmute => Action::Mute(false),
-        C::Repeat(lib::RepeatMode::Off) => Action::Repeat(RepeatMode::Off),
-        C::Repeat(lib::RepeatMode::All) => Action::Repeat(RepeatMode::All),
-        C::Repeat(lib::RepeatMode::One) => Action::Repeat(RepeatMode::One),
-        C::Shuffle(on) => Action::Shuffle(if on {
-            ShuffleMode::Songs
-        } else {
-            ShuffleMode::Off
-        }),
-        C::ChannelUp => Action::Press(Key::ChannelUp),
-        C::ChannelDown => Action::Press(Key::ChannelDown),
-        C::CursorUp => Action::Press(Key::Up),
-        C::CursorDown => Action::Press(Key::Down),
-        C::CursorLeft => Action::Press(Key::Left),
-        C::CursorRight => Action::Press(Key::Right),
-        C::CursorEnter => Action::Press(Key::Select),
-        C::Home => Action::Press(Key::Home),
-        // The Menu key opens Control Center.
-        C::Menu => Action::ControlCenter,
-        C::ContextMenu => Action::ContextMenu,
-        C::Guide => Action::Press(Key::Guide),
-        C::Back => Action::Press(Key::Menu),
-        C::SelectSource(source) => Action::SelectSource(source),
-        C::SelectSoundMode(mode) => Action::SelectSoundMode(mode),
-        C::AudioTrack => Action::CycleAudioTrack,
-        C::Subtitle => Action::CycleSubtitle,
-        C::PlayMedia { media_id, .. } => Action::PlayMedia(media_id),
-        C::Simple(name) => match SimpleCommand::from_str(&name) {
-            Ok(simple) => simple_command(simple),
-            Err(_) => {
-                return Err(ServiceError::NotSupported(format!(
-                    "Unknown command: {}",
-                    RemoteText(&name)
-                )));
-            }
-        },
-        other => return Err(ServiceError::NotSupported(command_name(&other).into())),
-    })
-}
-
-/// Name of a media player command of the library, for the log: the command id, or the name of
-/// a simple command. `"simple"` for a simple command that this driver does not have, `"digit"`
-/// for a digit above 9, and `"unknown"` for a command that this driver does not know.
-pub fn command_name(cmd: &lib::MediaPlayerCommand) -> &'static str {
-    use lib::MediaPlayerCommand as C;
-    let wire: &'static Cmd = match cmd {
-        C::On => &Cmd::On,
-        C::Off => &Cmd::Off,
-        C::Toggle => &Cmd::Toggle,
-        C::PlayPause => &Cmd::PlayPause,
-        C::Stop => &Cmd::Stop,
-        C::Previous => &Cmd::Previous,
-        C::Next => &Cmd::Next,
-        C::FastForward => &Cmd::FastForward,
-        C::Rewind => &Cmd::Rewind,
-        C::Seek { .. } => &Cmd::Seek,
-        C::Volume(_) => &Cmd::Volume,
-        C::VolumeUp => &Cmd::VolumeUp,
-        C::VolumeDown => &Cmd::VolumeDown,
-        C::MuteToggle => &Cmd::MuteToggle,
-        C::Mute => &Cmd::Mute,
-        C::Unmute => &Cmd::Unmute,
-        C::Repeat(_) => &Cmd::Repeat,
-        C::Shuffle(_) => &Cmd::Shuffle,
-        C::ChannelUp => &Cmd::ChannelUp,
-        C::ChannelDown => &Cmd::ChannelDown,
-        C::CursorUp => &Cmd::CursorUp,
-        C::CursorDown => &Cmd::CursorDown,
-        C::CursorLeft => &Cmd::CursorLeft,
-        C::CursorRight => &Cmd::CursorRight,
-        C::CursorEnter => &Cmd::CursorEnter,
-        C::Digit(0) => &Cmd::Digit_0,
-        C::Digit(1) => &Cmd::Digit_1,
-        C::Digit(2) => &Cmd::Digit_2,
-        C::Digit(3) => &Cmd::Digit_3,
-        C::Digit(4) => &Cmd::Digit_4,
-        C::Digit(5) => &Cmd::Digit_5,
-        C::Digit(6) => &Cmd::Digit_6,
-        C::Digit(7) => &Cmd::Digit_7,
-        C::Digit(8) => &Cmd::Digit_8,
-        C::Digit(9) => &Cmd::Digit_9,
-        C::Digit(_) => return "digit",
-        C::FunctionRed => &Cmd::FunctionRed,
-        C::FunctionGreen => &Cmd::FunctionGreen,
-        C::FunctionYellow => &Cmd::FunctionYellow,
-        C::FunctionBlue => &Cmd::FunctionBlue,
-        C::Home => &Cmd::Home,
-        C::Menu => &Cmd::Menu,
-        C::ContextMenu => &Cmd::ContextMenu,
-        C::Guide => &Cmd::Guide,
-        C::Info => &Cmd::Info,
-        C::Back => &Cmd::Back,
-        C::SelectSource(_) => &Cmd::SelectSource,
-        C::SelectSoundMode(_) => &Cmd::SelectSoundMode,
-        C::Record => &Cmd::Record,
-        C::MyRecordings => &Cmd::MyRecordings,
-        C::Live => &Cmd::Live,
-        C::Eject => &Cmd::Eject,
-        C::OpenClose => &Cmd::OpenClose,
-        C::AudioTrack => &Cmd::AudioTrack,
-        C::Subtitle => &Cmd::Subtitle,
-        C::Settings => &Cmd::Settings,
-        C::PlayMedia { .. } => &Cmd::PlayMedia,
-        C::ClearPlaylist => &Cmd::ClearPlaylist,
-        C::Simple(name) => {
-            return SimpleCommand::from_str(name).map_or("simple", <&'static str>::from);
+    let (wire, action): (&'static Cmd, Option<Action>) = match cmd {
+        C::On => (&Cmd::On, Some(Action::On)),
+        C::Off => (&Cmd::Off, Some(Action::Off)),
+        C::Toggle => (&Cmd::Toggle, Some(Action::Toggle)),
+        C::PlayPause => (&Cmd::PlayPause, Some(Action::PlayPause)),
+        C::Stop => (&Cmd::Stop, Some(Action::Stop)),
+        C::Previous => (&Cmd::Previous, Some(Action::Previous)),
+        C::Next => (&Cmd::Next, Some(Action::Next)),
+        C::FastForward => (&Cmd::FastForward, Some(Action::FastForwardBegin)),
+        C::Rewind => (&Cmd::Rewind, Some(Action::RewindBegin)),
+        C::Seek { position, .. } => (&Cmd::Seek, Some(Action::Seek(f64::from(position)))),
+        C::Volume(volume) => (&Cmd::Volume, Some(Action::Volume(volume))),
+        C::VolumeUp => (&Cmd::VolumeUp, Some(Action::VolumeUp)),
+        C::VolumeDown => (&Cmd::VolumeDown, Some(Action::VolumeDown)),
+        C::MuteToggle => (&Cmd::MuteToggle, Some(Action::MuteToggle)),
+        C::Mute => (&Cmd::Mute, Some(Action::Mute(true))),
+        C::Unmute => (&Cmd::Unmute, Some(Action::Mute(false))),
+        C::Repeat(mode) => {
+            let mode = match mode {
+                lib::RepeatMode::Off => Some(RepeatMode::Off),
+                lib::RepeatMode::All => Some(RepeatMode::All),
+                lib::RepeatMode::One => Some(RepeatMode::One),
+                _ => None,
+            };
+            (&Cmd::Repeat, mode.map(Action::Repeat))
         }
-        _ => return "unknown",
+        C::Shuffle(on) => {
+            let mode = if on {
+                ShuffleMode::Songs
+            } else {
+                ShuffleMode::Off
+            };
+            (&Cmd::Shuffle, Some(Action::Shuffle(mode)))
+        }
+        C::ChannelUp => (&Cmd::ChannelUp, Some(Action::Press(Key::ChannelUp))),
+        C::ChannelDown => (&Cmd::ChannelDown, Some(Action::Press(Key::ChannelDown))),
+        C::CursorUp => (&Cmd::CursorUp, Some(Action::Press(Key::Up))),
+        C::CursorDown => (&Cmd::CursorDown, Some(Action::Press(Key::Down))),
+        C::CursorLeft => (&Cmd::CursorLeft, Some(Action::Press(Key::Left))),
+        C::CursorRight => (&Cmd::CursorRight, Some(Action::Press(Key::Right))),
+        C::CursorEnter => (&Cmd::CursorEnter, Some(Action::Press(Key::Select))),
+        C::Digit(0) => (&Cmd::Digit_0, None),
+        C::Digit(1) => (&Cmd::Digit_1, None),
+        C::Digit(2) => (&Cmd::Digit_2, None),
+        C::Digit(3) => (&Cmd::Digit_3, None),
+        C::Digit(4) => (&Cmd::Digit_4, None),
+        C::Digit(5) => (&Cmd::Digit_5, None),
+        C::Digit(6) => (&Cmd::Digit_6, None),
+        C::Digit(7) => (&Cmd::Digit_7, None),
+        C::Digit(8) => (&Cmd::Digit_8, None),
+        C::Digit(9) => (&Cmd::Digit_9, None),
+        C::Digit(_) => return not_supported("digit"),
+        C::FunctionRed => (&Cmd::FunctionRed, None),
+        C::FunctionGreen => (&Cmd::FunctionGreen, None),
+        C::FunctionYellow => (&Cmd::FunctionYellow, None),
+        C::FunctionBlue => (&Cmd::FunctionBlue, None),
+        C::Home => (&Cmd::Home, Some(Action::Press(Key::Home))),
+        // The Menu key opens Control Center.
+        C::Menu => (&Cmd::Menu, Some(Action::ControlCenter)),
+        C::ContextMenu => (&Cmd::ContextMenu, Some(Action::ContextMenu)),
+        C::Guide => (&Cmd::Guide, Some(Action::Press(Key::Guide))),
+        C::Info => (&Cmd::Info, None),
+        C::Back => (&Cmd::Back, Some(Action::Press(Key::Menu))),
+        C::SelectSource(source) => (&Cmd::SelectSource, Some(Action::SelectSource(source))),
+        C::SelectSoundMode(mode) => (&Cmd::SelectSoundMode, Some(Action::SelectSoundMode(mode))),
+        C::Record => (&Cmd::Record, None),
+        C::MyRecordings => (&Cmd::MyRecordings, None),
+        C::Live => (&Cmd::Live, None),
+        C::Eject => (&Cmd::Eject, None),
+        C::OpenClose => (&Cmd::OpenClose, None),
+        C::AudioTrack => (&Cmd::AudioTrack, Some(Action::CycleAudioTrack)),
+        C::Subtitle => (&Cmd::Subtitle, Some(Action::CycleSubtitle)),
+        C::Settings => (&Cmd::Settings, None),
+        C::PlayMedia { media_id, .. } => (&Cmd::PlayMedia, Some(Action::PlayMedia(media_id))),
+        C::ClearPlaylist => (&Cmd::ClearPlaylist, None),
+        C::Simple(name) => {
+            return SimpleCommand::from_str(&name).map_or_else(
+                |_| {
+                    let text = format!("Unknown command: {}", RemoteText(&name));
+                    ("simple", Err(ServiceError::NotSupported(text)))
+                },
+                |simple| (simple.into(), Ok(simple_command(simple))),
+            );
+        }
+        _ => return not_supported("unknown"),
     };
-    wire.as_ref()
+    let name = wire.as_ref();
+    (
+        name,
+        action.ok_or_else(|| ServiceError::NotSupported(name.into())),
+    )
 }
 
 const fn simple_command(cmd: SimpleCommand) -> Action {
@@ -834,7 +815,7 @@ mod tests {
 
     /// The action of a command that the library takes.
     fn typed(cmd_id: &str, params: Value) -> Result<Action, ServiceError> {
-        action(library(cmd_id, params).expect("the library takes the command"))
+        parse(library(cmd_id, params).expect("the library takes the command")).1
     }
 
     /// The error of the library for a command that it refuses.
@@ -935,14 +916,14 @@ mod tests {
         use strum::{VariantArray, VariantNames};
         for name in Cmd::VARIANTS {
             let cmd = library(name, all_params()).expect("the library takes the command");
-            assert_eq!(*name, command_name(&cmd));
+            assert_eq!(*name, parse(cmd).0);
         }
         for simple in SimpleCommand::VARIANTS {
             let cmd = library(simple.as_ref(), json!({})).expect("a simple command");
-            assert_eq!(simple.as_ref(), command_name(&cmd));
+            assert_eq!(simple.as_ref(), parse(cmd).0);
         }
         let unknown = library("NOT_OURS", json!({})).expect("a simple command");
-        assert_eq!("simple", command_name(&unknown));
+        assert_eq!("simple", parse(unknown).0);
     }
 
     /// The library checks the parameters: an absent or `null` parameter is missing, a wrong type
@@ -996,11 +977,14 @@ mod tests {
     }
 
     /// A command name maps to the same action as the command of the library. A command that
-    /// needs a parameter is missing it, an unknown name is a bad request.
+    /// needs a parameter is missing it, an unknown name is not supported. A command id may come
+    /// in any case.
     #[test]
     fn named_commands() {
         use strum::{VariantArray, VariantNames};
         assert_eq!(Ok(Action::Press(Key::Up)), named("cursor_up"));
+        assert_eq!(Ok(Action::Press(Key::Up)), named("CURSOR_UP"));
+        assert_eq!(Ok(Action::Press(Key::Up)), named("Cursor_Up"));
         assert_eq!(Ok(Action::Press(Key::Menu)), named("back"));
         assert_eq!(Ok(Action::ControlCenter), named("menu"));
         assert_eq!(Ok(Action::ContextMenu), named("context_menu"));
@@ -1027,9 +1011,10 @@ mod tests {
                 "{cmd}"
             );
         }
+        // The text has the name in lowercase.
         assert_eq!(
-            Err(ServiceError::BadRequest(
-                "Unknown command: \"TOP_MENU\"".into()
+            Err(ServiceError::NotSupported(
+                "Unknown command: \"top_menu\"".into()
             )),
             named("TOP_MENU")
         );
@@ -1046,6 +1031,15 @@ mod tests {
             let Ok(action) = named(name) else { continue };
             assert_eq!(Ok(action), typed(name, json!({})), "{name}");
         }
+    }
+
+    #[test]
+    fn command_names_fit_the_lowercase_buffer() {
+        use strum::VariantNames;
+        let longest = Cmd::VARIANTS.iter().map(|n| n.len()).max();
+        assert!(longest.is_some_and(|n| n <= MAX_COMMAND_LEN), "{longest:?}");
+        assert!(named(&"A".repeat(MAX_COMMAND_LEN + 1)).is_err());
+        assert!(named("CURSOR_ÜP").is_err());
     }
 
     #[test]

@@ -6,7 +6,7 @@
 use crate::config_store::DeviceConfig;
 use crate::device::state::{Dirty, Snapshot};
 use crate::entities::media_player::{SelectOp, current_app};
-use crate::entities::{EntityKind, SelectKind, entity_name};
+use crate::entities::{EntityKind, SelectKind, entity_name, not_supported};
 use crate::errors::ServiceError;
 use ratv::mrp::{
     LanguageOption, QueueItem, RepeatMode, ShuffleMode, SubtitleState, language_index, same_rate,
@@ -194,32 +194,21 @@ pub fn entity(cfg: &DeviceConfig, kind: SelectKind) -> lib::Entity<lib::Select> 
     lib::Select::entity(kind.entity_id(&cfg.key), entity_name(&cfg.name, kind))
 }
 
-/// Map a select command of the library. The library has checked the parameters.
-pub fn op(cmd: lib::SelectCommand) -> Result<SelectOp, ServiceError> {
+/// Map a select command of the library to its name for the log and its operation. The library
+/// has checked the parameters. The name is the command id, or `"unknown"` for a command that
+/// this driver does not know.
+pub fn parse(cmd: lib::SelectCommand) -> (&'static str, Result<SelectOp, ServiceError>) {
+    use SelectCommand as W;
     use lib::SelectCommand as C;
-    Ok(match cmd {
-        C::Option(option) => SelectOp::Option(option),
-        C::First => SelectOp::First,
-        C::Last => SelectOp::Last,
-        C::Next { cycle, .. } => SelectOp::Next { cycle },
-        C::Previous { cycle, .. } => SelectOp::Previous { cycle },
-        other => return Err(ServiceError::NotSupported(command_name(&other).into())),
-    })
-}
-
-/// Name of a select command of the library, for the log: the command id. `"unknown"` for a
-/// command that this driver does not know.
-pub fn command_name(cmd: &lib::SelectCommand) -> &'static str {
-    use lib::SelectCommand as C;
-    let wire: &'static SelectCommand = match cmd {
-        C::Option(_) => &SelectCommand::SelectOption,
-        C::First => &SelectCommand::SelectFirst,
-        C::Last => &SelectCommand::SelectLast,
-        C::Next { .. } => &SelectCommand::SelectNext,
-        C::Previous { .. } => &SelectCommand::SelectPrevious,
-        _ => return "unknown",
+    let (wire, op): (&'static W, _) = match cmd {
+        C::Option(option) => (&W::SelectOption, SelectOp::Option(option)),
+        C::First => (&W::SelectFirst, SelectOp::First),
+        C::Last => (&W::SelectLast, SelectOp::Last),
+        C::Next { cycle, .. } => (&W::SelectNext, SelectOp::Next { cycle }),
+        C::Previous { cycle, .. } => (&W::SelectPrevious, SelectOp::Previous { cycle }),
+        _ => return not_supported("unknown"),
     };
-    wire.as_ref()
+    (wire.as_ref(), Ok(op))
 }
 
 /// Index of the option to select.
@@ -926,7 +915,7 @@ mod tests {
 
     /// The operation of a command that the library takes.
     fn typed(cmd_id: &str, params: Value) -> Result<SelectOp, ServiceError> {
-        op(library(cmd_id, params).expect("the library takes the command"))
+        parse(library(cmd_id, params).expect("the library takes the command")).1
     }
 
     /// The library checks `option`: absent or `null` is missing, another type is invalid.
@@ -1000,8 +989,9 @@ mod tests {
         let params = json!({ "option": "b", "cycle": false });
         for name in SelectCommand::VARIANTS {
             let cmd = library(name, params.clone()).expect("the library takes the command");
-            assert_eq!(*name, command_name(&cmd));
-            assert!(op(cmd).is_ok(), "{name}");
+            let (cmd_name, op) = parse(cmd);
+            assert_eq!(*name, cmd_name);
+            assert!(op.is_ok(), "{name}");
         }
     }
 

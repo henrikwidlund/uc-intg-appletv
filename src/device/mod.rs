@@ -134,8 +134,7 @@ pub struct SaveCacheNow;
 #[derive(Debug)]
 pub struct UpdateConfig(pub DeviceConfig);
 
-/// Entity command with checked parameters, see [`crate::entities::command`]. Answered when it
-/// started; most commands run later.
+/// Entity command with checked parameters. Answered when it started; most commands run later.
 #[derive(Debug)]
 pub struct Command {
     pub kind: EntityKind,

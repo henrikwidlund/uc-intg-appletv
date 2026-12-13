@@ -6,6 +6,7 @@
 //! Entity ids have the form `<type>.<key>[.<suffix>]`. The key is 12 characters, so the longest
 //! id is 34 characters, below the limit of 36.
 
+#[cfg(test)]
 pub mod command;
 pub mod media_player;
 pub mod remote;
@@ -14,8 +15,14 @@ pub mod sensor;
 pub mod voice;
 
 use crate::device::state::{Dirty, Snapshot};
+use crate::errors::ServiceError;
 use uc_api::EntityType;
 use ucr_integration::entity as lib;
+
+/// The log name `name` of a command that is not supported (501), and its error.
+pub fn not_supported<T>(name: &'static str) -> (&'static str, Result<T, ServiceError>) {
+    (name, Err(ServiceError::NotSupported(name.into())))
+}
 
 /// Longest entity id that this driver makes. A rule of this driver, not a limit of the Remote.
 #[cfg(test)]
@@ -92,38 +99,12 @@ impl EntityKind {
 
     /// Build the entity id for a device key.
     pub fn entity_id(self, key: &str) -> String {
-        let mut id = String::new();
-        self.write_entity_id(key, &mut id);
-        id
-    }
-
-    /// Append the entity id for a device key to `out`.
-    pub fn write_entity_id(self, key: &str, out: &mut String) {
-        use std::fmt::Write;
         let ty = self.entity_type();
-        let _ = match self {
-            Self::MediaPlayer | Self::Remote | Self::VoiceAssistant => write!(out, "{ty}.{key}"),
-            Self::Select(s) => write!(out, "{ty}.{key}.{}", s.as_ref()),
-            Self::Sensor(s) => write!(out, "{ty}.{key}.{}", s.as_ref()),
-        };
-    }
-
-    /// Parse an entity id into the device key and the entity kind.
-    #[cfg(test)]
-    pub fn parse(entity_id: &str) -> Option<(&str, Self)> {
-        let mut parts = entity_id.splitn(3, '.');
-        let ty = parts.next()?;
-        let key = parts.next()?;
-        let suffix = parts.next();
-        let kind = match (ty, suffix) {
-            ("media_player", None) => Self::MediaPlayer,
-            ("remote", None) => Self::Remote,
-            ("voice_assistant", None) => Self::VoiceAssistant,
-            ("select", Some(s)) => Self::Select(s.parse().ok()?),
-            ("sensor", Some(s)) => Self::Sensor(s.parse().ok()?),
-            _ => return None,
-        };
-        Some((key, kind))
+        match self {
+            Self::MediaPlayer | Self::Remote | Self::VoiceAssistant => format!("{ty}.{key}"),
+            Self::Select(s) => format!("{ty}.{key}.{}", s.as_ref()),
+            Self::Sensor(s) => format!("{ty}.{key}.{}", s.as_ref()),
+        }
     }
 }
 
@@ -530,21 +511,28 @@ pub(crate) mod tests {
         }
     }
 
+    /// The entity ids on the wire. Each entity of a device has its own id.
     #[test]
-    fn entity_id_round_trip() {
-        for kind in EntityKind::all() {
-            let id = kind.entity_id("AABBCCDDEEFF");
-            assert_eq!(Some(("AABBCCDDEEFF", kind)), EntityKind::parse(&id), "{id}");
+    fn entity_ids() {
+        let key = "AABBCCDDEEFF";
+        for (kind, id) in [
+            (EntityKind::MediaPlayer, "media_player.AABBCCDDEEFF"),
+            (EntityKind::Remote, "remote.AABBCCDDEEFF"),
+            (EntityKind::VoiceAssistant, "voice_assistant.AABBCCDDEEFF"),
+            (
+                EntityKind::Select(SelectKind::AudioOutput),
+                "select.AABBCCDDEEFF.audio_output",
+            ),
+            (
+                EntityKind::Sensor(SensorKind::IsLive),
+                "sensor.AABBCCDDEEFF.is_live",
+            ),
+        ] {
+            assert_eq!(id, kind.entity_id(key));
         }
-    }
-
-    #[test]
-    fn invalid_entity_ids() {
-        assert_eq!(None, EntityKind::parse("media_player"));
-        assert_eq!(None, EntityKind::parse("select.KEY"));
-        assert_eq!(None, EntityKind::parse("select.KEY.unknown"));
-        assert_eq!(None, EntityKind::parse("remote.KEY.app"));
-        assert_eq!(None, EntityKind::parse("light.KEY"));
+        let ids: std::collections::HashSet<String> =
+            EntityKind::all().map(|kind| kind.entity_id(key)).collect();
+        assert_eq!(EntityKind::all().count(), ids.len());
     }
 
     #[test]
@@ -601,23 +589,6 @@ pub(crate) mod tests {
                 Some(Change::VoiceAssistant(expected)),
                 change(&s, EntityKind::VoiceAssistant, dirty, 0.0)
             );
-        }
-    }
-
-    // The `#[proptest]` macro writes paths that the lint finds too long.
-    #[allow(unused_qualifications)]
-    mod props {
-        use super::super::EntityKind;
-        use proptest::prelude::*;
-        use test_strategy::proptest;
-
-        /// An entity id gives back its device key and kind.
-        #[proptest]
-        fn entity_id_round_trip(#[strategy("[A-Za-z0-9_-]{1,20}")] key: String) {
-            for kind in EntityKind::all() {
-                let id = kind.entity_id(&key);
-                prop_assert_eq!(Some((key.as_str(), kind)), EntityKind::parse(&id));
-            }
         }
     }
 }

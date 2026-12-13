@@ -1442,10 +1442,10 @@ pub async fn remote_commands(ctx: &mut Ctx) -> Check {
         json!({ "command": "NOT_A_COMMAND" }),
     )
     .await?;
-    ensure!(code == 400, "unknown command: code {code}");
+    ensure!(code == 501, "unknown command: code {code}");
     press(ctx, "HOME").await?;
     Ok(format!(
-        "repeat 3 answered after {repeat} ms, stop_send gives 501, a new command stops a run, unknown command gives 400"
+        "repeat 3 answered after {repeat} ms, stop_send gives 501, a new command stops a run, unknown command gives 501"
     ))
 }
 

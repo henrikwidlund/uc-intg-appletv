@@ -10,7 +10,7 @@
 //! their [`CommandError`] and logged.
 
 use crate::device::{Browse, Command, DeviceAddr};
-use crate::entities::command::{parse_media_player, parse_remote, parse_select};
+use crate::entities::media_player::Action;
 use crate::entities::remote::RemoteRun;
 use crate::entities::{EntityKind, SelectKind, media_player, remote, select};
 use crate::errors::ServiceError;
@@ -58,9 +58,9 @@ impl CommandHandler<MediaPlayer> for MediaPlayerHandler {
         entity: &EntityHandle<MediaPlayer>,
         command: MediaPlayerCommand,
     ) -> impl Future<Output = Result<(), CommandError>> + Send {
-        let name = media_player::command_name(&command);
-        let op = parse_media_player(command);
-        send(&self.actor, entity, EntityKind::MediaPlayer, name, op)
+        let (name, action) = media_player::parse(command);
+        let run = action.map(RemoteRun::once);
+        send(&self.actor, entity, EntityKind::MediaPlayer, name, run)
     }
 }
 
@@ -102,9 +102,8 @@ impl CommandHandler<Remote> for RemoteHandler {
         entity: &EntityHandle<Remote>,
         command: RemoteCommand,
     ) -> impl Future<Output = Result<(), CommandError>> + Send {
-        let name = remote::command_name(&command);
-        let op = parse_remote(command);
-        send(&self.actor, entity, EntityKind::Remote, name, op)
+        let (name, run) = remote::parse(command);
+        send(&self.actor, entity, EntityKind::Remote, name, run)
     }
 }
 
@@ -120,10 +119,15 @@ impl CommandHandler<Select> for SelectHandler {
         entity: &EntityHandle<Select>,
         command: SelectCommand,
     ) -> impl Future<Output = Result<(), CommandError>> + Send {
-        let name = select::command_name(&command);
-        let op = parse_select(self.kind, command);
-        let kind = EntityKind::Select(self.kind);
-        send(&self.actor, entity, kind, name, op)
+        let (name, op) = select::parse(command);
+        let run = op.map(|op| RemoteRun::once(Action::Select(self.kind, op)));
+        send(
+            &self.actor,
+            entity,
+            EntityKind::Select(self.kind),
+            name,
+            run,
+        )
     }
 }
 
@@ -318,7 +322,7 @@ mod tests {
             (EntityKind::MediaPlayer, "play_pause"),
             (cmd.kind, cmd.name)
         );
-        assert_eq!(RemoteRun::once(media_player::Action::PlayPause), cmd.run);
+        assert_eq!(RemoteRun::once(Action::PlayPause), cmd.run);
 
         let select = EntityKind::Select(SelectKind::Repeat);
         let (answer, cmd) = tokio::join!(
@@ -371,9 +375,9 @@ mod tests {
     }
 
     /// A command that the parse refuses does not reach the actor: an unknown simple command of
-    /// the media player is not implemented (501), as the library answers an unknown command id,
-    /// and an unknown remote command is a bad request (400). `stop_send`, which the library
-    /// refuses (501), does not reach it either.
+    /// the media player and an unknown command name of the remote are not implemented (501), as
+    /// the library answers an unknown command id. `stop_send`, which the library refuses (501),
+    /// does not reach it either.
     #[tokio::test]
     async fn a_refused_command_is_not_sent() {
         let (tx, mut actor) = mpsc::unbounded_channel();
@@ -386,7 +390,8 @@ mod tests {
         assert_eq!(501, answer["code"], "{answer}");
         let params = json!({ "command": "NOT_A_COMMAND" });
         let answer = command(&mut remote, EntityKind::Remote, "send_cmd", params).await;
-        assert_eq!(400, answer["code"], "{answer}");
+        assert_eq!(501, answer["code"], "{answer}");
+        assert!(answer.to_string().contains("Unknown command"), "{answer}");
         assert!(actor.try_recv().is_err());
         stop(driver, remote).await;
     }
