@@ -3,8 +3,9 @@
 
 //! Media player entity.
 
+use crate::config_store::DeviceConfig;
 use crate::device::state::{Dirty, Power, Snapshot};
-use crate::entities::{SelectKind, select};
+use crate::entities::{EntityKind, SelectKind, entity_name, select, texts};
 use crate::errors::ServiceError;
 use crate::logging::RemoteText;
 use ratv::Key;
@@ -19,10 +20,19 @@ use uc_api::{
     MediaContentType, MediaPlayerAttribute as Attr, MediaPlayerCommand as Cmd,
     MediaPlayerDeviceClass, MediaPlayerFeature as F, MediaPlayerOptionField, MediaPlayerRepeatMode,
 };
+use ucr_integration::entity as lib;
 
 /// Additional commands that are not covered by the media player features.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, strum::AsRefStr, strum::EnumString, strum::VariantArray,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    strum::AsRefStr,
+    strum::EnumString,
+    strum::IntoStaticStr,
+    strum::VariantArray,
 )]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
 pub enum SimpleCommand {
@@ -93,6 +103,62 @@ const VOLUME_FEATURES: &[F] = &[
 
 /// Browse and play media ids are always stable: bit 0.
 const STABLE_ID_SUPPORT: u8 = 1;
+
+/// [`FEATURES`] and [`VOLUME_FEATURES`] as library features, in the same order.
+const TYPED_FEATURES: &[lib::MediaPlayerFeature] = {
+    use lib::MediaPlayerFeature as T;
+    &[
+        T::OnOff,
+        T::Toggle,
+        T::PlayPause,
+        T::Stop,
+        T::Next,
+        T::Previous,
+        T::FastForward,
+        T::Rewind,
+        T::Seek,
+        T::Repeat,
+        T::Shuffle,
+        T::MediaDuration,
+        T::MediaPosition,
+        T::MediaTitle,
+        T::MediaArtist,
+        T::MediaAlbum,
+        T::MediaImageUrl,
+        T::MediaType,
+        T::Home,
+        T::Menu,
+        T::ContextMenu,
+        T::Guide,
+        T::DPad,
+        T::ChannelSwitcher,
+        T::SelectSource,
+        T::SelectSoundMode,
+        T::AudioTrack,
+        T::Subtitle,
+        T::PlayMedia,
+        T::BrowseMedia,
+        T::Volume,
+        T::VolumeUpDown,
+        T::MuteToggle,
+        T::Mute,
+        T::Unmute,
+    ]
+};
+
+/// The media player entity of a device, for `ucr-integration`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn entity(cfg: &DeviceConfig) -> lib::Entity<lib::MediaPlayer> {
+    use strum::VariantArray;
+
+    let kind = EntityKind::MediaPlayer;
+    lib::MediaPlayer::entity(kind.entity_id(&cfg.key), entity_name(&cfg.name, kind))
+        .with_device_class(lib::MediaPlayerDeviceClass::Tv)
+        .with_features(TYPED_FEATURES.iter().copied())
+        .with_simple_commands(SimpleCommand::VARIANTS.iter().map(AsRef::as_ref))
+        // Browse ids are always stable, see [`STABLE_ID_SUPPORT`]. Search is not offered.
+        .with_stable_ids(lib::StableIds::Always, lib::StableIds::Never)
+}
 
 pub fn definition(mut entity: AvailableIntgEntity) -> AvailableIntgEntity {
     use strum::VariantArray;
@@ -295,6 +361,89 @@ pub fn position_text(time: jiff::Timestamp) -> String {
 /// [`position_text`] of now.
 pub fn position_timestamp() -> String {
     position_text(jiff::Timestamp::now())
+}
+
+/// Typed update from the attributes of [`attributes`]. Unknown attributes and values that do not
+/// fit are left out, also a `null` volume, mute or position time: the library has no `null`
+/// for them. `None` if nothing is left.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn update(attrs: Map<String, Value>) -> Option<lib::MediaPlayerUpdate> {
+    let mut update = lib::MediaPlayerUpdate::new();
+    let mut any = false;
+    for (key, value) in attrs {
+        let Ok(attr) = Attr::from_str(&key) else {
+            continue;
+        };
+        update = match (attr, value) {
+            (Attr::State, Value::String(state)) => match typed_state(&state) {
+                Some(state) => update.state(state),
+                None => continue,
+            },
+            (Attr::Volume, Value::Number(n)) => match n.as_u64() {
+                Some(volume) => update.volume(volume.min(100) as u8),
+                None => continue,
+            },
+            (Attr::Muted, Value::Bool(muted)) => update.muted(muted),
+            (Attr::MediaPosition, Value::Number(n)) => match seconds(&n) {
+                Some(position) => update.position(position),
+                None => continue,
+            },
+            (Attr::MediaDuration, Value::Number(n)) => match seconds(&n) {
+                Some(duration) => update.duration(duration),
+                None => continue,
+            },
+            (Attr::MediaPositionUpdatedAt, Value::String(at)) => update.position_updated_at(at),
+            (Attr::MediaTitle, Value::String(title)) => update.title(title),
+            (Attr::MediaArtist, Value::String(artist)) => update.artist(artist),
+            (Attr::MediaAlbum, Value::String(album)) => update.album(album),
+            (Attr::MediaType, Value::String(media_type)) => update.media_type(media_type),
+            (Attr::MediaImageUrl, Value::String(url)) => update.image_url(url),
+            (Attr::Source, Value::String(source)) => update.source(source),
+            (Attr::SourceList, Value::Array(items)) => update.source_list(texts(items)),
+            (Attr::SoundMode, Value::String(mode)) => update.sound_mode(mode),
+            (Attr::SoundModeList, Value::Array(items)) => update.sound_mode_list(texts(items)),
+            (Attr::Repeat, Value::String(mode)) => match typed_repeat(&mode) {
+                Some(mode) => update.repeat(mode),
+                None => continue,
+            },
+            (Attr::Shuffle, Value::Bool(shuffle)) => update.shuffle(shuffle),
+            _ => continue,
+        };
+        any = true;
+    }
+    any.then_some(update)
+}
+
+/// Whole seconds of a position or a duration. A value above `u32::MAX` is `u32::MAX`. `None`
+/// for a negative number or a float.
+fn seconds(n: &serde_json::Number) -> Option<u32> {
+    n.as_u64()
+        .map(|secs| u32::try_from(secs).unwrap_or(u32::MAX))
+}
+
+/// The library state of a [`state`] text.
+fn typed_state(state: &str) -> Option<lib::MediaPlayerState> {
+    use lib::MediaPlayerState as S;
+    Some(match state {
+        "ON" => S::On,
+        "OFF" => S::Off,
+        "PLAYING" => S::Playing,
+        "PAUSED" => S::Paused,
+        "STANDBY" => S::Standby,
+        "BUFFERING" => S::Buffering,
+        "UNAVAILABLE" => S::Unavailable,
+        "UNKNOWN" => S::Unknown,
+        _ => return None,
+    })
+}
+
+/// The library repeat mode of a repeat text.
+fn typed_repeat(mode: &str) -> Option<lib::RepeatMode> {
+    Some(match MediaPlayerRepeatMode::from_str(mode).ok()? {
+        MediaPlayerRepeatMode::Off => lib::RepeatMode::Off,
+        MediaPlayerRepeatMode::All => lib::RepeatMode::All,
+        MediaPlayerRepeatMode::One => lib::RepeatMode::One,
+    })
 }
 
 fn shuffle_repeat_attributes(s: &Snapshot, out: &mut Map<String, Value>) {
@@ -530,6 +679,140 @@ pub fn command(cmd_id: &str, params: Option<&Map<String, Value>>) -> Result<Acti
     Ok(action)
 }
 
+/// Map a media player command of the library to an action. The library has checked the
+/// parameters.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn action(cmd: lib::MediaPlayerCommand) -> Result<Action, ServiceError> {
+    use lib::MediaPlayerCommand as C;
+    Ok(match cmd {
+        C::On => Action::On,
+        C::Off => Action::Off,
+        C::Toggle => Action::Toggle,
+        C::PlayPause => Action::PlayPause,
+        C::Stop => Action::Stop,
+        C::Previous => Action::Previous,
+        C::Next => Action::Next,
+        C::FastForward => Action::FastForwardBegin,
+        C::Rewind => Action::RewindBegin,
+        C::Seek { position, .. } => Action::Seek(f64::from(position)),
+        C::Volume(volume) => Action::Volume(volume),
+        C::VolumeUp => Action::VolumeUp,
+        C::VolumeDown => Action::VolumeDown,
+        C::MuteToggle => Action::MuteToggle,
+        C::Mute => Action::Mute(true),
+        C::Unmute => Action::Mute(false),
+        C::Repeat(lib::RepeatMode::Off) => Action::Repeat(RepeatMode::Off),
+        C::Repeat(lib::RepeatMode::All) => Action::Repeat(RepeatMode::All),
+        C::Repeat(lib::RepeatMode::One) => Action::Repeat(RepeatMode::One),
+        C::Shuffle(on) => Action::Shuffle(if on {
+            ShuffleMode::Songs
+        } else {
+            ShuffleMode::Off
+        }),
+        C::ChannelUp => Action::Press(Key::ChannelUp),
+        C::ChannelDown => Action::Press(Key::ChannelDown),
+        C::CursorUp => Action::Press(Key::Up),
+        C::CursorDown => Action::Press(Key::Down),
+        C::CursorLeft => Action::Press(Key::Left),
+        C::CursorRight => Action::Press(Key::Right),
+        C::CursorEnter => Action::Press(Key::Select),
+        C::Home => Action::Press(Key::Home),
+        // The Menu key opens Control Center.
+        C::Menu => Action::ControlCenter,
+        C::ContextMenu => Action::ContextMenu,
+        C::Guide => Action::Press(Key::Guide),
+        C::Back => Action::Press(Key::Menu),
+        C::SelectSource(source) => Action::SelectSource(source),
+        C::SelectSoundMode(mode) => Action::SelectSoundMode(mode),
+        C::AudioTrack => Action::CycleAudioTrack,
+        C::Subtitle => Action::CycleSubtitle,
+        C::PlayMedia { media_id, .. } => Action::PlayMedia(media_id),
+        C::Simple(name) => match SimpleCommand::from_str(&name) {
+            Ok(simple) => simple_command(simple),
+            Err(_) => {
+                return Err(ServiceError::BadRequest(format!(
+                    "Unknown command: {}",
+                    RemoteText(&name)
+                )));
+            }
+        },
+        other => return Err(ServiceError::NotSupported(command_name(&other).into())),
+    })
+}
+
+/// Name of a media player command of the library, for the log: the command id, or the name of
+/// a simple command. `"simple"` for a simple command that this driver does not have, `"digit"`
+/// for a digit above 9, and `"unknown"` for a command that this driver does not know.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn command_name(cmd: &lib::MediaPlayerCommand) -> &'static str {
+    use lib::MediaPlayerCommand as C;
+    let wire: &'static Cmd = match cmd {
+        C::On => &Cmd::On,
+        C::Off => &Cmd::Off,
+        C::Toggle => &Cmd::Toggle,
+        C::PlayPause => &Cmd::PlayPause,
+        C::Stop => &Cmd::Stop,
+        C::Previous => &Cmd::Previous,
+        C::Next => &Cmd::Next,
+        C::FastForward => &Cmd::FastForward,
+        C::Rewind => &Cmd::Rewind,
+        C::Seek { .. } => &Cmd::Seek,
+        C::Volume(_) => &Cmd::Volume,
+        C::VolumeUp => &Cmd::VolumeUp,
+        C::VolumeDown => &Cmd::VolumeDown,
+        C::MuteToggle => &Cmd::MuteToggle,
+        C::Mute => &Cmd::Mute,
+        C::Unmute => &Cmd::Unmute,
+        C::Repeat(_) => &Cmd::Repeat,
+        C::Shuffle(_) => &Cmd::Shuffle,
+        C::ChannelUp => &Cmd::ChannelUp,
+        C::ChannelDown => &Cmd::ChannelDown,
+        C::CursorUp => &Cmd::CursorUp,
+        C::CursorDown => &Cmd::CursorDown,
+        C::CursorLeft => &Cmd::CursorLeft,
+        C::CursorRight => &Cmd::CursorRight,
+        C::CursorEnter => &Cmd::CursorEnter,
+        C::Digit(0) => &Cmd::Digit_0,
+        C::Digit(1) => &Cmd::Digit_1,
+        C::Digit(2) => &Cmd::Digit_2,
+        C::Digit(3) => &Cmd::Digit_3,
+        C::Digit(4) => &Cmd::Digit_4,
+        C::Digit(5) => &Cmd::Digit_5,
+        C::Digit(6) => &Cmd::Digit_6,
+        C::Digit(7) => &Cmd::Digit_7,
+        C::Digit(8) => &Cmd::Digit_8,
+        C::Digit(9) => &Cmd::Digit_9,
+        C::Digit(_) => return "digit",
+        C::FunctionRed => &Cmd::FunctionRed,
+        C::FunctionGreen => &Cmd::FunctionGreen,
+        C::FunctionYellow => &Cmd::FunctionYellow,
+        C::FunctionBlue => &Cmd::FunctionBlue,
+        C::Home => &Cmd::Home,
+        C::Menu => &Cmd::Menu,
+        C::ContextMenu => &Cmd::ContextMenu,
+        C::Guide => &Cmd::Guide,
+        C::Info => &Cmd::Info,
+        C::Back => &Cmd::Back,
+        C::SelectSource(_) => &Cmd::SelectSource,
+        C::SelectSoundMode(_) => &Cmd::SelectSoundMode,
+        C::Record => &Cmd::Record,
+        C::MyRecordings => &Cmd::MyRecordings,
+        C::Live => &Cmd::Live,
+        C::Eject => &Cmd::Eject,
+        C::OpenClose => &Cmd::OpenClose,
+        C::AudioTrack => &Cmd::AudioTrack,
+        C::Subtitle => &Cmd::Subtitle,
+        C::Settings => &Cmd::Settings,
+        C::PlayMedia { .. } => &Cmd::PlayMedia,
+        C::ClearPlaylist => &Cmd::ClearPlaylist,
+        C::Simple(name) => {
+            return SimpleCommand::from_str(name).map_or("simple", <&'static str>::from);
+        }
+        _ => return "unknown",
+    };
+    wire.as_ref()
+}
+
 const fn simple_command(cmd: SimpleCommand) -> Action {
     match cmd {
         SimpleCommand::AppSwitcher => Action::AppSwitcher,
@@ -724,8 +1007,190 @@ mod tests {
         v.as_object().cloned().expect("object")
     }
 
+    /// The command of the library for `cmd_id` and `params`, as the library parses it.
+    fn library(cmd_id: &str, params: Value) -> Result<lib::MediaPlayerCommand, lib::CommandError> {
+        use lib::EntityKind as _;
+        lib::MediaPlayer::parse_command(cmd_id, params.as_object().cloned().unwrap_or_default())
+    }
+
+    /// The action of a command that the library takes.
+    fn typed(cmd_id: &str, params: Value) -> Result<Action, ServiceError> {
+        action(library(cmd_id, params).expect("the library takes the command"))
+    }
+
+    /// The error of the library for a command that it refuses.
+    fn refused(cmd_id: &str, params: Value) -> lib::CommandError {
+        library(cmd_id, params).expect_err("the library refuses the command")
+    }
+
+    /// Parameters for each media player command that takes one.
+    fn all_params() -> Value {
+        json!({
+            "media_position": 61,
+            "volume": 42,
+            "repeat": "ONE",
+            "shuffle": true,
+            "source": "Music",
+            "mode": "Den",
+            "media_id": "id",
+        })
+    }
+
     #[test]
     fn map_commands() {
+        assert_eq!(Ok(Action::Press(Key::Up)), typed("cursor_up", json!({})));
+        assert_eq!(Ok(Action::Press(Key::Menu)), typed("back", json!({})));
+        assert_eq!(Ok(Action::ControlCenter), typed("menu", json!({})));
+        assert_eq!(Ok(Action::ContextMenu), typed("context_menu", json!({})));
+        assert_eq!(
+            Ok(Action::Hold(Key::PlayPause, Duration::from_secs(1))),
+            typed("PLAY_PAUSE_HOLD", json!({}))
+        );
+        assert!(typed("TOP_MENU", json!({})).is_err());
+        assert_eq!(
+            Ok(Action::FastForwardBegin),
+            typed("fast_forward", json!({}))
+        );
+        assert_eq!(Ok(Action::Skip(false)), typed("SKIP_BACKWARD", json!({})));
+    }
+
+    #[test]
+    fn map_commands_with_params() {
+        assert_eq!(
+            Ok(Action::Volume(42)),
+            typed("volume", json!({ "volume": 42 }))
+        );
+        assert_eq!(
+            Ok(Action::Volume(100)),
+            typed("volume", json!({ "volume": 100.0 }))
+        );
+        assert_eq!(
+            Ok(Action::Seek(61.0)),
+            typed("seek", json!({ "media_position": 61 }))
+        );
+        assert_eq!(
+            Ok(Action::Repeat(RepeatMode::One)),
+            typed("repeat", json!({ "repeat": "ONE" }))
+        );
+        assert_eq!(
+            Ok(Action::Shuffle(ShuffleMode::Songs)),
+            typed("shuffle", json!({ "shuffle": true }))
+        );
+        assert_eq!(
+            Ok(Action::Shuffle(ShuffleMode::Off)),
+            typed("shuffle", json!({ "shuffle": false }))
+        );
+        assert_eq!(
+            Ok(Action::SelectSource("Music".into())),
+            typed("select_source", json!({ "source": "Music" }))
+        );
+        assert_eq!(
+            Ok(Action::PlayMedia("id".into())),
+            typed("play_media", json!({ "media_id": "id", "media_type": "x" }))
+        );
+    }
+
+    #[test]
+    fn invalid_commands() {
+        // The library gives an unknown command id as a simple command.
+        assert_eq!(
+            Err(ServiceError::BadRequest("Unknown command: \"foo\"".into())),
+            typed("foo", json!({}))
+        );
+        assert_eq!(
+            Err(ServiceError::NotSupported("eject".into())),
+            typed("eject", json!({}))
+        );
+        assert_eq!(
+            lib::CommandError::BadRequest("missing parameter: volume".into()),
+            refused("volume", json!({}))
+        );
+    }
+
+    /// Each command of the library gives the same action or error as the JSON command with the
+    /// same id and valid parameters.
+    #[test]
+    fn typed_commands_match_the_json_commands() {
+        use strum::{VariantArray, VariantNames};
+        let names = Cmd::VARIANTS
+            .iter()
+            .copied()
+            .chain(SimpleCommand::VARIANTS.iter().map(AsRef::as_ref));
+        let p = params(all_params());
+        for name in names {
+            assert_eq!(command(name, Some(&p)), typed(name, all_params()), "{name}");
+        }
+    }
+
+    /// The name of each command of the library is its command id, or the name of the simple
+    /// command.
+    #[test]
+    fn command_names_are_the_command_ids() {
+        use strum::{VariantArray, VariantNames};
+        for name in Cmd::VARIANTS {
+            let cmd = library(name, all_params()).expect("the library takes the command");
+            assert_eq!(*name, command_name(&cmd));
+        }
+        for simple in SimpleCommand::VARIANTS {
+            let cmd = library(simple.as_ref(), json!({})).expect("a simple command");
+            assert_eq!(simple.as_ref(), command_name(&cmd));
+        }
+        let unknown = library("NOT_OURS", json!({})).expect("a simple command");
+        assert_eq!("simple", command_name(&unknown));
+    }
+
+    /// The library checks the parameters: an absent or `null` parameter is missing, a wrong type
+    /// or a value out of its range is invalid.
+    #[test]
+    fn parameter_errors() {
+        let missing =
+            |name: &str| lib::CommandError::BadRequest(format!("missing parameter: {name}"));
+        let invalid =
+            |name: &str| lib::CommandError::BadRequest(format!("invalid parameter: {name}"));
+        for (cmd, name) in [
+            ("seek", "media_position"),
+            ("volume", "volume"),
+            ("repeat", "repeat"),
+            ("shuffle", "shuffle"),
+            ("select_source", "source"),
+            ("select_sound_mode", "mode"),
+            ("play_media", "media_id"),
+        ] {
+            assert_eq!(missing(name), refused(cmd, json!({})), "{cmd}");
+            assert_eq!(missing(name), refused(cmd, json!({ "other": 1 })), "{cmd}");
+            assert_eq!(missing(name), refused(cmd, json!({ name: null })), "{cmd}");
+        }
+        for (cmd, name, value) in [
+            ("seek", "media_position", json!(true)),
+            ("seek", "media_position", json!(-1)),
+            ("seek", "media_position", json!(1.5)),
+            ("seek", "media_position", json!("61")),
+            ("volume", "volume", json!("loud")),
+            ("volume", "volume", json!("100")),
+            ("volume", "volume", json!(101)),
+            ("volume", "volume", json!(-1)),
+            ("volume", "volume", json!(42.4)),
+            ("repeat", "repeat", json!(1)),
+            ("repeat", "repeat", json!("SOME")),
+            ("shuffle", "shuffle", json!("true")),
+            ("select_source", "source", json!(1)),
+            ("select_sound_mode", "mode", json!(["a"])),
+            ("play_media", "media_id", json!({})),
+        ] {
+            assert_eq!(
+                invalid(name),
+                refused(cmd, json!({ name: value })),
+                "{cmd} {value}"
+            );
+        }
+        assert_eq!(
+            Ok(Action::Seek(0.0)),
+            typed("seek", json!({ "media_position": 0 }))
+        );
+    }
+
+    #[test]
+    fn json_map_commands() {
         assert_eq!(
             Action::Press(Key::Up),
             command("cursor_up", None).expect("ok")
@@ -752,7 +1217,7 @@ mod tests {
     }
 
     #[test]
-    fn map_commands_with_params() {
+    fn json_map_commands_with_params() {
         let p = params(json!({ "volume": 42.4 }));
         assert_eq!(Action::Volume(42), command("volume", Some(&p)).expect("ok"));
         let p = params(json!({ "volume": "100" }));
@@ -780,7 +1245,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_commands() {
+    fn json_invalid_commands() {
         assert!(matches!(
             command("foo", None),
             Err(ServiceError::BadRequest(_))
@@ -796,7 +1261,7 @@ mod tests {
     }
 
     #[test]
-    fn parameter_error_texts() {
+    fn json_parameter_error_texts() {
         let bad = |text: &str| Err(ServiceError::BadRequest(text.into()));
         // An absent parameter is missing, with and without other parameters.
         for (cmd, name) in [
@@ -843,7 +1308,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_numbers() {
+    fn json_invalid_numbers() {
         for (cmd, p) in [
             ("volume", json!({ "volume": 150 })),
             ("volume", json!({ "volume": -1 })),
@@ -920,6 +1385,7 @@ mod tests {
         assert_eq!(Some(&json!("OFF")), attrs.get("state"));
     }
 
+    /// Unknown volume and mute are `null` in the attributes and left out of the typed update.
     #[test]
     fn unknown_volume_is_null() {
         let mut s = Snapshot {
@@ -932,6 +1398,10 @@ mod tests {
         attributes(&s, Dirty::VOLUME, 0.0, &mut attrs);
         assert_eq!(Some(&json!(50)), attrs.get("volume"));
         assert_eq!(Some(&json!(true)), attrs.get("muted"));
+        assert_eq!(
+            Some(lib::MediaPlayerUpdate::new().volume(50).muted(true)),
+            update(attrs.clone())
+        );
 
         s.volume_level = None;
         s.muted = None;
@@ -939,5 +1409,116 @@ mod tests {
         attributes(&s, Dirty::VOLUME, 0.0, &mut attrs);
         assert_eq!(Some(&Value::Null), attrs.get("volume"));
         assert_eq!(Some(&Value::Null), attrs.get("muted"));
+        assert_eq!(None, update(attrs.clone()));
+        attrs.insert("state".into(), "ON".into());
+        assert_eq!(
+            Some(lib::MediaPlayerUpdate::new().state(lib::MediaPlayerState::On)),
+            update(attrs)
+        );
+    }
+
+    /// Each state and repeat text keeps its text in the typed update.
+    #[test]
+    fn states_and_repeat_modes_in_the_typed_update() {
+        use lib::EntityKind as _;
+        let states = [
+            "ON",
+            "OFF",
+            "PLAYING",
+            "PAUSED",
+            "STANDBY",
+            "BUFFERING",
+            "UNAVAILABLE",
+            "UNKNOWN",
+        ];
+        for state in states {
+            let attrs = params(json!({ "state": state }));
+            let typed = update(attrs.clone()).map(lib::MediaPlayer::attributes);
+            assert_eq!(Some(attrs), typed, "{state}");
+        }
+        for mode in ["OFF", "ALL", "ONE"] {
+            let attrs = params(json!({ "repeat": mode }));
+            let typed = update(attrs.clone()).map(lib::MediaPlayer::attributes);
+            assert_eq!(Some(attrs), typed, "{mode}");
+        }
+    }
+
+    /// Empty texts clear the attribute in the Remote, so they are kept.
+    #[test]
+    fn empty_texts_are_kept_in_the_typed_update() {
+        let s = Snapshot {
+            connected: true,
+            power: Power::Off,
+            title: Some("Song".into()),
+            ..Snapshot::default()
+        };
+        let mut attrs = Map::new();
+        attributes(&s, Dirty::METADATA | Dirty::ARTWORK, 0.0, &mut attrs);
+        let expected = lib::MediaPlayerUpdate::new()
+            .title("")
+            .artist("")
+            .album("")
+            .media_type("")
+            .image_url("");
+        assert_eq!(Some(expected), update(attrs));
+    }
+
+    /// The position pair, the duration, and positions out of the range of the library.
+    #[test]
+    fn positions_in_the_typed_update() {
+        let at = "2026-11-04T15:37:27.106292+00:00";
+        let attrs = params(json!({
+            "media_position": 20,
+            "media_duration": 300,
+            "media_position_updated_at": at,
+        }));
+        let expected = lib::MediaPlayerUpdate::new()
+            .position(20)
+            .duration(300)
+            .position_updated_at(at);
+        assert_eq!(Some(expected), update(attrs));
+
+        // A position without a time: the time is left out.
+        let attrs = params(json!({ "media_position": 0, "media_position_updated_at": null }));
+        assert_eq!(
+            Some(lib::MediaPlayerUpdate::new().position(0)),
+            update(attrs)
+        );
+
+        // Above `u32::MAX` is `u32::MAX`; a negative or fractional value is left out.
+        let attrs = params(json!({ "media_position": u64::MAX, "media_duration": 1u64 << 32 }));
+        let expected = lib::MediaPlayerUpdate::new()
+            .position(u32::MAX)
+            .duration(u32::MAX);
+        assert_eq!(Some(expected), update(attrs));
+        let attrs = params(json!({ "media_position": -1, "media_duration": 1.5 }));
+        assert_eq!(None, update(attrs));
+
+        // A volume above 100 is 100.
+        let attrs = params(json!({ "volume": 250 }));
+        assert_eq!(
+            Some(lib::MediaPlayerUpdate::new().volume(100)),
+            update(attrs)
+        );
+    }
+
+    /// A position pair is the most frequent change. The library copies the attribute names
+    /// into its own map (`MediaPlayerUpdate::set`): 2 names and the node of the map. The text
+    /// of the time is moved, not copied.
+    #[test]
+    fn alloc_typed_position_update() {
+        let attrs = params(json!({
+            "media_position": 20,
+            "media_position_updated_at": "2026-11-04T15:37:27.106292+00:00",
+        }));
+        // One map for each run of `measure`, built before it.
+        let runs = usize::try_from(crate::util::alloc_count::RUNS).expect("runs") + 1;
+        let mut inputs = vec![attrs; runs];
+        let (typed, allocs) =
+            crate::util::alloc_count::measure(|| update(inputs.pop().expect("an input")));
+        assert!(typed.is_some());
+        // 2 names and 1 node of the map. The bytes limit is about 5 % above the measured value,
+        // because other targets and Rust versions can allocate a little more.
+        assert!(allocs.blocks == 3 && allocs.bytes <= 705, "{allocs:?}");
     }
 }

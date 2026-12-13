@@ -742,7 +742,7 @@ impl Controller {
         // `send` queues the command at once: the channel of the device has no limit.
         let request = addr.send(Command {
             kind,
-            cmd_id: command.cmd_id,
+            cmd_id: entities::command::json_command_name(kind, &command.cmd_id),
             op,
         });
         let entity_id = command.entity_id;

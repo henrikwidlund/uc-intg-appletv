@@ -5,13 +5,50 @@
 //!
 //! Siri shows its answer on the TV. No text or speech is sent back to the Remote.
 
-use crate::controller::VOICE_SAMPLE_RATE;
+use crate::config_store::DeviceConfig;
 use crate::device::state::Snapshot;
-use crate::entities::media_player;
+use crate::entities::{EntityKind, entity_name, media_player};
 use crate::errors::ServiceError;
 use serde_json::{Map, Value};
 use uc_api::intg::AvailableIntgEntity;
 use uc_api::{AudioConfiguration, SampleFormat, VoiceAssistantEntityOptions};
+use ucr_integration::entity as lib;
+use ucr_integration::voice::AudioConfig;
+
+/// Sample rate of the voice audio stream. Siri needs 16 kHz.
+pub const VOICE_SAMPLE_RATE: u32 = 16_000;
+
+/// The audio that Siri takes: 16 kHz mono audio with signed 16-bit samples.
+pub fn siri_audio() -> AudioConfig {
+    AudioConfig::new(
+        1,
+        VOICE_SAMPLE_RATE,
+        ucr_integration::voice::SampleFormat::I16,
+    )
+}
+
+/// The voice assistant entity of a device, for `ucr-integration`. It has no features: Siri
+/// shows its answer on the TV.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn entity(cfg: &DeviceConfig) -> lib::Entity<lib::VoiceAssistant> {
+    let kind = EntityKind::VoiceAssistant;
+    lib::VoiceAssistant::entity(kind.entity_id(&cfg.key), entity_name(&cfg.name, kind))
+        .with_audio(siri_audio())
+}
+
+/// Typed update from the attributes of [`attributes`]: the state. `None` without a known state.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn update(attrs: Map<String, Value>) -> Option<lib::VoiceAssistantUpdate> {
+    use lib::VoiceAssistantState as S;
+    let state = match attrs.get("state")?.as_str()? {
+        "ON" => S::On,
+        "OFF" => S::Off,
+        "UNAVAILABLE" => S::Unavailable,
+        "UNKNOWN" => S::Unknown,
+        _ => return None,
+    };
+    Some(lib::VoiceAssistantUpdate::new().state(state))
+}
 
 pub fn definition(mut entity: AvailableIntgEntity) -> AvailableIntgEntity {
     entity.features = Some(Vec::new());
@@ -96,5 +133,23 @@ mod tests {
         s.connected = false;
         attributes(&s, &mut out);
         assert_eq!(Some(&json!("UNAVAILABLE")), out.get("state"));
+    }
+
+    #[test]
+    fn typed_update_has_the_state() {
+        use super::{lib, update};
+        for (text, state) in [
+            ("ON", lib::VoiceAssistantState::On),
+            ("OFF", lib::VoiceAssistantState::Off),
+            ("UNAVAILABLE", lib::VoiceAssistantState::Unavailable),
+            ("UNKNOWN", lib::VoiceAssistantState::Unknown),
+        ] {
+            let attrs = json!({ "state": text }).as_object().cloned();
+            assert_eq!(
+                Some(lib::VoiceAssistantUpdate::new().state(state)),
+                update(attrs.expect("object"))
+            );
+        }
+        assert_eq!(None, update(Map::new()));
     }
 }

@@ -3,13 +3,52 @@
 
 //! Sensor entities.
 
+use crate::config_store::DeviceConfig;
 use crate::device::state::{Dirty, Power, Snapshot};
-use crate::entities::{SelectKind, SensorKind, select};
+use crate::entities::{EntityKind, SelectKind, SensorKind, entity_name, select};
 use ratv::mrp::{AudioFormat, AudioTier, PlaybackState};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
 use uc_api::SensorDeviceClass;
 use uc_api::intg::AvailableIntgEntity;
+use ucr_integration::entity as lib;
+
+/// The sensor entity `kind` of a device, for `ucr-integration`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn entity(cfg: &DeviceConfig, kind: SensorKind) -> lib::Entity<lib::Sensor> {
+    let class = if is_binary(kind) {
+        lib::SensorDeviceClass::Binary
+    } else {
+        lib::SensorDeviceClass::Custom
+    };
+    let kind = EntityKind::Sensor(kind);
+    lib::Sensor::entity(kind.entity_id(&cfg.key), entity_name(&cfg.name, kind))
+        .with_device_class(class)
+}
+
+/// Typed update from the attributes of [`attributes`]. A `null` value is "no value". Unknown
+/// attributes and values that do not fit are left out. `None` if nothing is left.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn update(attrs: Map<String, Value>) -> Option<lib::SensorUpdate> {
+    use lib::SensorState as S;
+    let mut update = lib::SensorUpdate::new();
+    let mut any = false;
+    for (key, value) in attrs {
+        update = match (key.as_str(), value) {
+            ("state", Value::String(state)) => match state.as_str() {
+                "ON" => update.state(S::On),
+                "UNAVAILABLE" => update.state(S::Unavailable),
+                "UNKNOWN" => update.state(S::Unknown),
+                _ => continue,
+            },
+            ("value", Value::String(value)) => update.value(value),
+            ("value", Value::Null) => update.no_value(),
+            _ => continue,
+        };
+        any = true;
+    }
+    any.then_some(update)
+}
 
 pub fn definition(mut entity: AvailableIntgEntity, kind: SensorKind) -> AvailableIntgEntity {
     let class = if is_binary(kind) {

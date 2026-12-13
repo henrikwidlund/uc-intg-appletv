@@ -831,7 +831,7 @@ pub(super) fn command(kind: EntityKind, cmd_id: &str, params: Value) -> Command 
         .unwrap_or_else(|e| panic!("{cmd_id}: {e}"));
     Command {
         kind,
-        cmd_id: cmd_id.into(),
+        cmd_id: entities::command::json_command_name(kind, cmd_id),
         op,
     }
 }

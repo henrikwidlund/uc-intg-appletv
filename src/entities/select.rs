@@ -3,9 +3,10 @@
 
 //! Select entities: option lists, current option and command mapping.
 
+use crate::config_store::DeviceConfig;
 use crate::device::state::{Dirty, Snapshot};
-use crate::entities::SelectKind;
 use crate::entities::media_player::{SelectOp, current_app, param_str};
+use crate::entities::{EntityKind, SelectKind, entity_name, texts};
 use crate::errors::ServiceError;
 use crate::logging::RemoteText;
 use ratv::mrp::{
@@ -16,6 +17,7 @@ use serde_json::{Map, Value, json};
 use std::borrow::Cow;
 use std::str::FromStr;
 use uc_api::SelectCommand;
+use ucr_integration::entity as lib;
 
 /// Option name for no subtitles.
 const SUBTITLES_OFF: &str = "Off";
@@ -211,6 +213,67 @@ pub fn command(
         SelectCommand::SelectNext => SelectOp::Next { cycle: cycle() },
         SelectCommand::SelectPrevious => SelectOp::Previous { cycle: cycle() },
     })
+}
+
+/// The select entity `kind` of a device, for `ucr-integration`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn entity(cfg: &DeviceConfig, kind: SelectKind) -> lib::Entity<lib::Select> {
+    let kind = EntityKind::Select(kind);
+    lib::Select::entity(kind.entity_id(&cfg.key), entity_name(&cfg.name, kind))
+}
+
+/// Map a select command of the library. The library has checked the parameters.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn op(cmd: lib::SelectCommand) -> Result<SelectOp, ServiceError> {
+    use lib::SelectCommand as C;
+    Ok(match cmd {
+        C::Option(option) => SelectOp::Option(option),
+        C::First => SelectOp::First,
+        C::Last => SelectOp::Last,
+        C::Next { cycle, .. } => SelectOp::Next { cycle },
+        C::Previous { cycle, .. } => SelectOp::Previous { cycle },
+        other => return Err(ServiceError::NotSupported(command_name(&other).into())),
+    })
+}
+
+/// Name of a select command of the library, for the log: the command id. `"unknown"` for a
+/// command that this driver does not know.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn command_name(cmd: &lib::SelectCommand) -> &'static str {
+    use lib::SelectCommand as C;
+    let wire: &'static SelectCommand = match cmd {
+        C::Option(_) => &SelectCommand::SelectOption,
+        C::First => &SelectCommand::SelectFirst,
+        C::Last => &SelectCommand::SelectLast,
+        C::Next { .. } => &SelectCommand::SelectNext,
+        C::Previous { .. } => &SelectCommand::SelectPrevious,
+        _ => return "unknown",
+    };
+    wire.as_ref()
+}
+
+/// Typed update from the attributes of [`attributes`]. Unknown attributes and values that do not
+/// fit are left out. `None` if nothing is left.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn update(attrs: Map<String, Value>) -> Option<lib::SelectUpdate> {
+    use lib::SelectState as S;
+    let mut update = lib::SelectUpdate::new();
+    let mut any = false;
+    for (key, value) in attrs {
+        update = match (key.as_str(), value) {
+            ("state", Value::String(state)) => match state.as_str() {
+                "ON" => update.state(S::On),
+                "UNAVAILABLE" => update.state(S::Unavailable),
+                "UNKNOWN" => update.state(S::Unknown),
+                _ => continue,
+            },
+            ("current_option", Value::String(option)) => update.current_option(option),
+            ("options", Value::Array(items)) => update.options(texts(items)),
+            _ => continue,
+        };
+        any = true;
+    }
+    any.then_some(update)
 }
 
 /// Index of the option to select.
@@ -908,8 +971,97 @@ mod tests {
         );
     }
 
+    /// The command of the library for `cmd_id` and `params`, as the library parses it.
+    fn library(cmd_id: &str, params: Value) -> Result<lib::SelectCommand, lib::CommandError> {
+        use lib::EntityKind as _;
+        lib::Select::parse_command(cmd_id, params.as_object().cloned().unwrap_or_default())
+    }
+
+    /// The operation of a command that the library takes.
+    fn typed(cmd_id: &str, params: Value) -> Result<SelectOp, ServiceError> {
+        op(library(cmd_id, params).expect("the library takes the command"))
+    }
+
+    /// The library checks `option`: absent or `null` is missing, another type is invalid.
     #[test]
     fn option_parameter_errors() {
+        let missing = lib::CommandError::BadRequest("missing parameter: option".into());
+        let invalid = lib::CommandError::BadRequest("invalid parameter: option".into());
+        assert_eq!(Err(missing.clone()), library("select_option", json!({})));
+        assert_eq!(
+            Err(missing),
+            library("select_option", json!({ "option": null }))
+        );
+        for value in [json!(1), json!(["a"])] {
+            assert_eq!(
+                Err(invalid.clone()),
+                library("select_option", json!({ "option": value })),
+                "{value}"
+            );
+        }
+    }
+
+    /// An absent or `null` cycle is `true`. The library refuses a cycle that is no bool.
+    #[test]
+    fn absent_cycle_parameter_uses_its_default() {
+        for params in [json!({}), json!({ "cycle": null })] {
+            assert_eq!(
+                Ok(SelectOp::Next { cycle: true }),
+                typed("select_next", params.clone()),
+                "{params}"
+            );
+            assert_eq!(
+                Ok(SelectOp::Previous { cycle: true }),
+                typed("select_previous", params.clone()),
+                "{params}"
+            );
+        }
+        let invalid = lib::CommandError::BadRequest("invalid parameter: cycle".into());
+        for value in [json!("no"), json!(0)] {
+            for cmd_id in ["select_next", "select_previous"] {
+                assert_eq!(
+                    Err(invalid.clone()),
+                    library(cmd_id, json!({ "cycle": value })),
+                    "{cmd_id} {value}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn select_commands() {
+        assert_eq!(
+            Ok(SelectOp::Option("b".into())),
+            typed("select_option", json!({ "option": "b" }))
+        );
+        assert_eq!(
+            Ok(SelectOp::Next { cycle: false }),
+            typed("select_next", json!({ "cycle": false }))
+        );
+        assert_eq!(
+            Ok(SelectOp::Previous { cycle: true }),
+            typed("select_previous", json!({}))
+        );
+        assert_eq!(Ok(SelectOp::First), typed("select_first", json!({})));
+        assert_eq!(Ok(SelectOp::Last), typed("select_last", json!({})));
+    }
+
+    /// Each command of the library gives the same operation as the JSON command with the same
+    /// id and parameters, and its name is the command id.
+    #[test]
+    fn typed_commands_match_the_json_commands() {
+        use strum::VariantNames;
+        let params = json!({ "option": "b", "cycle": false });
+        let map = params.as_object().cloned();
+        for name in SelectCommand::VARIANTS {
+            let cmd = library(name, params.clone()).expect("the library takes the command");
+            assert_eq!(*name, command_name(&cmd));
+            assert_eq!(command(name, map.as_ref()), op(cmd), "{name}");
+        }
+    }
+
+    #[test]
+    fn json_option_parameter_errors() {
         let bad = |text: &str| Err(ServiceError::BadRequest(text.into()));
         assert_eq!(
             bad("Missing parameter: option"),
@@ -931,7 +1083,7 @@ mod tests {
     }
 
     #[test]
-    fn bad_cycle_parameter_uses_its_default() {
+    fn json_bad_cycle_parameter_uses_its_default() {
         for value in [json!("no"), json!(null), json!(0)] {
             let p = json!({ "cycle": value }).as_object().cloned();
             assert_eq!(
@@ -948,7 +1100,7 @@ mod tests {
     }
 
     #[test]
-    fn select_commands() {
+    fn json_select_commands() {
         let p = json!({ "option": "b" }).as_object().cloned();
         assert_eq!(
             SelectOp::Option("b".into()),
@@ -963,5 +1115,16 @@ mod tests {
             SelectOp::Previous { cycle: true },
             command("select_previous", None).expect("ok")
         );
+    }
+
+    #[test]
+    fn typed_update_of_a_select() {
+        let attrs = json!({ "state": "ON", "current_option": "b", "options": ["a", "b"] });
+        let attrs = attrs.as_object().cloned().expect("object");
+        let expected = lib::SelectUpdate::new()
+            .state(lib::SelectState::On)
+            .current_option("b")
+            .options(["a", "b"]);
+        assert_eq!(Some(expected), update(attrs));
     }
 }

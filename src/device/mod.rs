@@ -149,7 +149,7 @@ pub struct UpdateConfig(pub DeviceConfig);
 pub struct Command {
     pub kind: EntityKind,
     /// Command name, for the log.
-    pub cmd_id: String,
+    pub cmd_id: &'static str,
     /// A [`CommandOp::VoiceStart`] is refused: a voice session needs [`VoiceStart`].
     pub op: CommandOp,
 }

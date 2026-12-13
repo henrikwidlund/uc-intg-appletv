@@ -143,7 +143,7 @@ pub fn definition(cfg: &DeviceConfig, kind: EntityKind) -> AvailableIntgEntity {
         device_id: None,
         entity_type: kind.entity_type(),
         device_class: None,
-        name: name(&cfg.name, entity_name_suffix(kind)),
+        name: HashMap::from([("en".to_string(), entity_name(&cfg.name, kind))]),
         icon: None,
         description: None,
         features: None,
@@ -220,19 +220,324 @@ const fn entity_name_suffix(kind: EntityKind) -> &'static str {
     }
 }
 
-fn name(device: &str, suffix: &str) -> HashMap<String, String> {
-    let name = if suffix.is_empty() {
+/// Name of an entity: the device name, then the name of the entity kind.
+pub fn entity_name(device: &str, kind: EntityKind) -> String {
+    let suffix = entity_name_suffix(kind);
+    if suffix.is_empty() {
         device.to_string()
     } else {
         format!("{device} {suffix}")
-    };
-    HashMap::from([("en".to_string(), name)])
+    }
+}
+
+/// The texts of a list attribute, for the typed updates. Items of another type are left out.
+fn texts(items: Vec<Value>) -> impl Iterator<Item = String> {
+    items.into_iter().filter_map(|item| match item {
+        Value::String(text) => Some(text),
+        _ => None,
+    })
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::config_store::KEY_LEN;
+    use crate::device::state::{AppInfo, Power};
+    use crate::test_support::TestDriver;
+    use ratv::mrp::{MediaType, PlaybackState, RepeatMode, ShuffleMode};
+    use serde_json::json;
+    use ucr_integration::DeviceHandle;
+    use ucr_integration::entity::{self as lib, CommandError, EntityHandle};
+    use ucr_integration::voice::{VoiceError, VoiceSession};
+
+    /// A handler that accepts each command.
+    async fn accept<K: lib::EntityKind>(
+        _entity: EntityHandle<K>,
+        _command: K::Command,
+    ) -> Result<(), CommandError> {
+        Ok(())
+    }
+
+    /// Adds the typed entity `kind` of `cfg` to `device`, with handlers that accept each
+    /// command.
+    async fn add_typed(
+        device: &DeviceHandle,
+        cfg: &DeviceConfig,
+        kind: EntityKind,
+    ) -> Result<(), ucr_integration::Error> {
+        match kind {
+            EntityKind::MediaPlayer => device
+                .add_entity(media_player::entity(cfg), accept::<lib::MediaPlayer>)
+                .await
+                .map(drop),
+            EntityKind::Remote => device
+                .add_entity(remote::entity(cfg), accept::<lib::Remote>)
+                .await
+                .map(drop),
+            EntityKind::VoiceAssistant => device
+                .add_voice_assistant(voice::entity(cfg), |_session: VoiceSession| async {
+                    Ok::<(), VoiceError>(())
+                })
+                .await
+                .map(drop),
+            EntityKind::Select(k) => device
+                .add_entity(select::entity(cfg, k), accept::<lib::Select>)
+                .await
+                .map(drop),
+            EntityKind::Sensor(k) => device
+                .add_entity(sensor::entity(cfg, k), lib::NoCommands)
+                .await
+                .map(drop),
+        }
+    }
+
+    /// The definitions that a Remote gets from a driver with all typed entities of `cfg`.
+    /// Fails the test when the library refuses an entity.
+    pub(crate) async fn available_entities(cfg: &DeviceConfig) -> Vec<Value> {
+        let driver = TestDriver::start(|builder| builder).await;
+        let device = driver
+            .handle()
+            .add_device(cfg.key.clone())
+            .await
+            .expect("add the device");
+        for kind in EntityKind::all() {
+            if let Err(e) = add_typed(&device, cfg, kind).await {
+                panic!("{kind:?} is refused: {e}");
+            }
+        }
+        let mut remote = driver.remote().await;
+        let answer = remote
+            .request("get_available_entities", None)
+            .await
+            .expect("an answer");
+        remote.close().await;
+        driver.stop().await.expect("a clean stop");
+        assert_eq!(200, answer["code"], "{answer}");
+        answer["msg_data"]["available_entities"]
+            .as_array()
+            .expect("available entities")
+            .clone()
+    }
+
+    /// A definition with each field that is `null` left out. No features or options is the same
+    /// as an empty list or map, and an option of `null` is not set.
+    fn definition_fields(entity: &Value) -> Value {
+        let mut fields = entity.as_object().cloned().expect("an object");
+        fields.retain(|_, v| !v.is_null());
+        let mut options = entity["options"].as_object().cloned().unwrap_or_default();
+        options.retain(|_, v| !v.is_null());
+        fields.insert("options".into(), options.into());
+        fields
+            .entry("features")
+            .or_insert_with(|| Value::Array(Vec::new()));
+        Value::Object(fields)
+    }
+
+    /// Each typed entity is accepted by the library, and a Remote gets its JSON definition. The
+    /// only difference: POWER sends the `toggle` command of the remote entity.
+    #[tokio::test]
+    async fn typed_entities_have_the_json_definitions() {
+        let cfg = crate::config_store::tests::device();
+        let available = available_entities(&cfg).await;
+        assert_eq!(EntityKind::all().count(), available.len());
+        for kind in EntityKind::all() {
+            let id = kind.entity_id(&cfg.key);
+            let typed = available
+                .iter()
+                .find(|e| e["entity_id"] == id.as_str())
+                .unwrap_or_else(|| panic!("{id} is not available"));
+            let mut expected = serde_json::to_value(definition(&cfg, kind)).expect("json");
+            if kind == EntityKind::Remote {
+                let mapping = expected["options"]["button_mapping"]
+                    .as_array_mut()
+                    .expect("button mapping");
+                for entry in mapping {
+                    if entry["button"] == "POWER" {
+                        assert_eq!("TOGGLE", entry["short_press"]["cmd_id"]);
+                        entry["short_press"]["cmd_id"] = "remote.toggle".into();
+                    }
+                }
+            }
+            assert_eq!(
+                definition_fields(&expected),
+                definition_fields(typed),
+                "{id}"
+            );
+        }
+    }
+
+    /// The typed attributes of the update for `kind` from `attrs`.
+    fn typed_attributes(kind: EntityKind, attrs: Map<String, Value>) -> Option<Map<String, Value>> {
+        use lib::EntityKind as _;
+        match kind {
+            EntityKind::MediaPlayer => {
+                media_player::update(attrs).map(lib::MediaPlayer::attributes)
+            }
+            EntityKind::Remote => remote::update(attrs).map(lib::Remote::attributes),
+            EntityKind::VoiceAssistant => voice::update(attrs).map(lib::VoiceAssistant::attributes),
+            EntityKind::Select(_) => select::update(attrs).map(lib::Select::attributes),
+            EntityKind::Sensor(_) => sensor::update(attrs).map(lib::Sensor::attributes),
+        }
+    }
+
+    /// A snapshot with a value in each group.
+    fn full_snapshot() -> Snapshot {
+        let mut s = Snapshot {
+            connected: true,
+            siri: true,
+            power: Power::On,
+            name: "Den".into(),
+            state: Some(PlaybackState::Playing),
+            title: Some("Song".into()),
+            artist: Some("Band".into()),
+            album: Some("Album".into()),
+            genre: Some("Pop".into()),
+            media_type: Some(MediaType::Audio),
+            duration: Some(200.0),
+            elapsed: Some(10.0),
+            elapsed_timestamp: Some(100.0),
+            rate: Some(1.0),
+            supported_rates: vec![1.0, 2.0],
+            shuffle: Some(ShuffleMode::Songs),
+            repeat: Some(RepeatMode::All),
+            volume_level: Some(0.5),
+            muted: Some(false),
+            volume_available: Some(true),
+            artwork_url: Some("http://192.0.2.1:10001/artwork/KEY/1.jpg".into()),
+            ..Snapshot::default()
+        };
+        s.set_apps(vec![
+            AppInfo {
+                bundle_id: "music".into(),
+                name: "Music".into(),
+            },
+            AppInfo {
+                bundle_id: "tv".into(),
+                name: "TV".into(),
+            },
+        ]);
+        s.app = Some("music".into());
+        s
+    }
+
+    /// The typed update of each entity has all attributes of the actor output, besides the
+    /// `null` volume, mute and position time of the media player: the library has no `null`
+    /// for them. Snapshots with values, off, and not connected.
+    #[test]
+    fn typed_updates_keep_the_attributes() {
+        let off = Snapshot {
+            power: Power::Off,
+            ..full_snapshot()
+        };
+        let disconnected = Snapshot::default();
+        for (name, s) in [
+            ("full", full_snapshot()),
+            ("off", off),
+            ("disconnected", disconnected),
+        ] {
+            for kind in EntityKind::all() {
+                let mut attrs = Map::new();
+                attributes(&s, kind, Dirty::ALL, 105.0, &mut attrs);
+                assert!(!attrs.is_empty(), "{name} {kind:?}");
+                let mut expected = attrs.clone();
+                if kind == EntityKind::MediaPlayer {
+                    expected.retain(|_, v| !v.is_null());
+                }
+                assert_eq!(
+                    Some(expected),
+                    typed_attributes(kind, attrs),
+                    "{name} {kind:?}"
+                );
+            }
+        }
+    }
+
+    /// Each state of the entity kinds of the library: a state of the kind keeps its text in the
+    /// typed update, another state gives no update.
+    #[test]
+    fn each_state_of_each_kind() {
+        const ALL: [&str; 8] = [
+            "ON",
+            "OFF",
+            "PLAYING",
+            "PAUSED",
+            "STANDBY",
+            "BUFFERING",
+            "UNAVAILABLE",
+            "UNKNOWN",
+        ];
+        for kind in EntityKind::all() {
+            let states: &[&str] = match kind {
+                EntityKind::MediaPlayer => &ALL,
+                EntityKind::Remote | EntityKind::VoiceAssistant => {
+                    &["ON", "OFF", "UNAVAILABLE", "UNKNOWN"]
+                }
+                EntityKind::Select(_) | EntityKind::Sensor(_) => &["ON", "UNAVAILABLE", "UNKNOWN"],
+            };
+            for state in ALL {
+                let attrs = json!({ "state": state }).as_object().cloned();
+                let attrs = attrs.expect("object");
+                let expected = states.contains(&state).then(|| attrs.clone());
+                assert_eq!(expected, typed_attributes(kind, attrs), "{kind:?} {state}");
+            }
+        }
+    }
+
+    /// Items of a list attribute that are no text are left out.
+    #[test]
+    fn list_items_that_are_no_text_are_left_out() {
+        let mixed = json!(["a", 1, null, ["b"], "c"]);
+        for (kind, name) in [
+            (EntityKind::MediaPlayer, "source_list"),
+            (EntityKind::MediaPlayer, "sound_mode_list"),
+            (EntityKind::Select(SelectKind::App), "options"),
+        ] {
+            let attrs = json!({ name: mixed }).as_object().cloned();
+            let expected = json!({ name: ["a", "c"] }).as_object().cloned();
+            assert_eq!(
+                expected,
+                typed_attributes(kind, attrs.expect("object")),
+                "{name}"
+            );
+        }
+    }
+
+    /// No attributes, or only attributes that are left out, give no update.
+    #[test]
+    fn empty_attributes_give_no_update() {
+        for kind in EntityKind::all() {
+            assert_eq!(None, typed_attributes(kind, Map::new()), "{kind:?}");
+            let unknown = json!({ "state": "SOMETHING", "other": 1 });
+            let unknown = unknown.as_object().cloned().expect("object");
+            assert_eq!(None, typed_attributes(kind, unknown), "{kind:?}");
+        }
+        let nulls = json!({ "volume": null, "muted": null, "media_position_updated_at": null });
+        let nulls = nulls.as_object().cloned().expect("object");
+        assert_eq!(None, media_player::update(nulls));
+    }
+
+    /// A sensor without a value reports "no value". A select with no options reports an empty
+    /// list and an empty current option.
+    #[test]
+    fn sensor_without_value_and_select_without_options() {
+        let attrs = |v: Value| v.as_object().cloned().expect("object");
+        assert_eq!(
+            Some(lib::SensorUpdate::new().no_value()),
+            sensor::update(attrs(json!({ "value": null })))
+        );
+        assert_eq!(
+            Some(lib::SensorUpdate::new().value("")),
+            sensor::update(attrs(json!({ "value": "" })))
+        );
+        assert_eq!(
+            Some(
+                lib::SelectUpdate::new()
+                    .options(Vec::<String>::new())
+                    .current_option("")
+            ),
+            select::update(attrs(json!({ "options": [], "current_option": "" })))
+        );
+    }
 
     #[test]
     fn entity_ids_fit_the_limit() {

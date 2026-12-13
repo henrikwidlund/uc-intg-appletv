@@ -13,8 +13,7 @@ use std::sync::Arc;
 use uc_api::intg::ws::{R2Event, R2Request, R2Response};
 use uc_api::ws::WsMessage;
 
-/// Sample rate of the voice audio stream. Siri needs 16 kHz.
-pub const VOICE_SAMPLE_RATE: u32 = 16_000;
+pub use crate::entities::voice::VOICE_SAMPLE_RATE;
 
 /// Send a WebSocket message to a Remote. It is lost if the connection is closed or the Remote
 /// does not read. An event is also lost if the queue of the connection is full.

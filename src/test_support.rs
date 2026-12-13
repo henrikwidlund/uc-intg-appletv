@@ -11,7 +11,7 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-use ucr_integration::{DriverMetadata, Integration, IntegrationBuilder};
+use ucr_integration::{DriverMetadata, Integration, IntegrationBuilder, IntegrationHandle};
 use ucr_integration_testing::RemoteSimulator;
 
 /// Time limit of the wait-until loops of the tests: [`until`], [`until_with`], [`until_async`]
@@ -162,6 +162,7 @@ async fn wait<T: Debug>(
 /// time, so with paused time they can end while real socket IO is still under way.
 pub struct TestDriver {
     addr: SocketAddr,
+    handle: IntegrationHandle,
     stop: oneshot::Sender<()>,
     run: JoinHandle<Result<(), ucr_integration::Error>>,
 }
@@ -185,11 +186,22 @@ impl TestDriver {
             .setup_timeout(Duration::ZERO);
         let integration = configure(builder).bind().await.expect("bind the driver");
         let addr = integration.local_addr();
+        let handle = integration.handle();
         let (stop, stopped) = oneshot::channel::<()>();
         let run = tokio::spawn(integration.run_until(async {
             let _ = stopped.await;
         }));
-        Self { addr, stop, run }
+        Self {
+            addr,
+            handle,
+            stop,
+            run,
+        }
+    }
+
+    /// The handle of the driver, to add devices and entities.
+    pub const fn handle(&self) -> &IntegrationHandle {
+        &self.handle
     }
 
     /// A Remote that is connected and authenticated. Each of its waits for a message ends after

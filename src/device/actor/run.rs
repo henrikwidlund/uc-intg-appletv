@@ -127,7 +127,7 @@ impl AppleTvActor {
     fn start_run(
         &mut self,
         kind: EntityKind,
-        cmd_id: String,
+        cmd_id: &'static str,
         run: remote::RemoteRun,
         ctx: &mut Ctx<Self>,
     ) -> Result<(), ServiceError> {
@@ -333,7 +333,7 @@ struct RunEnd {
     /// The command lock. Kept while the command is sent again.
     guard: tokio::sync::OwnedMutexGuard<()>,
     /// The command name and its checked parameters, to send it again.
-    cmd_id: String,
+    cmd_id: &'static str,
     run: remote::RemoteRun,
 }
 
@@ -508,7 +508,7 @@ impl AppleTvActor {
     /// logged at info, not warn.
     fn run_command<C>(
         &mut self,
-        cmd_id: String,
+        cmd_id: &'static str,
         run: remote::RemoteRun,
         guard: tokio::sync::OwnedMutexGuard<()>,
         start: Start,
@@ -567,7 +567,7 @@ impl AppleTvActor {
                     Err(ServiceError::ServiceUnavailable("stopped".into()))
                 }
                 Err(e) => {
-                    act.log_failure(&cmd_id, &e, send_again);
+                    act.log_failure(cmd_id, &e, send_again);
                     Err(e)
                 }
             };

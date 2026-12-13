@@ -10,14 +10,14 @@
 
 #![cfg_attr(not(test), allow(dead_code))]
 
-use crate::controller::VOICE_SAMPLE_RATE;
 use crate::device::{AudioChunk, DeviceAddr, VoiceAbort, VoiceStart, VoiceToken};
+use crate::entities::voice::{VOICE_SAMPLE_RATE, siri_audio};
 use crate::errors::ServiceError;
 use bytes::Bytes;
 use log::{debug, info};
 use tokio::sync::mpsc;
 use uc_api::intg::{AssistantError, AssistantErrorCode, AssistantEvent};
-use ucr_integration::voice::{AudioConfig, SampleFormat, VoiceError, VoiceHandler, VoiceSession};
+use ucr_integration::voice::{AudioConfig, VoiceError, VoiceHandler, VoiceSession};
 
 /// Text of the error for a voice session whose device actor stopped: the device was removed or
 /// changed.
@@ -184,7 +184,7 @@ async fn next_event(
 
 /// Siri takes 16 kHz mono audio with signed 16-bit samples, as the entity asks for.
 fn check_audio(audio: AudioConfig) -> Result<(), VoiceError> {
-    if audio == AudioConfig::new(1, VOICE_SAMPLE_RATE, SampleFormat::I16) {
+    if audio == siri_audio() {
         return Ok(());
     }
     Err(VoiceError::invalid_audio(format!(
@@ -231,8 +231,7 @@ mod tests {
     use std::time::Duration;
     use strum::IntoEnumIterator;
     use ucr_integration::entity::VoiceAssistant;
-    use ucr_integration::setup::{SetupContext, SetupError};
-    use ucr_integration::voice::VoiceErrorKind;
+    use ucr_integration::voice::{SampleFormat, VoiceErrorKind};
     use ucr_integration_testing::RemoteSimulator;
 
     const ENTITY: &str = "voice_assistant.test";
@@ -336,28 +335,13 @@ mod tests {
     }
 
     /// A driver with the voice assistant [`ENTITY`], whose handler sends to the returned fake
-    /// actor. The test gets the handle of the driver from a setup flow.
+    /// actor.
     async fn driver() -> (TestDriver, FakeActor) {
-        let (handles, mut handle) = mpsc::unbounded_channel();
-        let flow = move |ctx: SetupContext| {
-            let _ = handles.send(ctx.integration().clone());
-            async { Ok::<(), SetupError>(()) }
-        };
-        let driver = TestDriver::start(|builder| builder.setup(flow)).await;
-        let mut setup = driver.remote().await;
-        let data = json!({ "setup_data": {} });
-        let answer = setup.request("setup_driver", Some(data)).await.unwrap();
-        assert_eq!(200, answer["code"], "{answer}");
-        let handle = tokio::time::timeout(WAIT_LIMIT, handle.recv())
-            .await
-            .expect("the setup flow runs")
-            .expect("a handle");
-        setup.close().await;
-
+        let driver = TestDriver::start(|builder| builder).await;
         let (tx, rx) = mpsc::unbounded_channel();
-        let audio = AudioConfig::new(1, VOICE_SAMPLE_RATE, SampleFormat::I16);
-        let entity = VoiceAssistant::entity(ENTITY, "Siri").with_audio(audio);
-        handle
+        let entity = VoiceAssistant::entity(ENTITY, "Siri").with_audio(siri_audio());
+        driver
+            .handle()
             .add_voice_assistant(entity, SiriVoice::new(DeviceAddr::new(tx)))
             .await
             .expect("add the entity");
