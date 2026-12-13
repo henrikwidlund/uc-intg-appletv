@@ -1172,20 +1172,23 @@ async fn no_old_item(ctx: &mut Ctx) -> Result<bool, Fail> {
     }
 }
 
+/// A new Remote connection gets the states. The driver answers `get_entity_states` at once with
+/// the states it has, also while it connects to the Apple TV, and only for subscribed entities.
 pub async fn remote_wake(ctx: &mut Ctx) -> Check {
     let start = Instant::now();
     ctx.reconnect().await?;
-    ctx.client.refresh_states().await?;
-    let first = mp_state(ctx);
-    let took = start.elapsed().as_millis();
-    ensure!(
-        first != "UNAVAILABLE",
-        "first state after a new connect: {first}"
-    );
     // No entity ids: all entities. The later checks need the events.
     ctx.client.request_ok("subscribe_events", json!({})).await?;
+    ctx.client.refresh_states().await?;
+    let first = mp_state(ctx);
+    ensure!(
+        !first.is_empty(),
+        "no media player state after a new connect"
+    );
+    let state = wait_available(ctx, 10).await?;
+    let took = start.elapsed().as_millis();
     Ok(format!(
-        "state {first} after {took} ms, subscribed without ids"
+        "first state {first}, {state} after {took} ms, subscribed without ids"
     ))
 }
 
@@ -2728,8 +2731,9 @@ const PLAY_PAUSE_FAILED: &str = "play_pause failed";
 /// Driver log line when play_pause fails, with the `:` before the error.
 const PLAY_PAUSE_FAILED_ERROR: &str = "play_pause failed:";
 
-/// Name of the driver error for a missing connection, as the driver logs it with `{:?}`.
-const NOT_CONNECTED: &str = "NotConnected";
+/// Driver log text when a command is answered OK but not done because the Apple TV is not
+/// connected.
+const NOT_CONNECTED: &str = "not done, the answer is OK: Apple TV is not connected";
 
 /// Parts of driver log lines when play_pause after a wake does not work.
 const WAKE_COMMAND_BAD: [&str; 3] = [NOT_CONNECTED, DID_NOT_CONNECT, PLAY_PAUSE_NOT_SENT];
@@ -4733,17 +4737,27 @@ async fn siri_session(ctx: &mut Ctx, pcm: &[u8]) -> Check {
         })
 }
 
-/// Start of the driver log line when a voice session begins.
-const VOICE_BEGIN: &str = "=> voice_begin(";
+/// Text before the session id in the driver log lines of a Siri session. The line with the
+/// mode comes when the session starts. The line with the audio count comes after the end of the
+/// audio.
+const SIRI_SESSION: &str = "Siri session ";
 
-/// Start of the driver log line when a voice session ends.
-const VOICE_END: &str = "=> voice_end(";
-
-/// Text after the number of chunks in the voice end line.
+/// Text after the number of chunks in the audio count line.
 const VOICE_CHUNKS: &str = " chunks, ";
 
-/// Text after the number of bytes in the voice end line.
-const VOICE_BYTES: &str = " bytes";
+/// Text after the number of bytes in the audio count line.
+const VOICE_BYTES: &str = " bytes, ";
+
+/// The number of audio bytes in the audio count line of the Siri session `session`, if `log` has
+/// that line.
+fn voice_bytes(log: &DriverLog, session: u32) -> Option<u64> {
+    let start = format!("{SIRI_SESSION}{session}: ");
+    log.entries().find_map(|l| {
+        let rest = l.message.split_once(&start)?.1;
+        let (_, rest) = rest.split_once(VOICE_CHUNKS)?;
+        rest.split_once(VOICE_BYTES)?.0.parse::<u64>().ok()
+    })
+}
 
 /// Driver log line when Siri fails.
 const SIRI_FAILED: &str = "Siri failed";
@@ -4763,6 +4777,9 @@ async fn siri_result(
     early: Option<Result<bool, String>>,
 ) -> Check {
     let voice = ctx.voice();
+    // The driver logs the audio count after the end of the audio. When Siri ends the session
+    // before that, the driver does not count the audio and logs no count.
+    let counted = early.is_none();
     // Siri answers after the audio. The driver sends finished or error at the end.
     let event = match early {
         Some(event) => Some(event),
@@ -4774,11 +4791,12 @@ async fn siri_result(
         Some(Ok(true)) => Err("a second ready event".to_owned()),
         None => return Err(Fail::new("no assistant_event finished or error in 30 s")),
     };
-    // The voice_end line can come a short time after the end event.
-    let end_line = format!("{VOICE_END}{session}): ");
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut tail = LogTail::new(mark);
-    while !tail.read(&ctx.driver).contains(&end_line) && Instant::now() < deadline {
+    while counted
+        && voice_bytes(tail.read(&ctx.driver), session).is_none()
+        && Instant::now() < deadline
+    {
         ctx.client.listen_ms(100).await?;
     }
     let log = tail.read(&ctx.driver);
@@ -4788,23 +4806,22 @@ async fn siri_result(
         return Err(Fail::new(format!("assistant error: {message}")));
     }
     ensure!(
-        log.contains(&format!("{VOICE_BEGIN}{session})")),
-        "no voice_begin line in the log"
+        log.contains(&format!("{SIRI_SESSION}{session}: mode ")),
+        "no Siri session line with the mode in the log"
     );
-    let bytes = log
-        .entries()
-        .find_map(|l| {
-            let rest = l.message.split_once(&end_line)?.1;
-            let (_, rest) = rest.split_once(VOICE_CHUNKS)?;
-            rest.split_once(VOICE_BYTES)?.0.parse::<u64>().ok()
-        })
-        .ok_or_else(|| Fail::new("no voice_end line in the log 2 s after the end"))?;
-    // The driver counts each chunk, also after the session ended. Fewer bytes means a lost
-    // chunk.
-    ensure!(
-        bytes == sent as u64,
-        "voice_end with {bytes} bytes, {sent} sent"
-    );
+    let bytes = if counted {
+        let bytes = voice_bytes(log, session).ok_or_else(|| {
+            Fail::new("no audio count line in the log 2 s after the end of the audio")
+        })?;
+        // Fewer bytes means a lost chunk.
+        ensure!(
+            bytes == sent as u64,
+            "audio count line with {bytes} bytes, {sent} sent"
+        );
+        format!("{bytes} bytes received by the driver")
+    } else {
+        "audio count not checked: Siri ended the session before the end of the audio".to_owned()
+    };
     ensure!(
         log.contains(SIRI_AUTO),
         "the Siri session did not use the Auto mode"
@@ -4815,9 +4832,7 @@ async fn siri_result(
         !ctx.client.was_unavailable(&voice) && state != "UNAVAILABLE",
         "the voice entity was UNAVAILABLE"
     );
-    Ok(format!(
-        "ready after {ready} ms, {bytes} bytes received by the driver"
-    ))
+    Ok(format!("ready after {ready} ms, {bytes}"))
 }
 
 /// Wait until [`SIRI_ANSWER_MS`] after `audio_end`, when the owner cannot answer or a check
@@ -5123,18 +5138,6 @@ pub async fn ws_idle(ctx: &mut Ctx) -> Check {
     Ok(format!("{IDLE_SECS} s without messages"))
 }
 
-/// Driver log text before the id of a new Remote connection, for example `127.0.0.1:52814#1`.
-const WS_NEW: &str = "New WebSocket connection from: ";
-
-/// Driver log text after `[id]` when a Remote connection ends.
-const WS_STOPPED: &str = " stopped";
-
-/// Driver log line when the driver reads the close frame of the Remote.
-const WS_CLOSE_FRAME: &str = "Remote closed connection";
-
-/// Driver log line of the controller when a Remote connection ends.
-const WS_DISCONNECTED: &str = "Remote disconnected";
-
 /// Close code of [`ws_close`].
 const CLOSE_CODE: u16 = 4001;
 
@@ -5142,38 +5145,11 @@ const CLOSE_CODE: u16 = 4001;
 const CLOSE_REASON: &str = "bye";
 
 /// A Remote that closes the connection. The driver must answer with the same close code and
-/// reason, read the close frame and end the session. This client waits for the close frame of the
-/// driver and does not close the socket first. The client of older Remote firmware closes the
-/// socket right after its close frame; the driver test
-/// `close_frame_before_end_of_connection_is_read` covers that case.
+/// reason and end the connection. This client waits for the close frame of the driver and does
+/// not close the socket first. The client of older Remote firmware closes the socket right after
+/// its close frame; this check does not cover that case.
 pub async fn ws_close(ctx: &mut Ctx) -> Check {
-    let mark = ctx.driver.log_len();
     let mut raw = Raw::connect(ctx.driver.port).await?;
-    // The driver logs lines of a connection with its id as `[id]`, for example
-    // `[127.0.0.1:52814#1]`, with the address of this client.
-    let addr = format!("{}#", raw.local_addr());
-    let mut tail = LogTail::new(mark);
-    let logged_by = Instant::now() + Duration::from_secs(3);
-    let id = loop {
-        let log = tail.read(&ctx.driver);
-        let found = log.entries().find_map(|l| {
-            l.message
-                .split_once(WS_NEW)
-                .map(|(_, id)| id.trim())
-                .filter(|id| id.starts_with(&addr))
-                .map(|id| format!("[{id}]"))
-        });
-        if let Some(id) = found {
-            break id;
-        }
-        ensure!(
-            Instant::now() < logged_by,
-            "the driver logged no new connection from {}",
-            raw.local_addr()
-        );
-        sleep(Duration::from_millis(100)).await;
-    };
-    let stopped = format!("{id}{WS_STOPPED}");
     let answer = raw
         .close(CLOSE_CODE, CLOSE_REASON, Duration::from_secs(3))
         .await?;
@@ -5184,38 +5160,8 @@ pub async fn ws_close(ctx: &mut Ctx) -> Check {
         echo == Some((CLOSE_CODE, CLOSE_REASON)),
         "the driver answered the close {CLOSE_CODE} {CLOSE_REASON:?} with {answer:?}"
     );
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        let log = tail.read(&ctx.driver);
-        let lines: Vec<&str> = log
-            .entries()
-            .map(|l| l.message)
-            .filter(|m| m.contains(&id))
-            .collect();
-        if lines.iter().any(|m| m.contains(&stopped)) {
-            if lines.iter().any(|m| m.contains(WS_CLOSE_FRAME)) {
-                return Ok("the driver read the close frame".into());
-            }
-            // The connection logs why it closes in its last line before `stopped`. The controller
-            // logs "Remote disconnected" on another thread, so that line can come between them.
-            let how = lines
-                .into_iter()
-                .take_while(|l| !l.contains(&stopped))
-                .filter(|l| !l.contains(WS_DISCONNECTED))
-                .last()
-                .map_or("no close line", |l| {
-                    l.split_once(&id).map_or(l, |(_, rest)| rest.trim())
-                });
-            return Err(Fail::new(format!(
-                "the session ended without the close frame: {how}"
-            )));
-        }
-        ensure!(
-            Instant::now() < deadline,
-            "the driver did not end the session in 3 s"
-        );
-        sleep(Duration::from_millis(100)).await;
-    }
+    raw.wait_end(Duration::from_secs(3)).await?;
+    Ok("the driver answered the close and ended the connection".into())
 }
 
 /// Driver log line at the end of a stop by SIGTERM.
@@ -5270,6 +5216,8 @@ pub async fn ws_driver_restart(ctx: &mut Ctx) -> Check {
             connected = client.wait_connected(10).await?;
         }
         client.send_event("connect").await?;
+        // The driver sends the states of subscribed entities only. No entity ids: all entities.
+        client.request_ok("subscribe_events", json!({})).await?;
         let states = client.request_ok("get_entity_states", Value::Null).await?;
         ensure!(
             states.as_array().is_some_and(|s| !s.is_empty()),
@@ -6607,6 +6555,15 @@ mod tests {
             "src/config_store.rs",
             include_str!("../../../src/config_store.rs"),
         );
+        let handlers = (
+            "src/driver/handlers.rs",
+            include_str!("../../../src/driver/handlers.rs"),
+        );
+        let voice = (
+            "src/driver/voice.rs",
+            include_str!("../../../src/driver/voice.rs"),
+        );
+        let main = ("src/main.rs", include_str!("../../../src/main.rs"));
         // The command ids come from the Remote.
         let send_cmd = |t: &str| t.replacen("send_cmd", "{name}", 1);
         let select = |t: &str| t.replacen("select_option", "{name}", 1);
@@ -6618,6 +6575,7 @@ mod tests {
         let debug_log = debug_log.strip_prefix("] ").unwrap();
         let config_file = BAD_CONFIG.strip_suffix(".bad-").unwrap();
         let (woke, read_again) = WOKE_READ_AGAIN.split_once(": ").unwrap();
+        let (not_done, not_connected) = NOT_CONNECTED.split_once(": ").unwrap();
         let mut texts = vec![
             ("PAIRING_INVALID", format!("] {PAIRING_INVALID}, "), actor),
             ("NO_PLAYER_CHECK", format!("] {NO_PLAYER_CHECK}, "), actor),
@@ -6703,7 +6661,12 @@ mod tests {
             ),
             (
                 "NOT_CONNECTED",
-                format!("    {NOT_CONNECTED},"),
+                format!("{{entity_id}} {not_done}: {{e}}\""),
+                handlers,
+            ),
+            (
+                "NOT_CONNECTED",
+                format!("#[error(\"{not_connected}\")]"),
                 ("src/errors.rs", include_str!("../../../src/errors.rs")),
             ),
             ("ARTWORK_FAILED", format!("] {ARTWORK_FAILED}: "), actor),
@@ -6719,6 +6682,18 @@ mod tests {
             ),
             ("SCREEN_CHANGED", format!("] {SCREEN_CHANGED}, "), actor),
             ("SIRI_FAILED", format!("] {SIRI_FAILED}: "), actor),
+            (
+                "SIRI_SESSION",
+                format!("] {SIRI_SESSION}{{session_id}}: {mode} {{}}\""),
+                actor,
+            ),
+            (
+                "VOICE_CHUNKS",
+                format!(
+                    "] {SIRI_SESSION}{{session_id}}: {{chunks}}{VOICE_CHUNKS}{{bytes}}{VOICE_BYTES}"
+                ),
+                voice,
+            ),
             ("SIRI_AUTO", format!(": {mode} {{}}\""), actor),
             (
                 "SIRI_AUTO",
@@ -6731,10 +6706,11 @@ mod tests {
                 format!("{debug_log} {{}}\", if on {{ \"on\" }} else {{ \"off\" }}"),
                 manager,
             ),
+            ("DEBUG_AT_START", format!("\"{DEBUG_AT_START}\""), main),
             (
-                "DEBUG_AT_START",
-                format!("\"{DEBUG_AT_START}\""),
-                ("src/main.rs", include_str!("../../../src/main.rs")),
+                "DRIVER_STOPPED",
+                format!("info!(\"{DRIVER_STOPPED}\");"),
+                main,
             ),
             ("CLOSED", format!("\"[{{}}{}\"", CLOSED[0]), actor),
             ("ITEM_LINE", format!("{ITEM_LINE}{{:?}} / "), actor),

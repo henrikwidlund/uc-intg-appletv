@@ -789,7 +789,7 @@ mod tests {
              DEBUG at the start\n\
              [2026-11-28T10:00:00.125Z DEBUG ratv::apple_tv] connected\n\
              [2026-11-28T10:00:00.126Z DEBUG ratv] other\n\
-             [2026-11-28T10:00:00.127Z DEBUG actix_web] other crate\n\
+             [2026-11-28T10:00:00.127Z DEBUG ucr_integration::transport] other crate\n\
              [2026-11-28T10:00:00.128Z TRACE uc_intg_appletv] trace\n\
              [2026-11-28T10:00:00.129Z TRACE ratv::mrp] trace\n"
                 .to_owned(),

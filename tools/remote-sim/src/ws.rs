@@ -8,7 +8,6 @@ use crate::Fail;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, VecDeque};
-use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -25,21 +24,14 @@ use ucr_ws_client::{
 /// the next read or send of a method.
 pub struct Raw {
     ws: WebSocketStream<TcpStream>,
-    local: SocketAddr,
 }
 
 impl Raw {
     pub async fn connect(port: u16) -> Result<Self, Fail> {
         let tcp = TcpStream::connect(("127.0.0.1", port)).await?;
-        let local = tcp.local_addr()?;
         let (ws, _) =
             tokio_tungstenite::client_async(format!("ws://127.0.0.1:{port}/"), tcp).await?;
-        Ok(Self { ws, local })
-    }
-
-    /// The local address of the connection. The driver logs it in the id of the connection.
-    pub fn local_addr(&self) -> SocketAddr {
-        self.local
+        Ok(Self { ws })
     }
 
     /// Send a ping with `data` and wait up to `wait` for the pong with the same data. Returns the
@@ -91,6 +83,21 @@ impl Raw {
                         wait.as_millis()
                     )));
                 }
+            }
+        }
+    }
+
+    /// Wait up to `wait` until the driver ends the connection. Fails if it does not, or if a
+    /// message comes.
+    pub async fn wait_end(&mut self, wait: Duration) -> Result<(), Fail> {
+        match timeout(wait, self.ws.next()).await {
+            Err(_) => Err(Fail::new(format!(
+                "the driver did not end the connection in {} ms",
+                wait.as_millis()
+            ))),
+            Ok(None | Some(Err(_))) => Ok(()),
+            Ok(Some(Ok(message))) => {
+                Err(Fail::new(format!("a message after the close: {message:?}")))
             }
         }
     }
