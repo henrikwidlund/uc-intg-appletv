@@ -4,8 +4,8 @@
 
 //! Driver settings from environment variables and the compiled-in driver metadata.
 //!
-//! `ucr-integration` reads the variables of the Integration API itself: the interface and port to
-//! listen on, message tracing, mDNS and the setup timeout.
+//! `ucr-integration` reads the variables of the Integration API itself: the IP address and port
+//! to listen on, message tracing, mDNS and the setup timeout.
 
 use crate::{APP_VERSION, built_info};
 use std::env;

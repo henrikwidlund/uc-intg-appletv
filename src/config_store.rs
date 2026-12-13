@@ -538,14 +538,14 @@ impl Writer {
 
     /// Queue the job. Without the thread, the job runs on the caller thread.
     fn send(&self, job: Job) {
-        let job = match &self.tx {
-            Some(tx) => match tx.send(job) {
-                Ok(()) => return,
-                Err(mpsc::SendError(job)) => job,
-            },
-            None => job,
-        };
-        job.run();
+        match &self.tx {
+            // In a release build the send cannot fail: the thread runs until `drop` takes `tx`,
+            // and a panic aborts.
+            Some(tx) => {
+                let _ = tx.send(job);
+            }
+            None => job.run(),
+        }
     }
 
     /// Wait until all queued jobs are done.

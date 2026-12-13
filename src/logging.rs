@@ -4,7 +4,8 @@
 //! Logger with a debug log that can be turned on and off while the driver runs.
 //!
 //! A user cannot set environment variables on the Remote, so the debug log is a setup option.
-//! Where `RUST_LOG` can be set, for example on a computer, it overrides the option.
+//! Where `RUST_LOG` can be set, for example on a computer, it overrides the option. An empty
+//! `RUST_LOG` counts as not set.
 //!
 //! ratv and ucr-integration log with `tracing`. The driver and other crates log with `log`:
 //! [`LogTracer`] forwards these records to the same subscriber.
@@ -42,7 +43,7 @@ const MSG_TRACING_FILTER: &str = "ucr_integration::msg=debug";
 /// Which messages `ucr-integration` traces: `in`, `out` or `all`.
 const ENV_API_MSG_TRACING: &str = "UC_API_MSG_TRACING";
 
-/// Switch of the log filter. `None` if `RUST_LOG` is set.
+/// Switch of the log filter. `None` if `RUST_LOG` sets the filter.
 static FILTER: OnceLock<Option<reload::Handle<EnvFilter, Registry>>> = OnceLock::new();
 /// `UC_API_MSG_TRACING` is `in`, `out` or `all`: the filter of the setup option lets the traced
 /// messages through.
@@ -50,13 +51,12 @@ static MSG_TRACING: OnceLock<bool> = OnceLock::new();
 
 /// Start the logger. Call it once, before anything is logged.
 pub fn init(debug: bool) {
-    let rust_log = std::env::var("RUST_LOG").ok();
+    let rust_log = rust_log_filter(std::env::var("RUST_LOG").ok().as_deref());
     let tracing = *MSG_TRACING.get_or_init(|| {
         std::env::var(ENV_API_MSG_TRACING).is_ok_and(|v| matches!(v.as_str(), "in" | "out" | "all"))
     });
-    let filter = rust_log
-        .as_deref()
-        .map_or_else(|| option_filter(debug, tracing), env_filter_of);
+    let uses_rust_log = rust_log.is_some();
+    let filter = rust_log.unwrap_or_else(|| option_filter(debug, tracing));
     let (filter, handle) = reload::Layer::new(filter);
     let subscriber = Registry::default()
         .with(filter)
@@ -64,13 +64,13 @@ pub fn init(debug: bool) {
     if tracing::subscriber::set_global_default(subscriber).is_err() {
         return;
     }
-    let _ = FILTER.set(rust_log.is_none().then_some(handle));
+    let _ = FILTER.set((!uses_rust_log).then_some(handle));
     let _ = LogTracer::builder()
         .with_max_level(LevelFilter::current().as_log())
         .init();
 }
 
-/// Turn the debug log on or off. Does nothing if `RUST_LOG` is set.
+/// Turn the debug log on or off. Does nothing if `RUST_LOG` sets the filter.
 pub fn set_debug(on: bool) {
     let tracing = MSG_TRACING.get().copied().unwrap_or_default();
     if let Some(Some(handle)) = FILTER.get()
@@ -99,6 +99,12 @@ fn option_filter(debug: bool, msg_tracing: bool) -> EnvFilter {
     } else {
         filter
     }
+}
+
+/// The filter of the value of `RUST_LOG`, see [`env_filter_of`]. `None` if `RUST_LOG` is not set
+/// or empty.
+fn rust_log_filter(value: Option<&str>) -> Option<EnvFilter> {
+    value.filter(|v| !v.is_empty()).map(env_filter_of)
 }
 
 /// The filter of `RUST_LOG`. Bad parts are left out, and each one gives a message on stderr.
@@ -667,6 +673,14 @@ mod tests {
     }
 
     #[test]
+    fn empty_rust_log_counts_as_not_set() {
+        assert!(rust_log_filter(None).is_none());
+        assert!(rust_log_filter(Some("")).is_none());
+        let filter = rust_log_filter(Some("hyper::server=debug")).expect("a filter");
+        assert_eq!("hyper::server=debug", filter.to_string());
+    }
+
+    #[test]
     fn journal_stream_must_match_stderr() {
         assert!(same_stream("2049:123456", 2049, 123_456));
         assert!(!same_stream("2049:123456", 2049, 123_457));
@@ -691,7 +705,7 @@ mod tests {
         tracing::subscriber::with_default(sub, emit);
         let (sub, env) = subscriber(env_filter_of("hyper::server=debug,bad=level"), false);
         tracing::subscriber::with_default(sub, emit);
-        let (sub, empty) = subscriber(env_filter_of(""), false);
+        let (sub, invalid) = subscriber(env_filter_of("bad=level"), false);
         tracing::subscriber::with_default(sub, || {
             emit();
             tracing::error!(target: "x", "failure");
@@ -708,7 +722,7 @@ mod tests {
         );
         assert_eq!(vec!["hyper info"], texts(&normal));
         assert_eq!(vec!["hyper detail", "hyper info"], texts(&env));
-        assert_eq!(vec!["failure"], texts(&empty));
+        assert_eq!(vec!["failure"], texts(&invalid));
     }
 
     /// ratv logs with `tracing`. The driver needs these lines in its log, with the span.
