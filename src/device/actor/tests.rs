@@ -11,7 +11,7 @@ use crate::device::{AudioChunk, Command, Request, VoiceAbort};
 use crate::test_support::{WAIT_LIMIT, until, until_async_within};
 use ratv::mrp::PlaybackState;
 use serde_json::Value;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize};
 use tokio::sync::oneshot;
@@ -319,9 +319,10 @@ fn new_actor(
     ));
     let ctx = Arc::new(DeviceContext {
         client_name: "test".into(),
-        artwork_address,
-        artwork_ipv6: false,
-        artwork_port: 0,
+        artwork_listen: SocketAddr::new(
+            artwork_address.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+            0,
+        ),
         store: ConfigStore::new(&dir),
         artwork: ArtworkStore::new(dir.join("artwork")),
         siri_mode: AtomicU8::new(0),

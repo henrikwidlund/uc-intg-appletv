@@ -108,23 +108,27 @@ fn touch(files: &mut HashMap<Box<str>, VecDeque<Image>>, device: &str, name: &st
     true
 }
 
+/// The MIME types with their file name extension. Other types are saved as JPEG.
+const TYPES: [(&str, &str); 3] = [
+    ("image/png", "png"),
+    ("image/heic", "heic"),
+    ("image/webp", "webp"),
+];
+
 fn extension(mime_type: &str) -> &'static str {
-    match mime_type {
-        "image/png" => "png",
-        "image/heic" => "heic",
-        "image/webp" => "webp",
-        _ => "jpg",
-    }
+    TYPES
+        .iter()
+        .find(|(mime, _)| *mime == mime_type)
+        .map_or("jpg", |(_, ext)| ext)
 }
 
 /// The MIME type of a file name from [`ArtworkStore::save`].
 pub(super) fn mime_type(name: &str) -> &'static str {
-    match name.rsplit('.').next() {
-        Some("png") => "image/png",
-        Some("heic") => "image/heic",
-        Some("webp") => "image/webp",
-        _ => "image/jpeg",
-    }
+    let ext = name.rsplit('.').next();
+    TYPES
+        .iter()
+        .find(|(_, e)| Some(*e) == ext)
+        .map_or("image/jpeg", |(mime, _)| mime)
 }
 
 #[cfg(test)]

@@ -230,7 +230,7 @@ impl AppleTvActor {
     #[must_use]
     fn show_file(&mut self, name: Box<str>, item: u32) -> bool {
         if self.artwork_base.is_none() {
-            self.artwork_base = self.find_artwork_base();
+            self.artwork_base = artwork_base(self.ctx.artwork_listen, self.cfg.address);
         }
         let Some(base) = &self.artwork_base else {
             warn!("[{}] no local address for the artwork URL", self.cfg.name);
@@ -251,16 +251,6 @@ impl AppleTvActor {
         let name = self.item_art.get(item_key)?;
         self.ctx.artwork.touch(&self.key, name).then(|| name.into())
     }
-
-    /// Base URL of the artwork listener.
-    fn find_artwork_base(&self) -> Option<String> {
-        artwork_base(
-            self.ctx.artwork_address,
-            self.cfg.address,
-            self.ctx.artwork_ipv6,
-            self.ctx.artwork_port,
-        )
-    }
 }
 
 /// `true` if the Apple TV answered that no app plays.
@@ -269,33 +259,30 @@ const fn no_player(e: &ratv::Error) -> bool {
     matches!(e.mrp_device_code(), Some(NO_PLAYER))
 }
 
-/// Base URL of the artwork listener at `port`. The address is the first of:
-/// - `artwork_address`, the address the listener listens on;
+/// Base URL of the artwork listener bound to `listen`. The address is the first of:
+/// - the address of `listen`, if it is not unspecified;
 /// - the local address on the network of `device`. No packet is sent: connect only selects it.
 ///
 /// The local address of the route is not used if it is unspecified or link-local IPv6: for
 /// link-local, the URL would need the zone of the Remote.
-fn artwork_base(
-    artwork_address: Option<IpAddr>,
-    device: Option<IpAddr>,
-    ipv6: bool,
-    port: u16,
-) -> Option<String> {
+fn artwork_base(listen: SocketAddr, device: Option<IpAddr>) -> Option<String> {
     let usable = |ip: &IpAddr| {
         !ip.is_unspecified() && !matches!(ip, IpAddr::V6(v6) if v6.is_unicast_link_local())
     };
-    let ip = artwork_address.or_else(|| {
-        let device = device?;
-        // An IPv6 address only if the listener listens on `::`.
-        let any = match device {
-            IpAddr::V6(_) if ipv6 => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-            _ => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-        };
-        let socket = UdpSocket::bind((any, 0)).ok()?;
-        socket.connect(SocketAddr::new(device, 9)).ok()?;
-        Some(socket.local_addr().ok()?.ip()).filter(usable)
-    })?;
-    Some(format!("http://{}", SocketAddr::new(ip, port)))
+    let ip = Some(listen.ip())
+        .filter(|ip| !ip.is_unspecified())
+        .or_else(|| {
+            let device = device?;
+            // An IPv6 address only if the listener listens on `::`.
+            let any = match device {
+                IpAddr::V6(_) if listen.is_ipv6() => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                _ => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            };
+            let socket = UdpSocket::bind((any, 0)).ok()?;
+            socket.connect(SocketAddr::new(device, 9)).ok()?;
+            Some(socket.local_addr().ok()?.ip()).filter(usable)
+        })?;
+    Some(format!("http://{}", SocketAddr::new(ip, listen.port())))
 }
 
 #[cfg(test)]
@@ -312,28 +299,35 @@ mod tests {
         let lo = IpAddr::from([127, 0, 0, 1]);
         let fixed = IpAddr::from([192, 0, 2, 9]);
         let v6_device = IpAddr::from(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
-        let base = |a, d, v6| artwork_base(a, d, v6, 8080);
+        let at = |ip: IpAddr| SocketAddr::new(ip, 8080);
+        let any4 = at(Ipv4Addr::UNSPECIFIED.into());
+        let any6 = at(Ipv6Addr::UNSPECIFIED.into());
         let listen = Some("http://192.0.2.9:8080".into());
         assert_eq!(
             listen,
-            base(Some(fixed), Some(lo), false),
+            artwork_base(at(fixed), Some(lo)),
             "listen address first"
         );
-        assert_eq!(listen, base(Some(fixed), Some(v6_device), false));
-        assert_eq!(listen, base(Some(fixed), None, false));
+        assert_eq!(listen, artwork_base(at(fixed), Some(v6_device)));
+        assert_eq!(listen, artwork_base(at(fixed), None));
+        let fixed6 = IpAddr::from(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 9));
+        assert_eq!(
+            Some("http://[2001:db8::9]:8080".into()),
+            artwork_base(at(fixed6), Some(lo))
+        );
         // The route to the device.
         assert_eq!(
             Some("http://127.0.0.1:8080".into()),
-            base(None, Some(lo), false)
+            artwork_base(any4, Some(lo))
         );
-        assert_eq!(None, base(None, None, false));
+        assert_eq!(None, artwork_base(any4, None));
         let lo6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
-        assert_eq!(None, base(None, Some(lo6), false), "listener not on ::");
+        assert_eq!(None, artwork_base(any4, Some(lo6)), "listener not on ::");
         // Some test hosts have no IPv6.
         if UdpSocket::bind((lo6, 0)).is_ok() {
             assert_eq!(
                 Some("http://[::1]:8080".into()),
-                base(None, Some(lo6), true)
+                artwork_base(any6, Some(lo6))
             );
         }
     }

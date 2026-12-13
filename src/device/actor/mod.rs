@@ -262,7 +262,7 @@ pub struct AppleTvActor {
     /// Name of the shown artwork file.
     shown_file: Option<Box<str>>,
     item_art: ItemArtwork,
-    /// Cached result of [`Self::find_artwork_base`]. Reset on close and when the device address
+    /// Cached result of `artwork::artwork_base`. Reset on close and when the device address
     /// changes.
     artwork_base: Option<String>,
     /// Endpoints of the last successful connect, or of the last scan while a protocol is missing.

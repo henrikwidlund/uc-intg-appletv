@@ -22,37 +22,32 @@ const MAX_HEAD: usize = 4096;
 /// Most header fields in a request head. More get 431.
 const MAX_HEADERS: usize = 32;
 
-/// Time the Remote may cache an image. A file name always has the same image.
-const CACHE_CONTROL: &str = "max-age=86400";
-
 /// Pause after an error of `accept`, so that an error that stays (no free file handles) logs at
 /// most once per second.
 const ACCEPT_PAUSE: Duration = Duration::from_secs(1);
 
-/// Limits of the listener.
-#[derive(Debug, Clone, Copy)]
-struct Limits {
-    /// Longest time to get the request head.
-    read: Duration,
-    /// Longest time to write the answer.
-    write: Duration,
-    /// Most connections at the same time. More wait in the backlog of the system.
-    connections: usize,
-}
+/// Longest time to get the request head.
+const READ_LIMIT: Duration = Duration::from_secs(5);
 
-const LIMITS: Limits = Limits {
-    read: Duration::from_secs(5),
-    write: Duration::from_secs(10),
-    connections: 16,
-};
+/// Longest time to write the answer.
+const WRITE_LIMIT: Duration = Duration::from_secs(10);
+
+/// Most connections at the same time. More wait in the backlog of the system.
+const CONNECTIONS: usize = 16;
 
 /// Answer the requests for the images in `store`. Runs until the future is dropped.
 pub async fn serve(listener: TcpListener, store: ArtworkStore) {
-    serve_with(listener, store, LIMITS).await;
+    serve_with(listener, store, READ_LIMIT, CONNECTIONS).await;
 }
 
-async fn serve_with(listener: TcpListener, store: ArtworkStore, limits: Limits) {
-    let permits = Arc::new(Semaphore::new(limits.connections));
+/// [`serve`] with the read limit `read` and at most `connections` connections at the same time.
+async fn serve_with(
+    listener: TcpListener,
+    store: ArtworkStore,
+    read: Duration,
+    connections: usize,
+) {
+    let permits = Arc::new(Semaphore::new(connections));
     loop {
         // The semaphore is never closed.
         let Ok(permit) = Arc::clone(&permits).acquire_owned().await else {
@@ -80,7 +75,7 @@ async fn serve_with(listener: TcpListener, store: ArtworkStore, limits: Limits) 
         };
         let store = store.clone();
         tokio::spawn(async move {
-            if let Err(e) = answer(stream, &store, limits).await {
+            if let Err(e) = answer(stream, &store, read).await {
                 debug!("Artwork connection ended: {e}");
             }
             drop(permit);
@@ -88,16 +83,32 @@ async fn serve_with(listener: TcpListener, store: ArtworkStore, limits: Limits) 
     }
 }
 
-/// Read one request from `stream` and answer it.
-async fn answer(mut stream: TcpStream, store: &ArtworkStore, limits: Limits) -> io::Result<()> {
+/// Read one request from `stream` within `read` and answer it.
+async fn answer(mut stream: TcpStream, store: &ArtworkStore, read: Duration) -> io::Result<()> {
     // The answer is written in one piece.
     let _ = stream.set_nodelay(true);
     let mut buf = [0; MAX_HEAD];
-    let len = tokio::time::timeout(limits.read, read_head(&mut stream, &mut buf))
+    // Read until `buf` holds a full request head, an invalid head or `MAX_HEAD` bytes. The end
+    // of the stream before that is an error.
+    let read_head = async {
+        let mut len = 0;
+        while len < MAX_HEAD {
+            let n = stream.read(&mut buf[len..]).await?;
+            if n == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            len += n;
+            if !matches!(parse_head(&buf[..len]), Head::Partial) {
+                break;
+            }
+        }
+        Ok::<_, io::Error>(len)
+    };
+    let len = tokio::time::timeout(read, read_head)
         .await
         .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
     let status = match parse_head(&buf[..len]) {
-        // `read_head` stops on a partial head only when the buffer is full.
+        // The read stops on a partial head only when the buffer is full.
         Head::Partial => Status::HeadTooLarge,
         Head::Reject(status) => status,
         Head::Get { device, name } => {
@@ -105,7 +116,7 @@ async fn answer(mut stream: TcpStream, store: &ArtworkStore, limits: Limits) -> 
                 let mut head = [0; IMAGE_HEAD];
                 let head = image_head(&mut head, name, data.len())?;
                 // The image is not copied: head and image go out with vectored writes.
-                return finish(&mut stream, limits, &mut Buf::chain(head, data)).await;
+                return finish(&mut stream, &mut Buf::chain(head, data)).await;
             }
             debug!(
                 "Artwork {}/{} is not kept",
@@ -115,35 +126,18 @@ async fn answer(mut stream: TcpStream, store: &ArtworkStore, limits: Limits) -> 
             Status::NotFound
         }
     };
-    finish(&mut stream, limits, &mut status.head()).await
+    finish(&mut stream, &mut status.head()).await
 }
 
-/// Write `reply` within the write limit, then close the sending side.
-async fn finish(stream: &mut TcpStream, limits: Limits, reply: &mut impl Buf) -> io::Result<()> {
+/// Write `reply` within [`WRITE_LIMIT`], then close the sending side.
+async fn finish(stream: &mut TcpStream, reply: &mut impl Buf) -> io::Result<()> {
     let write = async {
         stream.write_all_buf(reply).await?;
         stream.shutdown().await
     };
-    tokio::time::timeout(limits.write, write)
+    tokio::time::timeout(WRITE_LIMIT, write)
         .await
         .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
-}
-
-/// Read until `buf` holds a full request head, an invalid head or [`MAX_HEAD`] bytes. Returns the
-/// length read. The end of the stream before that is an error.
-async fn read_head(stream: &mut TcpStream, buf: &mut [u8; MAX_HEAD]) -> io::Result<usize> {
-    let mut len = 0;
-    while len < buf.len() {
-        let n = stream.read(&mut buf[len..]).await?;
-        if n == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        len += n;
-        if !matches!(parse_head(&buf[..len]), Head::Partial) {
-            break;
-        }
-    }
-    Ok(len)
 }
 
 /// A parsed request head.
@@ -226,10 +220,11 @@ const IMAGE_HEAD: usize = 160;
 /// The head of an answer with an image: the file `name` with `len` bytes.
 fn image_head<'a>(buf: &'a mut [u8; IMAGE_HEAD], name: &str, len: usize) -> io::Result<&'a [u8]> {
     let mut rest = &mut buf[..];
+    // The Remote may cache an image for a day: a file name always has the same image.
     write!(
         rest,
         "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {len}\r\n\
-         Cache-Control: {CACHE_CONTROL}\r\nConnection: close\r\n\r\n",
+         Cache-Control: max-age=86400\r\nConnection: close\r\n\r\n",
         mime_type(name)
     )?;
     let end = IMAGE_HEAD - rest.len();
@@ -248,13 +243,13 @@ mod tests {
     /// Read limit of the test with a slow client.
     const SHORT: Duration = Duration::from_millis(200);
 
-    /// Start a listener on a free local port with `limits`.
-    async fn start(store: &ArtworkStore, limits: Limits) -> SocketAddr {
+    /// Start a listener on a free local port, see [`serve_with`].
+    async fn start(store: &ArtworkStore, read: Duration, connections: usize) -> SocketAddr {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .expect("bind");
         let addr = listener.local_addr().expect("address");
-        tokio::spawn(serve_with(listener, store.clone(), limits));
+        tokio::spawn(serve_with(listener, store.clone(), read, connections));
         addr
     }
 
@@ -368,7 +363,7 @@ mod tests {
         let store = ArtworkStore::default();
         let data = Bytes::from(vec![7; 100_000]);
         let name = store.save("dev", "art", Some("image/png"), data.clone());
-        let addr = start(&store, LIMITS).await;
+        let addr = start(&store, READ_LIMIT, CONNECTIONS).await;
         let answer = fetch(addr, &get(&format!("/artwork/dev/{name}"))).await;
         let end = answer
             .windows(4)
@@ -392,7 +387,7 @@ mod tests {
     async fn requests_without_a_kept_image_get_an_error() {
         let store = ArtworkStore::default();
         let name = store.save("dev", "art", None, Bytes::from_static(b"jpg"));
-        let addr = start(&store, LIMITS).await;
+        let addr = start(&store, READ_LIMIT, CONNECTIONS).await;
         let not_found = "HTTP/1.1 404 Not Found";
         for (request, status) in [
             (get("/artwork/dev/other.jpg"), not_found),
@@ -423,7 +418,7 @@ mod tests {
     #[tokio::test]
     async fn too_large_head_in_parts() {
         let store = ArtworkStore::default();
-        let addr = start(&store, LIMITS).await;
+        let addr = start(&store, READ_LIMIT, CONNECTIONS).await;
         let mut head = b"GET /artwork/dev/a.png HTTP/1.1\r\nX: ".to_vec();
         // Exactly the limit: bytes that the listener does not read would reset the connection.
         head.resize(MAX_HEAD, b'y');
@@ -445,12 +440,7 @@ mod tests {
     async fn slow_client_is_closed() {
         let store = ArtworkStore::default();
         let name = store.save("dev", "art", None, Bytes::from_static(b"jpg"));
-        let limits = Limits {
-            read: SHORT,
-            connections: 1,
-            ..LIMITS
-        };
-        let addr = start(&store, limits).await;
+        let addr = start(&store, SHORT, 1).await;
         let started = Instant::now();
         let mut slow = TcpStream::connect(addr).await.expect("connect");
         slow.write_all(b"GET /artwork/dev/").await.expect("write");

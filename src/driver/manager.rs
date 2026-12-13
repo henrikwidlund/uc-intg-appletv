@@ -710,9 +710,7 @@ mod tests {
                 .expect("write");
             let ctx = Arc::new(DeviceContext {
                 client_name: "test".into(),
-                artwork_address: None,
-                artwork_ipv6: false,
-                artwork_port: 0,
+                artwork_listen: ([0, 0, 0, 0], 0).into(),
                 store: store.clone(),
                 artwork: ArtworkStore::new(dir.join("artwork")),
                 siri_mode: AtomicU8::new(0),

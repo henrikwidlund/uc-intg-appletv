@@ -28,7 +28,7 @@ mod wait_limit_tests;
 use crate::artwork::ArtworkStore;
 use crate::config_store::ConfigStore;
 use crate::configuration::Settings;
-use crate::device::{DeviceContext, artwork_host};
+use crate::device::DeviceContext;
 use crate::driver::manager::{self, Manager};
 use crate::setup::{AppleTvSetup, Ratv};
 use log::{error, info, warn};
@@ -105,12 +105,9 @@ async fn run() -> io::Result<()> {
     info!("Artwork on port: {}", artwork_address.port());
     tokio::spawn(artwork::serve(artwork_listener, artwork.clone()));
 
-    let (artwork_host, artwork_ipv6) = artwork_host(artwork_address.ip());
     let ctx = Arc::new(DeviceContext {
         client_name: settings.client_name,
-        artwork_address: artwork_host,
-        artwork_ipv6,
-        artwork_port: artwork_address.port(),
+        artwork_listen: artwork_address,
         store,
         artwork,
         siri_mode: AtomicU8::new(driver_settings.siri_mode as u8),

@@ -20,7 +20,7 @@ use crate::entities::remote::RemoteRun;
 use crate::errors::ServiceError;
 use bytes::Bytes;
 use serde_json::{Map, Value};
-use std::net::IpAddr;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use tokio::sync::{mpsc, oneshot};
@@ -32,12 +32,9 @@ use ucr_integration::media::{BrowseResult, Paging};
 pub struct DeviceContext {
     /// Name shown on the Apple TV.
     pub client_name: String,
-    /// Address of the artwork listener. `None` if it listens on all addresses.
-    pub artwork_address: Option<IpAddr>,
-    /// The artwork listener listens on `::`, so it can also be reached over IPv6.
-    pub artwork_ipv6: bool,
-    /// Port of the artwork listener.
-    pub artwork_port: u16,
+    /// The bound address of the artwork listener. `0.0.0.0` listens on all IPv4 addresses, `::`
+    /// also on IPv6.
+    pub artwork_listen: SocketAddr,
     pub store: ConfigStore,
     pub artwork: ArtworkStore,
     /// [`SiriMode`] as `u8`. The setup can change it.
@@ -52,13 +49,6 @@ impl DeviceContext {
     pub fn set_siri_mode(&self, mode: SiriMode) {
         self.siri_mode.store(mode as u8, Ordering::Relaxed);
     }
-}
-
-/// The artwork URL settings for a listener bound to `ip`: the address for the URL host, `None`
-/// for an unspecified address, and whether the listener also takes IPv6 (only for `::`).
-pub fn artwork_host(ip: IpAddr) -> (Option<IpAddr>, bool) {
-    let any = ip.is_unspecified();
-    ((!any).then_some(ip), any && ip.is_ipv6())
 }
 
 /// The pairing does not work with the device at this address: the device rejected the
@@ -352,21 +342,5 @@ impl DeviceAddr {
     #[cfg(test)]
     pub(crate) fn connected(&self) -> bool {
         !self.tx.is_closed()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::net::{Ipv4Addr, Ipv6Addr};
-
-    #[test]
-    fn artwork_host_of_the_listen_address() {
-        let v4 = IpAddr::from([192, 0, 2, 9]);
-        let v6 = IpAddr::from(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 9));
-        assert_eq!((None, false), artwork_host(Ipv4Addr::UNSPECIFIED.into()));
-        assert_eq!((None, true), artwork_host(Ipv6Addr::UNSPECIFIED.into()));
-        assert_eq!((Some(v4), false), artwork_host(v4));
-        assert_eq!((Some(v6), false), artwork_host(v6));
     }
 }
