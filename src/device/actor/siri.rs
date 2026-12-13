@@ -421,10 +421,16 @@ fn siri_event(
                  Siri.",
             );
         }
-        // No protocol is open: from ratv `start_siri`, or no handle.
-        Err(e @ ratv::Error::NotConnected(Protocol::Companion)) => {
+        // A protocol that Siri needs is not open. Companion: no protocol is open, from ratv
+        // `start_siri`, or no handle. The code is the same as for a refused `voice_start`
+        // without a connection.
+        Err(e @ ratv::Error::NotConnected(protocol)) => {
             warn!("[{name}] Siri failed: {e}");
-            "Apple TV is not connected".to_string()
+            return if protocol == Protocol::Companion {
+                siri_unavailable(entity_id, session_id, "Apple TV is not connected")
+            } else {
+                siri_unavailable(entity_id, session_id, &e.to_string())
+            };
         }
         Err(e) => {
             warn!("[{name}] Siri failed: {e}");
@@ -1023,6 +1029,27 @@ mod tests {
         s.note_chunk(false);
         s.note_chunk(true);
         assert!(!s.flags.no_audio.load(Ordering::Relaxed));
+    }
+
+    /// A missing connection has the code of a refused `voice_start` without a connection.
+    #[test]
+    fn siri_without_connection_is_unavailable() {
+        let code = |e| match siri_event("tv", "voice".into(), 1, Err(e), false) {
+            AssistantEvent::Error { data, .. } => Some(data.code),
+            _ => None,
+        };
+        for protocol in [Protocol::Companion, Protocol::Mrp] {
+            let code = code(ratv::Error::NotConnected(protocol));
+            assert!(
+                matches!(code, Some(AssistantErrorCode::ServiceUnavailable)),
+                "{code:?}"
+            );
+        }
+        let code = code(ratv::Error::Timeout);
+        assert!(
+            matches!(code, Some(AssistantErrorCode::UnexpectedError)),
+            "{code:?}"
+        );
     }
 
     #[test]

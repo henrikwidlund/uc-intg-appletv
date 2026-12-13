@@ -178,16 +178,43 @@ impl VoiceToken {
 }
 
 /// Start a Siri session. Answered when the session started; Siri starts later. The session
-/// sends its assistant events on `events`: [`AssistantEvent::Ready`] when Siri listens, if it
-/// starts, then one [`AssistantEvent::Finished`] or [`AssistantEvent::Error`] at the end. After
-/// an error answer, no event is sent. Otherwise the actor drops `events` without an end event
-/// only when it stops.
+/// sends its assistant events on the receiver that [`Self::new`] returns:
+/// [`AssistantEvent::Ready`] when Siri listens, if it starts, then one
+/// [`AssistantEvent::Finished`] or [`AssistantEvent::Error`] at the end. After an error answer,
+/// no event is sent. Otherwise the actor closes the channel without an end event only when it
+/// stops.
 #[derive(Debug)]
 pub struct VoiceStart {
-    pub token: VoiceToken,
+    token: VoiceToken,
     /// Session id of the Remote, for the assistant events.
-    pub session_id: u32,
-    pub events: mpsc::UnboundedSender<AssistantEvent>,
+    session_id: u32,
+    events: mpsc::UnboundedSender<AssistantEvent>,
+}
+
+impl VoiceStart {
+    /// A start for the session `session_id` of the Remote, with a new [`VoiceToken`], and the
+    /// receiver of its assistant events.
+    pub fn new(session_id: u32) -> (Self, mpsc::UnboundedReceiver<AssistantEvent>) {
+        let (events, rx) = mpsc::unbounded_channel();
+        let token = VoiceToken::next();
+        let start = Self {
+            token,
+            session_id,
+            events,
+        };
+        (start, rx)
+    }
+
+    /// The token for the [`AudioChunk`] and [`VoiceAbort`] messages of the session.
+    pub const fn token(&self) -> VoiceToken {
+        self.token
+    }
+
+    /// The sender of the assistant events, as the actor uses it.
+    #[cfg(test)]
+    pub(crate) const fn events(&self) -> &mpsc::UnboundedSender<AssistantEvent> {
+        &self.events
+    }
 }
 
 /// End the voice session with this token, at any stage. Siri does not start, or it ends with

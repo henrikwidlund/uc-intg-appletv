@@ -773,19 +773,15 @@ impl Controller {
         session_id: u32,
         ctx: &Context<Self>,
     ) -> ResponseFuture<Result<Option<SendWsMessage>, ServiceError>> {
-        let Some(started) = self.voice_session(&entity_id, ws_id, session_id) else {
+        let (start, rx) = VoiceStart::new(session_id);
+        let Some(started) = self.voice_session(&entity_id, ws_id, session_id, start.token()) else {
             return_fut_err!(ServiceError::NotFound(format!(
                 "Unknown entity: {}",
                 RemoteText(&entity_id)
             )));
         };
-        let (events, rx) = mpsc::unbounded_channel();
         // Queued now, so the start reaches the device before the audio that follows it.
-        let request = addr.send(VoiceStart {
-            token: started.token,
-            session_id,
-            events,
-        });
+        let request = addr.send(start);
         let controller = ctx.address();
         Box::pin(async move {
             let result = request
@@ -1429,18 +1425,18 @@ impl Handler<VoiceEvent> for Controller {
 }
 
 impl Controller {
-    /// For a `voice_start` with checked parameters: remember the device of the voice session,
-    /// for the audio chunks, and the Remote that started it. Returns the entry, to undo it if the
-    /// command fails, or `None` for an unknown device.
+    /// For a `voice_start` with checked parameters: remember the device of the voice session
+    /// with `token`, for the audio chunks, and the Remote that started it. Returns the entry, to
+    /// undo it if the command fails, or `None` for an unknown device.
     pub(super) fn voice_session(
         &mut self,
         entity_id: &str,
         ws_id: Arc<str>,
         session_id: u32,
+        token: VoiceToken,
     ) -> Option<StartedVoiceSession> {
         let (key, _) = EntityKind::parse(entity_id)?;
         let key = self.devices.get_key_value(key)?.0.clone();
-        let token = VoiceToken::next();
         let session = VoiceSession {
             ws_id: ws_id.clone(),
             session_id,

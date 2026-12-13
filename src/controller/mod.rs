@@ -1383,7 +1383,7 @@ mod tests {
         impl Handler<StartVoiceSession> for Controller {
             type Result = Option<StartedVoiceSession>;
             fn handle(&mut self, msg: StartVoiceSession, _: &mut Context<Self>) -> Self::Result {
-                self.voice_session(&msg.0, "a".into(), 1)
+                self.voice_session(&msg.0, "a".into(), 1, VoiceToken::next())
             }
         }
 
