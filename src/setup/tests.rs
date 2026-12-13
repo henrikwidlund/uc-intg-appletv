@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::config_store::tests::device;
-use crate::config_store::{ConfigStore, backup_json};
+use crate::config_store::{ConfigStore, SiriMode, backup_json};
 use crate::test_support::{TestDriver, until, until_async};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
+use strum::VariantArray;
 use ucr_integration_testing::RemoteSimulator;
 
 impl Values for HashMap<String, String> {
@@ -181,10 +182,9 @@ fn config_actions_are_checked() {
         ("restore", ConfigAction::Restore, false, false),
         ("reset", ConfigAction::Reset, false, false),
     ];
-    assert_eq!(ConfigAction::ALL.len(), actions.len());
+    assert_eq!(ConfigAction::VARIANTS.len(), actions.len());
     for (id, action, needs_device, needs_any) in actions {
-        assert_eq!(id, action.id());
-        assert_eq!(Some(action), ConfigAction::from_id(id));
+        assert_eq!(id, <&str>::from(action));
         assert_eq!(Ok(action), check_config_action(id, true, true), "{id}");
         let no_choice = if needs_device {
             Err("Unknown device")

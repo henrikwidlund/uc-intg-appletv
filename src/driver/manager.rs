@@ -134,19 +134,9 @@ impl ManagerHost {
     }
 }
 
-/// The error of a request after the manager has stopped.
-fn manager_stopped() -> SaveError {
-    SaveError::Write(io::Error::other("the driver is stopping"))
-}
-
 impl SetupHost for ManagerHost {
     async fn state(&self) -> HostState {
-        self.ask(HostRequest::State)
-            .await
-            .unwrap_or_else(|| HostState {
-                devices: Vec::new(),
-                settings: DriverSettings::default(),
-            })
+        self.ask(HostRequest::State).await.unwrap_or_default()
     }
 
     async fn change_settings(&self, settings: DriverSettings) {
@@ -159,7 +149,7 @@ impl SetupHost for ManagerHost {
         let (change, wait) = self
             .ask(|reply| HostRequest::Save(change, reply))
             .await
-            .ok_or_else(manager_stopped)??;
+            .ok_or_else(|| SaveError::Write(io::Error::other("the driver is stopping")))??;
         wait.wait().await.map_err(SaveError::Write)?;
         // The file is written: the change is not lost when the driver stops now.
         let applied = self.ask(|reply| HostRequest::Apply(change, reply)).await;
@@ -322,13 +312,9 @@ impl Manager {
     }
 
     /// Change the devices in memory to match the written list of `change`, then queue one more
-    /// save, see [`SetupHost::save_then_apply`].
+    /// save, unless the driver stops. See [`SetupHost::save_then_apply`] for why.
     async fn apply(&mut self, change: DeviceChange) -> Result<(), Error> {
         let result = self.change_devices(change).await;
-        // A device can have queued an older list during the write. After a library error the
-        // disk gets the devices in memory. When the driver stops, the devices in memory are only
-        // a part of the change: the written list stays, unless a device queued an older list
-        // during the write.
         if !matches!(result, Err(Error::Stopped)) {
             self.queue_devices();
         }
@@ -1407,7 +1393,11 @@ mod tests {
             let cfg = device();
             let running = Running::start("configure", &[&cfg], &[], start).await;
             let address = Some("192.0.2.9".parse().expect("ip"));
-            let options = DeviceOptions::of(String::new(), address, Some(false));
+            let options = DeviceOptions {
+                device: String::new(),
+                address,
+                global_volume: Some(false),
+            };
             let change = DeviceChange::Configure {
                 cfg: cfg.clone(),
                 found: Vec::new(),

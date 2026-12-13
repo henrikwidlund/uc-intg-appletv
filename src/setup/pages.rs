@@ -7,6 +7,7 @@
 use super::{ConfigAction, Found};
 use crate::config_store::{DeviceConfig, DriverSettings, SiriMode};
 use std::fmt::Write as _;
+use strum::VariantArray;
 use ucr_integration::setup::{Field, Form};
 
 /// The first page of a first setup: restore a backup or continue with the discovery.
@@ -98,10 +99,12 @@ pub fn config_mode(devices: &[DeviceConfig], settings: DriverSettings) -> Form {
         Field::dropdown("choice", "Configured devices", items).selected(devices[0].key.as_str())
     };
     actions.extend([ConfigAction::Restore, ConfigAction::Settings]);
-    let actions = actions.into_iter().map(|a| (a.id(), a.label()));
+    let actions = actions.into_iter().map(|a| (<&str>::from(a), a.label()));
     Form::new("Configuration mode")
         .field(choice)
-        .field(Field::dropdown("action", "Action", actions).selected(ConfigAction::Add.id()))
+        .field(
+            Field::dropdown("action", "Action", actions).selected(<&str>::from(ConfigAction::Add)),
+        )
         .field(debug_log(settings.debug_log))
         .field(siri_mode(settings.siri_mode))
 }
@@ -153,13 +156,15 @@ fn debug_log(value: bool) -> Field {
 }
 
 fn siri_mode(value: SiriMode) -> Field {
-    let items = SiriMode::ALL.map(|m| (m.id(), m.label()));
+    let items = SiriMode::VARIANTS
+        .iter()
+        .map(|&m| (<&str>::from(m), m.label()));
     Field::dropdown(
         "siri_mode",
         "Siri protocol (change only to find errors)",
         items,
     )
-    .selected(value.id())
+    .selected(<&str>::from(value))
     .into()
 }
 

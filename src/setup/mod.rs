@@ -12,9 +12,7 @@
 
 mod pages;
 
-use crate::config_store::{
-    DeviceConfig, DriverSettings, SiriMode, backup_json, device_key, parse_backup,
-};
+use crate::config_store::{DeviceConfig, DriverSettings, backup_json, device_key, parse_backup};
 use crate::device::{discovery, pairing_not_valid};
 use crate::errors::NOT_SENT;
 use log::{error, info, warn};
@@ -29,7 +27,7 @@ use ucr_integration::setup::{
 };
 
 /// The configured devices and the settings of the driver, as the setup flow reads them.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct HostState {
     /// The configured devices in [`DeviceConfig::cmp_list_order`].
     pub devices: Vec<DeviceConfig>,
@@ -55,7 +53,7 @@ pub trait SetupHost: Send + Sync + 'static {
     /// queued an older list during the write.
     ///
     /// The setup flow calls it on a task of its own: it runs to its end also when the setup is
-    /// aborted during the write, so that memory and disk stay the same. So two calls can run at
+    /// aborted or the flow is dropped during the write, so that memory and disk stay the same. So two calls can run at
     /// the same time: the task of an aborted setup can still run when the next setup saves.
     /// Connect the changed devices here: the flow can end with the abort before the write ends.
     fn save_then_apply(
@@ -103,20 +101,14 @@ impl DeviceChange {
     /// `devices`.
     pub fn saved_list<'a>(
         &'a self,
-        devices: impl IntoIterator<Item = &'a DeviceConfig>,
+        devices: impl IntoIterator<Item = &'a DeviceConfig, IntoIter: ExactSizeIterator>,
     ) -> Option<Vec<&'a DeviceConfig>> {
         let devices = devices.into_iter();
         match self {
             Self::Remove { key } => {
-                let mut known = false;
-                let list = devices
-                    .filter(|c| {
-                        let hit = c.key == *key;
-                        known |= hit;
-                        !hit
-                    })
-                    .collect();
-                known.then_some(list)
+                let len = devices.len();
+                let list: Vec<_> = devices.filter(|c| c.key != *key).collect();
+                (list.len() < len).then_some(list)
             }
             Self::Restore(list) => Some(list.iter().collect()),
             Self::Paired { cfg, replace_all } => {
@@ -280,8 +272,11 @@ fn again_address(
     }
 }
 
-/// Action of the configuration page.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Action of the configuration page. The id in the setup page is the name in snake case.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, strum::IntoStaticStr, strum::EnumString, strum::VariantArray,
+)]
+#[strum(serialize_all = "snake_case")]
 enum ConfigAction {
     Settings,
     Add,
@@ -294,31 +289,6 @@ enum ConfigAction {
 }
 
 impl ConfigAction {
-    const ALL: [Self; 8] = [
-        Self::Settings,
-        Self::Add,
-        Self::Remove,
-        Self::Configure,
-        Self::Pair,
-        Self::Backup,
-        Self::Restore,
-        Self::Reset,
-    ];
-
-    /// Id in the setup page.
-    const fn id(self) -> &'static str {
-        match self {
-            Self::Settings => "settings",
-            Self::Add => "add",
-            Self::Remove => "remove",
-            Self::Configure => "configure",
-            Self::Pair => "pair",
-            Self::Backup => "backup",
-            Self::Restore => "restore",
-            Self::Reset => "reset",
-        }
-    }
-
     const fn label(self) -> &'static str {
         match self {
             Self::Settings => "Save settings",
@@ -331,10 +301,6 @@ impl ConfigAction {
             Self::Reset => "Reset configuration and reconfigure",
         }
     }
-
-    fn from_id(id: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|a| a.id() == id)
-    }
 }
 
 /// Read the action of the configuration page, and check that it has a device if it needs one.
@@ -345,7 +311,7 @@ fn check_config_action(
     has_device: bool,
     any_device: bool,
 ) -> Result<ConfigAction, &'static str> {
-    let action = ConfigAction::from_id(action).ok_or("Unknown action")?;
+    let action: ConfigAction = action.parse().map_err(|_| "Unknown action")?;
     match action {
         ConfigAction::Remove | ConfigAction::Configure | ConfigAction::Pair if !has_device => {
             Err("Unknown device")
@@ -373,28 +339,14 @@ impl Values for InputValues {
 #[derive(Debug)]
 pub struct DeviceOptions {
     /// Id of the chosen Apple TV on the network. Empty or unknown: keep the identifiers.
-    device: String,
+    pub(crate) device: String,
     /// The typed IP address. `None` ends a manual address.
-    address: Option<IpAddr>,
+    pub(crate) address: Option<IpAddr>,
     /// `None`: keep the volume option.
-    global_volume: Option<bool>,
+    pub(crate) global_volume: Option<bool>,
 }
 
 impl DeviceOptions {
-    /// The options of a page with these values.
-    #[cfg(test)]
-    pub(crate) const fn of(
-        device: String,
-        address: Option<IpAddr>,
-        global_volume: Option<bool>,
-    ) -> Self {
-        Self {
-            device,
-            address,
-            global_volume,
-        }
-    }
-
     /// `address`: the parsed address field.
     fn read(values: &impl Values, address: Option<IpAddr>) -> Self {
         Self {
@@ -485,7 +437,7 @@ fn page_settings(values: &impl Values, current: DriverSettings) -> DriverSetting
         debug_log: parse_bool(values.value("debug_log"), current.debug_log),
         siri_mode: values
             .value("siri_mode")
-            .and_then(SiriMode::from_id)
+            .and_then(|id| id.parse().ok())
             .unwrap_or(current.siri_mode),
     }
 }
@@ -521,14 +473,6 @@ fn setup_span() -> tracing::Span {
     tracing::debug_span!("setup")
 }
 
-fn log_pairing_failure(e: &ratv::Error) {
-    if e.is_not_reading() {
-        warn!("pairing failed: {NOT_SENT} ({e})");
-    } else {
-        warn!("pairing failed: {e}");
-    }
-}
-
 fn setup_error(e: &ratv::Error) -> SetupErrorKind {
     match e {
         e if pairing_not_valid(e) => SetupErrorKind::AuthorizationError,
@@ -543,8 +487,17 @@ fn setup_error(e: &ratv::Error) -> SetupErrorKind {
 }
 
 fn pairing_failed(e: &ratv::Error) -> SetupError {
-    log_pairing_failure(e);
+    if e.is_not_reading() {
+        warn!("pairing failed: {NOT_SENT} ({e})");
+    } else {
+        warn!("pairing failed: {e}");
+    }
     setup_error(e).into()
+}
+
+fn discovery_failed(e: &ratv::Error) -> SetupError {
+    warn!("discovery failed: {e}");
+    SetupErrorKind::Other.into()
 }
 
 /// Runs `work` until it ends or the setup is aborted. The abort drops `work`.
@@ -622,10 +575,19 @@ impl<H: SetupHost, N: Network> Flow<'_, H, N> {
         }
     }
 
-    /// The configured device with `key`, as it is now.
-    async fn device(&self, key: &str) -> Option<DeviceConfig> {
+    /// Runs network `work` in the [`setup_span`] until it ends or the setup is aborted.
+    async fn net<F: Future>(&self, work: F) -> Result<F::Output, SetupError> {
+        or_abort(&self.ctx, work.instrument(setup_span())).await
+    }
+
+    /// The configured device with `key`, as it is now. [`SetupErrorKind::NotFound`] if it is
+    /// not configured.
+    async fn device(&self, key: &str) -> Result<DeviceConfig, SetupError> {
         let devices = self.host.state().await.devices;
-        devices.into_iter().find(|c| c.key == key)
+        devices
+            .into_iter()
+            .find(|c| c.key == key)
+            .ok_or_else(|| SetupErrorKind::NotFound.into())
     }
 
     /// Use and save the settings of a page with the debug log and Siri mode fields.
@@ -690,14 +652,14 @@ impl<H: SetupHost, N: Network> Flow<'_, H, N> {
                 info!("removed {}", name.unwrap_or_default());
                 Ok(())
             }
-            ConfigAction::Configure => match self.device(key).await {
-                Some(cfg) => self.configure(cfg).await,
-                None => Err(SetupErrorKind::NotFound.into()),
-            },
-            ConfigAction::Pair => match self.device(key).await {
-                Some(cfg) => self.pair_again(cfg).await,
-                None => Err(SetupErrorKind::NotFound.into()),
-            },
+            ConfigAction::Configure => {
+                let cfg = self.device(key).await?;
+                self.configure(cfg).await
+            }
+            ConfigAction::Pair => {
+                let cfg = self.device(key).await?;
+                self.pair_again(cfg).await
+            }
             ConfigAction::Backup => {
                 let text = backup.unwrap_or_default();
                 self.ctx.ask(pages::backup(&text)).await.map(drop)
@@ -737,11 +699,10 @@ impl<H: SetupHost, N: Network> Flow<'_, H, N> {
             })
             .await?;
         info!("discovering Apple TV devices, address: {address:?}");
-        let scan = self.network.scan(address).instrument(setup_span());
-        let mut found = or_abort(&self.ctx, scan).await?.map_err(|e| {
-            warn!("discovery failed: {e}");
-            SetupError::from(SetupErrorKind::Other)
-        })?;
+        let mut found = self
+            .net(self.network.scan(address))
+            .await?
+            .map_err(|e| discovery_failed(&e))?;
         if !replace_all {
             let devices = self.host.state().await.devices;
             found.retain(|f| !devices.iter().any(|c| c.matches(f.ids())));
@@ -768,15 +729,11 @@ impl<H: SetupHost, N: Network> Flow<'_, H, N> {
 
     /// Find a configured device and pair it again.
     async fn pair_again(&mut self, cfg: DeviceConfig) -> Result<(), SetupError> {
-        let find = self.network.find(&cfg).instrument(setup_span());
-        let mut found = match or_abort(&self.ctx, find).await? {
-            Ok(Some(found)) => found,
-            Ok(None) => return Err(SetupErrorKind::NotFound.into()),
-            Err(e) => {
-                warn!("discovery failed: {e}");
-                return Err(SetupErrorKind::Other.into());
-            }
-        };
+        let mut found = self
+            .net(self.network.find(&cfg))
+            .await?
+            .map_err(|e| discovery_failed(&e))?
+            .ok_or(SetupErrorKind::NotFound)?;
         // Keep the id from the first pairing.
         found.id.clone_from(&cfg.id);
         found.name.clone_from(&cfg.name);
@@ -798,8 +755,8 @@ impl<H: SetupHost, N: Network> Flow<'_, H, N> {
         let endpoints = found.endpoints;
         let at = endpoints.companion.or(endpoints.airplay);
         info!("pairing with {} ({}) at {at:?}", found.name, found.model);
-        let pair = self.network.pair(&found).instrument(setup_span());
-        let prompt = or_abort(&self.ctx, pair)
+        let prompt = self
+            .net(self.network.pair(&found))
             .await?
             .map_err(|e| pairing_failed(&e))?;
         let pin = self
@@ -808,8 +765,8 @@ impl<H: SetupHost, N: Network> Flow<'_, H, N> {
                 pin_error(pin).map_or_else(|| Ok(pin.to_owned()), Err)
             })
             .await?;
-        let finish = self.network.finish(prompt, &pin).instrument(setup_span());
-        let credentials = or_abort(&self.ctx, finish)
+        let credentials = self
+            .net(self.network.finish(prompt, &pin))
             .await?
             .map_err(|e| pairing_failed(&e))?;
         info!("paired with {}", found.name);
@@ -836,11 +793,12 @@ impl<H: SetupHost, N: Network> Flow<'_, H, N> {
 
     /// Scan the network, then show the options of a configured device and save them.
     async fn configure(&mut self, cfg: DeviceConfig) -> Result<(), SetupError> {
-        let scan = self.network.scan(None).instrument(setup_span());
-        let mut found = or_abort(&self.ctx, scan).await?.unwrap_or_else(|e| {
-            warn!("discovery failed: {e}");
-            Vec::new()
-        });
+        // After a failed scan, the page shows no found device.
+        let mut found = self
+            .net(self.network.scan(None))
+            .await?
+            .map_err(|e| discovery_failed(&e))
+            .unwrap_or_default();
         let devices = self.host.state().await.devices;
         // The device itself, and devices that are not configured.
         found.retain(|f| cfg.matches(f.ids()) || !devices.iter().any(|c| c.matches(f.ids())));
@@ -851,9 +809,7 @@ impl<H: SetupHost, N: Network> Flow<'_, H, N> {
             .await?;
         let options = DeviceOptions::read(&values, address);
         // The device can have changed while the page was shown.
-        let Some(mut cfg) = self.device(&cfg.key).await else {
-            return Err(SetupErrorKind::NotFound.into());
-        };
+        let mut cfg = self.device(&cfg.key).await?;
         configure(&mut cfg, &found, &options, false);
         self.save(DeviceChange::Configure {
             cfg,
@@ -863,8 +819,7 @@ impl<H: SetupHost, N: Network> Flow<'_, H, N> {
         .await
     }
 
-    /// Write the change and use it, on a task of its own: an abort or a drop of the flow
-    /// does not stop it between the write and the change in memory.
+    /// Write the change and use it, on a task of its own, see [`SetupHost::save_then_apply`].
     async fn save(&self, change: DeviceChange) -> Result<(), SetupError> {
         // An abort that came at an earlier await saves nothing. No await comes between this
         // check and the spawn.
@@ -872,25 +827,26 @@ impl<H: SetupHost, N: Network> Flow<'_, H, N> {
         let host = Arc::clone(self.host);
         // The task logs the result: it also ends after an abort.
         let write = tokio::spawn(async move {
-            let result = host.save_then_apply(change).await;
-            match &result {
-                Ok(()) => info!("configuration saved"),
+            match host.save_then_apply(change).await {
+                Ok(()) => {
+                    info!("configuration saved");
+                    Ok(())
+                }
                 Err(SaveError::Write(e)) => {
                     error!("error writing config.json, nothing changed: {e}");
+                    Err(SetupErrorKind::Other)
                 }
-                Err(SaveError::UnknownDevice) => info!("device to save is not configured"),
+                Err(SaveError::UnknownDevice) => {
+                    info!("device to save is not configured");
+                    Err(SetupErrorKind::NotFound)
+                }
             }
-            result
         });
-        match or_abort(&self.ctx, write).await? {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(SaveError::UnknownDevice)) => Err(SetupErrorKind::NotFound.into()),
-            Ok(Err(SaveError::Write(_))) => Err(SetupErrorKind::Other.into()),
-            Err(e) => {
-                error!("saving the configuration failed: {e}");
-                Err(SetupErrorKind::Other.into())
-            }
-        }
+        or_abort(&self.ctx, write).await?.unwrap_or_else(|e| {
+            error!("saving the configuration failed: {e}");
+            Err(SetupErrorKind::Other)
+        })?;
+        Ok(())
     }
 }
 

@@ -251,9 +251,22 @@ pub struct DriverSettings {
     pub siri_mode: SiriMode,
 }
 
-/// Protocol for the Siri audio.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Protocol for the Siri audio. The id in the setup page is the name in snake case.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    strum::IntoStaticStr,
+    strum::EnumString,
+    strum::VariantArray,
+)]
 #[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 #[repr(u8)]
 pub enum SiriMode {
     /// Companion, as the iPhone remote sends it. MRP if Companion is not connected.
@@ -266,25 +279,11 @@ pub enum SiriMode {
 }
 
 impl SiriMode {
-    pub const ALL: [Self; 2] = [Self::Auto, Self::Mrp];
-
-    /// Id in the setup page.
-    pub const fn id(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Mrp => "mrp",
-        }
-    }
-
     pub const fn label(self) -> &'static str {
         match self {
             Self::Auto => "Auto (Companion, else MRP)",
             Self::Mrp => "MRP only",
         }
-    }
-
-    pub fn from_id(id: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|t| t.id() == id)
     }
 
     /// Value of `self as u8`. Unknown values give `Auto`.
@@ -694,11 +693,14 @@ pub(crate) mod tests {
 
     #[test]
     fn siri_mode_ids() {
-        for t in SiriMode::ALL {
-            assert_eq!(Some(t), SiriMode::from_id(t.id()));
+        use strum::VariantArray;
+        let ids: Vec<&str> = SiriMode::VARIANTS.iter().map(|&t| t.into()).collect();
+        assert_eq!(["auto", "mrp"], ids.as_slice());
+        for &t in SiriMode::VARIANTS {
+            assert_eq!(Ok(t), <&str>::from(t).parse());
             assert_eq!(t, SiriMode::from_u8(t as u8));
         }
-        assert_eq!(None, SiriMode::from_id("fast"));
+        assert!("fast".parse::<SiriMode>().is_err());
         // A settings file without `siri_mode`, or with `siri_timing`, loads as `Auto`.
         let old: DriverSettings =
             serde_json::from_str(r#"{"debug_log":true,"siri_timing":"paced_delay"}"#)
