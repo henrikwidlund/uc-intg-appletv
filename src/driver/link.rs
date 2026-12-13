@@ -3,25 +3,27 @@
 
 //! The link of one Apple TV: connects the device actor to the device in `ucr-integration`.
 //!
-//! - A Remote starts to use the device ([`Wanted::woken`]): the actor gets [`Connect`], if the
-//!   device is wanted at that moment. It connects, or reads the state again when connected.
-//! - The device is not wanted after a [`Connect`] of the link ([`Wanted::wait_for`] `false`):
-//!   the actor gets [`Disconnect`]. The link waits for the value, not for a change, so a short
-//!   wake that ends while the link handles an event is not missed.
+//! - A Remote starts to use the device ([`Wanted::woken`]): the actor gets
+//!   [`DeviceMsg::Connect`], if the device is wanted at that moment. It connects, or reads the
+//!   state again when connected.
+//! - The device is not wanted after a [`DeviceMsg::Connect`] of the link ([`Wanted::wait_for`]
+//!   `false`): the actor gets [`DeviceMsg::Disconnect`]. The link waits for the value, not for a
+//!   change, so a short wake that ends while the link handles an event is not missed.
 //! - [`DeviceEvent::Changes`]: the updates go to [`EntityHandle::update`], the one of the media
 //!   player through the position pre-filter.
 //! - [`DeviceEvent::Status`]: [`DeviceHandle::set_connection`], see [`connection`]. A new
 //!   connection is shown after the next changes of the device, see [`CONNECTED_HOLD`].
 
-use crate::device::{Connect, DeviceAddr, DeviceEvent, DeviceStatus, Disconnect};
+use crate::device::{DeviceAddr, DeviceEvent, DeviceMsg, DeviceStatus};
 use crate::driver::position::PositionFilter;
 use crate::entities::{Change, SelectKind, SensorKind};
 use futures::FutureExt;
 use log::debug;
+use std::pin::Pin;
 use std::time::Duration;
 use strum::VariantArray;
 use tokio::sync::mpsc;
-use tokio::time::Instant;
+use tokio::time::{Instant, Sleep};
 use ucr_integration::entity::{EntityHandle, MediaPlayer, Remote, Select, Sensor, VoiceAssistant};
 use ucr_integration::{DeviceConnection, DeviceHandle, Error, Wanted};
 
@@ -87,12 +89,17 @@ pub struct DeviceLink {
     /// The events of the actor.
     events: mpsc::UnboundedReceiver<DeviceEvent>,
     position: PositionFilter,
+    /// The held [`DeviceStatus::Connected`], see [`Hold`].
+    holding: Hold,
+    /// Ends a [`Hold::Waiting`].
+    hold: Pin<Box<Sleep>>,
 }
 
 impl DeviceLink {
     /// A link for `device`. Take `wanted` with [`DeviceHandle::wanted`] right after the device was
     /// added, before its entities: a Remote can start to use the device as soon as it has an
     /// entity. For a new link of a device that has its entities, take it before the link starts.
+    /// Needs a Tokio runtime with time.
     pub fn new(
         device: DeviceHandle,
         wanted: Wanted,
@@ -107,12 +114,14 @@ impl DeviceLink {
             actor,
             events,
             position: PositionFilter::default(),
+            holding: Hold::Off,
+            hold: Box::pin(tokio::time::sleep(Duration::ZERO)),
         }
     }
 
     /// Runs the link until the device is removed, the driver stops, the actor drops its sender
-    /// of the events, or the device manager stops it. At the start, the actor gets [`Connect`]
-    /// if the device is wanted.
+    /// of the events, or the device manager stops it. At the start, the actor gets
+    /// [`DeviceMsg::Connect`] if the device is wanted.
     pub async fn run(mut self) {
         // One clone for each wait: each keeps what it has seen.
         let mut woken = self.wanted.clone();
@@ -121,25 +130,22 @@ impl DeviceLink {
         let _ = woken.woken().now_or_never();
         // The link sent `Connect`, and no `Disconnect` after it.
         let mut asked = self.wake(&woken);
-        let hold = tokio::time::sleep(Duration::ZERO);
-        tokio::pin!(hold);
-        let mut holding = Hold::Off;
         loop {
             let result = tokio::select! {
                 biased;
                 event = self.events.recv() => match event {
-                    Some(event) => self.handle_queued(event, &mut holding, hold.as_mut()).await,
+                    Some(event) => self.handle_queued(event).await,
                     None => break,
                 },
-                () = &mut hold, if holding == Hold::Waiting => {
-                    holding = Hold::Off;
+                () = self.hold.as_mut(), if self.holding == Hold::Waiting => {
+                    self.holding = Hold::Off;
                     self.device.set_connection(DeviceConnection::Connected).await
                 }
                 woke = woken.woken() => woke.map(|()| asked |= self.wake(&woken)),
                 gone = unwanted.wait_for(false), if asked => gone.map(|()| {
                     asked = false;
                     debug!("[{}] not used by an awake Remote, disconnecting", self.device.id());
-                    self.actor.do_send(Disconnect);
+                    self.actor.do_send(DeviceMsg::Disconnect);
                 }),
             };
             // The device was removed, or the driver stopped.
@@ -149,29 +155,24 @@ impl DeviceLink {
         }
     }
 
-    /// Send [`Connect`] if the device is wanted. Returns whether it was sent.
+    /// Send [`DeviceMsg::Connect`] if the device is wanted. Returns whether it was sent.
     fn wake(&self, wanted: &Wanted) -> bool {
         let connect = wanted.get();
         if connect {
-            self.actor.do_send(Connect);
+            self.actor.do_send(DeviceMsg::Connect);
         }
         connect
     }
 
     /// Handle `first` and the events that are queued after it. Then show a held
     /// [`DeviceConnection::Connected`] if changes came.
-    async fn handle_queued(
-        &mut self,
-        first: DeviceEvent,
-        holding: &mut Hold,
-        mut hold: std::pin::Pin<&mut tokio::time::Sleep>,
-    ) -> Result<(), Error> {
-        self.event(first, holding, hold.as_mut()).await?;
+    async fn handle_queued(&mut self, first: DeviceEvent) -> Result<(), Error> {
+        self.event(first).await?;
         while let Ok(event) = self.events.try_recv() {
-            self.event(event, holding, hold.as_mut()).await?;
+            self.event(event).await?;
         }
-        if *holding == Hold::Changed {
-            *holding = Hold::Off;
+        if self.holding == Hold::Changed {
+            self.holding = Hold::Off;
             self.device
                 .set_connection(DeviceConnection::Connected)
                 .await?;
@@ -180,27 +181,22 @@ impl DeviceLink {
     }
 
     /// Handle an event of the actor. A [`DeviceStatus::Connected`] is held until changes come,
-    /// at most until `hold` ends.
-    async fn event(
-        &mut self,
-        event: DeviceEvent,
-        holding: &mut Hold,
-        hold: std::pin::Pin<&mut tokio::time::Sleep>,
-    ) -> Result<(), Error> {
+    /// at most until [`Self::hold`] ends.
+    async fn event(&mut self, event: DeviceEvent) -> Result<(), Error> {
         match event {
             DeviceEvent::Changes { changes } => {
                 for change in changes {
                     self.update(change).await?;
                 }
-                if *holding == Hold::Waiting {
-                    *holding = Hold::Changed;
+                if self.holding == Hold::Waiting {
+                    self.holding = Hold::Changed;
                 }
             }
             DeviceEvent::Status { status, wanted } => {
-                *holding = Hold::Off;
+                self.holding = Hold::Off;
                 if status == DeviceStatus::Connected {
-                    *holding = Hold::Waiting;
-                    hold.reset(Instant::now() + CONNECTED_HOLD);
+                    self.holding = Hold::Waiting;
+                    self.hold.as_mut().reset(Instant::now() + CONNECTED_HOLD);
                 } else if let Some(connection) = connection(status, wanted) {
                     self.device.set_connection(connection).await?;
                 }
@@ -229,7 +225,6 @@ impl DeviceLink {
 mod tests {
     use super::*;
     use crate::config_store::DeviceConfig;
-    use crate::device::DeviceMsg;
     use crate::entities::media_player::{PlayerChange, Position};
     use crate::entities::{EntityKind, media_player, remote, select, sensor, voice};
     use crate::test_support::{TestDriver, WAIT_LIMIT, until};

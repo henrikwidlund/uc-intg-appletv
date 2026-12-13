@@ -654,11 +654,10 @@ fn chapter_delay(distance: f64, rate: f64) -> Option<Duration> {
     Duration::try_from_secs_f64((distance / rate).max(0.5)).ok()
 }
 
+/// A message that saves the cache file now.
 #[cfg(test)]
-impl From<crate::device::SaveCacheNow> for crate::device::DeviceMsg {
-    fn from(_: crate::device::SaveCacheNow) -> Self {
-        Self::Run(Box::new(|act, _| act.save_cache()))
-    }
+pub(crate) fn save_cache_now() -> crate::device::DeviceMsg {
+    crate::device::DeviceMsg::Run(Box::new(|act, _| act.save_cache()))
 }
 
 #[cfg(test)]

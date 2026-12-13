@@ -10,7 +10,7 @@ pub mod discovery;
 pub mod state;
 
 #[cfg(test)]
-pub(crate) use actor::tests::{TestFn, connecting_actor, local, waiting_commands};
+pub(crate) use actor::tests::{TestFn, connecting_actor, local, save_cache_now, waiting_commands};
 pub use actor::{AppleTvActor, DeviceCache};
 
 use crate::artwork::ArtworkStore;
@@ -101,38 +101,22 @@ pub struct ConfigChanged {
     pub key: Arc<str>,
     /// The configuration with the new values.
     pub cfg: DeviceConfig,
-    /// Number of [`UpdateConfig`] messages the actor has handled.
+    /// Number of [`DeviceMsg::UpdateConfig`] messages the actor has handled.
     pub version: u64,
 }
 
-/// Connect, and stay connected. If connected, read the state again.
-#[derive(Debug)]
-pub struct Connect;
-
-/// Disconnect, and stay disconnected until the next `Connect` or command. When connected, waits
-/// up to 2 s for a command that is running.
-#[derive(Debug)]
-pub struct Disconnect;
-
-/// The Siri mode in [`DeviceContext`] changed.
-#[derive(Debug)]
-pub struct SiriModeChanged;
-
-/// Disconnect and stop the actor.
-#[derive(Debug)]
-pub struct Stop {
-    /// Delete the cache file when the actor stops, after its last save.
-    pub remove_cache: bool,
+/// What a new device actor gets.
+pub struct ActorStart {
+    /// Shared with the device manager, which uses it to tell this actor from an older one.
+    pub key: Arc<str>,
+    pub cfg: DeviceConfig,
+    pub cache: DeviceCache,
+    pub ctx: Arc<DeviceContext>,
+    /// To the link of the device: changes and status.
+    pub events: mpsc::UnboundedSender<DeviceEvent>,
+    /// To the device manager: configurations to save.
+    pub configs: mpsc::UnboundedSender<ConfigChanged>,
 }
-
-/// Save the cache file now.
-#[cfg(test)]
-#[derive(Debug)]
-pub struct SaveCacheNow;
-
-/// New configuration of the device.
-#[derive(Debug)]
-pub struct UpdateConfig(pub DeviceConfig);
 
 /// Entity command with checked parameters. Answered when it started; most commands run later.
 #[derive(Debug)]
@@ -185,7 +169,8 @@ impl VoiceStart {
         (start, rx)
     }
 
-    /// The token for the [`AudioChunk`] and [`VoiceAbort`] messages of the session.
+    /// The token for the [`DeviceMsg::AudioChunk`] and [`DeviceMsg::VoiceAbort`] messages of the
+    /// session.
     pub const fn token(&self) -> VoiceToken {
         self.token
     }
@@ -197,14 +182,6 @@ impl VoiceStart {
     }
 }
 
-/// End the voice session with this token, at any stage. Siri does not start, or it ends with
-/// the audio that was sent. The session still sends its end event. An [`AssistantEvent::Ready`]
-/// can still come before it, when Siri was starting.
-#[derive(Debug)]
-pub struct VoiceAbort {
-    pub token: VoiceToken,
-}
-
 /// Browse the apps and the Up Next queue.
 #[derive(Debug)]
 pub struct Browse {
@@ -213,60 +190,37 @@ pub struct Browse {
     pub paging: Paging,
 }
 
-/// PCM audio for a Siri session. Empty data ends the audio.
-#[derive(Debug)]
-pub struct AudioChunk {
-    pub token: VoiceToken,
-    pub data: Bytes,
-}
-
 /// Message to a device actor. The actor handles one message at a time, in the order they came.
 pub enum DeviceMsg {
+    /// Connect, and stay connected. If connected, read the state again.
     Connect,
+    /// Disconnect, and stay disconnected until the next `Connect` or command. When connected,
+    /// waits up to 2 s for a command that is running.
     Disconnect,
+    /// The Siri mode in [`DeviceContext`] changed.
     SiriModeChanged,
-    Stop(Stop),
-    UpdateConfig(UpdateConfig),
-    /// With the channel for the answer, if the sender wants it.
-    Command(Command, Option<oneshot::Sender<Result<(), ServiceError>>>),
+    /// Disconnect and stop the actor.
+    Stop {
+        /// Delete the cache file when the actor stops, after its last save.
+        remove_cache: bool,
+    },
+    /// New configuration of the device.
+    UpdateConfig(DeviceConfig),
+    /// With the channel for the answer.
+    Command(Command, oneshot::Sender<Result<(), ServiceError>>),
+    /// With the channel for the answer.
     Browse(Browse, oneshot::Sender<Result<BrowseResult, ServiceError>>),
+    /// With the channel for the answer.
     VoiceStart(VoiceStart, oneshot::Sender<Result<(), ServiceError>>),
-    VoiceAbort(VoiceAbort),
-    AudioChunk(AudioChunk),
+    /// End the voice session with this token, at any stage. Siri does not start, or it ends with
+    /// the audio that was sent. The session still sends its end event. An
+    /// [`AssistantEvent::Ready`] can still come before it, when Siri was starting.
+    VoiceAbort(VoiceToken),
+    /// PCM audio for a Siri session. Empty data ends the audio.
+    AudioChunk { token: VoiceToken, data: Bytes },
     /// Runs the function on the actor.
     #[cfg(test)]
     Run(TestFn),
-}
-
-macro_rules! device_msg_from {
-    ($($name:ident),*) => {
-        $(impl From<$name> for DeviceMsg {
-            fn from(_: $name) -> Self {
-                Self::$name
-            }
-        })*
-    };
-    ($($name:ident($inner:ident)),*) => {
-        $(impl From<$inner> for DeviceMsg {
-            fn from(msg: $inner) -> Self {
-                Self::$name(msg)
-            }
-        })*
-    };
-}
-
-device_msg_from!(Connect, Disconnect, SiriModeChanged);
-device_msg_from!(
-    Stop(Stop),
-    UpdateConfig(UpdateConfig),
-    VoiceAbort(VoiceAbort),
-    AudioChunk(AudioChunk)
-);
-
-impl From<Command> for DeviceMsg {
-    fn from(msg: Command) -> Self {
-        Self::Command(msg, None)
-    }
 }
 
 /// A message with an answer, see [`DeviceAddr::send`].
@@ -281,7 +235,7 @@ impl Request for Command {
     type Reply = Result<(), ServiceError>;
 
     fn into_msg(self, reply: oneshot::Sender<Self::Reply>) -> DeviceMsg {
-        DeviceMsg::Command(self, Some(reply))
+        DeviceMsg::Command(self, reply)
     }
 }
 

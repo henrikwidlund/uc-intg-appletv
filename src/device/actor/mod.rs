@@ -19,14 +19,13 @@ use crate::config_store::DeviceConfig;
 use crate::device::commands::Seek;
 use crate::device::state::{AppInfo, Dirty, ItemArtwork, Power, Snapshot};
 use crate::device::{
-    Browse, ConfigChanged, Connect, DeviceAddr, DeviceContext, DeviceEvent, DeviceMsg,
-    DeviceStatus, Disconnect, SiriModeChanged, Stop, UpdateConfig, browse, discovery, now,
+    ActorStart, ConfigChanged, DeviceAddr, DeviceContext, DeviceEvent, DeviceMsg, DeviceStatus,
+    browse, discovery, now,
 };
 use crate::entities::{self, EntityKind};
-use crate::errors::ServiceError;
 use connect::Link;
 pub(crate) use ctx::Ctx;
-use ctx::{Handler, SpawnHandle};
+use ctx::SpawnHandle;
 use futures::Stream;
 use log::{debug, info};
 use playing::HomeClear;
@@ -131,18 +130,6 @@ struct Timers {
     missing_try: Option<SpawnHandle>,
 }
 
-/// Handle each item of the stream as a message. The returned handle can stop the stream.
-fn spawn_message_stream<M, S>(ctx: &mut Ctx<AppleTvActor>, stream: S) -> SpawnHandle
-where
-    S: Stream<Item = M> + 'static,
-    M: 'static,
-    AppleTvActor: Handler<M>,
-{
-    ctx.spawn_stream(stream, |msg, act, ctx| {
-        let _ = act.handle(msg, ctx);
-    })
-}
-
 /// Runs a future inside a new device log span. ratv puts its connection spans inside it.
 trait IntoSpan: Future + Sized {
     fn into_span(self, act: &AppleTvActor) -> tracing::instrument::Instrumented<Self> {
@@ -168,8 +155,8 @@ fn replace_handle(ctx: &mut Ctx<AppleTvActor>, slot: &mut Option<SpawnHandle>, n
 #[allow(clippy::struct_excessive_bools)]
 pub struct AppleTvActor {
     cfg: DeviceConfig,
-    /// Incremented by each [`UpdateConfig`]. Device values that a connect or scan from before
-    /// found are not stored.
+    /// Incremented by each [`DeviceMsg::UpdateConfig`]. Device values that a connect or scan
+    /// from before found are not stored.
     cfg_version: u64,
     key: Arc<str>,
     ctx: Arc<DeviceContext>,
@@ -183,11 +170,11 @@ pub struct AppleTvActor {
     /// Sends each status change. Commands wait on it while a connect runs.
     status_tx: watch::Sender<DeviceStatus>,
     /// A Remote or a command wants a connection. False while `Connected` only in the wait
-    /// of a [`Disconnect`].
+    /// of a [`DeviceMsg::Disconnect`].
     want: bool,
     /// The `wanted` value of the last [`DeviceEvent::Status`].
     shown_want: bool,
-    /// Delete the cache file in [`Self::stopped`]. Set by [`Stop`].
+    /// Delete the cache file in [`Self::stopped`]. Set by [`DeviceMsg::Stop`].
     remove_cache: bool,
     /// Number of reconnects scheduled since the last connect request, configuration change or
     /// stable connection. Sets the reconnect delay. Not the same as `attempt`.
@@ -198,11 +185,13 @@ pub struct AppleTvActor {
     connected_at: Option<Instant>,
     /// Incremented on each connect and disconnect. Results of older connections are ignored.
     generation: u64,
-    /// Incremented by each [`Disconnect`] and by each reconnect for a new configuration. A command
-    /// from before is not sent, unless it runs (see `run::Start::running`). A voice start from
-    /// before that has not started Siri does not start it. Shared with the Siri session futures.
+    /// Incremented by each [`DeviceMsg::Disconnect`] and by each reconnect for a new
+    /// configuration. A command from before is not sent, unless it runs (see
+    /// `run::Start::running`). A voice start from before that has not started Siri does not start
+    /// it. Shared with the Siri session futures.
     disconnects: Arc<AtomicU64>,
-    /// Set when the address, pairing or device ids change during the wait of a [`Disconnect`].
+    /// Set when the address, pairing or device ids change during the wait of a
+    /// [`DeviceMsg::Disconnect`].
     /// A connect or command in the wait then connects again with them.
     stale_config: bool,
     /// Incremented when Companion connects or closes. Results of older Companion requests are
@@ -225,9 +214,7 @@ pub struct AppleTvActor {
     seek: Option<Seek>,
     siri: Option<SiriSession>,
     /// Flags of each Siri session whose future runs, also after the actor let go of it. A
-    /// [`VoiceAbort`] finds its session here.
-    ///
-    /// [`VoiceAbort`]: crate::device::VoiceAbort
+    /// [`DeviceMsg::VoiceAbort`] finds its session here.
     siri_running: Vec<Arc<SiriFlags>>,
     /// Held while a Siri session exists on the device.
     siri_lock: Arc<tokio::sync::Mutex<()>>,
@@ -283,16 +270,16 @@ pub struct AppleTvActor {
 }
 
 impl AppleTvActor {
-    /// `key` is shared with the device manager, which uses it to tell this actor from an older
-    /// one. `events` goes to the link of the device, `configs` to the device manager.
-    pub fn new(
-        key: Arc<str>,
-        cfg: DeviceConfig,
-        cache: DeviceCache,
-        ctx: Arc<DeviceContext>,
-        events: mpsc::UnboundedSender<DeviceEvent>,
-        configs: mpsc::UnboundedSender<ConfigChanged>,
-    ) -> Self {
+    /// An actor for the values in `start`.
+    pub fn new(start: ActorStart) -> Self {
+        let ActorStart {
+            key,
+            cfg,
+            cache,
+            ctx,
+            events,
+            configs,
+        } = start;
         let mut s = Snapshot {
             name: cfg.name.clone(),
             global_volume: cfg.global_volume,
@@ -638,8 +625,8 @@ impl AppleTvActor {
     /// it does. It handles up to [`MAX_MESSAGES_IN_A_ROW`] queued messages, then polls each
     /// future and stream once and runs the callbacks of the ended futures and of each ready
     /// stream item. After a full batch the task
-    /// yields to other tasks. The loop ends after [`Stop`], or when all addresses are dropped
-    /// and no future is left.
+    /// yields to other tasks. The loop ends after [`DeviceMsg::Stop`], or when all addresses are
+    /// dropped and no future is left.
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<DeviceMsg>) {
         let mut ctx = Ctx::new();
         self.started();
@@ -693,25 +680,27 @@ impl AppleTvActor {
     /// Handle a message. A request gets its answer here.
     fn dispatch(&mut self, msg: DeviceMsg, ctx: &mut Ctx<Self>) {
         match msg {
-            DeviceMsg::Connect => self.handle(Connect, ctx),
-            DeviceMsg::Disconnect => self.handle(Disconnect, ctx),
-            DeviceMsg::SiriModeChanged => self.handle(SiriModeChanged, ctx),
-            DeviceMsg::Stop(msg) => self.handle(msg, ctx),
-            DeviceMsg::UpdateConfig(msg) => self.handle(msg, ctx),
+            DeviceMsg::Connect => self.connect_asked(ctx),
+            DeviceMsg::Disconnect => self.disconnect_asked(ctx),
+            DeviceMsg::SiriModeChanged => self.siri_mode_changed(),
+            DeviceMsg::Stop { remove_cache } => {
+                self.want = false;
+                self.remove_cache = remove_cache;
+                ctx.stop();
+            }
+            DeviceMsg::UpdateConfig(cfg) => self.update_config(cfg, ctx),
             DeviceMsg::Command(msg, reply) => {
-                let result = self.handle(msg, ctx);
-                if let Some(reply) = reply {
-                    let _ = reply.send(result);
-                }
+                let _ = reply.send(self.command(msg, ctx));
             }
             DeviceMsg::Browse(msg, reply) => {
-                let _ = reply.send(self.handle(msg, ctx));
+                let result = browse::browse(&self.s, msg.media_id.as_deref(), msg.paging);
+                let _ = reply.send(result);
             }
             DeviceMsg::VoiceStart(msg, reply) => {
-                let _ = reply.send(self.handle(msg, ctx));
+                let _ = reply.send(self.voice_start(msg, ctx));
             }
-            DeviceMsg::VoiceAbort(msg) => self.handle(msg, ctx),
-            DeviceMsg::AudioChunk(msg) => self.handle(msg, ctx),
+            DeviceMsg::VoiceAbort(token) => self.voice_abort(token),
+            DeviceMsg::AudioChunk { token, data } => self.audio_chunk(token, data),
             #[cfg(test)]
             DeviceMsg::Run(f) => f(self, ctx),
         }
@@ -734,10 +723,8 @@ impl AppleTvActor {
     }
 }
 
-impl Handler<WatchChanged> for AppleTvActor {
-    type Result = ();
-
-    fn handle(&mut self, msg: WatchChanged, ctx: &mut Ctx<Self>) {
+impl AppleTvActor {
+    fn watch_changed(&mut self, msg: WatchChanged, ctx: &mut Ctx<Self>) {
         let dirty = match msg {
             WatchChanged::NowPlaying(g) if g == self.generation => self.update_now_playing(ctx),
             WatchChanged::Volume(g) if g == self.generation => {
@@ -748,12 +735,8 @@ impl Handler<WatchChanged> for AppleTvActor {
         };
         self.emit(dirty);
     }
-}
 
-impl Handler<CompanionEvent> for AppleTvActor {
-    type Result = ();
-
-    fn handle(&mut self, msg: CompanionEvent, ctx: &mut Ctx<Self>) {
+    fn companion_event(&mut self, msg: CompanionEvent, ctx: &mut Ctx<Self>) {
         // An event of the stream can come after the close of Companion is handled. It must not
         // undo the reset in `protocol_lost`.
         if msg.companion_gen != self.companion_gen
@@ -798,12 +781,9 @@ impl Handler<CompanionEvent> for AppleTvActor {
             }
         }
     }
-}
 
-impl Handler<Connect> for AppleTvActor {
-    type Result = ();
-
-    fn handle(&mut self, _: Connect, ctx: &mut Ctx<Self>) {
+    /// See [`DeviceMsg::Connect`].
+    fn connect_asked(&mut self, ctx: &mut Ctx<Self>) {
         // A Remote wants the device, for example after it woke. An open connection can have
         // missed changes, or the Apple TV does not answer on it.
         let connected = self.status == DeviceStatus::Connected;
@@ -812,12 +792,9 @@ impl Handler<Connect> for AppleTvActor {
             self.refresh(ctx, "connect asked");
         }
     }
-}
 
-impl Handler<Disconnect> for AppleTvActor {
-    type Result = ();
-
-    fn handle(&mut self, _: Disconnect, ctx: &mut Ctx<Self>) {
+    /// See [`DeviceMsg::Disconnect`].
+    fn disconnect_asked(&mut self, ctx: &mut Ctx<Self>) {
         self.want = false;
         self.disconnects.fetch_add(1, Ordering::Relaxed);
         // The other timers stop at the end of the wait: a connect that is asked for during the
@@ -850,9 +827,7 @@ impl Handler<Disconnect> for AppleTvActor {
             },
         );
     }
-}
 
-impl AppleTvActor {
     /// Close the connection that is not wanted anymore.
     fn disconnect(&mut self, ctx: &mut Ctx<Self>) {
         self.cancel_timers(ctx);
@@ -865,12 +840,9 @@ impl AppleTvActor {
             self.set_status(DeviceStatus::Disconnected);
         }
     }
-}
 
-impl Handler<SiriModeChanged> for AppleTvActor {
-    type Result = ();
-
-    fn handle(&mut self, _: SiriModeChanged, _: &mut Ctx<Self>) {
+    /// See [`DeviceMsg::SiriModeChanged`].
+    fn siri_mode_changed(&mut self) {
         let Some(tv) = &self.tv else { return };
         // Like at connect: in MRP mode also true while MRP joins.
         let siri = siri_available(tv, self.ctx.siri_mode()) || self.joining();
@@ -879,23 +851,9 @@ impl Handler<SiriModeChanged> for AppleTvActor {
             self.emit(Dirty::CONNECTION);
         }
     }
-}
 
-impl Handler<Stop> for AppleTvActor {
-    type Result = ();
-
-    fn handle(&mut self, msg: Stop, ctx: &mut Ctx<Self>) {
-        self.want = false;
-        self.remove_cache = msg.remove_cache;
-        ctx.stop();
-    }
-}
-
-impl Handler<UpdateConfig> for AppleTvActor {
-    type Result = ();
-
-    fn handle(&mut self, msg: UpdateConfig, ctx: &mut Ctx<Self>) {
-        let cfg = msg.0;
+    /// See [`DeviceMsg::UpdateConfig`].
+    fn update_config(&mut self, cfg: DeviceConfig, ctx: &mut Ctx<Self>) {
         let reconnect = cfg.credentials != self.cfg.credentials
             || cfg.address != self.cfg.address
             || !discovery::same_ids(&cfg.known_ids, &self.cfg.known_ids);
@@ -914,13 +872,5 @@ impl Handler<UpdateConfig> for AppleTvActor {
             // The new configuration may work. The next connect request tries it.
             self.set_status(DeviceStatus::Disconnected);
         }
-    }
-}
-
-impl Handler<Browse> for AppleTvActor {
-    type Result = Result<ucr_integration::media::BrowseResult, ServiceError>;
-
-    fn handle(&mut self, msg: Browse, _: &mut Ctx<Self>) -> Self::Result {
-        browse::browse(&self.s, msg.media_id.as_deref(), msg.paging)
     }
 }

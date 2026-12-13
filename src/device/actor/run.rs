@@ -4,7 +4,6 @@
 //! Commands of the Remote: checks, the command queue, the run and the retry.
 
 use super::connect::{JoinWait, connect_ended};
-use super::ctx::Handler;
 use super::{AppleTvActor, COMMAND_MAX_WAIT, Ctx, IntoSpan, PAIRING_INVALID, SEND_AGAIN_DELAY};
 use crate::device::commands::{Call, Planner, check_listed, exec_all};
 use crate::device::state::{Dirty, Power};
@@ -54,22 +53,22 @@ const fn plan_capacity(actions: usize, repeat: usize, delay: bool) -> usize {
     }
 }
 
-impl Handler<Command> for AppleTvActor {
-    // Answered inside `handle`. A future answer can be lost when a `Stop` comes in the same
-    // mailbox run.
-    type Result = Result<(), ServiceError>;
-
+impl AppleTvActor {
     /// Starts an entity command with checked parameters. Most commands run in the background.
-    fn handle(&mut self, msg: Command, ctx: &mut Ctx<Self>) -> Self::Result {
+    // Answered when this returns. A future answer can be lost when a `Stop` comes in the same
+    // mailbox run.
+    pub(super) fn command(
+        &mut self,
+        msg: Command,
+        ctx: &mut Ctx<Self>,
+    ) -> Result<(), ServiceError> {
         let Command { kind, name, run } = msg;
         // Unlisted shuffle or repeat is answered before a connect starts.
         self.refuse_unlisted(&run)?;
         self.connect_for_command(ctx);
         self.start_run(kind, name, run, ctx)
     }
-}
 
-impl AppleTvActor {
     /// Stop the long remote runs that run or wait.
     fn stop_runs(&self) {
         self.stop.send_modify(|n| *n = n.wrapping_add(1));
@@ -100,7 +99,7 @@ impl AppleTvActor {
     /// before `exit_standby`. While a [`Disconnect`] waits for a running command, the
     /// connection is kept.
     ///
-    /// [`Disconnect`]: crate::device::Disconnect
+    /// [`Disconnect`]: crate::device::DeviceMsg::Disconnect
     pub(super) fn connect_for_command(&mut self, ctx: &mut Ctx<Self>) {
         if self.tv.is_none() && self.status == DeviceStatus::Disconnected {
             debug!("[{}] command while disconnected, connecting", self.cfg.name);
@@ -336,7 +335,7 @@ enum Skip {
     /// A [`Disconnect`] or a reconnect for a new configuration came after the command, and the
     /// command is not [`Start::running`].
     ///
-    /// [`Disconnect`]: crate::device::Disconnect
+    /// [`Disconnect`]: crate::device::DeviceMsg::Disconnect
     Disconnect,
     TooLate,
 }
@@ -376,7 +375,7 @@ struct Start {
     /// `want` decides about a second try. A command that took the command lock while connected
     /// is not skipped before its run either.
     ///
-    /// [`Disconnect`]: crate::device::Disconnect
+    /// [`Disconnect`]: crate::device::DeviceMsg::Disconnect
     running: bool,
 }
 
@@ -609,7 +608,7 @@ mod tests {
         LONG, Run, Slot, Step, command, connected_with_running_command, idle_actor, local,
         status_and_want, step, task,
     };
-    use crate::device::{Connect, DeviceAddr, Disconnect, UpdateConfig, VoiceStart, VoiceToken};
+    use crate::device::{DeviceAddr, DeviceMsg, VoiceStart, VoiceToken};
     use crate::entities::command::Library;
     use crate::test_support::until_async_within;
     use ratv::mrp::NowPlaying;
@@ -813,7 +812,7 @@ mod tests {
                 serde_json::json!({ "command": "CURSOR_UP" }),
             );
             actor.send(cmd).await.unwrap().expect("accepted");
-            actor.send(Disconnect).await.unwrap();
+            actor.send(DeviceMsg::Disconnect).await.unwrap();
             assert_eq!(
                 (DeviceStatus::Disconnected, false),
                 status_and_want(&actor).await,
@@ -852,8 +851,9 @@ mod tests {
                 "send_cmd",
                 serde_json::json!({ "command": "CURSOR_UP" }),
             );
-            actor.do_send(cmd);
-            actor.do_send(Disconnect);
+            // Queued at once. The answer is not read.
+            drop(actor.send(cmd));
+            actor.do_send(DeviceMsg::Disconnect);
             // Time for a close that must not come while the command holds the lock.
             tokio::time::sleep(Duration::from_millis(20)).await;
             assert_eq!(
@@ -910,8 +910,8 @@ mod tests {
                 serde_json::json!({ "command": "CURSOR_UP" }),
             );
             actor.send(cmd).await.unwrap().expect("accepted");
-            actor.send(Disconnect).await.unwrap();
-            actor.send(Connect).await.unwrap();
+            actor.send(DeviceMsg::Disconnect).await.unwrap();
+            actor.send(DeviceMsg::Connect).await.unwrap();
             // Without a real connection the command fails and waits to be sent again.
             actor
                 .send(Run(|act: &mut AppleTvActor| act.end_mrp_join()))
@@ -972,8 +972,8 @@ mod tests {
                 .unwrap();
             // Part of the time check: the failed command waits `SEND_AGAIN_DELAY` to be sent again.
             tokio::time::sleep(SEND_AGAIN_DELAY / 4).await;
-            actor.send(Disconnect).await.unwrap();
-            actor.send(Connect).await.unwrap();
+            actor.send(DeviceMsg::Disconnect).await.unwrap();
+            actor.send(DeviceMsg::Connect).await.unwrap();
             // Like a lost connection.
             let attempt = actor
                 .send(Run(|act: &mut AppleTvActor| {
@@ -1017,7 +1017,7 @@ mod tests {
                 serde_json::json!({ "command": "CURSOR_UP" }),
             );
             actor.send(cmd).await.unwrap().expect("accepted");
-            actor.do_send(Disconnect);
+            actor.do_send(DeviceMsg::Disconnect);
             actor.do_send(connecting());
             actor
                 .send(Run(|act: &mut AppleTvActor| {
@@ -1192,8 +1192,9 @@ mod tests {
         local(async {
             let actor = idle_actor("fast-order", None);
             joining(&actor).await;
-            actor.do_send(key());
-            actor.do_send(command(EntityKind::MediaPlayer, "play_pause", Value::Null));
+            // Queued at once. The answers are not read.
+            drop(actor.send(key()));
+            drop(actor.send(command(EntityKind::MediaPlayer, "play_pause", Value::Null)));
             // Time for a stop of the first command that must not come.
             tokio::time::sleep(SEND_AGAIN_DELAY / 4).await;
             assert_eq!(
@@ -1353,7 +1354,7 @@ mod tests {
             };
             let mut cfg = crate::config_store::tests::device();
             cfg.address = Some("192.0.2.7".parse().expect("ip"));
-            actor.send(UpdateConfig(cfg)).await.unwrap();
+            actor.send(DeviceMsg::UpdateConfig(cfg)).await.unwrap();
             let _ = step(&actor, Step::Nothing).await;
             assert_eq!(before + 1, disconnects().await.unwrap(), "older commands");
             let reasons = actor

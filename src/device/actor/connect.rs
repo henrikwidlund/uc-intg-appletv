@@ -8,7 +8,7 @@ use super::siri::siri_available;
 use super::{
     AppleTvActor, COMMAND_TIMEOUT_WINDOW, CONNECT_WAIT, CompanionEvent, Ctx, IntoSpan,
     MAX_COMMAND_TIMEOUTS, MISSING_RETRY_STEPS, MRP_JOIN_WAIT, STALL_TIMEOUT, WatchChanged, changes,
-    replace_handle, spawn_message_stream,
+    replace_handle,
 };
 use crate::config_store::DeviceConfig;
 use crate::device::state::{Dirty, Power};
@@ -262,16 +262,18 @@ impl AppleTvActor {
         }
 
         let rx = tv.now_playing();
-        let h = spawn_message_stream(
-            ctx,
+        let h = ctx.spawn_stream(
             changes(rx.clone(), WatchChanged::NowPlaying(generation)),
+            |msg, act: &mut Self, ctx| act.watch_changed(msg, ctx),
         );
         replace_handle(ctx, &mut self.timers.now_playing, h);
         self.np = Some(rx);
         // `volume()` also returns the channel of a closed MRP client.
         if let Some(rx) = tv.volume().filter(|_| tv.is_open(Protocol::Mrp)) {
-            let h =
-                spawn_message_stream(ctx, changes(rx.clone(), WatchChanged::Volume(generation)));
+            let h = ctx.spawn_stream(
+                changes(rx.clone(), WatchChanged::Volume(generation)),
+                |msg, act: &mut Self, ctx| act.watch_changed(msg, ctx),
+            );
             replace_handle(ctx, &mut self.timers.volume, h);
             self.volume = Some(rx);
         }
@@ -283,7 +285,9 @@ impl AppleTvActor {
                 companion_gen,
                 event: e.ok(),
             });
-            let h = spawn_message_stream(ctx, events);
+            let h = ctx.spawn_stream(events, |msg, act: &mut Self, ctx| {
+                act.companion_event(msg, ctx);
+            });
             replace_handle(ctx, &mut self.timers.companion, h);
             // ratv decides this once for each Companion connection.
             if !companion.refresh_checks_connection() {
@@ -505,7 +509,7 @@ impl AppleTvActor {
     /// waits for a running command: the loss is handled as that disconnect, and the entities
     /// keep their state.
     ///
-    /// [`Disconnect`]: crate::device::Disconnect
+    /// [`Disconnect`]: crate::device::DeviceMsg::Disconnect
     pub(super) fn lost_connection(&mut self, ctx: &mut Ctx<Self>) {
         if !self.want {
             self.disconnect(ctx);
@@ -580,7 +584,7 @@ impl AppleTvActor {
     /// Start a connect if none runs. A failed pairing is tried again. During the wait of a
     /// [`Disconnect`], keeps the connection.
     ///
-    /// [`Disconnect`]: crate::device::Disconnect
+    /// [`Disconnect`]: crate::device::DeviceMsg::Disconnect
     pub(super) fn start_connect(&mut self, ctx: &mut Ctx<Self>) {
         if !self.want && self.status == DeviceStatus::Connected {
             self.want_again(ctx);
@@ -605,7 +609,7 @@ impl AppleTvActor {
     /// at once, because their timer can have skipped tries in the wait. After a change of
     /// address, pairing or device ids in the wait, connects again with the new values.
     ///
-    /// [`Disconnect`]: crate::device::Disconnect
+    /// [`Disconnect`]: crate::device::DeviceMsg::Disconnect
     pub(super) fn want_again(&mut self, ctx: &mut Ctx<Self>) {
         self.want = true;
         if self.stale_config {
@@ -1107,7 +1111,7 @@ fn running_window(end: Option<Instant>, now: Instant) -> Option<Instant> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::Connect;
+    use crate::device::DeviceMsg;
     use crate::device::actor::tests::{LONG, Run, Slot, Step, idle_actor, local, step, task};
     use std::collections::VecDeque;
     use std::net::SocketAddr;
@@ -1182,7 +1186,7 @@ mod tests {
         local(async {
             let actor = idle_actor("connect-handle", None);
             let kept = || actor.send(Run(|a: &mut AppleTvActor| a.timers.connect.is_some()));
-            actor.send(Connect).await.expect("send");
+            actor.send(DeviceMsg::Connect).await.expect("send");
             assert!(kept().await.expect("send"), "connect runs");
             let _ = step(&actor, Step::Close).await;
             assert!(!kept().await.expect("send"), "close clears the handle");

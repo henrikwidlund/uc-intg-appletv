@@ -276,7 +276,7 @@ mod tests {
         result: Result<(), ServiceError>,
     ) -> Command {
         match next(actor).await {
-            DeviceMsg::Command(cmd, Some(reply)) => {
+            DeviceMsg::Command(cmd, reply) => {
                 let _ = reply.send(result);
                 cmd
             }

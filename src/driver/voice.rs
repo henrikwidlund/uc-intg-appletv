@@ -6,9 +6,9 @@
 //! Siri runs in the device actor. The handler starts the Siri session there, tells the Remote
 //! to send audio when Siri listens, sends each audio chunk to the actor, and returns when the
 //! actor ends the session. When the session is aborted, or the library drops the handler, the
-//! actor gets a [`VoiceAbort`] and ends Siri itself.
+//! actor gets a [`DeviceMsg::VoiceAbort`] and ends Siri itself.
 
-use crate::device::{AudioChunk, DEVICE_STOPPED, DeviceAddr, VoiceAbort, VoiceStart, VoiceToken};
+use crate::device::{DEVICE_STOPPED, DeviceAddr, DeviceMsg, VoiceStart, VoiceToken};
 use crate::driver::handlers::ActorAddr;
 use crate::entities::voice::{VOICE_SAMPLE_RATE, siri_audio};
 use crate::errors::ServiceError;
@@ -86,11 +86,11 @@ async fn relay(addr: &DeviceAddr, mut session: VoiceSession) -> Result<(), Voice
                 Some(data) => {
                     chunks += 1;
                     bytes += data.len();
-                    addr.do_send(AudioChunk { token, data });
+                    addr.do_send(DeviceMsg::AudioChunk { token, data });
                 }
                 None => {
                     // The end marker.
-                    addr.do_send(AudioChunk { token, data: Bytes::new() });
+                    addr.do_send(DeviceMsg::AudioChunk { token, data: Bytes::new() });
                     break;
                 }
             },
@@ -109,9 +109,9 @@ async fn relay(addr: &DeviceAddr, mut session: VoiceSession) -> Result<(), Voice
     }
 }
 
-/// Ends the Siri session on the actor with a [`VoiceAbort`] when it is dropped before the actor
-/// sent the end event of the session: at each return without that event, and when the library
-/// drops the handler at the session timeout or after an abort.
+/// Ends the Siri session on the actor with a [`DeviceMsg::VoiceAbort`] when it is dropped before
+/// the actor sent the end event of the session: at each return without that event, and when the
+/// library drops the handler at the session timeout or after an abort.
 struct SiriGuard<'a> {
     addr: &'a DeviceAddr,
     /// Session id of the Remote, for the log.
@@ -132,7 +132,7 @@ impl Drop for SiriGuard<'_> {
     fn drop(&mut self) {
         if let Some(token) = self.token {
             debug!("Siri session {} aborted ({token:?})", self.session_id);
-            self.addr.do_send(VoiceAbort { token });
+            self.addr.do_send(DeviceMsg::VoiceAbort(token));
         }
     }
 }
@@ -219,7 +219,6 @@ fn event_error(data: AssistantError) -> VoiceError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::DeviceMsg;
     use crate::test_support::{TestDriver, WAIT_LIMIT};
     use serde_json::{Value, json};
     use std::time::Duration;
@@ -252,17 +251,18 @@ mod tests {
             }
         }
 
-        async fn chunk(&mut self) -> AudioChunk {
+        /// Takes the next message, an audio chunk, and returns its token and data.
+        async fn chunk(&mut self) -> (VoiceToken, Bytes) {
             match self.next().await {
-                DeviceMsg::AudioChunk(chunk) => chunk,
+                DeviceMsg::AudioChunk { token, data } => (token, data),
                 other => panic!("not an audio chunk: {}", name(&other)),
             }
         }
 
-        /// Takes the next message, a [`VoiceAbort`], and returns its token.
+        /// Takes the next message, a [`DeviceMsg::VoiceAbort`], and returns its token.
         async fn abort(&mut self) -> VoiceToken {
             match self.next().await {
-                DeviceMsg::VoiceAbort(abort) => abort.token,
+                DeviceMsg::VoiceAbort(token) => token,
                 other => panic!("not an abort: {}", name(&other)),
             }
         }
@@ -277,7 +277,7 @@ mod tests {
         match msg {
             DeviceMsg::VoiceStart(..) => "VoiceStart",
             DeviceMsg::VoiceAbort(_) => "VoiceAbort",
-            DeviceMsg::AudioChunk(_) => "AudioChunk",
+            DeviceMsg::AudioChunk { .. } => "AudioChunk",
             _ => "another message",
         }
     }
@@ -425,9 +425,9 @@ mod tests {
         remote.voice_end(8).await.unwrap();
         // The empty chunk of the Remote is not sent: only the end marker is empty.
         for expected in [&[1_u8, 0][..], &[2, 0], &[3, 0], &[]] {
-            let chunk = actor.chunk().await;
-            assert_eq!(start.token(), chunk.token);
-            assert_eq!(expected, &chunk.data[..]);
+            let (token, data) = actor.chunk().await;
+            assert_eq!(start.token(), token);
+            assert_eq!(expected, &data[..]);
         }
 
         finished(&start);
@@ -460,7 +460,7 @@ mod tests {
         ready(&start);
         assert_eq!(("ready".into(), 2), event_type(&mut remote).await);
         remote.voice_data(2, &[1, 0]).await.unwrap();
-        assert_eq!(start.token(), actor.chunk().await.token);
+        assert_eq!(start.token(), actor.chunk().await.0);
         error(&start, AssistantErrorCode::UnexpectedError, "Timeout");
         let expected = ("UNEXPECTED_ERROR".into(), "Timeout".into());
         assert_eq!(expected, error_event(&mut remote).await);
@@ -507,7 +507,7 @@ mod tests {
         let (mut aborted, mut second) = (None, None);
         while aborted.is_none() || second.is_none() {
             match actor.next().await {
-                DeviceMsg::VoiceAbort(abort) => aborted = Some(abort.token),
+                DeviceMsg::VoiceAbort(token) => aborted = Some(token),
                 DeviceMsg::VoiceStart(start, reply) => {
                     let _ = reply.send(Ok(()));
                     second = Some(start);
@@ -525,7 +525,7 @@ mod tests {
         ready(&second);
         assert_eq!(("ready".into(), 9), event_type(&mut remote).await);
         remote.voice_end(9).await.unwrap();
-        assert!(actor.chunk().await.data.is_empty(), "the end marker");
+        assert!(actor.chunk().await.1.is_empty(), "the end marker");
         finished(&second);
         assert_eq!(("finished".into(), 9), event_type(&mut remote).await);
         stop(driver, remote).await;
@@ -562,11 +562,11 @@ mod tests {
                 ready(&start);
                 assert_eq!(("ready".into(), 4), event_type(&mut remote).await);
                 remote.voice_data(4, &[1, 0]).await.unwrap();
-                assert!(!actor.chunk().await.data.is_empty(), "{stage:?}");
+                assert!(!actor.chunk().await.1.is_empty(), "{stage:?}");
             }
             if stage == Stage::End {
                 remote.voice_end(4).await.unwrap();
-                assert!(actor.chunk().await.data.is_empty(), "{stage:?}");
+                assert!(actor.chunk().await.1.is_empty(), "{stage:?}");
             }
             remote.close().await;
             assert_eq!(start.token(), actor.abort().await, "{stage:?}");
@@ -610,7 +610,7 @@ mod tests {
         ready(&start);
         assert_eq!(("ready".into(), 4), event_type(&mut remote).await);
         remote.voice_end(4).await.unwrap();
-        assert!(actor.chunk().await.data.is_empty(), "the end marker");
+        assert!(actor.chunk().await.1.is_empty(), "the end marker");
         drop(start);
         assert_eq!(expected, error_event(&mut remote).await);
         assert!(actor.idle(), "no abort for a stopped actor");

@@ -46,13 +46,6 @@ use tokio::time::{Instant, MissedTickBehavior};
 #[derive(Debug)]
 pub(crate) struct SpawnHandle(u64);
 
-/// Handles one message type, with the actor and its context.
-pub(crate) trait Handler<M>: Sized {
-    type Result;
-
-    fn handle(&mut self, msg: M, ctx: &mut Ctx<Self>) -> Self::Result;
-}
-
 /// A future or stream of a [`Ctx`], with its callback.
 trait Entry<A> {
     /// Poll the future or stream, and run the callback for each output. `Ready` when the

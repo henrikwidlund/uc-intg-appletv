@@ -14,8 +14,8 @@
 
 use crate::config_store::{DeviceConfig, DriverSettings, SaveWait};
 use crate::device::{
-    AppleTvActor, ConfigChanged, DeviceAddr, DeviceCache, DeviceContext, DeviceEvent, DeviceMsg,
-    SiriModeChanged, Stop, UpdateConfig,
+    ActorStart, AppleTvActor, ConfigChanged, DeviceAddr, DeviceCache, DeviceContext, DeviceEvent,
+    DeviceMsg,
 };
 use crate::driver::handlers::{ActorAddr, MediaPlayerHandler, RemoteHandler, SelectHandler};
 use crate::driver::link::{DeviceLink, Entities};
@@ -35,32 +35,12 @@ use tokio::task::AbortHandle;
 use ucr_integration::entity::NoCommands;
 use ucr_integration::{DeviceConnection, DeviceHandle, Error, IntegrationHandle, Wanted};
 
-/// What a new device actor gets.
-pub struct ActorStart {
-    pub key: Arc<str>,
-    pub cfg: DeviceConfig,
-    pub cache: DeviceCache,
-    pub ctx: Arc<DeviceContext>,
-    /// To the link of the device.
-    pub events: mpsc::UnboundedSender<DeviceEvent>,
-    /// To the manager.
-    pub configs: mpsc::UnboundedSender<ConfigChanged>,
-}
-
 /// Starts a device actor and returns its address.
 pub type StartActor = Box<dyn Fn(ActorStart) -> DeviceAddr>;
 
 /// Starts an [`AppleTvActor`].
 pub fn start_apple_tv(start: ActorStart) -> DeviceAddr {
-    let ActorStart {
-        key,
-        cfg,
-        cache,
-        ctx,
-        events,
-        configs,
-    } = start;
-    AppleTvActor::new(key, cfg, cache, ctx, events, configs).start()
+    AppleTvActor::new(start).start()
 }
 
 /// One configured Apple TV.
@@ -69,7 +49,7 @@ struct Device {
     /// instance.
     key: Arc<str>,
     cfg: DeviceConfig,
-    /// Number of [`UpdateConfig`] messages sent to the current actor.
+    /// Number of [`DeviceMsg::UpdateConfig`] messages sent to the current actor.
     cfg_version: u64,
     /// The address of the current actor, for the handlers.
     actor: watch::Sender<DeviceAddr>,
@@ -81,7 +61,7 @@ struct Device {
 
 impl Device {
     /// Send `msg` to the current actor.
-    fn send(&self, msg: impl Into<DeviceMsg>) {
+    fn send(&self, msg: DeviceMsg) {
         self.actor.borrow().do_send(msg);
     }
 
@@ -89,13 +69,13 @@ impl Device {
     fn update_config(&mut self, cfg: DeviceConfig) {
         self.cfg = cfg;
         self.cfg_version += 1;
-        self.send(UpdateConfig(self.cfg.clone()));
+        self.send(DeviceMsg::UpdateConfig(self.cfg.clone()));
     }
 
     /// Stop the link and the actor.
     fn stop(&self, remove_cache: bool) {
         self.link.abort();
-        self.send(Stop { remove_cache });
+        self.send(DeviceMsg::Stop { remove_cache });
     }
 }
 
@@ -306,7 +286,7 @@ impl Manager {
         if old.siri_mode != settings.siri_mode {
             self.ctx.set_siri_mode(settings.siri_mode);
             for device in self.devices.values() {
-                device.send(SiriModeChanged);
+                device.send(DeviceMsg::SiriModeChanged);
             }
             info!("Siri mode: {}", settings.siri_mode.label());
         }
@@ -400,7 +380,7 @@ impl Manager {
         let entities = match add_entities(&handle, &cfg, &actor).await {
             Ok(entities) => entities,
             Err(e) => {
-                addr.do_send(Stop {
+                addr.do_send(DeviceMsg::Stop {
                     remove_cache: false,
                 });
                 let _ = handle.remove().await;
@@ -619,7 +599,7 @@ pub(crate) mod tests {
     use crate::config_store::device_key;
     use crate::config_store::tests::device;
     use crate::config_store::{ConfigStore, SiriMode, load_settings};
-    use crate::device::{DeviceStatus, SaveCacheNow, local};
+    use crate::device::{DeviceStatus, local, save_cache_now};
     use crate::entities::media_player::PlayerChange;
     use crate::entities::voice::VOICE_SAMPLE_RATE;
     use crate::entities::{Change, entity_name};
@@ -653,8 +633,8 @@ pub(crate) mod tests {
                     DeviceMsg::Connect => "Connect".into(),
                     DeviceMsg::Disconnect => "Disconnect".into(),
                     DeviceMsg::SiriModeChanged => "SiriModeChanged".into(),
-                    DeviceMsg::Stop(Stop { remove_cache }) => format!("Stop({remove_cache})"),
-                    DeviceMsg::UpdateConfig(UpdateConfig(cfg)) => {
+                    DeviceMsg::Stop { remove_cache } => format!("Stop({remove_cache})"),
+                    DeviceMsg::UpdateConfig(cfg) => {
                         format!("UpdateConfig({})", cfg.name)
                     }
                     DeviceMsg::Command(cmd, _) => format!("Command({})", cmd.name),
@@ -1028,7 +1008,7 @@ pub(crate) mod tests {
                 let msg = tokio::time::timeout(WAIT_LIMIT, rx.recv());
                 assert!(matches!(msg.await, Ok(Some(DeviceMsg::Connect))));
                 let msg = tokio::time::timeout(WAIT_LIMIT, rx.recv());
-                let Ok(Some(DeviceMsg::Command(_, Some(reply)))) = msg.await else {
+                let Ok(Some(DeviceMsg::Command(_, reply))) = msg.await else {
                     panic!("the command reaches the new actor");
                 };
                 let _ = reply.send(Ok(()));
@@ -1073,7 +1053,7 @@ pub(crate) mod tests {
             let cfg = device();
             let running = Running::start("remove", &[&cfg], &[], start).await;
             let actor = started.borrow()[0].clone();
-            actor.do_send(SaveCacheNow);
+            actor.do_send(save_cache_now());
             let remove = DeviceChange::Remove {
                 key: cfg.key.clone(),
             };
@@ -1110,7 +1090,7 @@ pub(crate) mod tests {
             let cfg = device();
             let running = Running::start("restore-cache", &[&cfg], &[], start).await;
             let actor = started.borrow()[0].clone();
-            actor.do_send(SaveCacheNow);
+            actor.do_send(save_cache_now());
             let restore = DeviceChange::Restore(vec![cfg.clone()]);
             running
                 .host
@@ -1394,15 +1374,15 @@ pub(crate) mod tests {
                 .await
                 .expect("begin");
             remote.voice_data(3, &[1, 0]).await.expect("data");
-            let chunk = loop {
+            let (token, data) = loop {
                 match tokio::time::timeout(WAIT_LIMIT, rx.recv()).await {
-                    Ok(Some(DeviceMsg::AudioChunk(chunk))) => break chunk,
-                    Ok(Some(DeviceMsg::Stop(_))) => {}
+                    Ok(Some(DeviceMsg::AudioChunk { token, data })) => break (token, data),
+                    Ok(Some(DeviceMsg::Stop { .. })) => {}
                     _ => panic!("the audio reaches the old actor"),
                 }
             };
-            assert_eq!(session.token(), chunk.token);
-            assert_eq!(&[1, 0][..], &chunk.data[..]);
+            assert_eq!(session.token(), token);
+            assert_eq!(&[1, 0][..], &data[..]);
             assert_eq!(Vec::<String>::new(), actors.borrow_mut()[1].messages());
             running.stop([remote]).await;
         })

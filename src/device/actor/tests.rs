@@ -7,7 +7,7 @@ use super::ctx::tests::ready_rx;
 use super::*;
 use crate::artwork::ArtworkStore;
 use crate::config_store::ConfigStore;
-use crate::device::{AudioChunk, Command, Request, VoiceAbort};
+use crate::device::{Command, Request};
 use crate::test_support::{WAIT_LIMIT, until, until_async_within};
 use ratv::mrp::PlaybackState;
 use serde_json::Value;
@@ -16,6 +16,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize};
 use tokio::sync::oneshot;
 use uc_api::intg::AssistantEvent;
+
+pub(crate) use super::playing::save_cache_now;
 
 pub(super) const LONG: Duration = Duration::from_secs(3600);
 
@@ -27,45 +29,18 @@ pub(crate) async fn local<F: Future>(test: F) -> F::Output {
     tokio::task::LocalSet::new().run_until(test).await
 }
 
-/// The message that handles `msg` and sends the result to `reply`.
-fn handled<M: Send + 'static>(
-    msg: M,
-    reply: oneshot::Sender<<AppleTvActor as Handler<M>>::Result>,
-) -> DeviceMsg
-where
-    AppleTvActor: Handler<M>,
-    <AppleTvActor as Handler<M>>::Result: Send + 'static,
-{
-    DeviceMsg::Run(Box::new(move |act, ctx| {
-        let _ = reply.send(act.handle(msg, ctx));
-    }))
+/// For any message: the answer `()` comes when the actor has handled it. A reply channel in
+/// the message gets its own answer.
+impl Request for DeviceMsg {
+    type Reply = ();
+
+    fn into_msg(self, reply: oneshot::Sender<()>) -> DeviceMsg {
+        Self::Run(Box::new(move |act, ctx| {
+            act.dispatch(self, ctx);
+            let _ = reply.send(());
+        }))
+    }
 }
-
-/// For messages without an answer: the answer comes when the actor has handled the message.
-macro_rules! handled_request {
-    ($($msg:ty),*) => {
-        $(impl Request for $msg {
-            type Reply = ();
-
-            fn into_msg(self, reply: oneshot::Sender<()>) -> DeviceMsg {
-                let msg = DeviceMsg::from(self);
-                DeviceMsg::Run(Box::new(move |act, ctx| {
-                    act.dispatch(msg, ctx);
-                    let _ = reply.send(());
-                }))
-            }
-        })*
-    };
-}
-
-handled_request!(
-    Connect,
-    Disconnect,
-    SiriModeChanged,
-    UpdateConfig,
-    VoiceAbort,
-    AudioChunk
-);
 
 #[test]
 fn device_span_only_with_debug_logs() {
@@ -186,8 +161,8 @@ async fn status_tells_whether_the_connection_is_wanted() {
         });
         actor.send(connected).await.expect("send");
         step(&actor, Step::LostConnection).await;
-        actor.send(Disconnect).await.expect("send");
-        actor.send(Disconnect).await.expect("send");
+        actor.send(DeviceMsg::Disconnect).await.expect("send");
+        actor.send(DeviceMsg::Disconnect).await.expect("send");
         let statuses: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
             .filter_map(|msg| match msg {
                 DeviceEvent::Status { status, wanted } => Some((status, wanted)),
@@ -330,14 +305,14 @@ fn new_actor(
         siri_mode: AtomicU8::new(0),
     });
     let cfg = crate::config_store::tests::device();
-    AppleTvActor::new(
-        cfg.key.as_str().into(),
+    AppleTvActor::new(ActorStart {
+        key: cfg.key.as_str().into(),
         cfg,
-        DeviceCache::default(),
+        cache: DeviceCache::default(),
         ctx,
-        link,
-        mpsc::unbounded_channel().0,
-    )
+        events: link,
+        configs: mpsc::unbounded_channel().0,
+    })
 }
 
 /// Sets the flag when it is dropped.
@@ -367,21 +342,23 @@ impl Request for Task {
     type Reply = ();
 
     fn into_msg(self, reply: oneshot::Sender<()>) -> DeviceMsg {
-        handled(self, reply)
+        DeviceMsg::Run(Box::new(move |act, ctx| {
+            act.run_task(self, ctx);
+            let _ = reply.send(());
+        }))
     }
 }
 
-impl Handler<Task> for AppleTvActor {
-    type Result = ();
-    fn handle(&mut self, msg: Task, ctx: &mut Ctx<Self>) {
+impl AppleTvActor {
+    fn run_task(&mut self, msg: Task, ctx: &mut Ctx<Self>) {
         let flag = DropFlag(msg.1);
         match msg.0 {
             Slot::NowPlaying => {
                 let stream = futures::stream::poll_fn(move |_| {
                     let _ = &flag;
-                    Poll::<Option<Connect>>::Pending
+                    Poll::<Option<()>>::Pending
                 });
-                let h = spawn_message_stream(ctx, stream);
+                let h = ctx.spawn_stream(stream, |(), _, _| {});
                 replace_handle(ctx, &mut self.timers.now_playing, h);
             }
             Slot::Missing => {
@@ -449,13 +426,14 @@ impl Request for Step {
     type Reply = bool;
 
     fn into_msg(self, reply: oneshot::Sender<bool>) -> DeviceMsg {
-        handled(self, reply)
+        DeviceMsg::Run(Box::new(move |act, ctx| {
+            let _ = reply.send(act.run_step(self, ctx));
+        }))
     }
 }
 
-impl Handler<Step> for AppleTvActor {
-    type Result = bool;
-    fn handle(&mut self, msg: Step, ctx: &mut Ctx<Self>) -> bool {
+impl AppleTvActor {
+    fn run_step(&mut self, msg: Step, ctx: &mut Ctx<Self>) -> bool {
         match msg {
             Step::Close => self.close(ctx),
             Step::CancelTimers => self.cancel_timers(ctx),
@@ -730,7 +708,7 @@ async fn loop_runs_nothing_after_stop() {
         // A pass after this message polls the entry.
         actor.send(Step::Nothing).await.expect("send");
         ready.send(()).expect("send");
-        actor.do_send(Stop {
+        actor.do_send(DeviceMsg::Stop {
             remove_cache: false,
         });
         actor.do_send(log_msg(&order, "message"));
@@ -849,7 +827,7 @@ async fn siri_mode_change_without_connection_changes_nothing() {
         // Without a connection, a new computation would give false.
         let set = actor.send(Run(|act: &mut AppleTvActor| act.s.siri = true));
         set.await.expect("send");
-        actor.send(SiriModeChanged).await.expect("send");
+        actor.send(DeviceMsg::SiriModeChanged).await.expect("send");
         let siri = actor.send(Run(|act: &mut AppleTvActor| act.s.siri));
         assert!(siri.await.expect("send"), "not changed");
     })
@@ -857,10 +835,10 @@ async fn siri_mode_change_without_connection_changes_nothing() {
 }
 
 /// A new configuration with another address.
-pub(super) fn new_address() -> UpdateConfig {
+pub(super) fn new_address() -> DeviceMsg {
     let mut cfg = crate::config_store::tests::device();
     cfg.address = Some("192.0.2.7".parse().expect("ip"));
-    UpdateConfig(cfg)
+    DeviceMsg::UpdateConfig(cfg)
 }
 
 /// A command with checked parameters, as a handler sends it. Panics on a command that the
@@ -900,7 +878,7 @@ async fn disconnect_waits_for_the_running_command() {
     local(async {
         let actor = idle_actor("disconnect-wait", None);
         let guard = connected_with_running_command(&actor).await;
-        actor.send(Disconnect).await.unwrap();
+        actor.send(DeviceMsg::Disconnect).await.unwrap();
         // Time for a close that must not come while the command runs.
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(
@@ -924,7 +902,7 @@ async fn disconnect_waits_at_most_disconnect_wait() {
     local(async {
         let actor = idle_actor("disconnect-limit", None);
         let _guard = connected_with_running_command(&actor).await;
-        actor.send(Disconnect).await.unwrap();
+        actor.send(DeviceMsg::Disconnect).await.unwrap();
         // Part of the time check: just before the end of `DISCONNECT_WAIT`.
         tokio::time::sleep(DISCONNECT_WAIT.saturating_sub(Duration::from_millis(10))).await;
         assert_eq!(DeviceStatus::Connected, status_and_want(&actor).await.0);
@@ -957,7 +935,7 @@ async fn queued_command_does_not_delay_the_disconnect() {
         // Only orders the steps: with paused time, the command waits for the lock before the
         // `Disconnect`.
         tokio::time::sleep(Duration::from_millis(10)).await;
-        actor.send(Disconnect).await.unwrap();
+        actor.send(DeviceMsg::Disconnect).await.unwrap();
         drop(guard);
         // Part of the time check: a command that runs keeps the lock for `SEND_AGAIN_DELAY`.
         tokio::time::sleep(SEND_AGAIN_DELAY / 4).await;
@@ -992,7 +970,7 @@ async fn loss_during_the_disconnect_wait_keeps_the_state() {
         );
 
         connected().await.unwrap();
-        actor.send(Disconnect).await.unwrap();
+        actor.send(DeviceMsg::Disconnect).await.unwrap();
         assert_eq!(
             (true, DeviceStatus::Connected),
             state().await.unwrap(),
@@ -1022,11 +1000,11 @@ async fn older_disconnect_wait_does_not_close() {
     local(async {
         let actor = idle_actor("disconnect-twice", None);
         let _guard = connected_with_running_command(&actor).await;
-        actor.send(Disconnect).await.unwrap();
+        actor.send(DeviceMsg::Disconnect).await.unwrap();
         // Part of the time check: the second `Disconnect` comes in the wait of the first one.
         tokio::time::sleep(DISCONNECT_WAIT / 2).await;
-        actor.send(Connect).await.unwrap();
-        actor.send(Disconnect).await.unwrap();
+        actor.send(DeviceMsg::Connect).await.unwrap();
+        actor.send(DeviceMsg::Disconnect).await.unwrap();
         // Part of the time check: the wait of the first `Disconnect` has ended, the second one
         // runs.
         tokio::time::sleep(DISCONNECT_WAIT / 2 + Duration::from_millis(10)).await;
@@ -1043,8 +1021,8 @@ async fn connect_during_the_disconnect_wait_keeps_the_connection() {
     local(async {
         let actor = idle_actor("disconnect-connect", None);
         let guard = connected_with_running_command(&actor).await;
-        actor.send(Disconnect).await.unwrap();
-        actor.send(Connect).await.unwrap();
+        actor.send(DeviceMsg::Disconnect).await.unwrap();
+        actor.send(DeviceMsg::Connect).await.unwrap();
         drop(guard);
         // Time for a close at the end of the wait that must not come.
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1061,16 +1039,16 @@ async fn config_change_during_the_disconnect_wait_reconnects_on_connect() {
     local(async {
         let actor = idle_actor("disconnect-config", None);
         let guard = connected_with_running_command(&actor).await;
-        actor.send(Disconnect).await.unwrap();
+        actor.send(DeviceMsg::Disconnect).await.unwrap();
         let mut cfg = crate::config_store::tests::device();
         cfg.address = Some("192.0.2.7".parse().expect("ip"));
-        actor.send(UpdateConfig(cfg)).await.unwrap();
+        actor.send(DeviceMsg::UpdateConfig(cfg)).await.unwrap();
         let stale = actor
             .send(Run(|act: &mut AppleTvActor| (act.status, act.stale_config)))
             .await
             .unwrap();
         assert_eq!((DeviceStatus::Connected, true), stale);
-        actor.send(Connect).await.unwrap();
+        actor.send(DeviceMsg::Connect).await.unwrap();
         drop(guard);
         // Time for a close at the end of the wait that must not come. Real time: the connect
         // does IO in this wait, and with paused time its timers could fire early.
@@ -1092,10 +1070,10 @@ async fn config_change_during_the_disconnect_wait_closes_after_it() {
     local(async {
         let actor = idle_actor("disconnect-config-close", None);
         let guard = connected_with_running_command(&actor).await;
-        actor.send(Disconnect).await.unwrap();
+        actor.send(DeviceMsg::Disconnect).await.unwrap();
         let mut cfg = crate::config_store::tests::device();
         cfg.address = Some("192.0.2.7".parse().expect("ip"));
-        actor.send(UpdateConfig(cfg)).await.unwrap();
+        actor.send(DeviceMsg::UpdateConfig(cfg)).await.unwrap();
         drop(guard);
         until_async_within(
             "the close after the wait",
@@ -1120,7 +1098,7 @@ async fn command_during_the_disconnect_wait_keeps_the_connection() {
     local(async {
         let actor = idle_actor("disconnect-command", None);
         let guard = connected_with_running_command(&actor).await;
-        actor.send(Disconnect).await.unwrap();
+        actor.send(DeviceMsg::Disconnect).await.unwrap();
         let cmd = command(
             EntityKind::Remote,
             "send_cmd",
