@@ -598,8 +598,9 @@ mod tests {
     use crate::config_store::tests::device;
     use crate::config_store::{ConfigStore, SiriMode, load_settings};
     use crate::device::{DeviceStatus, SaveCacheNow, local};
-    use crate::entities::entity_name;
+    use crate::entities::media_player::PlayerChange;
     use crate::entities::voice::VOICE_SAMPLE_RATE;
+    use crate::entities::{Change, entity_name};
     use crate::errors::ServiceError;
     use crate::setup::{AppleTvSetup, DeviceOptions, Ratv};
     use crate::test_support::{AT_ONCE, TestDriver, WAIT_LIMIT, until, until_async, until_with};
@@ -894,11 +895,10 @@ mod tests {
                 actors.borrow_mut()[1].messages() == ["Connect"]
             })
             .await;
-            let changes = json!({ "media_title": "Song" });
-            let changes = vec![(
-                EntityKind::MediaPlayer,
-                changes.as_object().cloned().expect("map"),
-            )];
+            let changes = vec![Change::MediaPlayer(PlayerChange {
+                update: Some(ucr_integration::entity::MediaPlayerUpdate::new().title("Song")),
+                ..PlayerChange::default()
+            })];
             let events = actors.borrow()[1].events.clone();
             events
                 .send(DeviceEvent::Changes { changes })

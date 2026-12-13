@@ -9,7 +9,6 @@ use crate::entities::media_player::{self, Action, SimpleCommand};
 use crate::entities::{EntityKind, entity_name};
 use crate::errors::ServiceError;
 use crate::logging::RemoteText;
-use serde_json::{Map, Value};
 use std::str::FromStr;
 use std::time::Duration;
 use uc_api::intg::IntgRemoteCommand;
@@ -84,13 +83,13 @@ pub fn entity(cfg: &DeviceConfig) -> lib::Entity<lib::Remote> {
 }
 
 /// Entity state of the remote.
-pub fn state(s: &Snapshot) -> &'static str {
+pub fn state(s: &Snapshot) -> lib::RemoteState {
     if !s.connected {
-        "UNAVAILABLE"
+        lib::RemoteState::Unavailable
     } else if s.power == Power::Off {
-        "OFF"
+        lib::RemoteState::Off
     } else {
-        "ON"
+        lib::RemoteState::On
     }
 }
 
@@ -232,19 +231,6 @@ pub fn command_name(cmd: &lib::RemoteCommand) -> &'static str {
     wire.as_ref()
 }
 
-/// Typed update from the attributes of the remote: its state. `None` without a known state.
-pub fn update(attrs: Map<String, Value>) -> Option<lib::RemoteUpdate> {
-    use lib::RemoteState as S;
-    let state = match attrs.get("state")?.as_str()? {
-        "ON" => S::On,
-        "OFF" => S::Off,
-        "UNAVAILABLE" => S::Unavailable,
-        "UNKNOWN" => S::Unknown,
-        _ => return None,
-    };
-    Some(lib::RemoteUpdate::new().state(state))
-}
-
 /// Map a command name: simple commands as they are, media player commands in lower case.
 fn map_command(command: &str) -> Result<Action, ServiceError> {
     if command.starts_with("remote.") {
@@ -291,7 +277,7 @@ fn with_hold(action: Action, hold: Duration) -> Action {
 mod tests {
     use super::*;
     use ratv::Key;
-    use serde_json::json;
+    use serde_json::{Map, Value, json};
 
     fn params(v: Value) -> Map<String, Value> {
         v.as_object().cloned().expect("object")
@@ -733,19 +719,14 @@ mod tests {
     }
 
     #[test]
-    fn typed_update_has_the_state() {
-        for (s, state) in [
-            ("ON", lib::RemoteState::On),
-            ("OFF", lib::RemoteState::Off),
-            ("UNAVAILABLE", lib::RemoteState::Unavailable),
-            ("UNKNOWN", lib::RemoteState::Unknown),
-        ] {
-            assert_eq!(
-                Some(lib::RemoteUpdate::new().state(state)),
-                update(params(json!({ "state": s })))
-            );
-        }
-        assert_eq!(None, update(params(json!({ "state": null }))));
+    fn state_follows_connection_and_power() {
+        use crate::device::state::{Power, Snapshot};
+        let mut s = Snapshot::default();
+        assert_eq!(lib::RemoteState::Unavailable, state(&s));
+        s.connected = true;
+        assert_eq!(lib::RemoteState::On, state(&s));
+        s.power = Power::Off;
+        assert_eq!(lib::RemoteState::Off, state(&s));
     }
 
     // The `#[proptest]` macro writes paths that the lint finds too long.

@@ -14,8 +14,8 @@ pub mod sensor;
 pub mod voice;
 
 use crate::device::state::{Dirty, Snapshot};
-use serde_json::{Map, Value};
 use uc_api::EntityType;
+use ucr_integration::entity as lib;
 
 /// Longest entity id that this driver makes. A rule of this driver, not a limit of the Remote.
 #[cfg(test)]
@@ -127,28 +127,29 @@ impl EntityKind {
     }
 }
 
-/// Insert the attributes of an entity that depend on the dirty groups.
-pub fn attributes(
-    s: &Snapshot,
-    kind: EntityKind,
-    dirty: Dirty,
-    now: f64,
-    out: &mut Map<String, Value>,
-) {
+/// Changed attributes of one entity. The media player change goes through the position
+/// pre-filter of the link, the others are updates of the library.
+#[derive(Debug, PartialEq)]
+pub enum Change {
+    MediaPlayer(media_player::PlayerChange),
+    Remote(lib::RemoteUpdate),
+    VoiceAssistant(lib::VoiceAssistantUpdate),
+    Select(SelectKind, lib::SelectUpdate),
+    Sensor(SensorKind, lib::SensorUpdate),
+}
+
+/// The attributes of an entity that depend on the dirty groups. `None` if none of them changed.
+pub fn change(s: &Snapshot, kind: EntityKind, dirty: Dirty, now: f64) -> Option<Change> {
     match kind {
-        EntityKind::MediaPlayer => media_player::attributes(s, dirty, now, out),
-        EntityKind::Remote => {
-            if dirty.any(Dirty::CONNECTION | Dirty::POWER) {
-                out.insert("state".into(), remote::state(s).into());
-            }
-        }
-        EntityKind::VoiceAssistant => {
-            if dirty.any(Dirty::CONNECTION) {
-                voice::attributes(s, out);
-            }
-        }
-        EntityKind::Select(k) => select::attributes(s, k, dirty, now, out),
-        EntityKind::Sensor(k) => sensor::attributes(s, k, dirty, now, out),
+        EntityKind::MediaPlayer => media_player::change(s, dirty, now).map(Change::MediaPlayer),
+        EntityKind::Remote => dirty
+            .any(Dirty::CONNECTION | Dirty::POWER)
+            .then(|| Change::Remote(remote::state(s).into())),
+        EntityKind::VoiceAssistant => dirty
+            .any(Dirty::CONNECTION)
+            .then(|| Change::VoiceAssistant(voice::state(s).into())),
+        EntityKind::Select(k) => select::update(s, k, dirty, now).map(|u| Change::Select(k, u)),
+        EntityKind::Sensor(k) => sensor::update(s, k, dirty, now).map(|u| Change::Sensor(k, u)),
     }
 }
 
@@ -197,14 +198,6 @@ pub fn entity_name(device: &str, kind: EntityKind) -> String {
     }
 }
 
-/// The texts of a list attribute, for the typed updates. Items of another type are left out.
-fn texts(items: Vec<Value>) -> impl Iterator<Item = String> {
-    items.into_iter().filter_map(|item| match item {
-        Value::String(text) => Some(text),
-        _ => None,
-    })
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -212,9 +205,9 @@ pub(crate) mod tests {
     use crate::device::state::{AppInfo, Power};
     use crate::test_support::TestDriver;
     use ratv::mrp::{MediaType, PlaybackState, RepeatMode, ShuffleMode};
-    use serde_json::json;
+    use serde_json::{Map, Value, json};
     use ucr_integration::DeviceHandle;
-    use ucr_integration::entity::{self as lib, CommandError, EntityHandle};
+    use ucr_integration::entity::{CommandError, EntityHandle};
     use ucr_integration::voice::{VoiceError, VoiceSession};
 
     /// A handler that accepts each command.
@@ -348,18 +341,22 @@ pub(crate) mod tests {
         }
     }
 
-    /// The typed attributes of the update for `kind` from `attrs`.
-    fn typed_attributes(kind: EntityKind, attrs: Map<String, Value>) -> Option<Map<String, Value>> {
+    /// The attributes that the library sends for `change`. The media player change does not go
+    /// through the position pre-filter: a position without a time is sent without a time.
+    fn wire(change: Change) -> Map<String, Value> {
         use lib::EntityKind as _;
-        match kind {
-            EntityKind::MediaPlayer => {
-                media_player::update(attrs).map(lib::MediaPlayer::attributes)
-            }
-            EntityKind::Remote => remote::update(attrs).map(lib::Remote::attributes),
-            EntityKind::VoiceAssistant => voice::update(attrs).map(lib::VoiceAssistant::attributes),
-            EntityKind::Select(_) => select::update(attrs).map(lib::Select::attributes),
-            EntityKind::Sensor(_) => sensor::update(attrs).map(lib::Sensor::attributes),
+        match change {
+            Change::MediaPlayer(c) => lib::MediaPlayer::attributes(c.into_update()),
+            Change::Remote(u) => lib::Remote::attributes(u),
+            Change::VoiceAssistant(u) => lib::VoiceAssistant::attributes(u),
+            Change::Select(_, u) => lib::Select::attributes(u),
+            Change::Sensor(_, u) => lib::Sensor::attributes(u),
         }
+    }
+
+    /// [`wire`] of the change of `kind`. Empty without a change.
+    fn build(s: &Snapshot, kind: EntityKind, dirty: Dirty, now: f64) -> Map<String, Value> {
+        change(s, kind, dirty, now).map_or_default(wire)
     }
 
     /// A snapshot with a value in each group.
@@ -402,122 +399,120 @@ pub(crate) mod tests {
         s
     }
 
-    /// The typed update of each entity has all attributes of the actor output, besides the
-    /// `null` volume, mute and position time of the media player: the library has no `null`
-    /// for them. Snapshots with values, off, and not connected.
+    /// Each entity has a change for all groups, with the state and, for selects and sensors,
+    /// all their attributes: with values, off, and not connected.
     #[test]
-    fn typed_updates_keep_the_attributes() {
+    fn each_entity_has_a_change_for_all_groups() {
         let off = Snapshot {
             power: Power::Off,
             ..full_snapshot()
         };
-        let disconnected = Snapshot::default();
         for (name, s) in [
             ("full", full_snapshot()),
             ("off", off),
-            ("disconnected", disconnected),
+            ("disconnected", Snapshot::default()),
         ] {
             for kind in EntityKind::all() {
-                let mut attrs = Map::new();
-                attributes(&s, kind, Dirty::ALL, 105.0, &mut attrs);
-                assert!(!attrs.is_empty(), "{name} {kind:?}");
-                let mut expected = attrs.clone();
-                if kind == EntityKind::MediaPlayer {
-                    expected.retain(|_, v| !v.is_null());
+                let attrs = build(&s, kind, Dirty::ALL, 105.0);
+                let keys: &[&str] = match kind {
+                    EntityKind::Select(_) => &["state", "current_option", "options"],
+                    EntityKind::Sensor(_) => &["state", "value"],
+                    _ => &["state"],
+                };
+                for key in keys {
+                    assert!(attrs.contains_key(*key), "{name} {kind:?} {key}");
                 }
-                assert_eq!(
-                    Some(expected),
-                    typed_attributes(kind, attrs),
-                    "{name} {kind:?}"
-                );
             }
         }
     }
 
-    /// Each state of the entity kinds of the library: a state of the kind keeps its text in the
-    /// typed update, another state gives no update.
+    /// The attributes of the media player for all groups, as the library sends them.
     #[test]
-    fn each_state_of_each_kind() {
-        const ALL: [&str; 8] = [
-            "ON",
-            "OFF",
-            "PLAYING",
-            "PAUSED",
-            "STANDBY",
-            "BUFFERING",
-            "UNAVAILABLE",
-            "UNKNOWN",
-        ];
-        for kind in EntityKind::all() {
-            let states: &[&str] = match kind {
-                EntityKind::MediaPlayer => &ALL,
-                EntityKind::Remote | EntityKind::VoiceAssistant => {
-                    &["ON", "OFF", "UNAVAILABLE", "UNKNOWN"]
-                }
-                EntityKind::Select(_) | EntityKind::Sensor(_) => &["ON", "UNAVAILABLE", "UNKNOWN"],
-            };
-            for state in ALL {
-                let attrs = json!({ "state": state }).as_object().cloned();
-                let attrs = attrs.expect("object");
-                let expected = states.contains(&state).then(|| attrs.clone());
-                assert_eq!(expected, typed_attributes(kind, attrs), "{kind:?} {state}");
-            }
-        }
-    }
+    fn media_player_attributes() {
+        let attrs = build(&full_snapshot(), EntityKind::MediaPlayer, Dirty::ALL, 105.0);
+        let expected = json!({
+            "state": "PLAYING",
+            "volume": 50,
+            "muted": false,
+            "media_title": "Song",
+            "media_artist": "Band",
+            "media_album": "Album",
+            "media_type": "music",
+            "media_duration": 200,
+            "media_position": 15,
+            "media_position_updated_at": "2001-01-01T00:01:45.000000+00:00",
+            "media_image_url": "http://192.0.2.1:10001/artwork/KEY/1.jpg",
+            "source_list": ["Music", "TV"],
+            "source": "Music",
+            "sound_mode_list": [],
+            "sound_mode": "",
+            "repeat": "ALL",
+            "shuffle": true,
+        });
+        assert_eq!(expected, Value::Object(attrs));
 
-    /// Items of a list attribute that are no text are left out.
-    #[test]
-    fn list_items_that_are_no_text_are_left_out() {
-        let mixed = json!(["a", 1, null, ["b"], "c"]);
-        for (kind, name) in [
-            (EntityKind::MediaPlayer, "source_list"),
-            (EntityKind::MediaPlayer, "sound_mode_list"),
-            (EntityKind::Select(SelectKind::App), "options"),
+        // Off: the media attributes are empty, the length and the position are 0.
+        let off = Snapshot {
+            power: Power::Off,
+            ..full_snapshot()
+        };
+        let attrs = build(&off, EntityKind::MediaPlayer, Dirty::ALL, 105.0);
+        for (key, value) in [
+            ("state", json!("OFF")),
+            ("media_title", json!("")),
+            ("media_artist", json!("")),
+            ("media_album", json!("")),
+            ("media_type", json!("")),
+            ("media_image_url", json!("")),
+            ("media_duration", json!(0)),
+            ("media_position", json!(0)),
         ] {
-            let attrs = json!({ name: mixed }).as_object().cloned();
-            let expected = json!({ name: ["a", "c"] }).as_object().cloned();
-            assert_eq!(
-                expected,
-                typed_attributes(kind, attrs.expect("object")),
-                "{name}"
-            );
+            assert_eq!(Some(&value), attrs.get(key), "{key}");
         }
+        assert!(!attrs.contains_key("media_position_updated_at"));
     }
 
-    /// No attributes, or only attributes that are left out, give no update.
+    /// No dirty group gives no change. Unknown volume and mute give no change: the library has
+    /// no `null` for them.
     #[test]
-    fn empty_attributes_give_no_update() {
+    fn no_change_without_attributes() {
+        let s = full_snapshot();
         for kind in EntityKind::all() {
-            assert_eq!(None, typed_attributes(kind, Map::new()), "{kind:?}");
-            let unknown = json!({ "state": "SOMETHING", "other": 1 });
-            let unknown = unknown.as_object().cloned().expect("object");
-            assert_eq!(None, typed_attributes(kind, unknown), "{kind:?}");
+            assert_eq!(None, change(&s, kind, Dirty::NONE, 0.0), "{kind:?}");
         }
-        let nulls = json!({ "volume": null, "muted": null, "media_position_updated_at": null });
-        let nulls = nulls.as_object().cloned().expect("object");
-        assert_eq!(None, media_player::update(nulls));
+        let unknown = Snapshot {
+            volume_level: None,
+            muted: None,
+            ..full_snapshot()
+        };
+        assert_eq!(
+            None,
+            change(&unknown, EntityKind::MediaPlayer, Dirty::VOLUME, 0.0)
+        );
     }
 
     /// A sensor without a value reports "no value". A select with no options reports an empty
     /// list and an empty current option.
     #[test]
     fn sensor_without_value_and_select_without_options() {
-        let attrs = |v: Value| v.as_object().cloned().expect("object");
+        let s = Snapshot::default();
+        let volume = SensorKind::VolumeControl;
         assert_eq!(
-            Some(lib::SensorUpdate::new().no_value()),
-            sensor::update(attrs(json!({ "value": null })))
+            Some(Change::Sensor(volume, lib::SensorUpdate::new().no_value())),
+            change(&s, EntityKind::Sensor(volume), Dirty::VOLUME, 0.0)
         );
+        let genre = SensorKind::Genre;
         assert_eq!(
-            Some(lib::SensorUpdate::new().value("")),
-            sensor::update(attrs(json!({ "value": "" })))
+            Some(Change::Sensor(genre, lib::SensorUpdate::new().value(""))),
+            change(&s, EntityKind::Sensor(genre), Dirty::METADATA, 0.0)
         );
+        let speed = SelectKind::PlaybackSpeed;
+        let expected = lib::SelectUpdate::new()
+            .current_option("")
+            .options(Vec::<String>::new());
         assert_eq!(
-            Some(
-                lib::SelectUpdate::new()
-                    .options(Vec::<String>::new())
-                    .current_option("")
-            ),
-            select::update(attrs(json!({ "options": [], "current_option": "" })))
+            Some(Change::Select(speed, expected)),
+            change(&s, EntityKind::Select(speed), Dirty::RATES, 0.0)
         );
     }
 
@@ -558,11 +553,6 @@ pub(crate) mod tests {
             connected: true,
             ..Snapshot::default()
         };
-        let build = |kind, dirty| {
-            let mut out = Map::new();
-            attributes(&s, kind, dirty, 0.0, &mut out);
-            out
-        };
         // All groups besides `CONNECTION` and `POWER`.
         let groups = [
             Dirty::PLAYBACK,
@@ -585,23 +575,32 @@ pub(crate) mod tests {
             Dirty::DURATION,
         ];
         for group in groups {
-            assert!(build(EntityKind::Remote, group).is_empty());
-            assert!(build(EntityKind::VoiceAssistant, group).is_empty());
+            assert_eq!(None, change(&s, EntityKind::Remote, group, 0.0));
+            assert_eq!(None, change(&s, EntityKind::VoiceAssistant, group, 0.0));
         }
-        assert!(build(EntityKind::Remote, Dirty::NONE).is_empty());
-        assert!(build(EntityKind::VoiceAssistant, Dirty::NONE).is_empty());
-        assert!(build(EntityKind::VoiceAssistant, Dirty::POWER).is_empty());
+        assert_eq!(None, change(&s, EntityKind::Remote, Dirty::NONE, 0.0));
+        assert_eq!(
+            None,
+            change(&s, EntityKind::VoiceAssistant, Dirty::NONE, 0.0)
+        );
+        assert_eq!(
+            None,
+            change(&s, EntityKind::VoiceAssistant, Dirty::POWER, 0.0)
+        );
 
         for dirty in [Dirty::CONNECTION, Dirty::POWER, Dirty::ALL] {
-            let out = build(EntityKind::Remote, dirty);
-            assert_eq!(Some(&Value::from("ON")), out.get("state"));
-            assert_eq!(1, out.len());
+            let expected = lib::RemoteUpdate::new().state(lib::RemoteState::On);
+            assert_eq!(
+                Some(Change::Remote(expected)),
+                change(&s, EntityKind::Remote, dirty, 0.0)
+            );
         }
         for dirty in [Dirty::CONNECTION, Dirty::ALL] {
-            let mut expected = Map::new();
-            voice::attributes(&s, &mut expected);
-            assert!(!expected.is_empty());
-            assert_eq!(expected, build(EntityKind::VoiceAssistant, dirty));
+            let expected = lib::VoiceAssistantUpdate::new().state(lib::VoiceAssistantState::Off);
+            assert_eq!(
+                Some(Change::VoiceAssistant(expected)),
+                change(&s, EntityKind::VoiceAssistant, dirty, 0.0)
+            );
         }
     }
 

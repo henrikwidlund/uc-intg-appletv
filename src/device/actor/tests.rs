@@ -120,10 +120,12 @@ async fn alloc_position_emit() {
             }))
             .await
             .expect("send");
-        // The list of changes with the media player attributes and the time text: 6 blocks,
-        // 914 bytes. Without the reads, the channel adds a block of about 4 KB per 32 sends.
+        // The list of changes: 1 block with room for 4 changes, 320 bytes. The media player
+        // change has no update of the library: the link builds it when it sends the pair. The
+        // mean is rounded up, so a rare small block counts as 1 more. Without the reads, the
+        // channel adds a block of about 4 KB per 32 sends.
         assert!(
-            (1..=6).contains(&allocs.blocks) && allocs.bytes <= 950,
+            (1..=2).contains(&allocs.blocks) && allocs.bytes <= 350,
             "{allocs:?}"
         );
     })

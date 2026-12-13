@@ -34,7 +34,6 @@ use ratv::companion::Event;
 use ratv::mrp::{NowPlaying, Volume};
 use ratv::{AppleTv, Endpoints, Protocol};
 use serde::{Deserialize, Serialize};
-use serde_json::Map;
 use siri::{SiriDrop, SiriFlags, SiriSession, siri_available};
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -380,11 +379,7 @@ impl AppleTvActor {
             return;
         }
         let changes: Vec<_> = EntityKind::all()
-            .filter_map(|kind| {
-                let mut attrs = Map::new();
-                entities::attributes(&self.s, kind, dirty, now, &mut attrs);
-                (!attrs.is_empty()).then_some((kind, attrs))
-            })
+            .filter_map(|kind| entities::change(&self.s, kind, dirty, now))
             .collect();
         if !changes.is_empty() {
             let _ = self.events.send(DeviceEvent::Changes { changes });

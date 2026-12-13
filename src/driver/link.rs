@@ -8,26 +8,21 @@
 //! - The device is not wanted after a [`Connect`] of the link ([`Wanted::wait_for`] `false`):
 //!   the actor gets [`Disconnect`]. The link waits for the value, not for a change, so a short
 //!   wake that ends while the link handles an event is not missed.
-//! - [`DeviceEvent::Changes`]: the attributes go through the position pre-filter (media player)
-//!   and the converters to [`EntityHandle::update`].
+//! - [`DeviceEvent::Changes`]: the updates go to [`EntityHandle::update`], the one of the media
+//!   player through the position pre-filter.
 //! - [`DeviceEvent::Status`]: [`DeviceHandle::set_connection`], see [`connection`]. A new
 //!   connection is shown after the next changes of the device, see [`CONNECTED_HOLD`].
 
 use crate::device::{Connect, DeviceAddr, DeviceEvent, DeviceStatus, Disconnect};
 use crate::driver::position::PositionFilter;
-use crate::entities::{
-    EntityKind, SelectKind, SensorKind, media_player, remote, select, sensor, voice,
-};
+use crate::entities::{Change, SelectKind, SensorKind};
 use futures::FutureExt;
 use log::debug;
-use serde_json::{Map, Value};
 use std::time::Duration;
 use strum::VariantArray;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
-use ucr_integration::entity::{
-    EntityHandle, EntityKind as LibKind, MediaPlayer, Remote, Select, Sensor, VoiceAssistant,
-};
+use ucr_integration::entity::{EntityHandle, MediaPlayer, Remote, Select, Sensor, VoiceAssistant};
 use ucr_integration::{DeviceConnection, DeviceHandle, Error, Wanted};
 
 /// Longest wait after [`DeviceStatus::Connected`] for the next changes of the device. The
@@ -194,8 +189,8 @@ impl DeviceLink {
     ) -> Result<(), Error> {
         match event {
             DeviceEvent::Changes { changes } => {
-                for (kind, attrs) in changes {
-                    self.update(kind, attrs).await?;
+                for change in changes {
+                    self.update(change).await?;
                 }
                 if *holding == Hold::Waiting {
                     *holding = Hold::Changed;
@@ -214,34 +209,19 @@ impl DeviceLink {
         Ok(())
     }
 
-    /// Report the attributes of one entity to the library.
-    async fn update(
-        &mut self,
-        kind: EntityKind,
-        mut attrs: Map<String, Value>,
-    ) -> Result<(), Error> {
+    /// Report the change of one entity to the library.
+    async fn update(&mut self, change: Change) -> Result<(), Error> {
         let e = &self.entities;
-        match kind {
-            EntityKind::MediaPlayer => {
-                self.position.apply(&mut attrs);
-                report(&e.media_player, media_player::update(attrs)).await
-            }
-            EntityKind::Remote => report(&e.remote, remote::update(attrs)).await,
-            EntityKind::VoiceAssistant => report(&e.voice, voice::update(attrs)).await,
-            EntityKind::Select(k) => report(&e.selects[k as usize], select::update(attrs)).await,
-            EntityKind::Sensor(k) => report(&e.sensors[k as usize], sensor::update(attrs)).await,
+        match change {
+            Change::MediaPlayer(change) => match self.position.apply(change) {
+                Some(update) => e.media_player.update(update).await,
+                None => Ok(()),
+            },
+            Change::Remote(update) => e.remote.update(update).await,
+            Change::VoiceAssistant(update) => e.voice.update(update).await,
+            Change::Select(k, update) => e.selects[k as usize].update(update).await,
+            Change::Sensor(k, update) => e.sensors[k as usize].update(update).await,
         }
-    }
-}
-
-/// Report `update` of an entity, if there is one.
-async fn report<K: LibKind>(
-    entity: &EntityHandle<K>,
-    update: Option<K::Update>,
-) -> Result<(), Error> {
-    match update {
-        Some(update) => entity.update(update).await,
-        None => Ok(()),
     }
 }
 
@@ -250,9 +230,14 @@ mod tests {
     use super::*;
     use crate::config_store::DeviceConfig;
     use crate::device::DeviceMsg;
+    use crate::entities::media_player::{PlayerChange, Position};
+    use crate::entities::{EntityKind, media_player, remote, select, sensor, voice};
     use crate::test_support::{TestDriver, WAIT_LIMIT, until};
-    use serde_json::json;
-    use ucr_integration::entity::{CommandError, NoCommands};
+    use serde_json::{Value, json};
+    use ucr_integration::entity::{
+        CommandError, EntityKind as LibKind, MediaPlayerState as S, MediaPlayerUpdate, NoCommands,
+        RemoteState, SelectUpdate, SensorUpdate, VoiceAssistantState,
+    };
     use ucr_integration::voice::{VoiceError, VoiceSession};
     use ucr_integration_testing::RemoteSimulator;
 
@@ -372,15 +357,15 @@ mod tests {
         }
 
         /// Changes of the media player.
-        fn player(&self, attrs: Value) {
-            self.changes(EntityKind::MediaPlayer, attrs);
+        fn player(&self, change: PlayerChange) {
+            self.change(Change::MediaPlayer(change));
         }
 
-        /// Changes of the entity `kind`.
-        fn changes(&self, kind: EntityKind, attrs: Value) {
-            let attrs = attrs.as_object().cloned().expect("object");
-            let changes = vec![(kind, attrs)];
-            self.send(DeviceEvent::Changes { changes });
+        /// A change of one entity.
+        fn change(&self, change: Change) {
+            self.send(DeviceEvent::Changes {
+                changes: vec![change],
+            });
         }
 
         /// Waits until the link has ended.
@@ -444,6 +429,27 @@ mod tests {
 
     fn device() -> DeviceConfig {
         crate::config_store::tests::device()
+    }
+
+    /// A change of the media player state.
+    fn with_state(state: S) -> PlayerChange {
+        PlayerChange {
+            state: Some(state),
+            ..PlayerChange::default()
+        }
+    }
+
+    /// A change of other attributes of the media player.
+    fn with(update: MediaPlayerUpdate) -> PlayerChange {
+        PlayerChange {
+            update: Some(update),
+            ..PlayerChange::default()
+        }
+    }
+
+    /// A change of the media title.
+    fn with_title(title: &str) -> PlayerChange {
+        with(MediaPlayerUpdate::new().title(title))
     }
 
     #[test]
@@ -525,7 +531,7 @@ mod tests {
         let player = EntityKind::MediaPlayer.entity_id(&cfg.key);
         subscribe(&mut remote, &[&player]).await;
         assert_eq!("Connect", link.actor.next().await);
-        link.player(json!({ "state": "PLAYING" }));
+        link.player(with_state(S::Playing));
         assert_eq!("PLAYING", state(&mut remote, &player).await);
         link.status(DeviceStatus::AuthError, true);
         assert_eq!("UNAVAILABLE", state(&mut remote, &player).await);
@@ -546,12 +552,12 @@ mod tests {
         let player = EntityKind::MediaPlayer.entity_id(&cfg.key);
         subscribe(&mut remote, &[&player]).await;
         link.status(DeviceStatus::Connected, true);
-        link.player(json!({ "state": "PLAYING" }));
+        link.player(with_state(S::Playing));
         assert_eq!("PLAYING", state(&mut remote, &player).await);
         link.status(DeviceStatus::Connecting, true);
         link.status(DeviceStatus::Disconnected, false);
         // The next change of the player is this title: no state came before it.
-        link.player(json!({ "media_title": "Song" }));
+        link.player(with_title("Song"));
         assert_eq!(
             json!({ "media_title": "Song" }),
             change(&mut remote, &player).await
@@ -583,16 +589,16 @@ mod tests {
         let mut remote = driver.remote().await;
         let player = EntityKind::MediaPlayer.entity_id(&cfg.key);
         subscribe(&mut remote, &[&player]).await;
-        link.player(json!({ "state": "PAUSED" }));
+        link.player(with_state(S::Paused));
         assert_eq!("PAUSED", state(&mut remote, &player).await);
         link.status(DeviceStatus::Disconnected, true);
         assert_eq!("UNAVAILABLE", state(&mut remote, &player).await);
 
         link.status(DeviceStatus::Connected, true);
-        link.player(json!({ "state": "PLAYING" }));
+        link.player(with_state(S::Playing));
         assert_eq!("PLAYING", state(&mut remote, &player).await);
         // The next change of the player is this title: the state came once.
-        link.player(json!({ "media_title": "Song" }));
+        link.player(with_title("Song"));
         assert_eq!(
             json!({ "media_title": "Song" }),
             change(&mut remote, &player).await
@@ -601,16 +607,16 @@ mod tests {
         // Changes that are queued together are all applied before the connection is shown: the
         // actor can send a power change just before the changes of the connection.
         // The test sends them before the link runs: the test runtime has one thread.
-        link.player(json!({ "state": "PAUSED" }));
+        link.player(with_state(S::Paused));
         assert_eq!("PAUSED", state(&mut remote, &player).await);
         link.status(DeviceStatus::Disconnected, true);
         assert_eq!("UNAVAILABLE", state(&mut remote, &player).await);
         link.status(DeviceStatus::Connected, true);
-        link.player(json!({ "media_artist": "Band" }));
-        link.player(json!({ "state": "PLAYING" }));
+        link.player(with(MediaPlayerUpdate::new().artist("Band")));
+        link.player(with_state(S::Playing));
         assert_eq!("PLAYING", state(&mut remote, &player).await);
         // The next change of the player is this title: the state came once.
-        link.player(json!({ "media_title": "Other song" }));
+        link.player(with_title("Other song"));
         assert_eq!(
             json!({ "media_title": "Other song" }),
             change(&mut remote, &player).await
@@ -623,7 +629,7 @@ mod tests {
         link.status(DeviceStatus::Disconnected, true);
         // Time for a connected state that must not come after the hold.
         tokio::time::sleep(CONNECTED_HOLD + QUIET).await;
-        link.player(json!({ "media_title": "Other" }));
+        link.player(with_title("Other"));
         assert_eq!(
             json!({ "media_title": "Other" }),
             change(&mut remote, &player).await
@@ -704,12 +710,15 @@ mod tests {
         let mut remote = driver.remote().await;
         let player = EntityKind::MediaPlayer.entity_id(&cfg.key);
         subscribe(&mut remote, &[&player]).await;
-        link.player(json!({
-            "state": "PLAYING",
-            "media_position": 10,
-            "media_duration": 300,
-            "media_position_updated_at": null,
-        }));
+        link.player(PlayerChange {
+            state: Some(S::Playing),
+            duration: Some(300),
+            position: Some(Position {
+                seconds: 10,
+                at: None,
+            }),
+            ..PlayerChange::default()
+        });
         let first = change(&mut remote, &player).await;
         assert_eq!(json!(10), first["media_position"], "{first}");
         let time: jiff::Timestamp = first["media_position_updated_at"]
@@ -720,13 +729,16 @@ mod tests {
         let later = time
             .checked_add(jiff::SignedDuration::from_secs(1))
             .expect("time");
-        link.player(json!({
-            "media_position": 11,
-            "media_position_updated_at": media_player::position_text(later),
-        }));
+        link.player(PlayerChange {
+            position: Some(Position {
+                seconds: 11,
+                at: Some(later),
+            }),
+            ..PlayerChange::default()
+        });
         // The next change of the player is this title: the pair with the same start was taken
         // out.
-        link.player(json!({ "media_title": "Song" }));
+        link.player(with_title("Song"));
         assert_eq!(
             json!({ "media_title": "Song" }),
             change(&mut remote, &player).await
@@ -740,21 +752,21 @@ mod tests {
         let cfg = device();
         let (driver, mut link) = linked(&cfg).await;
         let mut remote = driver.remote().await;
-        let kind = EntityKind::Sensor(SensorKind::Genre);
-        let sensor = kind.entity_id(&cfg.key);
+        let sensor = EntityKind::Sensor(SensorKind::Genre).entity_id(&cfg.key);
         let select = EntityKind::Select(SelectKind::Repeat).entity_id(&cfg.key);
         let remote_id = EntityKind::Remote.entity_id(&cfg.key);
         let voice_id = EntityKind::VoiceAssistant.entity_id(&cfg.key);
         subscribe(&mut remote, &[&sensor, &select, &remote_id, &voice_id]).await;
         assert_eq!("Connect", link.actor.next().await);
-        link.changes(kind, json!({ "value": "Jazz" }));
+        let genre = SensorUpdate::new().value("Jazz");
+        link.change(Change::Sensor(SensorKind::Genre, genre));
         assert_eq!("Jazz", change(&mut remote, &sensor).await["value"]);
-        let select_kind = EntityKind::Select(SelectKind::Repeat);
-        link.changes(select_kind, json!({ "current_option": "All" }));
+        let all = SelectUpdate::new().current_option("All");
+        link.change(Change::Select(SelectKind::Repeat, all));
         assert_eq!("All", change(&mut remote, &select).await["current_option"]);
-        link.changes(EntityKind::Remote, json!({ "state": "ON" }));
+        link.change(Change::Remote(RemoteState::On.into()));
         assert_eq!("ON", state(&mut remote, &remote_id).await);
-        link.changes(EntityKind::VoiceAssistant, json!({ "state": "OFF" }));
+        link.change(Change::VoiceAssistant(VoiceAssistantState::Off.into()));
         assert_eq!("OFF", state(&mut remote, &voice_id).await);
         assert!(link.actor.idle());
         stop(driver, [remote]).await;

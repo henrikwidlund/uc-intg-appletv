@@ -15,11 +15,10 @@ pub use actor::{AppleTvActor, DeviceCache};
 
 use crate::artwork::ArtworkStore;
 use crate::config_store::{ConfigStore, DeviceConfig, SiriMode};
-use crate::entities::EntityKind;
 use crate::entities::remote::RemoteRun;
+use crate::entities::{Change, EntityKind};
 use crate::errors::ServiceError;
 use bytes::Bytes;
-use serde_json::{Map, Value};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -81,9 +80,7 @@ pub enum DeviceStatus {
 #[derive(Debug)]
 pub enum DeviceEvent {
     /// Attributes that might have changed, per entity.
-    Changes {
-        changes: Vec<(EntityKind, Map<String, Value>)>,
-    },
+    Changes { changes: Vec<Change> },
     /// The connection status changed. Also sent when the status stays
     /// [`DeviceStatus::Disconnected`] and `wanted` changes: a disconnect was asked for after the
     /// connection was lost.

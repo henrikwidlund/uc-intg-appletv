@@ -6,13 +6,12 @@
 use crate::config_store::DeviceConfig;
 use crate::device::state::{Dirty, Snapshot};
 use crate::entities::media_player::{SelectOp, current_app};
-use crate::entities::{EntityKind, SelectKind, entity_name, texts};
+use crate::entities::{EntityKind, SelectKind, entity_name};
 use crate::errors::ServiceError;
 use ratv::mrp::{
     LanguageOption, QueueItem, RepeatMode, ShuffleMode, SubtitleState, language_index, same_rate,
     subtitle_state,
 };
-use serde_json::{Map, Value, json};
 use std::borrow::Cow;
 use uc_api::SelectCommand;
 use ucr_integration::entity as lib;
@@ -77,38 +76,38 @@ const fn list_groups(kind: SelectKind) -> Dirty {
     }
 }
 
-/// Insert the attributes of a select if one of its groups is dirty.
-pub fn attributes(
-    s: &Snapshot,
-    kind: SelectKind,
-    dirty: Dirty,
-    now: f64,
-    out: &mut Map<String, Value>,
-) {
-    if dirty.any(Dirty::CONNECTION) {
-        out.insert(
-            "state".into(),
-            if s.connected { "ON" } else { "UNAVAILABLE" }.into(),
-        );
-    }
+/// The attributes of a select whose groups are dirty. `None` if none of them changed.
+pub fn update(s: &Snapshot, kind: SelectKind, dirty: Dirty, now: f64) -> Option<lib::SelectUpdate> {
     if !dirty.any(dirty_groups(kind) | Dirty::CONNECTION) {
-        return;
+        return None;
+    }
+    let mut update = lib::SelectUpdate::new();
+    if dirty.any(Dirty::CONNECTION) {
+        update = update.state(state(s));
     }
     // Only the current option changed. The list is not built.
     if !dirty.any(list_groups(kind) | Dirty::CONNECTION) {
-        out.insert(
-            "current_option".into(),
-            current(s, kind, now).unwrap_or_default().into(),
-        );
-        return;
+        return Some(update.current_option(current(s, kind, now).unwrap_or_default()));
     }
     let options = options(s, kind);
     let current = match kind {
         SelectKind::Chapter => s.current_chapter(now).and_then(|i| options.get(i).cloned()),
         _ => current(s, kind, now),
     };
-    out.insert("current_option".into(), current.unwrap_or_default().into());
-    out.insert("options".into(), json!(options));
+    Some(
+        update
+            .current_option(current.unwrap_or_default())
+            .options(options),
+    )
+}
+
+/// Entity state of a select: ON when connected.
+const fn state(s: &Snapshot) -> lib::SelectState {
+    if s.connected {
+        lib::SelectState::On
+    } else {
+        lib::SelectState::Unavailable
+    }
 }
 
 /// Option names of a select.
@@ -221,29 +220,6 @@ pub fn command_name(cmd: &lib::SelectCommand) -> &'static str {
         _ => return "unknown",
     };
     wire.as_ref()
-}
-
-/// Typed update from the attributes of [`attributes`]. Unknown attributes and values that do not
-/// fit are left out. `None` if nothing is left.
-pub fn update(attrs: Map<String, Value>) -> Option<lib::SelectUpdate> {
-    use lib::SelectState as S;
-    let mut update = lib::SelectUpdate::new();
-    let mut any = false;
-    for (key, value) in attrs {
-        update = match (key.as_str(), value) {
-            ("state", Value::String(state)) => match state.as_str() {
-                "ON" => update.state(S::On),
-                "UNAVAILABLE" => update.state(S::Unavailable),
-                "UNKNOWN" => update.state(S::Unknown),
-                _ => continue,
-            },
-            ("current_option", Value::String(option)) => update.current_option(option),
-            ("options", Value::Array(items)) => update.options(texts(items)),
-            _ => continue,
-        };
-        any = true;
-    }
-    any.then_some(update)
 }
 
 /// Index of the option to select.
@@ -433,6 +409,7 @@ fn nth_unique<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{Value, json};
 
     fn opts(names: &[&'static str]) -> Vec<Cow<'static, str>> {
         names.iter().map(|n| Cow::Borrowed(*n)).collect()
@@ -654,19 +631,16 @@ mod tests {
             chapters: vec![chapter(0.0), chapter(60.0)],
             ..Snapshot::default()
         };
-        let mut out = Map::new();
-        attributes(&s, SelectKind::Chapter, Dirty::POSITION, 0.0, &mut out);
-        assert!(out.is_empty());
-
-        let mut out = Map::new();
-        attributes(&s, SelectKind::Chapter, Dirty::CHAPTER, 0.0, &mut out);
-        assert_eq!(None, out.get("options"));
-        assert_eq!(Some(&json!("Chapter 2")), out.get("current_option"));
-
-        let mut out = Map::new();
-        attributes(&s, SelectKind::Chapter, Dirty::CHAPTERS, 0.0, &mut out);
-        assert_eq!(Some(&json!(["Chapter 1", "Chapter 2"])), out.get("options"));
-        assert_eq!(Some(&json!("Chapter 2")), out.get("current_option"));
+        let kind = SelectKind::Chapter;
+        assert_eq!(None, update(&s, kind, Dirty::POSITION, 0.0));
+        assert_eq!(
+            Some(lib::SelectUpdate::new().current_option("Chapter 2")),
+            update(&s, kind, Dirty::CHAPTER, 0.0)
+        );
+        let expected = lib::SelectUpdate::new()
+            .current_option("Chapter 2")
+            .options(["Chapter 1", "Chapter 2"]);
+        assert_eq!(Some(expected), update(&s, kind, Dirty::CHAPTERS, 0.0));
     }
 
     #[test]
@@ -676,14 +650,15 @@ mod tests {
             rate: Some(2.0),
             ..Snapshot::default()
         };
-        let mut out = Map::new();
-        attributes(&s, SelectKind::PlaybackSpeed, Dirty::RATE, 0.0, &mut out);
-        assert_eq!(None, out.get("options"));
-        assert!(out.contains_key("current_option"));
-
-        let mut out = Map::new();
-        attributes(&s, SelectKind::PlaybackSpeed, Dirty::RATES, 0.0, &mut out);
-        assert!(out.contains_key("options"));
+        let kind = SelectKind::PlaybackSpeed;
+        assert_eq!(
+            Some(lib::SelectUpdate::new().current_option("2x")),
+            update(&s, kind, Dirty::RATE, 0.0)
+        );
+        let expected = lib::SelectUpdate::new()
+            .current_option("2x")
+            .options(["1x", "2x"]);
+        assert_eq!(Some(expected), update(&s, kind, Dirty::RATES, 0.0));
     }
 
     #[test]
@@ -692,10 +667,11 @@ mod tests {
             rate: Some(1.0),
             ..Snapshot::default()
         };
-        let mut out = Map::new();
-        attributes(&s, SelectKind::PlaybackSpeed, Dirty::RATES, 0.0, &mut out);
-        assert_eq!(Some(&json!([])), out.get("options"));
-        assert_eq!(Some(&json!("")), out.get("current_option"));
+        let expected = lib::SelectUpdate::new()
+            .current_option("")
+            .options(Vec::<String>::new());
+        let kind = SelectKind::PlaybackSpeed;
+        assert_eq!(Some(expected), update(&s, kind, Dirty::RATES, 0.0));
 
         // A live rate near a supported rate gets the name of that option.
         let s = Snapshot {
@@ -703,9 +679,10 @@ mod tests {
             supported_rates: vec![1.0, 2.0],
             ..Snapshot::default()
         };
-        let mut out = Map::new();
-        attributes(&s, SelectKind::PlaybackSpeed, Dirty::RATES, 0.0, &mut out);
-        assert_eq!(Some(&json!("1x")), out.get("current_option"));
+        let expected = lib::SelectUpdate::new()
+            .current_option("1x")
+            .options(["1x", "2x"]);
+        assert_eq!(Some(expected), update(&s, kind, Dirty::RATES, 0.0));
     }
 
     #[test]
@@ -1028,14 +1005,24 @@ mod tests {
         }
     }
 
+    /// The state comes with a connection change, also without a change of the options.
     #[test]
-    fn typed_update_of_a_select() {
-        let attrs = json!({ "state": "ON", "current_option": "b", "options": ["a", "b"] });
-        let attrs = attrs.as_object().cloned().expect("object");
+    fn state_follows_the_connection() {
+        let mut s = Snapshot::default();
+        let kind = SelectKind::Shuffle;
+        assert_eq!(None, update(&s, kind, Dirty::NONE, 0.0));
+        assert_eq!(None, update(&s, kind, Dirty::POWER, 0.0));
+        let expected = lib::SelectUpdate::new()
+            .state(lib::SelectState::Unavailable)
+            .current_option("")
+            .options(["Off", "Songs", "Albums"]);
+        assert_eq!(Some(expected), update(&s, kind, Dirty::CONNECTION, 0.0));
+        s.connected = true;
+        s.shuffle = Some(ShuffleMode::Songs);
         let expected = lib::SelectUpdate::new()
             .state(lib::SelectState::On)
-            .current_option("b")
-            .options(["a", "b"]);
-        assert_eq!(Some(expected), update(attrs));
+            .current_option("Songs")
+            .options(["Off", "Songs", "Albums"]);
+        assert_eq!(Some(expected), update(&s, kind, Dirty::CONNECTION, 0.0));
     }
 }
