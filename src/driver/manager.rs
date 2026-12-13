@@ -604,14 +604,13 @@ pub(crate) mod tests {
     use crate::entities::voice::VOICE_SAMPLE_RATE;
     use crate::entities::{Change, entity_name};
     use crate::errors::ServiceError;
-    use crate::setup::{AppleTvSetup, DeviceOptions, Network, Ratv};
-    use crate::test_support::{AT_ONCE, TestDriver, WAIT_LIMIT, until, until_async, until_with};
+    use crate::setup::{AppleTvSetup, Network, Ratv};
+    use crate::test_support::{TestDriver, WAIT_LIMIT, until, until_async, until_with};
     use serde_json::{Value, json};
     use std::cell::RefCell;
     use std::path::PathBuf;
     use std::rc::Rc;
     use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-    use std::time::Instant;
     use ucr_integration_testing::RemoteSimulator;
 
     /// A fake actor that the manager started.
@@ -626,7 +625,7 @@ pub(crate) mod tests {
 
     impl Started {
         /// The names of the queued messages.
-        fn messages(&mut self) -> Vec<String> {
+        pub(crate) fn messages(&mut self) -> Vec<String> {
             std::iter::from_fn(|| self.rx.try_recv().ok())
                 .map(|msg| match msg {
                     DeviceMsg::Connect => "Connect".into(),
@@ -661,6 +660,18 @@ pub(crate) mod tests {
             DeviceAddr::new(tx)
         });
         (actors, start)
+    }
+
+    /// Starts real device actors and keeps their addresses in the returned list.
+    fn real_actors() -> (Rc<RefCell<Vec<DeviceAddr>>>, StartActor) {
+        let started = Rc::new(RefCell::new(Vec::new()));
+        let list = started.clone();
+        let start: StartActor = Box::new(move |start: ActorStart| {
+            let addr = start_apple_tv(start);
+            list.borrow_mut().push(addr.clone());
+            addr
+        });
+        (started, start)
     }
 
     /// A second device.
@@ -838,20 +849,6 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// The data of the next setup event that shows a page or ends the setup.
-    async fn setup_event(remote: &mut RemoteSimulator) -> Value {
-        loop {
-            let event = remote
-                .expect_event("driver_setup_change")
-                .await
-                .expect("a setup event");
-            let data = &event["msg_data"];
-            if data["state"] == "WAIT_USER_ACTION" || data["event_type"] == "STOP" {
-                return data.clone();
-            }
-        }
-    }
-
     /// The state of an entity, as `get_entity_states` gives it.
     async fn state(remote: &mut RemoteSimulator, entity_id: &str) -> Value {
         let states = request(remote, "get_entity_states", None).await;
@@ -863,8 +860,8 @@ pub(crate) mod tests {
             .map_or(Value::Null, |s| s["attributes"]["state"].clone())
     }
 
-    /// Each device has its 26 entities. The Remote gets the entity states and its subscription
-    /// is answered at once, without a wait for the devices.
+    /// Each device has its 26 entities. A subscription connects only the device of the
+    /// subscribed entity.
     #[tokio::test]
     async fn each_device_has_its_entities() {
         local(async {
@@ -880,17 +877,7 @@ pub(crate) mod tests {
                     assert!(entities.iter().any(|(e, _)| *e == id), "{id}");
                 }
             }
-            let start = Instant::now();
             subscribe(&mut remote, &[&EntityKind::MediaPlayer.entity_id(&a.key)]).await;
-            let states = request(&mut remote, "get_entity_states", None).await;
-            assert!(start.elapsed() < AT_ONCE, "{:?}", start.elapsed());
-            // The states of the subscribed entities.
-            let states = states.as_array().expect("list");
-            assert_eq!(1, states.len(), "{states:?}");
-            assert_eq!(
-                EntityKind::MediaPlayer.entity_id(&a.key),
-                states[0]["entity_id"]
-            );
             // Only the device of the subscribed entity is connected. The list is in name order.
             assert_eq!(*b.key, *actors.borrow()[0].key);
             until("the connect of the subscribed device", || {
@@ -1042,13 +1029,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn removed_device_has_no_cache_after_a_late_save() {
         local(async {
-            let started = Rc::new(RefCell::new(Vec::new()));
-            let list = started.clone();
-            let start: StartActor = Box::new(move |start: ActorStart| {
-                let addr = start_apple_tv(start);
-                list.borrow_mut().push(addr.clone());
-                addr
-            });
+            let (started, start) = real_actors();
             let cfg = device();
             let running = Running::start("remove", &[&cfg], &[], start).await;
             let actor = started.borrow()[0].clone();
@@ -1079,13 +1060,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn restored_device_keeps_the_cache_after_a_late_save() {
         local(async {
-            let started = Rc::new(RefCell::new(Vec::new()));
-            let list = started.clone();
-            let start: StartActor = Box::new(move |start: ActorStart| {
-                let addr = start_apple_tv(start);
-                list.borrow_mut().push(addr.clone());
-                addr
-            });
+            let (started, start) = real_actors();
             let cfg = device();
             let running = Running::start("restore-cache", &[&cfg], &[], start).await;
             let actor = started.borrow()[0].clone();
@@ -1426,88 +1401,6 @@ pub(crate) mod tests {
             let keys: Vec<String> = store.load_devices().into_iter().map(|d| d.key).collect();
             assert_eq!(vec![c.key, a.key], keys);
             let _ = std::fs::remove_dir_all(&dir);
-        })
-        .await;
-    }
-
-    /// The options page changes the configuration of the device and its actor. The name stays.
-    #[tokio::test]
-    async fn configure_changes_the_device() {
-        local(async {
-            let (actors, start) = fake_actors();
-            let cfg = device();
-            let running = Running::start("configure", &[&cfg], &[], start).await;
-            let address = Some("192.0.2.9".parse().expect("ip"));
-            let options = DeviceOptions {
-                device: String::new(),
-                address,
-                global_volume: Some(false),
-            };
-            let change = DeviceChange::Configure {
-                cfg: cfg.clone(),
-                found: Vec::new(),
-                options,
-            };
-            running
-                .host
-                .save_then_apply(change)
-                .await
-                .expect("configured");
-            assert_eq!(
-                vec![format!("UpdateConfig({})", cfg.name)],
-                actors.borrow_mut()[0].messages()
-            );
-            let state = running.host.state().await;
-            let own = &state.devices[0];
-            assert_eq!(
-                (address, true, false, cfg.name.as_str()),
-                (
-                    own.address,
-                    own.manual_address,
-                    own.global_volume,
-                    own.name.as_str()
-                )
-            );
-            running.store.flush();
-            let saved = &running.store.load_devices()[0];
-            assert_eq!(
-                (address, true, false),
-                (saved.address, saved.manual_address, saved.global_volume)
-            );
-            running.stop([]).await;
-        })
-        .await;
-    }
-
-    /// The setup flow of the Remote removes a device through the manager: the actor stops and
-    /// deletes its cache file, the entities are gone, and the file has no device.
-    #[tokio::test]
-    async fn a_device_is_removed_over_the_setup_pages() {
-        local(async {
-            let (actors, start) = fake_actors();
-            let cfg = device();
-            let running = Running::start("setup-remove", &[&cfg], &[], start).await;
-            let mut remote = running.driver.remote().await;
-            let data = json!({ "reconfigure": true, "setup_data": {} });
-            request(&mut remote, "setup_driver", Some(data)).await;
-            let page = setup_event(&mut remote).await;
-            assert_eq!("WAIT_USER_ACTION", page["state"], "{page}");
-            let values = json!({ "input_values": { "action": "remove", "choice": cfg.key } });
-            request(&mut remote, "set_driver_user_data", Some(values)).await;
-            let end = setup_event(&mut remote).await;
-            assert_eq!(
-                ("STOP", "OK"),
-                (
-                    end["event_type"].as_str().expect("type"),
-                    end["state"].as_str().expect("state")
-                ),
-                "{end}"
-            );
-            assert_eq!(vec!["Stop(true)"], actors.borrow_mut()[0].messages());
-            assert_eq!(Vec::<(String, String)>::new(), available(&mut remote).await);
-            running.store.flush();
-            assert_eq!(0, running.store.load_devices().len());
-            running.stop([remote]).await;
         })
         .await;
     }

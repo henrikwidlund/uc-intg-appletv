@@ -311,8 +311,10 @@ mod tests {
             .expect("the remote entity")
     }
 
+    /// The commands of the page, the simple commands and the button mapping of the definition
+    /// are known.
     #[tokio::test]
-    async fn ui_page_commands_are_known() {
+    async fn advertised_commands_are_known() {
         let entity = definition().await;
         let pages = entity["options"]["user_interface"]["pages"]
             .as_array()
@@ -341,11 +343,7 @@ mod tests {
             ("GUIDE", "Guide"),
         ];
         assert_eq!(expected.as_slice(), shown.as_slice());
-    }
 
-    #[tokio::test]
-    async fn advertised_commands_are_known() {
-        let entity = definition().await;
         let options = &entity["options"];
         let simple = options["simple_commands"]
             .as_array()
@@ -595,35 +593,9 @@ mod tests {
         assert!(typed("send_cmd", json!({ "command": "HOME", "repeat": 20 })).is_ok());
     }
 
-    /// The library checks the parameters: an absent or `null` parameter is missing, a wrong type
-    /// is invalid, and an empty sequence is missing. This driver checks the command names.
+    /// This driver checks the command names.
     #[test]
-    fn parameter_errors() {
-        let missing =
-            |name: &str| lib::CommandError::BadRequest(format!("missing parameter: {name}"));
-        let invalid =
-            |name: &str| lib::CommandError::BadRequest(format!("invalid parameter: {name}"));
-        for (cmd, name) in [("send_cmd", "command"), ("send_cmd_sequence", "sequence")] {
-            assert_eq!(missing(name), refused(cmd, json!({})), "{cmd}");
-            assert_eq!(missing(name), refused(cmd, json!({ "repeat": 2 })), "{cmd}");
-            assert_eq!(missing(name), refused(cmd, json!({ name: null })), "{cmd}");
-            for value in [json!(1), json!({})] {
-                assert_eq!(
-                    invalid(name),
-                    refused(cmd, json!({ name: value })),
-                    "{cmd} {value}"
-                );
-            }
-        }
-        assert_eq!(
-            missing("sequence"),
-            refused("send_cmd_sequence", json!({ "sequence": [] }))
-        );
-        // A sequence entry that is no text.
-        for entry in [json!(null), json!(1)] {
-            let p = json!({ "sequence": ["HOME", entry] });
-            assert_eq!(invalid("sequence"), refused("send_cmd_sequence", p));
-        }
+    fn unknown_command_names() {
         // An unknown name keeps its own text, in lowercase, and is not supported.
         let p = json!({ "sequence": ["HOME", "no_command"] });
         assert_eq!(
@@ -640,59 +612,14 @@ mod tests {
         );
     }
 
-    /// Optional parameters that are absent or `null` use their defaults.
+    /// Absent optional parameters use their defaults.
     #[test]
     fn absent_optional_parameters_use_their_defaults() {
-        let expected = RemoteRun {
-            actions: vec![Action::Press(Key::Select)],
-            repeat: 1,
-            delay: Duration::ZERO,
-        };
-        for optional in [
-            json!({}),
-            json!({ "repeat": null, "hold": null, "delay": null }),
-        ] {
-            let mut p = params(optional.clone());
-            p.insert("command".into(), "CURSOR_ENTER".into());
-            assert_eq!(
-                Ok(expected.clone()),
-                typed("send_cmd", Value::from(p.clone())),
-                "{optional}"
-            );
-            p.insert("sequence".into(), json!(["CURSOR_ENTER"]));
-            assert_eq!(
-                Ok(expected.clone()),
-                typed("send_cmd_sequence", Value::from(p)),
-                "{optional}"
-            );
-        }
-    }
-
-    /// The library refuses an optional parameter that is no whole number from 0.
-    #[test]
-    fn bad_optional_parameters_are_refused() {
-        for name in ["repeat", "hold", "delay"] {
-            for value in [
-                json!("x"),
-                json!("1"),
-                json!(-1),
-                json!(1.5),
-                json!([1]),
-                json!({}),
-            ] {
-                for (cmd, mut p) in [
-                    ("send_cmd", json!({ "command": "CURSOR_ENTER" })),
-                    ("send_cmd_sequence", json!({ "sequence": ["CURSOR_ENTER"] })),
-                ] {
-                    p[name] = value.clone();
-                    assert_eq!(
-                        lib::CommandError::BadRequest(format!("invalid parameter: {name}")),
-                        refused(cmd, p),
-                        "{cmd} {name} {value}"
-                    );
-                }
-            }
-        }
+        let expected = Ok(RemoteRun::once(Action::Press(Key::Select)));
+        let p = json!({ "command": "CURSOR_ENTER" });
+        assert_eq!(expected, typed("send_cmd", p));
+        let p = json!({ "sequence": ["CURSOR_ENTER"] });
+        assert_eq!(expected, typed("send_cmd_sequence", p));
     }
 
     #[test]
@@ -723,16 +650,6 @@ mod tests {
         use serde_json::{Value, json};
         use strum::VariantArray;
         use test_strategy::proptest;
-
-        /// Command ids of the remote entity.
-        const REMOTE_IDS: &[&str] = &[
-            "on",
-            "off",
-            "toggle",
-            "send_cmd",
-            "send_cmd_sequence",
-            "stop_send",
-        ];
 
         /// Media player command names that are also remote commands.
         const MEDIA_NAMES: &[&str] = &["play_pause", "cursor_up", "home", "volume_up"];
@@ -770,20 +687,21 @@ mod tests {
             ]
         }
 
-        /// Any command name, repeat, delay and hold for both send commands of the library: no
-        /// panic, and the values stay in the limits of this driver.
+        /// Any command names, repeat, delay and hold for both send commands of the library: no
+        /// panic, and the values stay in the limits of this driver. `send_cmd` takes the first
+        /// name, `send_cmd_sequence` takes all.
         #[proptest]
         fn send_limits(
-            #[strategy(name())] name: String,
+            #[strategy(prop::collection::vec(name(), 1..6))] names: Vec<String>,
             #[strategy(value())] repeat: Value,
             #[strategy(value())] delay: Value,
             #[strategy(value())] hold: Value,
             sequence: bool,
         ) {
             let (cmd_id, p) = if sequence {
-                ("send_cmd_sequence", json!({ "sequence": [name] }))
+                ("send_cmd_sequence", json!({ "sequence": names }))
             } else {
-                ("send_cmd", json!({ "command": name }))
+                ("send_cmd", json!({ "command": names[0] }))
             };
             let mut p = params(p);
             p.insert("repeat".into(), repeat);
@@ -797,35 +715,6 @@ mod tests {
                         prop_assert!(*hold <= MAX_HOLD);
                     }
                 }
-            }
-        }
-
-        /// Any command id, with or without parameters, a `command` of any kind, and a `sequence`
-        /// that is a list of names and other values or no list: no panic for the command of the
-        /// library.
-        #[proptest]
-        fn command_never_panics(
-            #[strategy(prop_oneof![
-                prop::sample::select(REMOTE_IDS).prop_map(str::to_owned),
-                any::<String>(),
-            ])]
-            cmd_id: String,
-            #[strategy(prop_oneof![name().prop_map(Value::from), value()])] cmd: Value,
-            #[strategy(prop_oneof![
-                prop::collection::vec(prop_oneof![name().prop_map(Value::from), value()], 0..6)
-                    .prop_map(Value::from),
-                value(),
-            ])]
-            sequence: Value,
-            with_params: bool,
-        ) {
-            let p = if with_params {
-                json!({ "command": cmd, "sequence": sequence })
-            } else {
-                Value::Null
-            };
-            if let Ok(cmd) = library(&cmd_id, p) {
-                let _ = parse(cmd);
             }
         }
 

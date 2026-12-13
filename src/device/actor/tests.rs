@@ -362,7 +362,7 @@ impl Request for Task {
 impl AppleTvActor {
     fn run_task(&mut self, msg: Task, ctx: &mut Ctx<Self>) {
         let flag = DropFlag(msg.1);
-        match msg.0 {
+        let slot = match msg.0 {
             Slot::NowPlaying => {
                 let stream = futures::stream::poll_fn(move |_| {
                     let _ = &flag;
@@ -370,45 +370,23 @@ impl AppleTvActor {
                 });
                 let h = ctx.spawn_stream(stream, |(), _, _| {});
                 replace_handle(ctx, &mut self.timers.now_playing, h);
+                return;
             }
             Slot::Missing => {
-                let task = async move {
-                    let _flag = flag;
-                    std::future::pending::<()>().await;
-                };
-                self.timers.missing = Some(ctx.spawn(task, |(), _, _| {}));
                 // Own limit: the retry window does not end in the test.
                 self.missing_network_end = Some(Instant::now() + LONG);
+                &mut self.timers.missing
             }
-            Slot::FirstState => {
-                let task = async move {
-                    let _flag = flag;
-                    std::future::pending::<()>().await;
-                };
-                self.timers.first_state = Some(ctx.spawn(task, |(), _, _| {}));
-            }
-            Slot::Reconnect => {
-                let task = async move {
-                    let _flag = flag;
-                    std::future::pending::<()>().await;
-                };
-                self.timers.reconnect = Some(ctx.spawn(task, |(), _, _| {}));
-            }
-            Slot::Connect => {
-                let task = async move {
-                    let _flag = flag;
-                    std::future::pending::<()>().await;
-                };
-                self.timers.connect = Some(ctx.spawn(task, |(), _, _| {}));
-            }
-            Slot::MissingTry => {
-                let task = async move {
-                    let _flag = flag;
-                    std::future::pending::<()>().await;
-                };
-                self.timers.missing_try = Some(ctx.spawn(task, |(), _, _| {}));
-            }
-        }
+            Slot::FirstState => &mut self.timers.first_state,
+            Slot::Reconnect => &mut self.timers.reconnect,
+            Slot::Connect => &mut self.timers.connect,
+            Slot::MissingTry => &mut self.timers.missing_try,
+        };
+        let task = async move {
+            let _flag = flag;
+            std::future::pending::<()>().await;
+        };
+        *slot = Some(ctx.spawn(task, |(), _, _| {}));
     }
 }
 

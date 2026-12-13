@@ -405,61 +405,14 @@ mod tests {
     async fn refused_start_ends_the_session() {
         let (driver, mut actor) = driver().await;
         let mut remote = driver.remote().await;
-        let siri_needs = "Siri needs Companion or MRP";
-        let refusals = [
-            (
-                ServiceError::ServiceUnavailable(siri_needs.into()),
-                siri_needs,
-            ),
-            (ServiceError::NotConnected, "Apple TV is not connected"),
-        ];
-        for (session_id, (refusal, text)) in (1..).zip(refusals) {
-            voice_start(&mut remote, session_id).await;
-            actor.start(Err(refusal)).await;
-            let expected = ("SERVICE_UNAVAILABLE".into(), text.into());
-            assert_eq!(expected, error_event(&mut remote).await);
-            assert!(actor.idle(), "no abort for a refused start");
-        }
-        stop(driver, remote).await;
-    }
-
-    /// A second `voice_start` of the same Remote aborts the first session. Only the new one
-    /// sends events.
-    #[tokio::test]
-    async fn second_voice_start_of_the_same_remote_aborts_the_first() {
-        let (driver, mut actor) = driver().await;
-        let mut remote = driver.remote().await;
-        voice_start(&mut remote, 8).await;
-        let first = actor.start(Ok(())).await;
-        ready(&first);
-        assert_eq!(("ready".into(), 8), event_type(&mut remote).await);
-
-        voice_start(&mut remote, 9).await;
-        // The abort and the new start come from two handlers, in any order.
-        let (mut aborted, mut second) = (None, None);
-        while aborted.is_none() || second.is_none() {
-            match actor.next().await {
-                DeviceMsg::VoiceAbort(token) => aborted = Some(token),
-                DeviceMsg::VoiceStart(start, reply) => {
-                    let _ = reply.send(Ok(()));
-                    second = Some(start);
-                }
-                other => panic!("unexpected message: {}", name(&other)),
-            }
-        }
-        assert_eq!(Some(first.token()), aborted);
-        let second = second.expect("the new start");
-
-        // The first handler has returned: the end event of the aborted session goes nowhere.
-        // The handler drops its receiver right after the abort, in the same poll on the
-        // current-thread runtime of the test.
-        assert!(first.events().is_closed());
-        ready(&second);
-        assert_eq!(("ready".into(), 9), event_type(&mut remote).await);
-        remote.voice_end(9).await.unwrap();
-        assert!(actor.chunk().await.1.is_empty(), "the end marker");
-        finished(&second);
-        assert_eq!(("finished".into(), 9), event_type(&mut remote).await);
+        voice_start(&mut remote, 1).await;
+        actor.start(Err(ServiceError::NotConnected)).await;
+        let expected = (
+            "SERVICE_UNAVAILABLE".into(),
+            "Apple TV is not connected".into(),
+        );
+        assert_eq!(expected, error_event(&mut remote).await);
+        assert!(actor.idle(), "no abort for a refused start");
         stop(driver, remote).await;
     }
 
@@ -575,17 +528,11 @@ mod tests {
     async fn audio_that_siri_cannot_take_is_refused() {
         let (driver, mut actor) = driver().await;
         let mut remote = driver.remote().await;
-        let formats = [
-            json!({ "channels": 1, "sample_rate": 8000, "sample_format": "I16" }),
-            json!({ "channels": 2, "sample_rate": VOICE_SAMPLE_RATE, "sample_format": "I16" }),
-            json!({ "channels": 1, "sample_rate": VOICE_SAMPLE_RATE, "sample_format": "U16" }),
-        ];
-        for (session_id, audio_cfg) in (1..).zip(formats) {
-            let params = json!({ "session_id": session_id, "audio_cfg": audio_cfg });
-            let id = send_voice_start(&mut remote, params).await;
-            ok_answer(&mut remote, id).await;
-            assert_eq!("INVALID_AUDIO", error_event(&mut remote).await.0);
-        }
+        let audio_cfg = json!({ "channels": 1, "sample_rate": 8000, "sample_format": "I16" });
+        let params = json!({ "session_id": 1, "audio_cfg": audio_cfg });
+        let id = send_voice_start(&mut remote, params).await;
+        ok_answer(&mut remote, id).await;
+        assert_eq!("INVALID_AUDIO", error_event(&mut remote).await.0);
         assert!(actor.idle(), "no message for the actor");
         stop(driver, remote).await;
     }

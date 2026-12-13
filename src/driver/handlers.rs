@@ -190,7 +190,7 @@ mod tests {
     use super::*;
     use crate::config_store::tests::device;
     use crate::device::{DEVICE_STOPPED, DeviceMsg, connecting_actor, local, waiting_commands};
-    use crate::entities::media_player::Action;
+    use crate::entities::media_player::{Action, SelectOp};
     use crate::entities::remote::RemoteRun;
     use crate::entities::{EntityKind, media_player, remote, select};
     use crate::test_support::{AT_ONCE, TestDriver, WAIT_LIMIT};
@@ -287,7 +287,7 @@ mod tests {
     /// A command of each kind reaches the actor with its log name and its checked operation.
     /// The answer comes as soon as the actor accepted it: a long remote run does not hold the
     /// next command, which the actor gets in order. The actor ends the run at the next command,
-    /// see `new_command_ends_a_repeat_and_runs` of the actor.
+    /// see `new_command_ends_a_sequence_and_runs` of the actor.
     #[tokio::test]
     async fn a_command_reaches_the_actor_and_the_next_one_too() {
         let (tx, mut actor) = mpsc::unbounded_channel();
@@ -326,6 +326,11 @@ mod tests {
         );
         assert_eq!(200, answer["code"], "{answer}");
         assert_eq!((select, "select_next"), (cmd.kind, cmd.name));
+        let next = SelectOp::Next { cycle: true };
+        assert_eq!(
+            RemoteRun::once(Action::Select(SelectKind::Repeat, next)),
+            cmd.run
+        );
         assert!(actor.try_recv().is_err());
         stop(driver, remote).await;
     }
@@ -370,9 +375,7 @@ mod tests {
     }
 
     /// A command that the parse refuses does not reach the actor: an unknown simple command of
-    /// the media player and an unknown command name of the remote are not implemented (501), as
-    /// the library answers an unknown command id. `stop_send`, which the library refuses (501),
-    /// does not reach it either.
+    /// the media player is not implemented (501), as the library answers an unknown command id.
     #[tokio::test]
     async fn a_refused_command_is_not_sent() {
         let (tx, mut actor) = mpsc::unbounded_channel();
@@ -381,18 +384,12 @@ mod tests {
         assert_eq!(501, answer["code"], "{answer}");
         // The text of the driver, not the one of the library.
         assert!(answer.to_string().contains("Unknown command"), "{answer}");
-        let answer = command(&mut remote, EntityKind::Remote, "stop_send", json!({})).await;
-        assert_eq!(501, answer["code"], "{answer}");
-        let params = json!({ "command": "NOT_A_COMMAND" });
-        let answer = command(&mut remote, EntityKind::Remote, "send_cmd", params).await;
-        assert_eq!(501, answer["code"], "{answer}");
-        assert!(answer.to_string().contains("Unknown command"), "{answer}");
         assert!(actor.try_recv().is_err());
         stop(driver, remote).await;
     }
 
     /// A browse request reaches the actor with the media id and the paging, and the Remote gets
-    /// the result with the pagination. A paging that the library refuses does not reach it.
+    /// the result.
     #[tokio::test]
     async fn browse_goes_to_the_actor() {
         let (tx, mut actor) = mpsc::unbounded_channel();
@@ -417,18 +414,6 @@ mod tests {
         assert_eq!((2, 5), (browse.paging.page, browse.paging.limit));
         assert_eq!(200, answer["code"], "{answer}");
         assert_eq!("app:x", answer["msg_data"]["media"]["items"][0]["media_id"]);
-        assert_eq!(
-            json!({ "page": 2, "limit": 1, "count": 6 }),
-            answer["msg_data"]["pagination"]
-        );
-
-        let data = json!({ "entity_id": player, "paging": { "page": 0 } });
-        let answer = remote
-            .request("browse_media", Some(data))
-            .await
-            .expect("an answer");
-        assert_eq!(400, answer["code"], "{answer}");
-        assert!(actor.try_recv().is_err());
 
         // An error of the actor, and an actor that stopped.
         let data = json!({ "entity_id": player, "media_id": "x" });

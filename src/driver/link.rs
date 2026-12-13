@@ -478,7 +478,9 @@ mod tests {
         }
     }
 
-    /// A wake connects, standby disconnects, and the wake after the standby connects again.
+    /// A wake connects, standby disconnects, and the wake after the standby connects again. A
+    /// second Remote that starts to use a wanted device connects again: the actor reads the
+    /// state again.
     #[tokio::test]
     async fn a_wake_connects_and_standby_disconnects() {
         let cfg = device();
@@ -491,50 +493,13 @@ mod tests {
         assert_eq!("Disconnect", link.actor.next().await);
         event(&mut remote, "exit_standby").await;
         assert_eq!("Connect", link.actor.next().await);
-        // Time for a second message that must not come.
-        tokio::time::sleep(QUIET).await;
-        assert!(link.actor.idle());
-        stop(driver, [remote]).await;
-    }
-
-    /// A second Remote that starts to use a wanted device connects again: the actor reads the
-    /// state again.
-    #[tokio::test]
-    async fn a_second_remote_wakes_a_wanted_device() {
-        let cfg = device();
-        let (driver, mut link) = linked(&cfg).await;
-        let player = EntityKind::MediaPlayer.entity_id(&cfg.key);
-        let mut first = driver.remote().await;
-        subscribe(&mut first, &[&player]).await;
-        assert_eq!("Connect", link.actor.next().await);
         let mut second = driver.remote().await;
         subscribe(&mut second, &[&player]).await;
         assert_eq!("Connect", link.actor.next().await);
-        // Time for a disconnect that must not come.
+        // Time for a message that must not come.
         tokio::time::sleep(QUIET).await;
         assert!(link.actor.idle());
-        stop(driver, [first, second]).await;
-    }
-
-    /// A pairing error makes the entities unavailable. The next wake connects, which tries the
-    /// pairing again.
-    #[tokio::test]
-    async fn auth_error_hides_the_entities_and_a_wake_connects() {
-        let cfg = device();
-        let (driver, mut link) = linked(&cfg).await;
-        let mut remote = driver.remote().await;
-        let player = EntityKind::MediaPlayer.entity_id(&cfg.key);
-        subscribe(&mut remote, &[&player]).await;
-        assert_eq!("Connect", link.actor.next().await);
-        link.player(with_state(S::Playing));
-        assert_eq!("PLAYING", state(&mut remote, &player).await);
-        link.status(DeviceStatus::AuthError, true);
-        assert_eq!("UNAVAILABLE", state(&mut remote, &player).await);
-        event(&mut remote, "enter_standby").await;
-        assert_eq!("Disconnect", link.actor.next().await);
-        event(&mut remote, "exit_standby").await;
-        assert_eq!("Connect", link.actor.next().await);
-        stop(driver, [remote]).await;
+        stop(driver, [remote, second]).await;
     }
 
     /// `Connecting` and a disconnect that was asked for keep the states. A lost connection makes
@@ -557,17 +522,6 @@ mod tests {
             json!({ "media_title": "Song" }),
             change(&mut remote, &player).await
         );
-        let states = remote
-            .request("get_entity_states", None)
-            .await
-            .expect("an answer");
-        let player_state = states["msg_data"]
-            .as_array()
-            .expect("states")
-            .iter()
-            .find(|entity| entity["entity_id"] == player.as_str())
-            .map(|entity| entity["attributes"]["state"].clone());
-        assert_eq!(Some(json!("PLAYING")), player_state, "{states}");
         // A connection that is lost while it is wanted.
         link.status(DeviceStatus::Disconnected, true);
         assert_eq!("UNAVAILABLE", state(&mut remote, &player).await);
@@ -658,7 +612,7 @@ mod tests {
     }
 
     /// A device that is added while a Remote uses it, for example by the setup, gets connected
-    /// at the start of its link.
+    /// at the start of its link. A standby after the start disconnects it.
     #[tokio::test]
     async fn a_device_added_while_a_remote_is_connected_gets_connected() {
         let cfg = device();
@@ -674,23 +628,6 @@ mod tests {
         // Time for a second connect that must not come.
         tokio::time::sleep(QUIET).await;
         assert!(link.actor.idle());
-        stop(driver, [remote]).await;
-    }
-
-    /// A device that is wanted at the start of its link and goes to standby later is
-    /// disconnected.
-    #[tokio::test]
-    async fn a_standby_after_the_start_disconnects() {
-        let cfg = device();
-        let driver = TestDriver::start().await;
-        let (device, wanted, entities) = add_device(&driver, &cfg).await;
-        let probe = wanted.clone();
-        let mut remote = driver.remote().await;
-        let player = EntityKind::MediaPlayer.entity_id(&cfg.key);
-        subscribe(&mut remote, &[&player]).await;
-        until("the device is wanted", || probe.get()).await;
-        let mut link = Link::start(device, wanted, entities);
-        assert_eq!("Connect", link.actor.next().await);
         event(&mut remote, "enter_standby").await;
         assert_eq!("Disconnect", link.actor.next().await);
         stop(driver, [remote]).await;

@@ -195,8 +195,9 @@ mod tests {
         let driver = driver_metadata().expect("valid driver.json");
         assert_eq!("appletv_rs", driver.driver_id());
         assert_eq!(APP_VERSION, driver.version());
-        // The library keeps it without a check. The Remote shows it as the first setup page.
         let json: serde_json::Value = serde_json::from_str(DRIVER_METADATA).expect("json");
+        assert_eq!("Apple TV (Rust)", json["name"]["en"]);
+        // The library keeps it without a check. The Remote shows it as the first setup page.
         assert!(json["setup_data_schema"].is_object());
         // A release build sets the date of `UC_RELEASE_DATE`.
         if let Some(date) = built_info::RELEASE_DATE {

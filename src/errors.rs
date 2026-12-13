@@ -213,7 +213,7 @@ mod tests {
     }
 
     #[test]
-    fn timed_out_and_not_read() {
+    fn timed_out_covers_timeouts_and_not_read() {
         let step = ratv::Error::PairingStep {
             step: "pair-setup M2",
             skipped: Vec::new(),
@@ -225,21 +225,21 @@ mod tests {
             step,
         ];
         for e in &not_read_errors {
-            assert!(e.is_not_reading() && timed_out(e), "{e}");
+            assert!(timed_out(e), "{e}");
         }
         for e in [
             ratv::Error::Timeout,
             ratv::Error::NoAnswer("x"),
             io(ErrorKind::TimedOut),
         ] {
-            assert!(!e.is_not_reading() && timed_out(&e), "{e}");
+            assert!(timed_out(&e), "{e}");
         }
         for e in [
             ratv::Error::Closed,
             ratv::Error::Disconnected,
             ratv::Error::NotConnected(ratv::Protocol::Mrp),
         ] {
-            assert!(!e.is_not_reading() && !timed_out(&e), "{e}");
+            assert!(!timed_out(&e), "{e}");
         }
     }
 

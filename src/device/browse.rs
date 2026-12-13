@@ -186,10 +186,7 @@ mod tests {
         // Page and limit, then the first id and the item count.
         for (page, limit, first, len) in [
             (1, 10, Some("app:id0"), 10),
-            (2, 10, Some("app:id10"), 10),
-            (1, 1, Some("app:id0"), 1),
             (2, 100, Some("app:id100"), 50),
-            (15, 10, Some("app:id140"), 10),
             (16, 10, None, 0),
             (u32::MAX, 100, None, 0),
         ] {

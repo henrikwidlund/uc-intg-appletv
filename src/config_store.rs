@@ -797,7 +797,8 @@ pub(crate) mod tests {
         assert_eq!("a\nb", d.name);
     }
 
-    /// A backup device and a configuration device have the same default values.
+    /// A backup device and a configuration device have the same default values. Space around
+    /// the backup text is allowed.
     #[test]
     fn backup_device_has_the_defaults_of_device_config() {
         let d = device();
@@ -809,14 +810,10 @@ pub(crate) mod tests {
         });
         let from_config: DeviceConfig = serde_json::from_value(v.clone()).expect("device");
         let backup = serde_json::json!({ "version": BACKUP_VERSION, "devices": [v] });
-        assert_eq!(Some(vec![from_config]), parse_backup(&backup.to_string()));
-    }
-
-    #[test]
-    fn backup_round_trip() {
-        let devices = vec![device()];
-        let text = backup_json(&mut [&devices[0]]).expect("backup");
-        assert_eq!(Some(devices), parse_backup(&format!("  {text}\n")));
+        assert_eq!(
+            Some(vec![from_config]),
+            parse_backup(&format!("  {backup}\n"))
+        );
     }
 
     #[test]
@@ -873,6 +870,14 @@ pub(crate) mod tests {
         let one = serde_json::to_string(&device()).expect("device");
         let twice = format!(r#"{{"version":1,"devices":[{one},{one}]}}"#);
         assert_eq!(None, parse_backup(&twice));
+
+        // A field that is not known, at the top level and in a device.
+        let mut v: serde_json::Value = serde_json::from_str(&valid).expect("json");
+        v["extra"] = true.into();
+        assert_eq!(None, parse_backup(&v.to_string()));
+        let mut v: serde_json::Value = serde_json::from_str(&valid).expect("json");
+        v["devices"][0]["extra"] = true.into();
+        assert_eq!(None, parse_backup(&v.to_string()));
     }
 
     /// At load, a device with a key of another identifier, or with the key of an earlier device,
@@ -921,17 +926,9 @@ pub(crate) mod tests {
         fs::remove_dir_all(&dir).expect("cleanup");
     }
 
-    #[test]
-    fn broken_config_is_moved() {
-        let dir =
-            std::env::temp_dir().join(format!("uc-intg-appletv-test-bad-{}", std::process::id()));
-        fs::create_dir_all(&dir).expect("dir");
-        fs::write(dir.join(CONFIG_FILE), b"{broken").expect("write");
-        let store = ConfigStore::new(&dir);
-        assert_eq!(Vec::<DeviceConfig>::new(), store.load_devices());
-        assert!(!dir.join(CONFIG_FILE).exists());
-
-        let bad: Vec<_> = fs::read_dir(&dir)
+    /// The files in `dir` that a read error moved there.
+    fn bad_files(dir: &Path) -> Vec<PathBuf> {
+        fs::read_dir(dir)
             .expect("read dir")
             .filter_map(Result::ok)
             .filter(|e| {
@@ -939,14 +936,8 @@ pub(crate) mod tests {
                     .to_string_lossy()
                     .starts_with("config.json.bad-")
             })
-            .collect();
-        assert_eq!(1, bad.len());
-        assert_eq!(
-            b"{broken".as_slice(),
-            fs::read(bad[0].path()).expect("read")
-        );
-
-        fs::remove_dir_all(&dir).expect("cleanup");
+            .map(|e| e.path())
+            .collect()
     }
 
     /// A read error other than a missing file also moves the file, here a directory.
@@ -962,17 +953,9 @@ pub(crate) mod tests {
         assert_eq!(Vec::<DeviceConfig>::new(), store.load_devices());
         assert!(!dir.join(CONFIG_FILE).exists());
 
-        let bad: Vec<_> = fs::read_dir(&dir)
-            .expect("read dir")
-            .filter_map(Result::ok)
-            .filter(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .starts_with("config.json.bad-")
-            })
-            .collect();
+        let bad = bad_files(&dir);
         assert_eq!(1, bad.len());
-        assert!(bad[0].path().is_dir());
+        assert!(bad[0].is_dir());
 
         fs::remove_dir_all(&dir).expect("cleanup");
     }
@@ -999,16 +982,9 @@ pub(crate) mod tests {
         let store = ConfigStore::new(&dir);
         assert_eq!(Vec::<DeviceConfig>::new(), store.load_devices());
         assert!(!path.exists());
-        let bad = fs::read_dir(&dir)
-            .expect("read dir")
-            .filter_map(Result::ok)
-            .find(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .starts_with("config.json.bad-")
-            })
-            .expect("moved");
-        assert_eq!(text.as_slice(), fs::read(bad.path()).expect("read"));
+        let bad = bad_files(&dir);
+        assert_eq!(1, bad.len());
+        assert_eq!(text.as_slice(), fs::read(&bad[0]).expect("read"));
 
         fs::remove_dir_all(&dir).expect("cleanup");
     }

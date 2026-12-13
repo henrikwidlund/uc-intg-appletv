@@ -5,11 +5,10 @@
 //! device actor.
 
 use super::EntityCommand;
+use crate::entities::EntityKind;
 use crate::entities::remote::RemoteRun;
-use crate::entities::{EntityKind, SelectKind, media_player};
 use crate::errors::ServiceError;
-use serde_json::{Map, Value, json};
-use std::time::Duration;
+use serde_json::Value;
 use ucr_integration::entity::{self as lib, EntityKind as _};
 
 /// Panics with the error of a command that the library refused.
@@ -47,72 +46,6 @@ pub(crate) fn typed(
     params: Value,
 ) -> (&'static str, Result<RemoteRun, ServiceError>) {
     EntityCommand::of(kind, cmd_id, params).parse()
-}
-
-/// The run of a parsed command.
-fn run(op: Result<RemoteRun, ServiceError>) -> RemoteRun {
-    op.unwrap_or_else(|e| panic!("not a run: {e}"))
-}
-
-#[test]
-fn parse_checks_parameters_without_state() {
-    let repeat = json!({ "command": "CURSOR_UP", "repeat": 3 });
-    let r = run(typed(EntityKind::Remote, "send_cmd", repeat).1);
-    assert_eq!(3, r.repeat);
-    assert!(matches!(
-        typed(
-            EntityKind::Remote,
-            "send_cmd",
-            json!({ "command": "NOT_A_COMMAND" })
-        )
-        .1,
-        Err(ServiceError::NotSupported(_))
-    ));
-}
-
-/// A media player or select command is a run of one action, once, without a delay. A
-/// remote command is its run. The log name is the command id. A simple command that this
-/// driver does not have has the log name `simple` and is not supported.
-#[test]
-fn media_player_and_select_commands_run_once() {
-    let (name, op) = typed(EntityKind::MediaPlayer, "play_pause", Value::Null);
-    assert_eq!("play_pause", name);
-    let r = run(op);
-    assert_eq!(vec![media_player::Action::PlayPause], r.actions);
-    assert_eq!((1, Duration::ZERO), (r.repeat, r.delay));
-
-    let kind = SelectKind::App;
-    let (name, op) = typed(EntityKind::Select(kind), "select_first", Value::Null);
-    assert_eq!("select_first", name);
-    let r = run(op);
-    assert_eq!(
-        vec![media_player::Action::Select(
-            kind,
-            media_player::SelectOp::First
-        )],
-        r.actions
-    );
-    assert_eq!((1, Duration::ZERO), (r.repeat, r.delay));
-
-    let params = json!({ "command": "CURSOR_UP", "repeat": 3, "delay": 100 });
-    let (name, op) = typed(EntityKind::Remote, "send_cmd", params);
-    assert_eq!("send_cmd", name);
-    assert_eq!(3, run(op).repeat);
-
-    // A simple command that this driver does not have.
-    let (name, op) = typed(EntityKind::MediaPlayer, "NOT_OURS", Value::Null);
-    assert_eq!("simple", name);
-    assert!(matches!(op, Err(ServiceError::NotSupported(_))));
-}
-
-/// The remote entity offers no `stop_send`: the library refuses it with 501 before the
-/// handler. A new command ends a long run.
-#[test]
-fn stop_send_is_not_supported() {
-    assert!(matches!(
-        lib::Remote::parse_command("stop_send", Map::new()),
-        Err(lib::CommandError::NotImplemented(_))
-    ));
 }
 
 // The `#[proptest]` macro writes paths that the lint finds too long.

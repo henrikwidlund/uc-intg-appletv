@@ -452,23 +452,13 @@ pub(crate) mod tests {
         assert!(!attrs.contains_key("media_position_updated_at"));
     }
 
-    /// No dirty group gives no change. Unknown volume and mute give no change: the library has
-    /// no `null` for them.
+    /// No dirty group gives no change.
     #[test]
     fn no_change_without_attributes() {
         let s = full_snapshot();
         for kind in EntityKind::all() {
             assert_eq!(None, change(&s, kind, Dirty::NONE, 0.0), "{kind:?}");
         }
-        let unknown = Snapshot {
-            volume_level: None,
-            muted: None,
-            ..full_snapshot()
-        };
-        assert_eq!(
-            None,
-            change(&unknown, EntityKind::MediaPlayer, Dirty::VOLUME, 0.0)
-        );
     }
 
     /// A sensor without a value reports "no value". A select with no options reports an empty

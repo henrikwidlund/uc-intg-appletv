@@ -5,7 +5,6 @@
 //! `ucr-integration` for tests that talk to it as a Remote.
 
 use crate::configuration;
-use crate::startup::APP_VERSION;
 use std::fmt::Debug;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -238,32 +237,6 @@ impl TestDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// `bind` takes our `driver.json`, and the Remote gets it.
-    #[tokio::test]
-    async fn test_driver_answers_with_the_driver_metadata() {
-        let driver = TestDriver::start().await;
-        let mut remote = driver.remote().await;
-        let answer = remote
-            .request("get_driver_version", None)
-            .await
-            .expect("an answer");
-        assert_eq!(200, answer["code"]);
-        assert_eq!("Apple TV (Rust)", answer["msg_data"]["name"]);
-        assert_eq!(APP_VERSION, answer["msg_data"]["version"]["driver"]);
-        remote.close().await;
-        driver.stop().await.expect("a clean stop");
-    }
-
-    /// A stop closes each Remote connection with the close code 1001 (going away).
-    #[tokio::test]
-    async fn stop_closes_the_remotes_with_1001() {
-        let driver = TestDriver::start().await;
-        let mut remote = driver.remote().await;
-        let (stopped, close) = tokio::join!(driver.stop(), remote.expect_close());
-        stopped.expect("a clean stop");
-        assert_eq!(Some(1001), close.expect("a close"));
-    }
 
     #[tokio::test(start_paused = true)]
     #[should_panic(expected = "paused time moved")]

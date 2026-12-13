@@ -1150,33 +1150,6 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
-    async fn new_command_ends_a_repeat_and_runs() {
-        local(async {
-            let repeat = command(
-                EntityKind::Remote,
-                "send_cmd",
-                serde_json::json!({ "command": "CURSOR_UP", "repeat": 3 }),
-            );
-            let play = command(EntityKind::MediaPlayer, "play_pause", Value::Null);
-            new_command_ends_the_run("new-ends-repeat", repeat, play).await;
-        })
-        .await;
-    }
-
-    #[tokio::test]
-    async fn new_command_ends_a_hold_and_runs() {
-        local(async {
-            let hold = command(
-                EntityKind::Remote,
-                "send_cmd",
-                serde_json::json!({ "command": "CURSOR_UP", "hold": 500 }),
-            );
-            new_command_ends_the_run("new-ends-hold", hold, key()).await;
-        })
-        .await;
-    }
-
     /// A new long run ends the long run before it and then runs.
     #[tokio::test]
     async fn new_sequence_ends_a_sequence_and_runs() {

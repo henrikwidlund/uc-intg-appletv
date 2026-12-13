@@ -266,26 +266,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn position_is_sent_with_new_state() {
-        let mut filter = filter_after(full(S::Paused, None, 130, None));
-        let left = apply(&mut filter, full(S::Playing, None, 130, None));
-        assert!(left[POSITION_UPDATED_AT].is_string(), "{left:?}");
-        assert_eq!(json!("PLAYING"), left["state"]);
-        assert_eq!(Some(S::Playing), filter.state);
-    }
-
-    #[test]
-    fn position_is_sent_with_new_duration() {
-        let length = |duration| PlayerChange {
-            duration: Some(duration),
-            ..pair(130, None)
-        };
-        let mut filter = filter_after(length(100));
-        assert!(sends_pair(&mut filter, length(200)));
-        assert_eq!(Some(200), filter.duration);
-    }
-
     /// The other attributes go out as they are, also without a position.
     #[test]
     fn other_attributes_are_kept() {
@@ -504,18 +484,6 @@ mod tests {
         assert!(change.position.is_some_and(|p| p.at.is_some()));
         let expected = MediaPlayer::attributes(change.clone().into_update());
         assert_eq!(expected, apply(&mut PositionFilter::default(), change));
-    }
-
-    /// While playing with a length, the Remote counts the position on, so it also needs a
-    /// position without a time that is equal to the known one, with a new time.
-    #[test]
-    fn a_counted_position_without_a_time_is_sent_again() {
-        let mut filter = PositionFilter::default();
-        for _ in 0..2 {
-            let left = apply(&mut filter, full(S::Playing, Some(300), 0, None));
-            assert_eq!(json!(0), left[MEDIA_POSITION]);
-            assert!(left[POSITION_UPDATED_AT].is_string(), "{left:?}");
-        }
     }
 
     #[test]

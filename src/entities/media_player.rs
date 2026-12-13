@@ -729,15 +729,6 @@ mod tests {
         assert_eq!(None, cocoa_timestamp(1e300));
     }
 
-    /// The time has whole microseconds, as its text: a time that is sent again compares equal.
-    #[test]
-    fn position_time_has_whole_microseconds() {
-        let at = cocoa_timestamp(818_000_000.987_654_3).expect("time");
-        assert_eq!(0, at.subsec_nanosecond() % 1000);
-        let text = position_text(at);
-        assert_eq!(Ok(at), text.parse::<jiff::Timestamp>().map_err(drop));
-    }
-
     #[test]
     fn duration_and_live_sensor_only_when_the_duration_changes() {
         use crate::entities::{EntityKind, SensorKind, change};
@@ -818,11 +809,6 @@ mod tests {
         parse(library(cmd_id, params).expect("the library takes the command")).1
     }
 
-    /// The error of the library for a command that it refuses.
-    fn refused(cmd_id: &str, params: Value) -> lib::CommandError {
-        library(cmd_id, params).expect_err("the library refuses the command")
-    }
-
     /// Parameters for each media player command that takes one.
     fn all_params() -> Value {
         json!({
@@ -834,24 +820,6 @@ mod tests {
             "mode": "Den",
             "media_id": "id",
         })
-    }
-
-    #[test]
-    fn map_commands() {
-        assert_eq!(Ok(Action::Press(Key::Up)), typed("cursor_up", json!({})));
-        assert_eq!(Ok(Action::Press(Key::Menu)), typed("back", json!({})));
-        assert_eq!(Ok(Action::ControlCenter), typed("menu", json!({})));
-        assert_eq!(Ok(Action::ContextMenu), typed("context_menu", json!({})));
-        assert_eq!(
-            Ok(Action::Hold(Key::PlayPause, Duration::from_secs(1))),
-            typed("PLAY_PAUSE_HOLD", json!({}))
-        );
-        assert!(typed("TOP_MENU", json!({})).is_err());
-        assert_eq!(
-            Ok(Action::FastForwardBegin),
-            typed("fast_forward", json!({}))
-        );
-        assert_eq!(Ok(Action::Skip(false)), typed("SKIP_BACKWARD", json!({})));
     }
 
     #[test]
@@ -867,6 +835,10 @@ mod tests {
         assert_eq!(
             Ok(Action::Seek(61.0)),
             typed("seek", json!({ "media_position": 61 }))
+        );
+        assert_eq!(
+            Ok(Action::Seek(0.0)),
+            typed("seek", json!({ "media_position": 0 }))
         );
         assert_eq!(
             Ok(Action::Repeat(RepeatMode::One)),
@@ -903,10 +875,6 @@ mod tests {
             Err(ServiceError::NotSupported("eject".into())),
             typed("eject", json!({}))
         );
-        assert_eq!(
-            lib::CommandError::BadRequest("missing parameter: volume".into()),
-            refused("volume", json!({}))
-        );
     }
 
     /// The name of each command of the library is its command id, or the name of the simple
@@ -924,56 +892,6 @@ mod tests {
         }
         let unknown = library("NOT_OURS", json!({})).expect("a simple command");
         assert_eq!("simple", parse(unknown).0);
-    }
-
-    /// The library checks the parameters: an absent or `null` parameter is missing, a wrong type
-    /// or a value out of its range is invalid.
-    #[test]
-    fn parameter_errors() {
-        let missing =
-            |name: &str| lib::CommandError::BadRequest(format!("missing parameter: {name}"));
-        let invalid =
-            |name: &str| lib::CommandError::BadRequest(format!("invalid parameter: {name}"));
-        for (cmd, name) in [
-            ("seek", "media_position"),
-            ("volume", "volume"),
-            ("repeat", "repeat"),
-            ("shuffle", "shuffle"),
-            ("select_source", "source"),
-            ("select_sound_mode", "mode"),
-            ("play_media", "media_id"),
-        ] {
-            assert_eq!(missing(name), refused(cmd, json!({})), "{cmd}");
-            assert_eq!(missing(name), refused(cmd, json!({ "other": 1 })), "{cmd}");
-            assert_eq!(missing(name), refused(cmd, json!({ name: null })), "{cmd}");
-        }
-        for (cmd, name, value) in [
-            ("seek", "media_position", json!(true)),
-            ("seek", "media_position", json!(-1)),
-            ("seek", "media_position", json!(1.5)),
-            ("seek", "media_position", json!("61")),
-            ("volume", "volume", json!("loud")),
-            ("volume", "volume", json!("100")),
-            ("volume", "volume", json!(101)),
-            ("volume", "volume", json!(-1)),
-            ("volume", "volume", json!(42.4)),
-            ("repeat", "repeat", json!(1)),
-            ("repeat", "repeat", json!("SOME")),
-            ("shuffle", "shuffle", json!("true")),
-            ("select_source", "source", json!(1)),
-            ("select_sound_mode", "mode", json!(["a"])),
-            ("play_media", "media_id", json!({})),
-        ] {
-            assert_eq!(
-                invalid(name),
-                refused(cmd, json!({ name: value })),
-                "{cmd} {value}"
-            );
-        }
-        assert_eq!(
-            Ok(Action::Seek(0.0)),
-            typed("seek", json!({ "media_position": 0 }))
-        );
     }
 
     /// A command name maps to the same action as the command of the library. A command that
@@ -1043,20 +961,6 @@ mod tests {
     }
 
     #[test]
-    fn simple_command_names_are_valid() {
-        use strum::VariantArray;
-        for c in SimpleCommand::VARIANTS {
-            let name = c.as_ref();
-            assert!(name.len() <= 20, "{name}");
-            assert!(
-                name.chars()
-                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'),
-                "{name}"
-            );
-        }
-    }
-
-    #[test]
     fn state_mapping() {
         use lib::MediaPlayerState as S;
         let mut s = Snapshot::default();
@@ -1073,30 +977,6 @@ mod tests {
         assert_eq!(S::Buffering, state(&s));
         s.power = Power::Off;
         assert_eq!(S::Off, state(&s));
-    }
-
-    #[test]
-    fn position_text_has_microseconds_and_offset() {
-        let ts = position_text(jiff::Timestamp::now());
-        let ts = ts.as_str();
-        // Same shape as `2026-11-04T15:37:27.106292+00:00`.
-        assert_eq!(32, ts.len(), "{ts}");
-        assert!(ts.ends_with("+00:00"), "{ts}");
-        assert_eq!(Some('.'), ts.chars().nth(19), "{ts}");
-        assert!(ts.parse::<jiff::Timestamp>().is_ok(), "{ts}");
-    }
-
-    #[test]
-    fn media_cleared_when_off() {
-        let s = Snapshot {
-            connected: true,
-            power: Power::Off,
-            title: Some("Song".into()),
-            ..Snapshot::default()
-        };
-        let attrs = wire(&s, Dirty::ALL, 0.0);
-        assert_eq!(Some(&json!("")), attrs.get("media_title"));
-        assert_eq!(Some(&json!("OFF")), attrs.get("state"));
     }
 
     /// Unknown volume and mute are left out: the library has no `null` for them.

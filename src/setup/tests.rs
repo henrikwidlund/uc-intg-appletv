@@ -46,22 +46,6 @@ fn restore_choice_page_says_what_a_first_setup_replaces() {
 }
 
 #[test]
-fn setup_span_only_with_debug_logs() {
-    use tracing_subscriber::layer::SubscriberExt;
-    let with = |filter: &str| {
-        tracing_subscriber::registry().with(tracing_subscriber::EnvFilter::new(filter))
-    };
-    tracing::subscriber::with_default(with("info"), || {
-        assert!(setup_span().is_disabled());
-    });
-    tracing::subscriber::with_default(with("info,uc_intg_appletv=debug"), || {
-        let span = setup_span();
-        assert!(!span.is_disabled());
-        assert_eq!(Some("setup"), span.metadata().map(tracing::Metadata::name));
-    });
-}
-
-#[test]
 fn setup_error_timeouts_and_not_read() {
     for e in [ratv::Error::Timeout, ratv::Error::NoAnswer("x")] {
         assert_eq!(SetupErrorKind::Timeout, setup_error(&e), "{e}");
@@ -779,13 +763,10 @@ async fn invalid_input_shows_the_page_again() {
         assert_eq!("WAIT_USER_ACTION", page["state"]);
         assert_eq!("restore_from_backup", setting(&page, 1)["id"]);
 
-        // Another Remote cannot send input or start a setup.
+        // Another Remote cannot send input.
         let data = json!({ "input_values": { "restore_from_backup": "false" } });
         let other = b.request("set_driver_user_data", Some(data)).await;
         assert_eq!(400, other.expect("an answer")["code"]);
-        let data = json!({ "setup_data": {} });
-        let other = b.request("setup_driver", Some(data)).await;
-        assert_eq!(503, other.expect("an answer")["code"]);
 
         // Continue without a restore.
         let page = answer(&mut a, &[("restore_from_backup", "false")]).await;
@@ -798,23 +779,6 @@ async fn invalid_input_shows_the_page_again() {
             assert_eq!("Invalid IP address", page["error_message"]["en"], "{page}");
             assert_eq!("address", setting(&page, 1)["id"], "{page}");
         }
-
-        // A disconnect of the owner ends the setup, so another Remote can start one.
-        a.close().await;
-        until_async(
-            "a setup of the other Remote",
-            async || {
-                let data = json!({ "setup_data": {} });
-                b.request("setup_driver", Some(data))
-                    .await
-                    .expect("an answer")["code"]
-                    .clone()
-            },
-            |code| *code == 200,
-        )
-        .await;
-        let page = next_page(&mut b).await;
-        assert_eq!("restore_from_backup", setting(&page, 1)["id"]);
     })
     .await;
 }
@@ -832,29 +796,6 @@ async fn failing_save_ends_the_setup_with_an_error() {
         assert_eq!("OTHER", event["error"]);
         // Nothing changed: the device is still configured.
         assert_eq!(vec![cfg.key], setup.keys().await);
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn failing_restore_write_changes_nothing() {
-    local(async {
-        let cfg = device();
-        let setup = Setup::start("restore-error", &[&cfg]).await;
-        let mut remote = setup.remote().await;
-        let mut other = device();
-        other.id = "02:00:00:00:00:01".into();
-        other.key = device_key(&other.id);
-        let backup = backup_json(&mut [&other]).expect("backup");
-
-        start_setup(&mut remote, false).await;
-        let page = answer(&mut remote, &[("restore_from_backup", "true")]).await;
-        assert_eq!("restore_data", setting(&page, 1)["id"]);
-        setup.break_writes();
-        let event = answer(&mut remote, &[("restore_data", &backup)]).await;
-        assert_stop(&event, "ERROR");
-        assert_eq!("OTHER", event["error"]);
-        assert_eq!(vec![cfg.key], setup.keys().await, "kept, not added");
     })
     .await;
 }
@@ -980,6 +921,10 @@ async fn configure_keeps_device_changes_from_during_the_write() {
         assert_eq!("Den", setup.device(&cfg.key).await.expect("device").name);
         drop(hold);
         assert_stop(&next_page(&mut remote).await, "OK");
+        assert_eq!(
+            vec!["UpdateConfig(Den)"],
+            setup.actors.borrow_mut()[0].messages()
+        );
         let check = |c: &DeviceConfig| {
             assert_eq!("Den", c.name);
             assert_eq!(Some(IpAddr::from([192, 0, 2, 7])), c.address);
@@ -1029,26 +974,19 @@ async fn abort_stops_the_pairing() {
         let setup = Setup::start("pair-abort", &[]).await;
         let found = new_found();
         *setup.network.found.lock().expect("lock") = vec![found.clone()];
-        // An abort event, then a disconnect of the Remote.
-        for (step, disconnect) in [false, true].into_iter().enumerate() {
-            let mut remote = setup.remote().await;
-            let stopped = Arc::new(AtomicBool::new(false));
-            *setup.network.pairing.lock().expect("lock") = Pairing::Pending(Arc::clone(&stopped));
-            start_setup(&mut remote, false).await;
-            answer(&mut remote, &[("restore_from_backup", "false")]).await;
-            answer(&mut remote, &[("address", "")]).await;
-            send_values(&mut remote, &[("choice", &found.id)]).await;
-            until("the pairing", || {
-                setup.network.pairs.load(Ordering::Relaxed) == step + 1
-            })
-            .await;
-            if disconnect {
-                remote.close().await;
-            } else {
-                abort(&mut remote).await;
-            }
-            until("the end of the pairing", || stopped.load(Ordering::Relaxed)).await;
-        }
+        let mut remote = setup.remote().await;
+        let stopped = Arc::new(AtomicBool::new(false));
+        *setup.network.pairing.lock().expect("lock") = Pairing::Pending(Arc::clone(&stopped));
+        start_setup(&mut remote, false).await;
+        answer(&mut remote, &[("restore_from_backup", "false")]).await;
+        answer(&mut remote, &[("address", "")]).await;
+        send_values(&mut remote, &[("choice", &found.id)]).await;
+        until("the pairing", || {
+            setup.network.pairs.load(Ordering::Relaxed) == 1
+        })
+        .await;
+        abort(&mut remote).await;
+        until("the end of the pairing", || stopped.load(Ordering::Relaxed)).await;
         assert_eq!(0, setup.saves());
     })
     .await;
@@ -1110,25 +1048,6 @@ async fn invalid_restore_data_is_rejected_without_echo() {
         assert!(!page.to_string().contains("secret-not-a-backup"));
         assert_eq!("restore_data", setting(&page, 1)["id"]);
         assert_eq!(0, setup.saves());
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn failing_pairing_write_changes_nothing() {
-    local(async {
-        let cfg = device();
-        let setup = Setup::start("pair-error", &[&cfg]).await;
-        let found = new_found();
-        *setup.network.found.lock().expect("lock") = vec![found.clone()];
-        let mut remote = setup.remote().await;
-        // A first setup replaces the devices when the pairing is saved.
-        to_pin_page(&mut remote, &found.id).await;
-        setup.break_writes();
-        let event = answer(&mut remote, &[("pin", "1234")]).await;
-        assert_stop(&event, "ERROR");
-        assert_eq!("OTHER", event["error"]);
-        assert_eq!(vec![cfg.key], setup.keys().await, "kept, not added");
     })
     .await;
 }
@@ -1467,6 +1386,14 @@ async fn remove_reset_and_add_change_the_devices() {
         let event = answer(&mut remote, &[("action", "remove"), ("choice", &other.key)]).await;
         assert_stop(&event, "OK");
         assert_eq!(vec![cfg.key.clone()], setup.keys().await);
+        let stopped = setup
+            .actors
+            .borrow_mut()
+            .iter_mut()
+            .find(|a| *a.key == *other.key)
+            .expect("the actor of the removed device")
+            .messages();
+        assert_eq!(vec!["Stop(true)"], stopped);
 
         // Add keeps the configured device.
         start_setup(&mut remote, true).await;

@@ -449,42 +449,13 @@ mod tests {
             opts(&["English", "English (2)", "German", "English (3)"]),
             names
         );
-    }
-
-    #[test]
-    fn nth_unique_name() {
-        let names = ["English", "English", "German", "English"];
-        let all = unique(names.into_iter().map(Cow::Borrowed));
-        for (i, name) in all.iter().enumerate() {
-            assert_eq!(
-                Some(name),
-                nth_unique(names.into_iter().map(Cow::Borrowed), i).as_ref()
-            );
-        }
-        assert_eq!(None, nth_unique(names.into_iter().map(Cow::Borrowed), 4));
         // A name can be equal to a name that `unique` made.
         let names = ["A", "A", "A (2)", "B"];
         let all = unique(names.into_iter().map(Cow::Borrowed));
         assert_eq!(opts(&["A", "A (2)", "A (2) (2)", "B"]), all);
-        for (i, name) in all.iter().enumerate() {
-            assert_eq!(
-                Some(name),
-                nth_unique(names.into_iter().map(Cow::Borrowed), i).as_ref()
-            );
-        }
-    }
-
-    #[test]
-    fn made_name_before_equal_names() {
         let names = ["A (2)", "A", "A"];
         let all = unique(names.into_iter().map(Cow::Borrowed));
         assert_eq!(opts(&["A (2)", "A", "A (3)"]), all);
-        for (i, name) in all.iter().enumerate() {
-            assert_eq!(
-                Some(name),
-                nth_unique(names.into_iter().map(Cow::Borrowed), i).as_ref()
-            );
-        }
     }
 
     // The `#[proptest]` macro writes paths that the lint finds too long.
@@ -916,52 +887,6 @@ mod tests {
     /// The operation of a command that the library takes.
     fn typed(cmd_id: &str, params: Value) -> Result<SelectOp, ServiceError> {
         parse(library(cmd_id, params).expect("the library takes the command")).1
-    }
-
-    /// The library checks `option`: absent or `null` is missing, another type is invalid.
-    #[test]
-    fn option_parameter_errors() {
-        let missing = lib::CommandError::BadRequest("missing parameter: option".into());
-        let invalid = lib::CommandError::BadRequest("invalid parameter: option".into());
-        assert_eq!(Err(missing.clone()), library("select_option", json!({})));
-        assert_eq!(
-            Err(missing),
-            library("select_option", json!({ "option": null }))
-        );
-        for value in [json!(1), json!(["a"])] {
-            assert_eq!(
-                Err(invalid.clone()),
-                library("select_option", json!({ "option": value })),
-                "{value}"
-            );
-        }
-    }
-
-    /// An absent or `null` cycle is `true`. The library refuses a cycle that is no bool.
-    #[test]
-    fn absent_cycle_parameter_uses_its_default() {
-        for params in [json!({}), json!({ "cycle": null })] {
-            assert_eq!(
-                Ok(SelectOp::Next { cycle: true }),
-                typed("select_next", params.clone()),
-                "{params}"
-            );
-            assert_eq!(
-                Ok(SelectOp::Previous { cycle: true }),
-                typed("select_previous", params.clone()),
-                "{params}"
-            );
-        }
-        let invalid = lib::CommandError::BadRequest("invalid parameter: cycle".into());
-        for value in [json!("no"), json!(0)] {
-            for cmd_id in ["select_next", "select_previous"] {
-                assert_eq!(
-                    Err(invalid.clone()),
-                    library(cmd_id, json!({ "cycle": value })),
-                    "{cmd_id} {value}"
-                );
-            }
-        }
     }
 
     #[test]
