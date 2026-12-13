@@ -9,12 +9,11 @@ use super::run::not_connected;
 use super::{AppleTvActor, Ctx, IntoSpan, PAIRING_INVALID};
 use crate::config_store::SiriMode;
 use crate::device::{AudioChunk, DeviceEvent, DeviceStatus};
-use crate::entities::{EntityKind, media_player};
+use crate::entities::EntityKind;
 use crate::errors::ServiceError;
 use bytes::Bytes;
 use log::{debug, info, warn};
 use ratv::{AppleTv, Protocol};
-use serde_json::{Map, Value};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -188,15 +187,14 @@ impl AppleTvActor {
         (rx, flags)
     }
 
-    /// Starts a Siri session for the Remote connection `remote`. Without a valid `session_id`
-    /// or without `remote`, no connect starts.
+    /// Starts a Siri session for the Remote connection `remote`. Without `remote`, no connect
+    /// starts.
     pub(super) fn voice_start(
         &mut self,
-        params: Option<&Map<String, Value>>,
+        session_id: u32,
         remote: Option<&Arc<str>>,
         ctx: &mut Ctx<Self>,
     ) -> Result<(), ServiceError> {
-        let session_id = voice_session_id(params)?;
         // The assistant events go to this Remote.
         let ws_id = remote.cloned().ok_or_else(|| {
             ServiceError::InternalServerError("Voice command without a Remote".into())
@@ -307,14 +305,6 @@ impl AppleTvActor {
         });
         Ok(())
     }
-}
-
-/// The `session_id` parameter of a voice command.
-fn voice_session_id(params: Option<&Map<String, Value>>) -> Result<u32, ServiceError> {
-    media_player::param(params, "session_id")?
-        .as_u64()
-        .and_then(|v| u32::try_from(v).ok())
-        .ok_or_else(|| media_player::invalid_param("session_id"))
 }
 
 /// The protocol that `mode` needs for Siri is connected.
@@ -465,29 +455,6 @@ mod tests {
         status_and_want, step,
     };
     use crate::device::{Connect, DeviceAddr, Disconnect};
-
-    /// A missing `session_id` and one with a wrong type or value give different texts.
-    #[test]
-    fn voice_session_id_missing_or_invalid() {
-        let id = |v: Value| voice_session_id(v.as_object());
-        let missing = Err(ServiceError::BadRequest(
-            "Missing parameter: session_id".into(),
-        ));
-        let invalid = Err(ServiceError::BadRequest(
-            "Invalid parameter: session_id".into(),
-        ));
-        assert_eq!(missing, voice_session_id(None));
-        assert_eq!(missing, id(serde_json::json!({})));
-        assert_eq!(Ok(5), id(serde_json::json!({ "session_id": 5 })));
-        for bad in [
-            serde_json::json!("5"),
-            serde_json::json!(-1),
-            serde_json::json!(u64::from(u32::MAX) + 1),
-            Value::Null,
-        ] {
-            assert_eq!(invalid, id(serde_json::json!({ "session_id": bad })));
-        }
-    }
 
     #[test]
     fn siri_needs_names_the_protocol_of_the_mode() {
@@ -748,16 +715,11 @@ mod tests {
         .await;
     }
 
-    /// A voice command with an invalid parameter, an unknown name or no Remote starts no connect.
+    /// A voice command without a Remote to send the assistant events to starts no connect.
     #[tokio::test]
-    async fn invalid_voice_command_does_not_connect() {
+    async fn voice_command_without_a_remote_does_not_connect() {
         local(async {
-            let actor = idle_actor("voice-invalid", None);
-            for cmd_id in ["voice_start", "voice_end"] {
-                let cmd = command(EntityKind::VoiceAssistant, cmd_id, Value::Null);
-                assert!(actor.send(cmd).await.unwrap().is_err(), "{cmd_id}");
-            }
-            // No Remote to send the assistant events to.
+            let actor = idle_actor("voice-no-remote", None);
             let params = serde_json::json!({ "session_id": 1 });
             let cmd = command(EntityKind::VoiceAssistant, "voice_start", params);
             assert!(matches!(

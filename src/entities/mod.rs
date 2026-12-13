@@ -6,6 +6,7 @@
 //! Entity ids have the form `<type>.<key>[.<suffix>]`. The key is 12 characters, so the longest
 //! id is 34 characters, below the limit of 36.
 
+pub mod command;
 pub mod media_player;
 pub mod remote;
 pub mod select;

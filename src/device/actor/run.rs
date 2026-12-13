@@ -8,45 +8,17 @@ use super::ctx::Handler;
 use super::{AppleTvActor, COMMAND_MAX_WAIT, Ctx, IntoSpan, PAIRING_INVALID, SEND_AGAIN_DELAY};
 use crate::device::commands::{Call, Planner, check_listed, exec_all};
 use crate::device::state::{Dirty, Power};
-use crate::device::{Command, DeviceEvent, DeviceStatus};
-use crate::entities::{EntityKind, media_player, remote, select};
+use crate::device::{Command, CommandOp, DeviceEvent, DeviceStatus};
+use crate::entities::{EntityKind, remote};
 use crate::errors::ServiceError;
-use crate::logging::RemoteText;
 use log::{debug, info, warn};
 use ratv::{AppleTv, Protocol};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::Instant;
-use uc_api::intg::IntgRemoteCommand;
 
 impl AppleTvActor {
-    /// Check the parameters of an entity command. Needs no device state.
-    fn parse(msg: &Command) -> Result<remote::RemoteRun, ServiceError> {
-        let params = msg.params.as_ref();
-        Ok(match msg.kind {
-            EntityKind::MediaPlayer => remote::RemoteRun {
-                actions: vec![media_player::command(&msg.cmd_id, params)?],
-                repeat: 1,
-                delay: Duration::ZERO,
-            },
-            EntityKind::Remote => remote::command(&msg.cmd_id, params)?,
-            EntityKind::Select(kind) => remote::RemoteRun {
-                actions: vec![media_player::Action::Select(
-                    kind,
-                    select::command(&msg.cmd_id, params)?,
-                )],
-                repeat: 1,
-                delay: Duration::ZERO,
-            },
-            EntityKind::Sensor(_) | EntityKind::VoiceAssistant => {
-                return Err(ServiceError::NotSupported(
-                    RemoteText(&msg.cmd_id).to_string(),
-                ));
-            }
-        })
-    }
-
     /// Turn checked command parameters into calls, with the current device state.
     fn plan(&mut self, run: &remote::RemoteRun) -> Result<Vec<Call>, ServiceError> {
         // Kept only if the plan succeeds.
@@ -103,33 +75,26 @@ impl Handler<Command> for AppleTvActor {
 }
 
 impl AppleTvActor {
-    /// Checks and starts an entity command. Most commands run in the background. `remote` is the
-    /// Remote connection of a voice command.
+    /// Starts an entity command with checked parameters. Most commands run in the background.
+    /// `remote` is the Remote connection of a voice command.
     fn command(
         &mut self,
         msg: Command,
         remote: Option<&Arc<str>>,
         ctx: &mut Ctx<Self>,
     ) -> Result<(), ServiceError> {
-        // `stop_send`, invalid parameters, unlisted shuffle or repeat and unknown voice commands
-        // are answered before a connect starts.
-        if msg.kind == EntityKind::Remote && msg.cmd_id == IntgRemoteCommand::StopSend.as_ref() {
-            self.stop_runs();
-            debug!("[{}] stop_send: commands stopped", self.cfg.name);
-            return Ok(());
+        let Command {
+            kind, cmd_id, op, ..
+        } = msg;
+        match op {
+            CommandOp::VoiceStart { session_id } => self.voice_start(session_id, remote, ctx),
+            CommandOp::Run(run) => {
+                // Unlisted shuffle or repeat is answered before a connect starts.
+                self.refuse_unlisted(&run)?;
+                self.connect_for_command(ctx);
+                self.start_run(kind, cmd_id, run, ctx)
+            }
         }
-        if msg.kind == EntityKind::VoiceAssistant {
-            return match msg.cmd_id.as_str() {
-                "voice_start" => self.voice_start(msg.params.as_ref(), remote, ctx),
-                _ => Err(ServiceError::NotSupported(
-                    RemoteText(&msg.cmd_id).to_string(),
-                )),
-            };
-        }
-        let run = Self::parse(&msg)?;
-        self.refuse_unlisted(&run)?;
-        self.connect_for_command(ctx);
-        self.start_run(msg, run, ctx)
     }
 
     /// Stop the long remote runs that run or wait.
@@ -180,7 +145,8 @@ impl AppleTvActor {
     /// It first stops the long remote runs that run or wait, so it does not wait for them.
     fn start_run(
         &mut self,
-        msg: Command,
+        kind: EntityKind,
+        cmd_id: String,
         run: remote::RemoteRun,
         ctx: &mut Ctx<Self>,
     ) -> Result<(), ServiceError> {
@@ -190,14 +156,14 @@ impl AppleTvActor {
             let e = not_connected(self.status);
             // This command gets an OK answer, so this line is the only warning.
             if e.answers_ok() {
-                warn!("[{}] {} not sent: {e}", self.cfg.name, msg.cmd_id);
+                warn!("[{}] {} not sent: {e}", self.cfg.name, cmd_id);
             }
             return Err(e);
         }
         self.stop_runs();
         // A stop ends only long remote runs, so a single press is never lost. The epoch is read
         // after the stop of this command: the command does not stop itself.
-        let epoch = (msg.kind == EntityKind::Remote && run.is_long()).then(|| *self.stop.borrow());
+        let epoch = (kind == EntityKind::Remote && run.is_long()).then(|| *self.stop.borrow());
         let start = Start {
             queued: Instant::now(),
             epoch,
@@ -239,7 +205,7 @@ impl AppleTvActor {
             }
             let Some(guard) = guard else {
                 let reason = Skip::Stopped;
-                info!("[{}] {} not sent: {reason}", act.cfg.name, msg.cmd_id);
+                info!("[{}] {} not sent: {reason}", act.cfg.name, cmd_id);
                 return;
             };
             // A `Disconnect` after the command waits for it if it runs (see `Start::running`).
@@ -250,7 +216,7 @@ impl AppleTvActor {
                 ..start
             };
             if let Some(reason) = act.skip_reason(check) {
-                info!("[{}] {} not sent: {reason}", act.cfg.name, msg.cmd_id);
+                info!("[{}] {} not sent: {reason}", act.cfg.name, cmd_id);
                 return;
             }
             let generation = act.generation;
@@ -258,7 +224,7 @@ impl AppleTvActor {
                 running: act.status == DeviceStatus::Connected,
                 ..check
             };
-            act.run_command(msg, run, guard, check, ctx, move |mut end, act, ctx| {
+            act.run_command(cmd_id, run, guard, check, ctx, move |mut end, act, ctx| {
                 // The lock is kept, so a later command cannot run before this one.
                 if let Some(e) = end.first_error.take() {
                     act.send_again(end, e, check, generation, ctx);
@@ -295,7 +261,7 @@ impl AppleTvActor {
         ctx: &mut Ctx<Self>,
     ) {
         let RunEnd {
-            guard, msg, run, ..
+            guard, cmd_id, run, ..
         } = end;
         let start = Start {
             again: true,
@@ -306,14 +272,14 @@ impl AppleTvActor {
         let delay = until_stopped(tokio::time::sleep(SEND_AGAIN_DELAY), stop, start.epoch);
         ctx.spawn(delay, move |_, act, ctx| {
             if let Some(reason @ (Skip::Stopped | Skip::Disconnect)) = act.skip_reason(start) {
-                info!("[{}] {} not sent: {reason}", act.cfg.name, msg.cmd_id);
+                info!("[{}] {} not sent: {reason}", act.cfg.name, cmd_id);
                 return;
             }
             // The Remote does not want the device now.
             if !act.want {
                 warn!(
                     "[{}] {} failed: {error} (device not wanted)",
-                    act.cfg.name, msg.cmd_id
+                    act.cfg.name, cmd_id
                 );
                 return;
             }
@@ -323,18 +289,18 @@ impl AppleTvActor {
                 // No connect starts after a pairing error.
                 if act.tv.is_none() {
                     let e = not_connected(act.status);
-                    warn!("[{}] {} failed: {e}", act.cfg.name, msg.cmd_id);
+                    warn!("[{}] {} failed: {e}", act.cfg.name, cmd_id);
                     return;
                 }
                 if act.generation == generation {
                     warn!(
                         "[{}] {} failed: {error} (no new connection)",
-                        act.cfg.name, msg.cmd_id
+                        act.cfg.name, cmd_id
                     );
                     return;
                 }
             }
-            info!("[{}] {} not sent, sending again", act.cfg.name, msg.cmd_id);
+            info!("[{}] {} not sent, sending again", act.cfg.name, cmd_id);
             let wait = connect_ended(connecting, JoinWait::Deadline);
             let wait = until_stopped(wait, act.stop.subscribe(), start.epoch);
             ctx.spawn(wait, move |_, act, ctx| {
@@ -342,26 +308,23 @@ impl AppleTvActor {
                     // The user asked for the stop, the disconnect or the new
                     // configuration, so it is no failure.
                     Some(reason @ (Skip::Stopped | Skip::Disconnect)) => {
-                        info!("[{}] {} not sent: {reason}", act.cfg.name, msg.cmd_id);
+                        info!("[{}] {} not sent: {reason}", act.cfg.name, cmd_id);
                         return;
                     }
                     _ if !act.want => {
                         warn!(
                             "[{}] {} failed: {error} (device not wanted)",
-                            act.cfg.name, msg.cmd_id
+                            act.cfg.name, cmd_id
                         );
                         return;
                     }
                     Some(reason @ Skip::TooLate) => {
-                        warn!(
-                            "[{}] {} failed: {error} ({reason})",
-                            act.cfg.name, msg.cmd_id
-                        );
+                        warn!("[{}] {} failed: {error} ({reason})", act.cfg.name, cmd_id);
                         return;
                     }
                     None => {}
                 }
-                act.run_command(msg, run, guard, start, ctx, |_, _, _| {});
+                act.run_command(cmd_id, run, guard, start, ctx, |_, _, _| {});
             });
         });
     }
@@ -388,8 +351,8 @@ struct RunEnd {
     first_error: Option<ServiceError>,
     /// The command lock. Kept while the command is sent again.
     guard: tokio::sync::OwnedMutexGuard<()>,
-    /// The command and its checked parameters, to send it again.
-    msg: Command,
+    /// The command name and its checked parameters, to send it again.
+    cmd_id: String,
     run: remote::RemoteRun,
 }
 
@@ -408,7 +371,7 @@ enum Skip {
 impl std::fmt::Display for Skip {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Stopped => "stopped by stop_send or a new command",
+            Self::Stopped => "stopped by a new command",
             Self::Disconnect => "disconnect or new configuration",
             Self::TooLate => "waited too long",
         })
@@ -453,8 +416,7 @@ pub(super) fn not_connected(status: DeviceStatus) -> ServiceError {
     }
 }
 
-/// Resolves when a stop (a `stop_send` or a new command) came after `epoch`. Without `epoch` it
-/// never resolves.
+/// Resolves when a stop (a new command) came after `epoch`. Without `epoch` it never resolves.
 async fn stopped(mut rx: watch::Receiver<u64>, epoch: Option<u64>) {
     let Some(epoch) = epoch else {
         return std::future::pending().await;
@@ -559,14 +521,13 @@ impl Expect {
 impl AppleTvActor {
     /// Plan and run a command, then run `then` with the end of the run. `guard` is held until
     /// the results are applied, and goes to `then`.
-    /// A `stop_send` or a new command after `start.epoch` stops the run; without it the run
-    /// cannot be stopped.
+    /// A new command after `start.epoch` stops the run; without it the run cannot be stopped.
     /// Sets [`RunEnd::first_error`] if nothing of a first try was sent (no connection, or see
     /// [`exec_all`]), a new connection can help and there is time left. That error is then
     /// logged at info, not warn.
     fn run_command<C>(
         &mut self,
-        msg: Command,
+        cmd_id: String,
         run: remote::RemoteRun,
         guard: tokio::sync::OwnedMutexGuard<()>,
         start: Start,
@@ -597,7 +558,7 @@ impl AppleTvActor {
             begins_seek,
         } = match &prepared {
             Ok((_, calls)) => {
-                debug!("[{}] {} -> {calls:?}", self.cfg.name, msg.cmd_id);
+                debug!("[{}] {} -> {calls:?}", self.cfg.name, cmd_id);
                 Expect::from_calls(calls)
             }
             Err(_) => Expect::default(),
@@ -610,7 +571,6 @@ impl AppleTvActor {
                 missing,
                 timed_out,
             } = exec;
-            let cmd_id = &msg.cmd_id;
             let stays_missing = stays_missing(
                 missing,
                 act.generation == generation && act.tv.is_some(),
@@ -626,7 +586,7 @@ impl AppleTvActor {
                     Err(ServiceError::ServiceUnavailable("stopped".into()))
                 }
                 Err(e) => {
-                    act.log_failure(cmd_id, &e, send_again);
+                    act.log_failure(&cmd_id, &e, send_again);
                     Err(e)
                 }
             };
@@ -661,7 +621,7 @@ impl AppleTvActor {
             let end = RunEnd {
                 first_error,
                 guard,
-                msg,
+                cmd_id,
                 run,
             };
             then(end, act, ctx);
@@ -677,7 +637,7 @@ mod tests {
         status_and_want, step, task,
     };
     use crate::device::{Connect, DeviceAddr, Disconnect, UpdateConfig};
-    use crate::entities::SensorKind;
+    use crate::entities::command::parse;
     use crate::test_support::until_async_within;
     use ratv::mrp::NowPlaying;
     use serde_json::Value;
@@ -688,8 +648,8 @@ mod tests {
     async fn alloc_command_parse_and_plan() {
         local(async {
             let actor = idle_actor("alloc-command", None);
-            let play = command(EntityKind::MediaPlayer, "play_pause", Value::Null);
-            let key = command(
+            let play = (EntityKind::MediaPlayer, "play_pause", Value::Null);
+            let key = (
                 EntityKind::Remote,
                 "send_cmd",
                 serde_json::json!({ "command": "CURSOR_UP" }),
@@ -697,9 +657,12 @@ mod tests {
             let counts = actor
                 .send(Run(move |act: &mut AppleTvActor| {
                     act.s.power = Power::On;
-                    let mut count = |msg: &Command| {
+                    let mut count = |(kind, cmd_id, params): &(EntityKind, &str, Value)| {
                         let (calls, allocs) = crate::util::alloc_count::measure(|| {
-                            let run = AppleTvActor::parse(msg).expect("parse");
+                            let op = parse(*kind, cmd_id, params.as_object());
+                            let Ok(CommandOp::Run(run)) = op else {
+                                panic!("not a run: {op:?}");
+                            };
                             act.plan(&run).expect("plan")
                         });
                         assert_eq!(1, calls.len(), "{calls:?}");
@@ -749,7 +712,9 @@ mod tests {
                         ),
                     ]
                     .map(|msg| {
-                        let run = AppleTvActor::parse(&msg).expect("parse");
+                        let CommandOp::Run(run) = msg.op else {
+                            panic!("not a run");
+                        };
                         act.refuse_unlisted(&run)
                     })
                 }))
@@ -1299,29 +1264,6 @@ mod tests {
         .await;
     }
 
-    /// A command that is refused does not end a run.
-    #[tokio::test(start_paused = true)]
-    async fn refused_command_does_not_end_a_run() {
-        local(async {
-            let actor = idle_actor("refused-keeps-run", None);
-            joining(&actor).await;
-            actor.send(sequence()).await.unwrap().expect("accepted");
-            let unknown = command(
-                EntityKind::Remote,
-                "send_cmd",
-                serde_json::json!({ "command": "NOT_A_COMMAND" }),
-            );
-            assert!(matches!(
-                actor.send(unknown).await.unwrap(),
-                Err(ServiceError::BadRequest(_))
-            ));
-            // Time for a stop of the run that must not come.
-            tokio::time::sleep(SEND_AGAIN_DELAY / 4).await;
-            assert_eq!((0, false), queue(&actor).await, "the run holds the lock");
-        })
-        .await;
-    }
-
     #[tokio::test(start_paused = true)]
     async fn voice_command_does_not_end_a_run() {
         local(async {
@@ -1342,25 +1284,12 @@ mod tests {
         .await;
     }
 
-    /// `stop_send` ends a long run that waits for the MRP join, and one that waits to be sent
-    /// again. A single command goes on.
+    /// A new command ends a long run that waits to be sent again.
     #[tokio::test(start_paused = true)]
-    async fn stop_send_ends_a_waiting_run() {
+    async fn new_command_ends_a_run_that_waits_to_be_sent_again() {
         local(async {
-            let actor = idle_actor("stop-send", None);
-            let stop = || command(EntityKind::Remote, "stop_send", Value::Null);
+            let actor = idle_actor("new-ends-send-again", None);
             joining(&actor).await;
-            actor.send(sequence()).await.unwrap().expect("accepted");
-            actor.send(stop()).await.unwrap().expect("accepted");
-            // The wait for the join ends later than the limit of this check.
-            until_async_within(
-                "the end of the run",
-                SEND_AGAIN_DELAY,
-                async || queue(&actor).await,
-                |&state| state == (0, true),
-            )
-            .await;
-
             actor.send(sequence()).await.unwrap().expect("accepted");
             actor
                 .send(Run(|act: &mut AppleTvActor| act.end_mrp_join()))
@@ -1370,26 +1299,22 @@ mod tests {
             // `SEND_AGAIN_DELAY` to be sent again.
             tokio::time::sleep(SEND_AGAIN_DELAY / 4).await;
             assert_eq!((0, false), queue(&actor).await, "waits to be sent again");
-            actor.send(stop()).await.unwrap().expect("accepted");
-            // Part of the time check: the stop ends the wait before `SEND_AGAIN_DELAY` is over.
-            tokio::time::sleep(SEND_AGAIN_DELAY / 4).await;
-            assert_eq!((0, true), queue(&actor).await, "ended before the delay");
-
+            // A new join lets the new command wait.
             joining(&actor).await;
             actor.send(key()).await.unwrap().expect("accepted");
-            actor.send(stop()).await.unwrap().expect("accepted");
-            // Time for a stop of the key that must not come.
+            // Part of the time check: the new command ends the wait before `SEND_AGAIN_DELAY` is
+            // over.
             tokio::time::sleep(SEND_AGAIN_DELAY / 4).await;
-            assert_eq!((0, false), queue(&actor).await, "a single command goes on");
+            assert_eq!((1, true), queue(&actor).await, "ended before the delay");
         })
         .await;
     }
 
-    /// `stop_send` ends a long run that waits for the reconnect to be sent again.
+    /// A new command ends a long run that waits for the reconnect to be sent again.
     #[tokio::test(start_paused = true)]
-    async fn stop_send_ends_a_run_that_waits_for_the_reconnect() {
+    async fn new_command_ends_a_run_that_waits_for_the_reconnect() {
         local(async {
-            let actor = idle_actor("stop-reconnect", None);
+            let actor = idle_actor("new-ends-reconnect", None);
             joining(&actor).await;
             actor.send(sequence()).await.unwrap().expect("accepted");
             actor
@@ -1403,11 +1328,10 @@ mod tests {
             // Part of the time check: after `SEND_AGAIN_DELAY` the run waits for the join.
             tokio::time::sleep(SEND_AGAIN_DELAY).await;
             assert_eq!((0, false), queue(&actor).await, "waits for the join");
-            let stop = command(EntityKind::Remote, "stop_send", Value::Null);
-            actor.send(stop).await.unwrap().expect("accepted");
-            // Part of the time check: the stop ends the wait long before the join ends.
+            actor.send(key()).await.unwrap().expect("accepted");
+            // Part of the time check: the new command ends the wait long before the join ends.
             tokio::time::sleep(SEND_AGAIN_DELAY / 4).await;
-            assert_eq!((0, true), queue(&actor).await, "ended before the join");
+            assert_eq!((1, true), queue(&actor).await, "ended before the join");
         })
         .await;
     }
@@ -1506,33 +1430,6 @@ mod tests {
         .await;
     }
 
-    #[test]
-    fn parse_checks_parameters_without_state() {
-        let run = AppleTvActor::parse(&command(
-            EntityKind::Remote,
-            "send_cmd",
-            serde_json::json!({ "command": "CURSOR_UP", "repeat": 3 }),
-        ))
-        .expect("valid");
-        assert_eq!(3, run.repeat);
-        assert!(matches!(
-            AppleTvActor::parse(&command(
-                EntityKind::Remote,
-                "send_cmd",
-                serde_json::json!({ "command": "NOT_A_COMMAND" }),
-            )),
-            Err(ServiceError::BadRequest(_))
-        ));
-        assert!(matches!(
-            AppleTvActor::parse(&command(
-                EntityKind::Sensor(SensorKind::App),
-                "x",
-                Value::Null
-            )),
-            Err(ServiceError::NotSupported(_))
-        ));
-    }
-
     #[tokio::test(start_paused = true)]
     async fn stopped_waits_for_a_new_stop() {
         let tx = watch::Sender::new(0u64);
@@ -1566,137 +1463,5 @@ mod tests {
         assert_eq!(None, late.await, "stopped before the start");
         let short = until_stopped(async { 1 }, tx.subscribe(), None);
         assert_eq!(Some(1), short.await, "a short run is not stopped");
-    }
-
-    // The `#[proptest]` macro writes paths that the lint finds too long.
-    #[allow(unused_qualifications)]
-    mod props {
-        use super::super::AppleTvActor;
-        use crate::device::Command;
-        use crate::entities::EntityKind;
-        use proptest::prelude::*;
-        use serde_json::{Map, Value};
-        use test_strategy::proptest;
-
-        /// Command ids of the entities, with all ids that read parameters.
-        const CMD_IDS: &[&str] = &[
-            "on",
-            "off",
-            "toggle",
-            "play_pause",
-            "stop",
-            "next",
-            "previous",
-            "seek",
-            "volume",
-            "volume_up",
-            "volume_down",
-            "mute_toggle",
-            "mute",
-            "unmute",
-            "select_source",
-            "select_sound_mode",
-            "shuffle",
-            "repeat",
-            "play_media",
-            "audio_track",
-            "subtitle",
-            "menu",
-            "back",
-            "send_cmd",
-            "send_cmd_sequence",
-            "stop_send",
-            "select_option",
-            "select_first",
-            "select_last",
-            "select_next",
-            "select_previous",
-            "fast_forward",
-            "rewind",
-            "voice_start",
-        ];
-
-        /// Parameter names of the commands.
-        const PARAMS: &[&str] = &[
-            "media_position",
-            "volume",
-            "source",
-            "mode",
-            "repeat",
-            "shuffle",
-            "command",
-            "sequence",
-            "hold",
-            "delay",
-            "option",
-            "cycle",
-            "media_id",
-            "media_type",
-        ];
-
-        /// Words that some parameters take.
-        const WORDS: &[&str] = &["OFF", "ALL", "ONE", "CURSOR_UP", "play_pause", "true"];
-
-        /// Mostly a known command id, or any text.
-        fn cmd_id() -> impl Strategy<Value = String> {
-            prop_oneof![
-                4 => prop::sample::select(CMD_IDS).prop_map(str::to_owned),
-                1 => any::<String>(),
-            ]
-        }
-
-        /// Null, a bool, a number, text or a list of text. Mostly values in the valid ranges and
-        /// words that the parameters take.
-        fn value() -> impl Strategy<Value = Value> {
-            prop_oneof![
-                1 => Just(Value::Null),
-                3 => any::<bool>().prop_map(Value::from),
-                3 => (-10i64..120).prop_map(Value::from),
-                3 => (-10.0f64..120.0).prop_map(Value::from),
-                1 => any::<u64>().prop_map(Value::from),
-                1 => any::<f64>().prop_map(Value::from),
-                1 => (" ?", -10.0f64..120.0, " ?")
-                    .prop_map(|(a, n, b)| Value::from(format!("{a}{n}{b}"))),
-                3 => prop::sample::select(WORDS).prop_map(Value::from),
-                1 => any::<String>().prop_map(Value::from),
-                1 => prop::collection::vec(any::<String>(), 0..4).prop_map(Value::from),
-            ]
-        }
-
-        /// Each known parameter with a chance of one half, and one unknown parameter.
-        fn params() -> impl Strategy<Value = Map<String, Value>> {
-            (
-                prop::collection::vec(prop::option::of(value()), PARAMS.len()),
-                "[a-z_]{1,12}",
-                value(),
-            )
-                .prop_map(|(values, other, other_value)| {
-                    let mut map: Map<String, Value> = PARAMS
-                        .iter()
-                        .zip(values)
-                        .filter_map(|(name, v)| Some(((*name).to_owned(), v?)))
-                        .collect();
-                    map.entry(other).or_insert(other_value);
-                    map
-                })
-        }
-
-        /// Known and unknown command ids with known and unknown parameters (null, bool, number,
-        /// text, list of text), for each entity: no panic.
-        #[proptest]
-        fn parse_never_panics(
-            #[strategy(cmd_id())] cmd_id: String,
-            #[strategy(params())] map: Map<String, Value>,
-        ) {
-            for kind in EntityKind::all() {
-                let msg = Command {
-                    kind,
-                    cmd_id: cmd_id.clone(),
-                    params: Some(map.clone()),
-                    reply: None,
-                };
-                let _ = AppleTvActor::parse(&msg);
-            }
-        }
     }
 }

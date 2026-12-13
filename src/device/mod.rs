@@ -16,6 +16,7 @@ pub use actor::{AppleTvActor, DeviceCache};
 use crate::artwork::ArtworkStore;
 use crate::config_store::{ConfigStore, DeviceConfig, SiriMode};
 use crate::entities::EntityKind;
+use crate::entities::remote::RemoteRun;
 use crate::errors::ServiceError;
 use bytes::Bytes;
 use serde_json::{Map, Value};
@@ -147,16 +148,27 @@ pub struct SaveCacheNow;
 #[derive(Debug)]
 pub struct UpdateConfig(pub DeviceConfig);
 
-/// Entity command. Answered after the parameters are checked; the command runs later.
+/// Entity command with checked parameters, see [`crate::entities::command::parse`]. Answered
+/// when it started; most commands run later.
 #[derive(Debug)]
 pub struct Command {
     pub kind: EntityKind,
+    /// Command name, for the log.
     pub cmd_id: String,
-    pub params: Option<Map<String, Value>>,
+    pub op: CommandOp,
     /// The request to answer with [`DeviceEvent::Accepted`] when the command started. Set for
     /// voice assistant commands: the answer must come before their assistant events. The
     /// controller can send an error event first when it stops the device.
     pub reply: Option<Reply>,
+}
+
+/// What an entity command does.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CommandOp {
+    /// A media player, remote or select command.
+    Run(RemoteRun),
+    /// Start a Siri session with the session id of the Remote.
+    VoiceStart { session_id: u32 },
 }
 
 /// Remote request of a command.

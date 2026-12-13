@@ -827,11 +827,14 @@ pub(super) fn new_address() -> UpdateConfig {
     UpdateConfig(cfg)
 }
 
+/// A command with checked parameters. Panics on a command that the parse refuses.
 pub(super) fn command(kind: EntityKind, cmd_id: &str, params: Value) -> Command {
+    let op = entities::command::parse(kind, cmd_id, params.as_object())
+        .unwrap_or_else(|e| panic!("{cmd_id}: {e}"));
     Command {
         kind,
         cmd_id: cmd_id.into(),
-        params: params.as_object().cloned(),
+        op,
         reply: None,
     }
 }

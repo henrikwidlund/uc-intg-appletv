@@ -1038,6 +1038,51 @@ mod tests {
             }
         }
 
+        /// The controller checks a command before it goes to the device: `stop_send`, an unknown
+        /// command and an invalid parameter get their own error, not the error of the stopped
+        /// device.
+        #[actix::test]
+        async fn commands_are_checked_before_the_device() {
+            let (controller, key, _a) = single("command-check").await;
+            let send = |kind: EntityKind, cmd_id: &str, params: Value| {
+                controller.send(R2RequestMsg {
+                    ws_id: "a".into(),
+                    req_id: 3,
+                    request: R2Request::EntityCommand,
+                    msg_data: Some(json!({
+                        "entity_type": kind.entity_type(),
+                        "entity_id": kind.entity_id(&key),
+                        "cmd_id": cmd_id,
+                        "params": params,
+                    })),
+                })
+            };
+            let remote = EntityKind::Remote;
+            let result = send(remote, "stop_send", json!({})).await.expect("send");
+            assert_eq!(
+                Some(ServiceError::NotSupported("stop_send".into())),
+                result.err()
+            );
+            let unknown = json!({ "command": "NOT_A_COMMAND" });
+            let e = send(remote, "send_cmd", unknown).await.expect("send").err();
+            assert!(matches!(e, Some(ServiceError::BadRequest(_))), "{e:?}");
+            let voice = EntityKind::VoiceAssistant;
+            let e = send(voice, "voice_start", json!({}))
+                .await
+                .expect("send")
+                .err();
+            assert!(matches!(e, Some(ServiceError::BadRequest(_))), "{e:?}");
+            let key_press = json!({ "command": "CURSOR_UP" });
+            let e = send(remote, "send_cmd", key_press)
+                .await
+                .expect("send")
+                .err();
+            assert!(
+                matches!(e, Some(ServiceError::NotFound(_))),
+                "a valid command goes to the stopped device: {e:?}"
+            );
+        }
+
         async fn has_voice_session(
             controller: &Addr<Controller>,
             ws_id: &'static str,

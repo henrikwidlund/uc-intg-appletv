@@ -6,8 +6,8 @@
 use crate::config_store::{DeviceConfig, sort_list_order};
 use crate::controller::{Controller, R2AudioChunkMsg, R2RequestMsg, SendWsMessage, response_text};
 use crate::device::{
-    AppleTvActor, AudioChunk, Browse, Command, Connect, DeviceAddr, DeviceCache, DeviceEvent,
-    DeviceStatus, Disconnect, Reply, Stop, UpdateConfig,
+    AppleTvActor, AudioChunk, Browse, Command, CommandOp, Connect, DeviceAddr, DeviceCache,
+    DeviceEvent, DeviceStatus, Disconnect, Reply, Stop, UpdateConfig,
 };
 use crate::entities::{self, EntityKind, media_player};
 use crate::errors::ServiceError;
@@ -693,7 +693,17 @@ impl Controller {
                 RemoteText(&command.entity_id)
             )));
         }
-        let voice_session = self.voice_session(&command, &ws_id);
+        // Invalid parameters, an unknown command and `stop_send` are answered here.
+        let op = match entities::command::parse(kind, &command.cmd_id, command.params.as_ref()) {
+            Ok(op) => op,
+            Err(e) => return_fut_err!(e),
+        };
+        let voice_session = match op {
+            CommandOp::VoiceStart { session_id } => {
+                self.voice_session(&command.entity_id, &ws_id, session_id)
+            }
+            CommandOp::Run(_) => None,
+        };
         let controller = ctx.address();
         // The device answers a voice command through the controller, so the answer comes
         // before the assistant events of the session. One exception: the error event of
@@ -705,7 +715,7 @@ impl Controller {
         let request = addr.send(Command {
             kind,
             cmd_id: command.cmd_id,
-            params: command.params,
+            op,
             reply,
         });
         let entity_id = command.entity_id;
@@ -1306,25 +1316,16 @@ impl Handler<EndVoiceSession> for Controller {
 }
 
 impl Controller {
-    /// For a `voice_start`: remember the device of the voice session, for the audio chunks, and
-    /// the Remote that started it. Other voice commands make no session. Returns the entry, to
-    /// undo it if the command fails.
+    /// For a `voice_start` with checked parameters: remember the device of the voice session,
+    /// for the audio chunks, and the Remote that started it. Returns the entry, to undo it if the
+    /// command fails.
     pub(super) fn voice_session(
         &mut self,
-        command: &EntityCommand,
+        entity_id: &str,
         ws_id: &Arc<str>,
+        session_id: u32,
     ) -> Option<StartedVoiceSession> {
-        if command.entity_type != EntityType::VoiceAssistant || command.cmd_id != "voice_start" {
-            return None;
-        }
-        let session_id = command
-            .params
-            .as_ref()
-            .and_then(|p| p.get("session_id"))
-            .and_then(Value::as_u64)
-            .and_then(|v| u32::try_from(v).ok());
-        if let (Some(session_id), Some((key, _))) =
-            (session_id, EntityKind::parse(&command.entity_id))
+        if let Some((key, _)) = EntityKind::parse(entity_id)
             && let Some((key, _)) = self.devices.get_key_value(key)
         {
             let id = (ws_id.clone(), session_id);

@@ -7,6 +7,8 @@
 
 use crate::controller::VOICE_SAMPLE_RATE;
 use crate::device::state::Snapshot;
+use crate::entities::media_player;
+use crate::errors::ServiceError;
 use serde_json::{Map, Value};
 use uc_api::intg::AvailableIntgEntity;
 use uc_api::{AudioConfiguration, SampleFormat, VoiceAssistantEntityOptions};
@@ -38,11 +40,43 @@ pub fn attributes(s: &Snapshot, out: &mut Map<String, Value>) {
     out.insert("state".into(), state.into());
 }
 
+/// The `session_id` parameter of a voice command.
+pub fn session_id(params: Option<&Map<String, Value>>) -> Result<u32, ServiceError> {
+    media_player::param(params, "session_id")?
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| media_player::invalid_param("session_id"))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::attributes;
+    use super::{attributes, session_id};
     use crate::device::state::Snapshot;
-    use serde_json::{Map, json};
+    use crate::errors::ServiceError;
+    use serde_json::{Map, Value, json};
+
+    /// A missing `session_id` and one with a wrong type or value give different texts.
+    #[test]
+    fn session_id_missing_or_invalid() {
+        let id = |v: Value| session_id(v.as_object());
+        let missing = Err(ServiceError::BadRequest(
+            "Missing parameter: session_id".into(),
+        ));
+        let invalid = Err(ServiceError::BadRequest(
+            "Invalid parameter: session_id".into(),
+        ));
+        assert_eq!(missing, session_id(None));
+        assert_eq!(missing, id(json!({})));
+        assert_eq!(Ok(5), id(json!({ "session_id": 5 })));
+        for bad in [
+            json!("5"),
+            json!(-1),
+            json!(u64::from(u32::MAX) + 1),
+            Value::Null,
+        ] {
+            assert_eq!(invalid, id(json!({ "session_id": bad })));
+        }
+    }
 
     #[test]
     fn off_without_siri_unavailable_without_connection() {

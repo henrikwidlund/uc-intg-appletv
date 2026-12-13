@@ -18,10 +18,10 @@ use uc_api::intg::{
 const MAX_REPEAT: u64 = 20;
 /// Most presses of a command sequence: the number of commands in the sequence times the
 /// repeat count that is used. Each command counts, also one that is no key. The device command
-/// lock is held for the whole run. A `stop_send` or a new command for the device ends the run.
+/// lock is held for the whole run. A new command for the device ends the run.
 const MAX_PRESSES: u64 = 200;
 /// Longest hold time of a key in milliseconds. The device command lock is held for this time.
-/// A `stop_send` or a new command for the device ends the hold.
+/// A new command for the device ends the hold.
 const MAX_HOLD_MS: u64 = 10_000;
 /// Longest pause between commands in milliseconds.
 const MAX_DELAY_MS: u64 = 5_000;
@@ -161,7 +161,7 @@ pub struct RemoteRun {
 impl RemoteRun {
     /// A run that takes time: more than one command, a repeat or a held key. The delay is only
     /// used between commands, so it alone does not make a run long.
-    /// `stop_send` and a new command for the device stop only such runs.
+    /// A new command for the device stops only such runs.
     pub fn is_long(&self) -> bool {
         self.actions.len() > 1
             || self.repeat > 1
@@ -222,7 +222,7 @@ pub fn command(
                 delay: delay(params),
             })
         }
-        // The device actor handles it before the parameters are checked.
+        // Not offered: a new command for the device ends a long run.
         IntgRemoteCommand::StopSend => Err(ServiceError::NotSupported(cmd_id.into())),
     }
 }

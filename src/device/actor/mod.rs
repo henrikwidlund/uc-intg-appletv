@@ -223,8 +223,8 @@ pub struct AppleTvActor {
     cmd_lock: Arc<tokio::sync::Mutex<()>>,
     /// Commands without the lock that wait for the connect or for `cmd_lock`.
     waiting_cmds: usize,
-    /// Counter of stops: `stop_send` commands and new commands. A change stops the long remote
-    /// runs that run or wait.
+    /// Counter of stops: each new command that starts a run adds one. A change stops the long
+    /// remote runs that run or wait.
     stop: watch::Sender<u64>,
     timers: Timers,
     apps_fetched: Option<Instant>,
