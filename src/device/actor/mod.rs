@@ -29,7 +29,7 @@ use ctx::SpawnHandle;
 use futures::Stream;
 use log::{debug, info};
 use playing::HomeClear;
-use ratv::companion::Event;
+use ratv::companion::{AttentionState, Event};
 use ratv::mrp::{NowPlaying, Volume};
 use ratv::{AppleTv, Endpoints, Protocol};
 use serde::{Deserialize, Serialize};
@@ -239,6 +239,8 @@ pub struct AppleTvActor {
     /// `companion_gen` of the connection that reported the Apple TV asleep. `None` if the last
     /// known state is not asleep.
     asleep_gen: Option<u64>,
+    /// Last attention state with the `companion_gen` of the connection that reported it.
+    attention: Option<(u64, AttentionState)>,
     /// [`Self::generation`] at the start of the running [`Self::refresh`]. `None` if none runs.
     refreshing: Option<u64>,
     /// When the chapter timer fires.
@@ -322,6 +324,7 @@ impl AppleTvActor {
             home: None,
             home_dropped: false,
             asleep_gen: None,
+            attention: None,
             refreshing: None,
             chapter_due: None,
             launched_at: None,

@@ -140,6 +140,18 @@ impl AppleTvActor {
 
     pub(super) fn set_attention(&mut self, ctx: &mut Ctx<Self>, state: AttentionState) {
         self.expected_power = None;
+        // A state of an older connection counts as unknown.
+        let last = self
+            .attention
+            .filter(|&(g, _)| g == self.companion_gen)
+            .map_or(AttentionState::Unknown, |(_, s)| s);
+        if state != last {
+            debug!(
+                "[{}] attention state: {state:?} (was {last:?})",
+                self.cfg.name
+            );
+        }
+        self.attention = Some((self.companion_gen, state));
         // Only a sleep seen on this connection counts. After a reconnect the old state is not
         // known.
         let woke = self.asleep_gen == Some(self.companion_gen) && state.is_on();
