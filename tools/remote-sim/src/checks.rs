@@ -245,6 +245,27 @@ async fn reopen_oracle(ctx: &mut Ctx) -> Result<(), Fail> {
     oracle_mrp(ctx).map(|_| ())
 }
 
+/// Open MRP of the second connection again when it is closed and the Apple TV is on. tvOS closes
+/// MRP when the playing app changes, and its MRP port refuses connections for a few seconds.
+/// Tries for about 10 s. If MRP stays closed, the checks compare less, see [`compare_oracle`].
+pub async fn reopen_mrp(ctx: &mut Ctx) {
+    let Some(o) = ctx.oracle.as_mut() else {
+        return;
+    };
+    // In standby MRP is closed on purpose.
+    if o.has_mrp() || !o.last_power_state().is_on() {
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while o.reopen_mrp().await.is_err() {
+        if Instant::now() >= deadline {
+            return;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    crate::out("      MRP of the second connection is open again");
+}
+
 // ---------------------------------------------------------------- setup
 
 pub async fn metadata(ctx: &mut Ctx) -> Check {
@@ -612,10 +633,17 @@ pub fn terminal() -> bool {
 }
 
 /// Wait up to `secs` until the second connection reports `need`. Returns what it shows at the
-/// end. It returns at once when the content is there or MRP is closed.
+/// end. It returns at once when the content is there or MRP is closed. The first time MRP is
+/// closed, it tries to open it again, see [`reopen_mrp`].
 async fn wait_content(ctx: &mut Ctx, need: Content, secs: u64) -> Result<Shown, Fail> {
     let deadline = Instant::now() + Duration::from_secs(secs);
+    let mut reopened = false;
     loop {
+        // The new content can close MRP: open it again once.
+        if !reopened && !has_mrp(ctx) {
+            reopen_mrp(ctx).await;
+            reopened = true;
+        }
         let shown = content_shown(ctx, need);
         if !matches!(shown, Shown::Missing(_)) || Instant::now() >= deadline {
             return Ok(shown);
@@ -2091,6 +2119,7 @@ async fn need_next(ctx: &mut Ctx) -> Result<(), Fail> {
     }
     // Time for now playing of the new item.
     ctx.client.listen(3).await?;
+    reopen_mrp(ctx).await;
     if listed(ctx) == Some(false) {
         return Err(Fail::skip("the app that plays has no next item"));
     }
@@ -4058,8 +4087,9 @@ const WAKE_HOLD_SECS: u64 = 3;
 /// A paused video, then `off` until the Apple TV sleeps, then `on`. The driver sees the wake on
 /// the same Companion connection: it clears the paused item, reads the state again, and the
 /// title stays cleared. PLAY brings the item back. Then the video is paused and HOME is pressed:
-/// with nothing playing on the Home Screen, artist and album are empty. Skips with `--no-power`
-/// and without the Companion connection of the second connection, which shows the sleep.
+/// with nothing playing on the Home Screen, artist and album are empty. Skips with `--no-power`,
+/// without the Companion connection of the second connection, which shows the sleep, and when
+/// the Apple TV removed the paused item before the wake.
 pub async fn sleep_clear(ctx: &mut Ctx) -> Check {
     if ctx.opt.no_power {
         return Err(Fail::skip("--no-power"));
@@ -4111,6 +4141,14 @@ async fn sleep_clear_steps(ctx: &mut Ctx) -> Check {
         if compare_oracle(ctx).is_some_and(|o| o.playback_state() == Some(PlaybackState::Playing)) {
             return Err(Fail::skip("the item plays after the wake"));
         }
+        // tvOS can remove the paused item during the sleep. Then the wake has nothing to clear.
+        if wait_log(ctx, mark, WOKE_READ_AGAIN, 10).await.is_ok()
+            && cleared(ctx.client.attr(&mp, "media_title"))
+        {
+            return Err(Fail::skip(
+                "the Apple TV removed the paused item before the wake: no old item is left to clear",
+            ));
+        }
         return Err(e);
     }
     wait_log(ctx, mark, WOKE_READ_AGAIN, 10).await?;
@@ -4137,7 +4175,7 @@ async fn sleep_clear_steps(ctx: &mut Ctx) -> Check {
     let back = start.elapsed().as_millis();
     let home = home_artist_album(ctx).await?;
     Ok(format!(
-        "asleep {asleep} ms after off, {title:?} cleared {cleared_ms} ms after the wake and \
+        "Apple TV said asleep {asleep} ms after off, {title:?} cleared {cleared_ms} ms after the wake and \
          stayed cleared {WAKE_HOLD_SECS} s, back {back} ms after PLAY, {home}"
     ))
 }
@@ -5739,6 +5777,7 @@ pub async fn third_party(ctx: &mut Ctx) -> Check {
         Answer::NoInput => return Err(Fail::skip("no video started (no input)")),
         Answer::Skip | Answer::Yes | Answer::No => return Err(Fail::skip("no video started")),
     }
+    reopen_mrp(ctx).await;
     // The second connection first: without app and title there, the driver cannot show them.
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {

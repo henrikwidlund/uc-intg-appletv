@@ -384,6 +384,7 @@ impl Ctx {
         if !self.runs(name) {
             return true;
         }
+        checks::reopen_mrp(self).await;
         let start = Instant::now();
         self.running = Some((name, start));
         let result = check(self).await;

@@ -61,6 +61,16 @@ pub type Modes = (Option<ShuffleMode>, Option<RepeatMode>);
 pub struct Oracle {
     tv: AppleTv,
     pub apps: Vec<App>,
+    /// For [`reopen_mrp`](Self::reopen_mrp).
+    ep: Endpoints,
+    credentials: Credentials,
+}
+
+/// Options of the second connection.
+fn client_options() -> ClientOptions {
+    let mut options = ClientOptions::default();
+    options.name = NAME.into();
+    options
 }
 
 async fn endpoints(address: IpAddr) -> Result<Endpoints, Fail> {
@@ -133,9 +143,7 @@ impl Oracle {
             .parse()
             .map_err(|_| Fail::new(format!("invalid pairing in {}", file.display())))?;
         let ep = endpoints(address).await?;
-        let mut options = ClientOptions::default();
-        options.name = NAME.into();
-        let tv = AppleTv::connect(&ep, &credentials, &options)
+        let tv = AppleTv::connect(&ep, &credentials, &client_options())
             .await
             .map_err(|e| {
                 if e.is_auth() {
@@ -150,7 +158,29 @@ impl Oracle {
             })?;
         ensure_protocols(&tv)?;
         let apps = tv.apps().await?;
-        Ok(Self { tv, apps })
+        Ok(Self {
+            tv,
+            apps,
+            ep,
+            credentials,
+        })
+    }
+
+    /// Open MRP again after the Apple TV closed it, and Companion if it is closed. The open
+    /// protocols stay. Fails if MRP is still closed after this.
+    pub async fn reopen_mrp(&mut self) -> Result<(), Fail> {
+        let new = self
+            .tv
+            .connect_missing(&self.ep, &self.credentials, &client_options())
+            .await?;
+        if let Some(tv) = new {
+            self.tv = tv;
+        }
+        if self.has_mrp() {
+            Ok(())
+        } else {
+            Err(Fail::new(NO_ORACLE_MRP))
+        }
     }
 
     pub async fn close(&self) {
