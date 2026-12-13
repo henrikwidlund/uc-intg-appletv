@@ -163,7 +163,7 @@ impl RemoteRun {
 /// checked the parameters and limits them to its own maximums. This applies the limits of this
 /// driver and the `repeat: 4` rule, see [`limit_repeat`]. The name is the command id, or
 /// `"unknown"` for a command that this driver does not know.
-pub fn parse(cmd: lib::RemoteCommand) -> (&'static str, Result<RemoteRun, ServiceError>) {
+pub(super) fn parse(cmd: lib::RemoteCommand) -> (&'static str, Result<RemoteRun, ServiceError>) {
     use IntgRemoteCommand as W;
     use lib::RemoteCommand as C;
     let single = |action| Ok(RemoteRun::once(action));

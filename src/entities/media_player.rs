@@ -548,7 +548,7 @@ pub fn named(name: &str) -> Result<Action, ServiceError> {
 /// that this driver does not have, `"digit"` for a digit above 9, and `"unknown"` for a command
 /// that this driver does not know. A command without an action here is not supported (501), as
 /// the library answers an unknown command id.
-pub fn parse(cmd: lib::MediaPlayerCommand) -> (&'static str, Result<Action, ServiceError>) {
+pub(super) fn parse(cmd: lib::MediaPlayerCommand) -> (&'static str, Result<Action, ServiceError>) {
     use lib::MediaPlayerCommand as C;
     let (wire, action): (&'static Cmd, Option<Action>) = match cmd {
         C::On => (&Cmd::On, Some(Action::On)),

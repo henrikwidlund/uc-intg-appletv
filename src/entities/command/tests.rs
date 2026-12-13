@@ -1,29 +1,23 @@
 // Copyright (c) 2026 Henrik Widlund
 // SPDX-License-Identifier: MPL-2.0
 
-//! Tests of the parse of entity commands, as the handlers do it before the device actor.
+//! Test helpers and tests of the parse of entity commands, as the handlers do it before the
+//! device actor.
 
+use super::EntityCommand;
 use crate::entities::remote::RemoteRun;
-use crate::entities::{EntityKind, SelectKind, media_player, remote, select};
+use crate::entities::{EntityKind, SelectKind, media_player};
 use crate::errors::ServiceError;
 use serde_json::{Map, Value, json};
 use std::time::Duration;
 use ucr_integration::entity::{self as lib, EntityKind as _};
-
-/// A command as the library parses it.
-#[derive(Debug, Clone)]
-pub(crate) enum Library {
-    MediaPlayer(lib::MediaPlayerCommand),
-    Remote(lib::RemoteCommand),
-    Select(SelectKind, lib::SelectCommand),
-}
 
 /// Panics with the error of a command that the library refused.
 fn refused<T>(cmd_id: &str) -> impl FnOnce(lib::CommandError) -> T + '_ {
     move |e| panic!("{cmd_id}: {e}")
 }
 
-impl Library {
+impl EntityCommand {
     /// The command of `kind` for `cmd_id` and `params`, as the library parses it. Panics
     /// when the library refuses it, or for a kind whose commands do not go to the actor.
     pub(crate) fn of(kind: EntityKind, cmd_id: &str, params: Value) -> Self {
@@ -44,32 +38,15 @@ impl Library {
             }
         }
     }
-
-    /// The log name and the parse of the command, as the handlers do it. A media player or
-    /// select command is a run of one action.
-    pub(crate) fn parse(self) -> (&'static str, Result<RemoteRun, ServiceError>) {
-        match self {
-            Self::MediaPlayer(cmd) => {
-                let (name, action) = media_player::parse(cmd);
-                (name, action.map(RemoteRun::once))
-            }
-            Self::Remote(cmd) => remote::parse(cmd),
-            Self::Select(kind, cmd) => {
-                let (name, op) = select::parse(cmd);
-                let run = op.map(|op| RemoteRun::once(media_player::Action::Select(kind, op)));
-                (name, run)
-            }
-        }
-    }
 }
 
-/// The log name and the parse of a command that the library takes, see [`Library`].
+/// The log name and the parse of a command that the library takes, see [`EntityCommand::of`].
 pub(crate) fn typed(
     kind: EntityKind,
     cmd_id: &str,
     params: Value,
 ) -> (&'static str, Result<RemoteRun, ServiceError>) {
-    Library::of(kind, cmd_id, params).parse()
+    EntityCommand::of(kind, cmd_id, params).parse()
 }
 
 /// The run of a parsed command.
@@ -141,7 +118,7 @@ fn stop_send_is_not_supported() {
 // The `#[proptest]` macro writes paths that the lint finds too long.
 #[allow(unused_qualifications)]
 mod props {
-    use super::Library;
+    use super::EntityCommand;
     use crate::entities::SelectKind;
     use crate::entities::media_player::SimpleCommand;
     use proptest::prelude::*;
@@ -265,13 +242,13 @@ mod props {
         #[strategy(params())] map: Map<String, Value>,
     ) {
         if let Ok(cmd) = lib::MediaPlayer::parse_command(&cmd_id, map.clone()) {
-            let _ = Library::MediaPlayer(cmd).parse();
+            let _ = EntityCommand::MediaPlayer(cmd).parse();
         }
         if let Ok(cmd) = lib::Remote::parse_command(&cmd_id, map.clone()) {
-            let _ = Library::Remote(cmd).parse();
+            let _ = EntityCommand::Remote(cmd).parse();
         }
         if let Ok(cmd) = lib::Select::parse_command(&cmd_id, map) {
-            let _ = Library::Select(SelectKind::App, cmd).parse();
+            let _ = EntityCommand::Select(SelectKind::App, cmd).parse();
         }
     }
 }

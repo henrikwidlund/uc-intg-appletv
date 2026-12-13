@@ -609,7 +609,7 @@ mod tests {
         status_and_want, step, task,
     };
     use crate::device::{DeviceAddr, DeviceMsg, VoiceStart, VoiceToken};
-    use crate::entities::command::Library;
+    use crate::entities::command::EntityCommand;
     use crate::test_support::until_async_within;
     use ratv::mrp::NowPlaying;
     use serde_json::Value;
@@ -620,8 +620,8 @@ mod tests {
     async fn alloc_command_parse_and_plan() {
         local(async {
             let actor = idle_actor("alloc-command", None);
-            let play = Library::of(EntityKind::MediaPlayer, "play_pause", Value::Null);
-            let key = Library::of(
+            let play = EntityCommand::of(EntityKind::MediaPlayer, "play_pause", Value::Null);
+            let key = EntityCommand::of(
                 EntityKind::Remote,
                 "send_cmd",
                 serde_json::json!({ "command": "CURSOR_UP" }),
@@ -629,7 +629,7 @@ mod tests {
             let counts = actor
                 .send(Run(move |act: &mut AppleTvActor| {
                     act.s.power = Power::On;
-                    let mut count = |cmd: &Library| {
+                    let mut count = |cmd: &EntityCommand| {
                         // Each run needs its own command, as the library gives it. The clones
                         // are made before the count: the warm-up run and the counted runs.
                         let runs = crate::util::alloc_count::RUNS as usize + 1;

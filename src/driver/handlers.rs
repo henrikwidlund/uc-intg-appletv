@@ -10,9 +10,8 @@
 //! their [`CommandError`] and logged.
 
 use crate::device::{Browse, Command, DeviceAddr};
-use crate::entities::media_player::Action;
-use crate::entities::remote::RemoteRun;
-use crate::entities::{EntityKind, SelectKind, media_player, remote, select};
+use crate::entities::SelectKind;
+use crate::entities::command::EntityCommand;
 use crate::errors::ServiceError;
 use log::{Level, log};
 use tokio::sync::watch;
@@ -58,9 +57,7 @@ impl CommandHandler<MediaPlayer> for MediaPlayerHandler {
         entity: &EntityHandle<MediaPlayer>,
         command: MediaPlayerCommand,
     ) -> impl Future<Output = Result<(), CommandError>> + Send {
-        let (name, action) = media_player::parse(command);
-        let run = action.map(RemoteRun::once);
-        send(&self.actor, entity, EntityKind::MediaPlayer, name, run)
+        send(&self.actor, entity, EntityCommand::MediaPlayer(command))
     }
 }
 
@@ -102,8 +99,7 @@ impl CommandHandler<Remote> for RemoteHandler {
         entity: &EntityHandle<Remote>,
         command: RemoteCommand,
     ) -> impl Future<Output = Result<(), CommandError>> + Send {
-        let (name, run) = remote::parse(command);
-        send(&self.actor, entity, EntityKind::Remote, name, run)
+        send(&self.actor, entity, EntityCommand::Remote(command))
     }
 }
 
@@ -119,27 +115,23 @@ impl CommandHandler<Select> for SelectHandler {
         entity: &EntityHandle<Select>,
         command: SelectCommand,
     ) -> impl Future<Output = Result<(), CommandError>> + Send {
-        let (name, op) = select::parse(command);
-        let run = op.map(|op| RemoteRun::once(Action::Select(self.kind, op)));
         send(
             &self.actor,
             entity,
-            EntityKind::Select(self.kind),
-            name,
-            run,
+            EntityCommand::Select(self.kind, command),
         )
     }
 }
 
-/// Send a checked command to the actor and return its answer. A refused command is not sent.
+/// Parse `command`, send it to the actor and return its answer. A refused command is not sent.
 /// The command is queued before the returned future runs.
 fn send<K: LibKind>(
     actor: &ActorAddr,
     entity: &EntityHandle<K>,
-    kind: EntityKind,
-    name: &'static str,
-    run: Result<RemoteRun, ServiceError>,
+    command: EntityCommand,
 ) -> impl Future<Output = Result<(), CommandError>> + Send + use<K> {
+    let kind = command.kind();
+    let (name, run) = command.parse();
     let sent = run.map(|run| actor.get().send(Command { kind, name, run }));
     // For the log. A clone of the handle does not allocate.
     let entity = entity.clone();
@@ -198,6 +190,9 @@ mod tests {
     use super::*;
     use crate::config_store::tests::device;
     use crate::device::{DEVICE_STOPPED, DeviceMsg, connecting_actor, local, waiting_commands};
+    use crate::entities::media_player::Action;
+    use crate::entities::remote::RemoteRun;
+    use crate::entities::{EntityKind, media_player, remote, select};
     use crate::test_support::{AT_ONCE, TestDriver, WAIT_LIMIT};
     use serde_json::{Value, json};
     use std::time::{Duration, Instant};

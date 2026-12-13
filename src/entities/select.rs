@@ -197,7 +197,7 @@ pub fn entity(cfg: &DeviceConfig, kind: SelectKind) -> lib::Entity<lib::Select> 
 /// Map a select command of the library to its name for the log and its operation. The library
 /// has checked the parameters. The name is the command id, or `"unknown"` for a command that
 /// this driver does not know.
-pub fn parse(cmd: lib::SelectCommand) -> (&'static str, Result<SelectOp, ServiceError>) {
+pub(super) fn parse(cmd: lib::SelectCommand) -> (&'static str, Result<SelectOp, ServiceError>) {
     use SelectCommand as W;
     use lib::SelectCommand as C;
     let (wire, op): (&'static W, _) = match cmd {
