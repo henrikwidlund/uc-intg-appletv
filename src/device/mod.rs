@@ -23,8 +23,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use tokio::sync::{mpsc, oneshot};
-use uc_api::intg::AssistantEvent;
 use ucr_integration::media::{BrowseResult, Paging};
+use ucr_integration::voice::VoiceError;
 
 /// Shared settings of all device actors.
 #[derive(Debug)]
@@ -141,24 +141,31 @@ impl VoiceToken {
     }
 }
 
+/// Event of a Siri session, from the device actor to the voice handler.
+#[derive(Debug)]
+pub enum SiriEvent {
+    /// Siri listens.
+    Ready,
+    /// The session has ended on the actor, with this result for the Remote.
+    End(Result<(), VoiceError>),
+}
+
 /// Start a Siri session. Answered when the session started; Siri starts later. The session
-/// sends its assistant events on the receiver that [`Self::new`] returns:
-/// [`AssistantEvent::Ready`] when Siri listens, if it starts, then one
-/// [`AssistantEvent::Finished`] or [`AssistantEvent::Error`] at the end. After an error answer,
-/// no event is sent. Otherwise the actor closes the channel without an end event only when it
-/// stops.
+/// sends its events on the receiver that [`Self::new`] returns: [`SiriEvent::Ready`] when Siri
+/// listens, if it starts, then one [`SiriEvent::End`]. After an error answer, no event is sent.
+/// Otherwise the actor closes the channel without an end event only when it stops.
 #[derive(Debug)]
 pub struct VoiceStart {
     token: VoiceToken,
-    /// Session id of the Remote, for the assistant events.
+    /// Session id of the Remote, for the log.
     session_id: u32,
-    events: mpsc::UnboundedSender<AssistantEvent>,
+    events: mpsc::UnboundedSender<SiriEvent>,
 }
 
 impl VoiceStart {
     /// A start for the session `session_id` of the Remote, with a new [`VoiceToken`], and the
-    /// receiver of its assistant events.
-    pub fn new(session_id: u32) -> (Self, mpsc::UnboundedReceiver<AssistantEvent>) {
+    /// receiver of its events.
+    pub fn new(session_id: u32) -> (Self, mpsc::UnboundedReceiver<SiriEvent>) {
         let (events, rx) = mpsc::unbounded_channel();
         let token = VoiceToken::next();
         let start = Self {
@@ -175,9 +182,9 @@ impl VoiceStart {
         self.token
     }
 
-    /// The sender of the assistant events, as the actor uses it.
+    /// The sender of the events, as the actor uses it.
     #[cfg(test)]
-    pub(crate) const fn events(&self) -> &mpsc::UnboundedSender<AssistantEvent> {
+    pub(crate) const fn events(&self) -> &mpsc::UnboundedSender<SiriEvent> {
         &self.events
     }
 }
@@ -213,8 +220,8 @@ pub enum DeviceMsg {
     /// With the channel for the answer.
     VoiceStart(VoiceStart, oneshot::Sender<Result<(), ServiceError>>),
     /// End the voice session with this token, at any stage. Siri does not start, or it ends with
-    /// the audio that was sent. The session still sends its end event. An
-    /// [`AssistantEvent::Ready`] can still come before it, when Siri was starting.
+    /// the audio that was sent. The session still sends its end event. A [`SiriEvent::Ready`]
+    /// can still come before it, when Siri was starting.
     VoiceAbort(VoiceToken),
     /// PCM audio for a Siri session. Empty data ends the audio.
     AudioChunk { token: VoiceToken, data: Bytes },

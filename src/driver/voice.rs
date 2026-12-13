@@ -8,14 +8,13 @@
 //! actor ends the session. When the session is aborted, or the library drops the handler, the
 //! actor gets a [`DeviceMsg::VoiceAbort`] and ends Siri itself.
 
-use crate::device::{DEVICE_STOPPED, DeviceAddr, DeviceMsg, VoiceStart, VoiceToken};
+use crate::device::{DEVICE_STOPPED, DeviceAddr, DeviceMsg, SiriEvent, VoiceStart, VoiceToken};
 use crate::driver::handlers::ActorAddr;
 use crate::entities::voice::{VOICE_SAMPLE_RATE, siri_audio};
 use crate::errors::ServiceError;
 use bytes::Bytes;
 use log::{debug, info};
 use tokio::sync::mpsc;
-use uc_api::intg::{AssistantError, AssistantErrorCode, AssistantEvent};
 use ucr_integration::voice::{AudioConfig, VoiceError, VoiceHandler, VoiceSession};
 
 /// The voice handler of the voice assistant entity of one Apple TV.
@@ -65,7 +64,7 @@ async fn relay(addr: &DeviceAddr, mut session: VoiceSession) -> Result<(), Voice
 
     // The Remote sends audio after `Ready`. Before Siri listens, it would only fill the audio
     // queue of the library.
-    if let ActorEvent::End(result) = next_event(&session, &mut events).await? {
+    if let SiriEvent::End(result) = next_event(&session, &mut events).await? {
         return guard.ended(result);
     }
     session.ready().await?;
@@ -76,7 +75,7 @@ async fn relay(addr: &DeviceAddr, mut session: VoiceSession) -> Result<(), Voice
             biased;
             event = events.recv() => {
                 // The actor ended Siri before the end of the audio.
-                if let Some(ActorEvent::End(result)) = ActorEvent::of(event) {
+                if let SiriEvent::End(result) = event.unwrap_or_else(actor_stopped) {
                     return guard.ended(result);
                 }
             }
@@ -103,7 +102,7 @@ async fn relay(addr: &DeviceAddr, mut session: VoiceSession) -> Result<(), Voice
     );
 
     loop {
-        if let ActorEvent::End(result) = next_event(&session, &mut events).await? {
+        if let SiriEvent::End(result) = next_event(&session, &mut events).await? {
             return guard.ended(result);
         }
     }
@@ -137,44 +136,21 @@ impl Drop for SiriGuard<'_> {
     }
 }
 
-/// An assistant event of the actor, as the handler uses it.
-enum ActorEvent {
-    /// Siri listens.
-    Ready,
-    /// The session has ended on the actor, with this result for the Remote.
-    End(Result<(), VoiceError>),
+/// The end of a session whose event channel closed: the actor has stopped.
+fn actor_stopped() -> SiriEvent {
+    SiriEvent::End(Err(VoiceError::service_unavailable(DEVICE_STOPPED)))
 }
 
-impl ActorEvent {
-    /// The event of an item of the event channel. `None` for an event that the handler does not
-    /// use. A closed channel ends the session: the actor has stopped.
-    fn of(event: Option<AssistantEvent>) -> Option<Self> {
-        match event {
-            Some(AssistantEvent::Ready { .. }) => Some(Self::Ready),
-            Some(AssistantEvent::Finished { .. }) => Some(Self::End(Ok(()))),
-            Some(AssistantEvent::Error { data, .. }) => Some(Self::End(Err(event_error(data)))),
-            Some(_) => None,
-            None => Some(Self::End(Err(VoiceError::service_unavailable(
-                DEVICE_STOPPED,
-            )))),
-        }
-    }
-}
-
-/// Waits for the next [`ActorEvent`]. Fails when the session is aborted.
+/// Waits for the next event of the actor, see [`actor_stopped`] for a closed channel. Fails
+/// when the session is aborted.
 async fn next_event(
     session: &VoiceSession,
-    events: &mut mpsc::UnboundedReceiver<AssistantEvent>,
-) -> Result<ActorEvent, VoiceError> {
-    loop {
-        let event = tokio::select! {
-            biased;
-            () = session.aborted() => return Err(VoiceError::aborted()),
-            event = events.recv() => event,
-        };
-        if let Some(event) = ActorEvent::of(event) {
-            return Ok(event);
-        }
+    events: &mut mpsc::UnboundedReceiver<SiriEvent>,
+) -> Result<SiriEvent, VoiceError> {
+    tokio::select! {
+        biased;
+        () = session.aborted() => Err(VoiceError::aborted()),
+        event = events.recv() => Ok(event.unwrap_or_else(actor_stopped)),
     }
 }
 
@@ -199,20 +175,6 @@ fn start_error(e: ServiceError) -> VoiceError {
         ServiceError::BadRequest(text)
         | ServiceError::NotFound(text)
         | ServiceError::NotSupported(text) => VoiceError::unexpected(text),
-    }
-}
-
-/// The error for an error event of the actor.
-fn event_error(data: AssistantError) -> VoiceError {
-    let AssistantError { code, message } = data;
-    match code {
-        AssistantErrorCode::ServiceUnavailable => VoiceError::service_unavailable(message),
-        AssistantErrorCode::InvalidAudio => VoiceError::invalid_audio(message),
-        AssistantErrorCode::NoTextRecognized => VoiceError::no_text_recognized(message),
-        AssistantErrorCode::IntentFailed => VoiceError::intent_failed(message),
-        AssistantErrorCode::TtsFailed => VoiceError::tts_failed(message),
-        AssistantErrorCode::Timeout => VoiceError::timeout(message),
-        AssistantErrorCode::UnexpectedError => VoiceError::unexpected(message),
     }
 }
 
@@ -282,8 +244,8 @@ mod tests {
         }
     }
 
-    /// Sends an assistant event as the actor does. The handler does not read its ids.
-    fn send(start: &VoiceStart, event: AssistantEvent) {
+    /// Sends an event as the actor does.
+    fn send(start: &VoiceStart, event: SiriEvent) {
         start
             .events()
             .send(event)
@@ -291,41 +253,15 @@ mod tests {
     }
 
     fn ready(start: &VoiceStart) {
-        let (entity_id, session_id) = (ENTITY.into(), 0);
-        send(
-            start,
-            AssistantEvent::Ready {
-                entity_id,
-                session_id,
-            },
-        );
+        send(start, SiriEvent::Ready);
     }
 
     fn finished(start: &VoiceStart) {
-        let (entity_id, session_id) = (ENTITY.into(), 0);
-        send(
-            start,
-            AssistantEvent::Finished {
-                entity_id,
-                session_id,
-            },
-        );
+        send(start, SiriEvent::End(Ok(())));
     }
 
-    fn error(start: &VoiceStart, code: AssistantErrorCode, message: &str) {
-        let data = AssistantError {
-            code,
-            message: message.into(),
-        };
-        let (entity_id, session_id) = (ENTITY.into(), 0);
-        send(
-            start,
-            AssistantEvent::Error {
-                entity_id,
-                session_id,
-                data,
-            },
-        );
+    fn error(start: &VoiceStart, error: VoiceError) {
+        send(start, SiriEvent::End(Err(error)));
     }
 
     /// A driver with the voice assistant [`ENTITY`], whose handler sends to the returned fake
@@ -437,7 +373,7 @@ mod tests {
         stop(driver, remote).await;
     }
 
-    /// An error event of the actor ends the session with its code and text, before and after
+    /// An error event of the actor ends the session with its kind and text, before and after
     /// `Ready`.
     #[tokio::test]
     async fn error_event_of_the_actor_ends_the_session() {
@@ -447,11 +383,7 @@ mod tests {
         voice_start(&mut remote, 1).await;
         let start = actor.start(Ok(())).await;
         let not_connected = "Apple TV is not connected";
-        error(
-            &start,
-            AssistantErrorCode::ServiceUnavailable,
-            not_connected,
-        );
+        error(&start, VoiceError::service_unavailable(not_connected));
         let expected = ("SERVICE_UNAVAILABLE".into(), not_connected.into());
         assert_eq!(expected, error_event(&mut remote).await);
 
@@ -461,7 +393,7 @@ mod tests {
         assert_eq!(("ready".into(), 2), event_type(&mut remote).await);
         remote.voice_data(2, &[1, 0]).await.unwrap();
         assert_eq!(start.token(), actor.chunk().await.0);
-        error(&start, AssistantErrorCode::UnexpectedError, "Timeout");
+        error(&start, VoiceError::unexpected("Timeout"));
         let expected = ("UNEXPECTED_ERROR".into(), "Timeout".into());
         assert_eq!(expected, error_event(&mut remote).await);
         assert!(actor.idle(), "no abort after the end event");
@@ -692,25 +624,6 @@ mod tests {
             };
             let error = start_error(e);
             assert_eq!((kind, text), (error.kind(), error.message()));
-        }
-    }
-
-    #[test]
-    fn event_error_keeps_the_code_and_the_text() {
-        use AssistantErrorCode as Code;
-        let cases = [
-            (Code::ServiceUnavailable, VoiceErrorKind::ServiceUnavailable),
-            (Code::InvalidAudio, VoiceErrorKind::InvalidAudio),
-            (Code::NoTextRecognized, VoiceErrorKind::NoTextRecognized),
-            (Code::IntentFailed, VoiceErrorKind::IntentFailed),
-            (Code::TtsFailed, VoiceErrorKind::TtsFailed),
-            (Code::Timeout, VoiceErrorKind::Timeout),
-            (Code::UnexpectedError, VoiceErrorKind::Unexpected),
-        ];
-        for (code, kind) in cases {
-            let message = "text".to_owned();
-            let error = event_error(AssistantError { code, message });
-            assert_eq!((kind, "text"), (error.kind(), error.message()));
         }
     }
 

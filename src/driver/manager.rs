@@ -599,7 +599,7 @@ pub(crate) mod tests {
     use crate::config_store::device_key;
     use crate::config_store::tests::device;
     use crate::config_store::{ConfigStore, SiriMode, load_settings};
-    use crate::device::{DeviceStatus, local, save_cache_now};
+    use crate::device::{DeviceStatus, SiriEvent, local, save_cache_now};
     use crate::entities::media_player::PlayerChange;
     use crate::entities::voice::VOICE_SAMPLE_RATE;
     use crate::entities::{Change, entity_name};
@@ -612,7 +612,6 @@ pub(crate) mod tests {
     use std::rc::Rc;
     use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
     use std::time::Instant;
-    use uc_api::intg::AssistantEvent;
     use ucr_integration_testing::RemoteSimulator;
 
     /// A fake actor that the manager started.
@@ -1355,11 +1354,10 @@ pub(crate) mod tests {
                 panic!("the voice session reaches the actor");
             };
             let _ = reply.send(Ok(()));
-            let ready = AssistantEvent::Ready {
-                entity_id: EntityKind::VoiceAssistant.entity_id(&cfg.key),
-                session_id: 3,
-            };
-            session.events().send(ready).expect("the session runs");
+            session
+                .events()
+                .send(SiriEvent::Ready)
+                .expect("the session runs");
             let event = remote.expect_event("assistant_event").await.expect("ready");
             assert_eq!("ready", event["msg_data"]["type"], "{event}");
 

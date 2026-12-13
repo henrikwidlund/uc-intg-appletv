@@ -7,7 +7,7 @@ use super::ctx::tests::ready_rx;
 use super::*;
 use crate::artwork::ArtworkStore;
 use crate::config_store::ConfigStore;
-use crate::device::{Command, Request};
+use crate::device::{Command, Request, SiriEvent};
 use crate::test_support::{WAIT_LIMIT, until, until_async_within};
 use ratv::mrp::PlaybackState;
 use serde_json::Value;
@@ -15,7 +15,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize};
 use tokio::sync::oneshot;
-use uc_api::intg::AssistantEvent;
+use ucr_integration::voice::VoiceErrorKind;
 
 pub(crate) use super::playing::save_cache_now;
 
@@ -223,32 +223,42 @@ async fn failed_connect_sends_the_status_and_the_states() {
     .await;
 }
 
-/// Keeps the assistant events of one voice session: the error text or the kind of each event.
-pub(super) struct AssistantEvents {
-    rx: mpsc::UnboundedReceiver<AssistantEvent>,
+/// Keeps the events of one voice session: the error text, or "ready" or "finished".
+pub(super) struct SiriEvents {
+    rx: mpsc::UnboundedReceiver<SiriEvent>,
     seen: Vec<String>,
+    /// The kind of each error.
+    errors: Vec<VoiceErrorKind>,
 }
 
-impl AssistantEvents {
+impl SiriEvents {
     /// The events of the returned sender.
-    pub(super) fn new() -> (Self, mpsc::UnboundedSender<AssistantEvent>) {
+    pub(super) fn new() -> (Self, mpsc::UnboundedSender<SiriEvent>) {
         let (tx, rx) = mpsc::unbounded_channel();
-        let seen = Vec::new();
-        (Self { rx, seen }, tx)
+        let (seen, errors) = (Vec::new(), Vec::new());
+        (Self { rx, seen, errors }, tx)
     }
 
     /// Returns the events so far.
     pub(super) fn all(&mut self) -> Vec<String> {
         while let Ok(event) = self.rx.try_recv() {
             let text = match event {
-                AssistantEvent::Error { data, .. } => data.message,
-                AssistantEvent::Ready { .. } => "ready".into(),
-                AssistantEvent::Finished { .. } => "finished".into(),
-                _ => "other".into(),
+                SiriEvent::Ready => "ready".into(),
+                SiriEvent::End(Ok(())) => "finished".into(),
+                SiriEvent::End(Err(e)) => {
+                    self.errors.push(e.kind());
+                    e.message().to_owned()
+                }
             };
             self.seen.push(text);
         }
         self.seen.clone()
+    }
+
+    /// Returns the kinds of the errors so far.
+    pub(super) fn errors(&mut self) -> Vec<VoiceErrorKind> {
+        self.all();
+        self.errors.clone()
     }
 }
 

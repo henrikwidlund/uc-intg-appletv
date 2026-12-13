@@ -7,8 +7,7 @@ use super::connect::{JoinWait, connect_ended};
 use super::run::not_connected;
 use super::{AppleTvActor, Ctx, IntoSpan, PAIRING_INVALID};
 use crate::config_store::SiriMode;
-use crate::device::{DeviceStatus, VoiceStart, VoiceToken};
-use crate::entities::EntityKind;
+use crate::device::{DeviceStatus, SiriEvent, VoiceStart, VoiceToken};
 use crate::errors::ServiceError;
 use bytes::Bytes;
 use log::{debug, info, warn};
@@ -17,15 +16,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc;
-use uc_api::intg::{AssistantError, AssistantErrorCode, AssistantEvent};
+use ucr_integration::voice::VoiceError;
 
 /// Siri ends if no audio arrives in this time.
 const SIRI_AUDIO_TIMEOUT: Duration = Duration::from_secs(10);
-/// Audio chunks kept while Siri starts.
+/// Audio chunks that wait to be sent to Siri. The Remote sends audio after `Ready`, which comes
+/// after the start of Siri.
 const SIRI_QUEUE: usize = 256;
 /// Longest wait for the session before to end.
 const SIRI_WAIT: Duration = Duration::from_secs(15);
-/// Text of the error event for a Siri session that did not start Siri, because a disconnect or a
+/// Text of the error for a Siri session that did not start Siri, because a disconnect or a
 /// reconnect for a new configuration came while it waited for the connect or for the session
 /// before.
 const SIRI_CLOSED: &str = "The connection to the Apple TV closed before Siri started.";
@@ -149,32 +149,30 @@ impl SiriSession {
 }
 
 impl AppleTvActor {
-    /// Assistant event for the end of a Siri session with `flags`. See [`siri_event`]. A session
-    /// that did not start Siri for [`NoStart::Closed`] gets the [`SIRI_CLOSED`] error.
-    fn siri_end_event(
+    /// Result of a Siri session with `flags` for the Remote. See [`siri_result`]. A session that
+    /// did not start Siri for [`NoStart::Closed`] gets the [`SIRI_CLOSED`] error.
+    fn siri_end(
         &self,
-        entity_id: String,
         session_id: u32,
         chunks: Result<Option<u32>, ratv::Error>,
         flags: &SiriFlags,
-    ) -> AssistantEvent {
+    ) -> Result<(), VoiceError> {
         if flags.no_start() == Some(NoStart::Closed) && matches!(chunks, Ok(None)) {
             info!(
                 "[{}] Siri session {session_id} not started: connection closed",
                 self.cfg.name
             );
-            return siri_unavailable(entity_id, session_id, SIRI_CLOSED);
+            return Err(VoiceError::service_unavailable(SIRI_CLOSED));
         }
         // No audio is not an error for a session that the Remote does not wait for.
         let quiet = flags.replaced.load(Ordering::Relaxed) || flags.aborted();
         let text = auth_error_text(self.status, &chunks);
-        let mut event = siri_event(&self.cfg.name, entity_id, session_id, chunks, quiet);
-        if let Some(text) = text
-            && let AssistantEvent::Error { data, .. } = &mut event
-        {
-            data.message = text.into();
+        let result = siri_result(&self.cfg.name, session_id, chunks, quiet);
+        match text {
+            // A missing connection is unavailable, see `siri_result`: only the text changes.
+            Some(text) => result.map_err(|_| VoiceError::service_unavailable(text)),
+            None => result,
         }
-        event
     }
 
     /// Let go of the Siri session. Every path that ends or replaces the session calls this. A
@@ -214,7 +212,7 @@ impl AppleTvActor {
         (rx, flags)
     }
 
-    /// Starts a Siri session. The session sends its events on `msg.events`.
+    /// Starts a Siri session. The session sends its events on `msg.events`, see [`VoiceStart`].
     pub(super) fn voice_start(
         &mut self,
         msg: VoiceStart,
@@ -246,9 +244,7 @@ impl AppleTvActor {
             self.cfg.name,
             mode.label()
         );
-        let entity_id = EntityKind::VoiceAssistant.entity_id(&self.key);
         let ready_events = events.clone();
-        let ready_id = entity_id.clone();
         let lock = self.siri_lock.clone();
         let ended = flags.clone();
         // Returns the number of audio chunks sent to the Apple TV.
@@ -270,10 +266,7 @@ impl AppleTvActor {
                 return Ok(no.chunks());
             }
             let siri = start_siri(&tv, mode).await?;
-            let _ = ready_events.send(AssistantEvent::Ready {
-                entity_id: ready_id,
-                session_id,
-            });
+            let _ = ready_events.send(SiriEvent::Ready);
             relay_audio(siri, &mut rx, &flags).await.map(Some)
         };
         // Siri over MRP needs MRP. Over Companion it starts after the short join wait.
@@ -293,8 +286,8 @@ impl AppleTvActor {
                     act.drop_siri(SiriDrop::Done);
                 }
                 act.siri_running.retain(|f| !Arc::ptr_eq(f, &ended));
-                let event = act.siri_end_event(entity_id, session_id, result, &ended);
-                let _ = events.send(event);
+                let result = act.siri_end(session_id, result, &ended);
+                let _ = events.send(SiriEvent::End(result));
             });
         });
         Ok(())
@@ -388,16 +381,15 @@ async fn start_siri(tv: &AppleTv, mode: SiriMode) -> Result<ratv::Siri, ratv::Er
     }
 }
 
-/// Assistant event for the end of a Siri session. `chunks` is the number of audio chunks sent to
-/// the Apple TV, `None` if Siri was not started. `quiet`: the session was replaced or aborted,
-/// so no audio is not an error.
-fn siri_event(
+/// Result of a Siri session for the Remote. `chunks` is the number of audio chunks sent to the
+/// Apple TV, `None` if Siri was not started. `quiet`: the session was replaced or aborted, so no
+/// audio is not an error.
+fn siri_result(
     name: &str,
-    entity_id: String,
     session_id: u32,
     chunks: Result<Option<u32>, ratv::Error>,
     quiet: bool,
-) -> AssistantEvent {
+) -> Result<(), VoiceError> {
     // ratv returns `SiriNoAudio` from `finish` when no audio was pushed.
     let no_audio = matches!(chunks, Ok(Some(0)) | Err(ratv::Error::SiriNoAudio));
     let message = match chunks {
@@ -406,70 +398,42 @@ fn siri_event(
             warn!("[{name}] Siri session {session_id}: no audio from the Remote");
             "no audio from the Remote".to_string()
         }
-        Ok(_) | Err(ratv::Error::SiriNoAudio) => {
-            return AssistantEvent::Finished {
-                entity_id,
-                session_id,
-            };
-        }
+        Ok(_) | Err(ratv::Error::SiriNoAudio) => return Ok(()),
         Err(e @ ratv::Error::SiriDisabled) => {
             warn!("[{name}] Siri failed: {e}");
-            return siri_unavailable(
-                entity_id,
-                session_id,
+            return Err(VoiceError::service_unavailable(
                 "Siri is off on the Apple TV: Settings > General > Siri.",
-            );
+            ));
         }
         // Seen on MRP when Siri is off on the Apple TV.
         Err(e @ ratv::Error::SiriNotRecording) => {
             warn!("[{name}] Siri failed: {e}. Is Siri on in the Apple TV settings?");
-            return siri_unavailable(
-                entity_id,
-                session_id,
+            return Err(VoiceError::service_unavailable(
                 "Apple TV did not start listening. Check that Siri is on: Settings > General > \
                  Siri.",
-            );
+            ));
         }
         // A protocol that Siri needs is not open. Companion: no protocol is open, from ratv
         // `start_siri`, or no handle. The code is the same as for a refused `voice_start`
         // without a connection.
         Err(e @ ratv::Error::NotConnected(protocol)) => {
             warn!("[{name}] Siri failed: {e}");
-            return if protocol == Protocol::Companion {
-                siri_unavailable(entity_id, session_id, "Apple TV is not connected")
+            return Err(if protocol == Protocol::Companion {
+                VoiceError::service_unavailable("Apple TV is not connected")
             } else {
-                siri_unavailable(entity_id, session_id, &e.to_string())
-            };
+                VoiceError::service_unavailable(e.to_string())
+            });
         }
         Err(e) => {
             warn!("[{name}] Siri failed: {e}");
             e.to_string()
         }
     };
-    AssistantEvent::Error {
-        entity_id,
-        session_id,
-        data: AssistantError {
-            code: AssistantErrorCode::UnexpectedError,
-            message,
-        },
-    }
-}
-
-/// Error event for a Siri session that cannot run.
-fn siri_unavailable(entity_id: String, session_id: u32, message: &str) -> AssistantEvent {
-    AssistantEvent::Error {
-        entity_id,
-        session_id,
-        data: AssistantError {
-            code: AssistantErrorCode::ServiceUnavailable,
-            message: message.into(),
-        },
-    }
+    Err(VoiceError::unexpected(message))
 }
 
 /// Error text for a Siri session whose connect failed on the pairing. `None` keeps the text of
-/// [`siri_event`].
+/// [`siri_result`].
 fn auth_error_text(
     status: DeviceStatus,
     chunks: &Result<Option<u32>, ratv::Error>,
@@ -527,10 +491,11 @@ impl AppleTvActor {
 mod tests {
     use super::*;
     use crate::device::actor::tests::{
-        AssistantEvents, Run, Step, idle_actor, local, new_address, status_and_want, step,
+        Run, SiriEvents, Step, idle_actor, local, new_address, status_and_want, step,
     };
     use crate::device::{DeviceAddr, DeviceMsg};
     use std::sync::atomic::AtomicU32;
+    use ucr_integration::voice::VoiceErrorKind;
 
     #[test]
     fn siri_needs_names_the_protocol_of_the_mode() {
@@ -574,9 +539,9 @@ mod tests {
 
     /// An actor with a running connect, and a voice start with session id 5 that waits for
     /// it. The result of the connect itself is not used: the test ends the connect.
-    async fn waiting_voice_start(name: &str) -> (DeviceAddr, AssistantEvents, VoiceToken) {
+    async fn waiting_voice_start(name: &str) -> (DeviceAddr, SiriEvents, VoiceToken) {
         let actor = idle_actor(name, None);
-        let (events, tx) = AssistantEvents::new();
+        let (events, tx) = SiriEvents::new();
         let token = VoiceToken::next();
         let start = VoiceStart {
             token,
@@ -595,8 +560,8 @@ mod tests {
         (actor, events, token)
     }
 
-    /// The one assistant event of the session.
-    async fn one_event(events: &mut AssistantEvents) -> String {
+    /// The one event of the session.
+    async fn one_event(events: &mut SiriEvents) -> String {
         let mut all = crate::test_support::until_async(
             "the end event of the session",
             async || events.all(),
@@ -625,6 +590,7 @@ mod tests {
             let (actor, mut events, _) = waiting_voice_start("siri-connect-end").await;
             let _ = step(&actor, Step::ConnectFailed).await;
             assert_eq!("Apple TV is not connected", one_event(&mut events).await);
+            assert_eq!(vec![VoiceErrorKind::ServiceUnavailable], events.errors());
             assert_eq!((false, 0), sessions(&actor).await);
         })
         .await;
@@ -636,6 +602,7 @@ mod tests {
             let (actor, mut events, _) = waiting_voice_start("siri-pairing").await;
             let _ = step(&actor, Step::PairingFailed).await;
             assert_eq!(PAIRING_INVALID, one_event(&mut events).await);
+            assert_eq!(vec![VoiceErrorKind::ServiceUnavailable], events.errors());
         })
         .await;
     }
@@ -650,6 +617,7 @@ mod tests {
             // The connect with the new configuration ends.
             let _ = step(&actor, Step::ConnectFailed).await;
             assert_eq!(SIRI_CLOSED, one_event(&mut events).await);
+            assert_eq!(vec![VoiceErrorKind::ServiceUnavailable], events.errors());
         })
         .await;
     }
@@ -712,7 +680,7 @@ mod tests {
     /// without the error of a missing connection. A second abort changes nothing.
     async fn aborted_session_ends_once(
         actor: &DeviceAddr,
-        events: &mut AssistantEvents,
+        events: &mut SiriEvents,
         token: VoiceToken,
     ) {
         actor.send(DeviceMsg::VoiceAbort(token)).await.unwrap();
@@ -768,7 +736,7 @@ mod tests {
     async fn abort_of_a_replaced_session_keeps_the_new_one() {
         local(async {
             let (actor, mut old_events, old) = waiting_voice_start("siri-abort-replaced").await;
-            let (mut events, tx) = AssistantEvents::new();
+            let (mut events, tx) = SiriEvents::new();
             let start = VoiceStart {
                 token: VoiceToken::next(),
                 session_id: 5,
@@ -841,7 +809,7 @@ mod tests {
                 }))
                 .await
                 .unwrap();
-            let (mut events, tx) = AssistantEvents::new();
+            let (mut events, tx) = SiriEvents::new();
             let start = VoiceStart {
                 token: VoiceToken::next(),
                 session_id: 5,
@@ -1007,33 +975,29 @@ mod tests {
         assert!(!s.flags.no_audio.load(Ordering::Relaxed));
     }
 
-    /// A missing connection has the code of a refused `voice_start` without a connection.
+    /// A missing connection has the kind of a refused `voice_start` without a connection. Siri
+    /// off is unavailable too, other errors are unexpected.
     #[test]
     fn siri_without_connection_is_unavailable() {
-        let code = |e| match siri_event("tv", "voice".into(), 1, Err(e), false) {
-            AssistantEvent::Error { data, .. } => Some(data.code),
-            _ => None,
-        };
-        for protocol in [Protocol::Companion, Protocol::Mrp] {
-            let code = code(ratv::Error::NotConnected(protocol));
-            assert!(
-                matches!(code, Some(AssistantErrorCode::ServiceUnavailable)),
-                "{code:?}"
-            );
+        let kind = |e| siri_result("tv", 1, Err(e), false).err().map(|e| e.kind());
+        let unavailable = [
+            ratv::Error::NotConnected(Protocol::Companion),
+            ratv::Error::NotConnected(Protocol::Mrp),
+            ratv::Error::SiriDisabled,
+            ratv::Error::SiriNotRecording,
+        ];
+        for e in unavailable {
+            assert_eq!(Some(VoiceErrorKind::ServiceUnavailable), kind(e));
         }
-        let code = code(ratv::Error::Timeout);
-        assert!(
-            matches!(code, Some(AssistantErrorCode::UnexpectedError)),
-            "{code:?}"
-        );
+        assert_eq!(Some(VoiceErrorKind::Unexpected), kind(ratv::Error::Timeout));
     }
 
     #[test]
     fn siri_without_audio_is_an_error() {
-        let event = |chunks, quiet| match siri_event("tv", "voice".into(), 1, chunks, quiet) {
-            AssistantEvent::Finished { .. } => None,
-            AssistantEvent::Error { data, .. } => Some(data.message),
-            _ => Some(String::new()),
+        let event = |chunks, quiet| {
+            siri_result("tv", 1, chunks, quiet)
+                .err()
+                .map(|e| e.message().to_owned())
         };
         assert_eq!(
             Some("no audio from the Remote".into()),
