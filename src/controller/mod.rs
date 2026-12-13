@@ -18,7 +18,7 @@ use crate::config_store::{ConfigStore, DriverSettings};
 use crate::configuration::{DEF_SETUP_TIMEOUT_SEC, ENV_SETUP_TIMEOUT, Settings};
 use crate::controller::devices::{Device, HeldStates, VoiceSession};
 use crate::controller::handler::{AbortDriverSetup, SetupState};
-use crate::device::{DeviceContext, DeviceEvent, artwork_host};
+use crate::device::{DeviceContext, DeviceEvent, VoiceToken, artwork_host};
 use crate::errors::ServiceError;
 use actix::prelude::{Actor, Context, Recipient, SendError};
 use actix::{AsyncContext, SpawnHandle};
@@ -182,9 +182,11 @@ pub struct Controller {
     device_events_rx: Option<mpsc::UnboundedReceiver<DeviceEvent>>,
     /// Last sent attributes by entity id.
     entities: HashMap<String, serde_json::Map<String, serde_json::Value>>,
-    /// Device of each active voice session, by Remote connection and its session id. Each
-    /// Remote counts its own session ids.
-    voice_sessions: HashMap<(Arc<str>, u32), VoiceSession>,
+    /// Active voice sessions, by the token that the driver made for each.
+    voice_sessions: HashMap<VoiceToken, VoiceSession>,
+    /// The latest voice session of each Remote connection and its session id. The audio of the
+    /// Remote goes to it. Each Remote counts its own session ids.
+    voice_ids: HashMap<(Arc<str>, u32), VoiceToken>,
     /// The `get_entity_states` requests that wait for a connect, oldest first, see
     /// [`Controller::hold_states`].
     held_states: Vec<HeldStates>,
@@ -231,6 +233,7 @@ impl Controller {
             device_events_rx: Some(device_events_rx),
             entities: HashMap::default(),
             voice_sessions: HashMap::default(),
+            voice_ids: HashMap::default(),
             held_states: Vec::new(),
             last_held: 0,
         }
@@ -461,7 +464,9 @@ mod tests {
     mod flow {
         use crate::config_store::DeviceConfig;
         use crate::config_store::tests::device;
-        use crate::controller::devices::{Device, VoiceSession};
+        use crate::controller::devices::{
+            Device, StartedVoiceSession, VoiceEvent, VoiceSession, VoiceStarted,
+        };
         use crate::controller::test_util::{
             DeviceActor, TestRemote, connect, controller, device_event_sender, device_events,
             settle, test_dir, wait_stopped,
@@ -471,7 +476,8 @@ mod tests {
             SendWsMessage,
         };
         use crate::device::{
-            DeviceAddr, DeviceCache, DeviceEvent, DeviceStatus, Reply, hold_connect, holds_siri,
+            DeviceAddr, DeviceCache, DeviceEvent, DeviceStatus, VoiceToken, hold_connect,
+            holds_siri,
         };
         use crate::entities::EntityKind;
         use crate::errors::ServiceError;
@@ -662,16 +668,61 @@ mod tests {
             assert_eq!(selects.len(), all.iter().filter(|t| *t == "select").count());
         }
 
-        /// Start a voice session of Remote `ws_id` without a device.
+        /// Start a voice session with id `.0` of Remote `.1` for the device with key `.2`,
+        /// without the device. It replaces the session of that Remote with that id, as a
+        /// started `voice_start` does. Returns its token.
         #[derive(Message)]
-        #[rtype(result = "()")]
+        #[rtype(result = "Option<VoiceToken>")]
         struct AddVoiceSession(u32, &'static str, Arc<str>);
 
         impl Handler<AddVoiceSession> for Controller {
-            type Result = ();
-            fn handle(&mut self, msg: AddVoiceSession, _: &mut Context<Self>) {
-                self.voice_sessions
-                    .insert((msg.1.into(), msg.0), VoiceSession { key: msg.2 });
+            type Result = Option<VoiceToken>;
+            fn handle(&mut self, msg: AddVoiceSession, _: &mut Context<Self>) -> Self::Result {
+                let token = VoiceToken::next();
+                let session = VoiceSession {
+                    ws_id: msg.1.into(),
+                    session_id: msg.0,
+                    key: msg.2,
+                };
+                self.voice_sessions.insert(token, session);
+                if let Some(before) = self.voice_ids.insert((msg.1.into(), msg.0), token) {
+                    self.voice_sessions.remove(&before);
+                }
+                Some(token)
+            }
+        }
+
+        /// [`AddVoiceSession`], and return the token.
+        async fn add_voice_session(
+            controller: &Addr<Controller>,
+            session_id: u32,
+            ws_id: &'static str,
+            key: &str,
+        ) -> VoiceToken {
+            controller
+                .send(AddVoiceSession(session_id, ws_id, key.into()))
+                .await
+                .expect("send")
+                .expect("token")
+        }
+
+        /// Send an assistant event of the voice session with `token`, as the device does.
+        async fn voice_event(
+            controller: &Addr<Controller>,
+            token: VoiceToken,
+            event: AssistantEvent,
+        ) {
+            let event = Some(event);
+            controller
+                .send(VoiceEvent { token, event })
+                .await
+                .expect("send");
+        }
+
+        fn finished(entity_id: &str, session_id: u32) -> AssistantEvent {
+            AssistantEvent::Finished {
+                entity_id: entity_id.into(),
+                session_id,
             }
         }
 
@@ -690,17 +741,16 @@ mod tests {
         #[actix::test]
         async fn voice_session_of_a_removed_device_gets_one_end_event() {
             let (controller, key, a) = single("voice-removed").await;
-            controller.do_send(AddVoiceSession(6, "a", key.clone()));
+            let token = add_voice_session(&controller, 6, "a", &key).await;
             controller.do_send(RemoveDevice(key.clone()));
             // A late event of the stopping actor is not sent.
-            let late = DeviceEvent::Assistant {
-                ws_id: "a".into(),
-                event: AssistantEvent::Finished {
-                    entity_id: EntityKind::VoiceAssistant.entity_id(&key),
-                    session_id: 6,
-                },
-            };
-            device_events(&controller, [late], &[&a]).await;
+            let entity_id = EntityKind::VoiceAssistant.entity_id(&key);
+            voice_event(&controller, token, finished(&entity_id, 6)).await;
+            controller
+                .send(VoiceEvent { token, event: None })
+                .await
+                .expect("send");
+            settle(&controller, &[&a]).await;
             assert_eq!(vec![(6, "error".to_owned())], assistant_event_types(&a));
             assert!(!has_voice_session(&controller, "a", 6).await);
         }
@@ -901,6 +951,27 @@ mod tests {
             let _ = std::fs::remove_dir_all(test_dir(name));
         }
 
+        /// A started `voice_start` with the session id of a running session on another device
+        /// aborts that session on its device.
+        #[actix::test]
+        async fn reused_voice_session_id_aborts_the_session_on_another_device() {
+            let name = "voice-reuse-other";
+            let (controller, key, actor, a) = with_actor(name).await;
+            let other = DeviceConfig {
+                name: "Kitchen".into(),
+                key: "B".into(),
+                ..device()
+            };
+            let other_actor = start_device(&controller, other).await;
+            voice_start(&controller, &key, &actor, 5).await;
+            voice_start(&controller, "B", &other_actor, 5).await;
+            assert!(!holds_siri(&actor).await, "aborted");
+            assert!(holds_siri(&other_actor).await);
+            settle(&controller, &[&a]).await;
+            assert_eq!(Vec::<(u64, String)>::new(), assistant_event_types(&a));
+            let _ = std::fs::remove_dir_all(test_dir(name));
+        }
+
         /// The Remote is in standby when the device is removed: no event is sent, and the
         /// session is gone.
         #[actix::test]
@@ -955,6 +1026,8 @@ mod tests {
         }
 
         /// Returns `true` if the controller knows the voice session of Remote `.0` with id `.1`.
+        /// Checks that both lists of voice sessions agree. Use it only when no `voice_start`
+        /// waits for its answer: until then the session before has an entry too.
         #[derive(Message)]
         #[rtype(result = "bool")]
         struct HasVoiceSession(&'static str, u32);
@@ -962,7 +1035,16 @@ mod tests {
         impl Handler<HasVoiceSession> for Controller {
             type Result = bool;
             fn handle(&mut self, msg: HasVoiceSession, _: &mut Context<Self>) -> bool {
-                self.voice_sessions.contains_key(&(msg.0.into(), msg.1))
+                let id = (Arc::from(msg.0), msg.1);
+                let token = self.voice_ids.get(&id);
+                let tokens: Vec<_> = self
+                    .voice_sessions
+                    .iter()
+                    .filter(|(_, s)| s.ws_id == id.0 && s.session_id == id.1)
+                    .map(|(t, _)| t)
+                    .collect();
+                assert_eq!(token.into_iter().collect::<Vec<_>>(), tokens, "{id:?}");
+                token.is_some()
             }
         }
 
@@ -975,9 +1057,8 @@ mod tests {
         impl Handler<VoiceSessionDevice> for Controller {
             type Result = Option<Arc<str>>;
             fn handle(&mut self, msg: VoiceSessionDevice, _: &mut Context<Self>) -> Self::Result {
-                self.voice_sessions
-                    .get(&(msg.0.into(), msg.1))
-                    .map(|v| v.key.clone())
+                let token = self.voice_ids.get(&(msg.0.into(), msg.1))?;
+                self.voice_sessions.get(token).map(|v| v.key.clone())
             }
         }
 
@@ -1007,8 +1088,9 @@ mod tests {
             let (controller, key, a) = single("voice-keep").await;
             let device = || controller.send(VoiceSessionDevice("a", 9));
             // A session on this device, then one on another device.
+            let mut token = None;
             for active in [key.clone(), Arc::from("other")] {
-                controller.do_send(AddVoiceSession(9, "a", active.clone()));
+                token = Some(add_voice_session(&controller, 9, "a", &active).await);
                 for cmd_id in ["voice_end", "voice_start"] {
                     failing_voice_command(&controller, &key, cmd_id).await;
                     settle(&controller, &[&a]).await;
@@ -1019,14 +1101,9 @@ mod tests {
                     );
                 }
             }
-            let finished = DeviceEvent::Assistant {
-                ws_id: "a".into(),
-                event: AssistantEvent::Finished {
-                    entity_id: "voice_assistant.other".into(),
-                    session_id: 9,
-                },
-            };
-            device_events(&controller, [finished], &[&a]).await;
+            let token = token.expect("token");
+            voice_event(&controller, token, finished("voice_assistant.other", 9)).await;
+            settle(&controller, &[&a]).await;
             assert_eq!(1, assistant_events(&a).len());
             assert_eq!(None, device().await.expect("send"));
 
@@ -1110,32 +1187,17 @@ mod tests {
         async fn equal_voice_session_ids_of_two_remotes_stay_apart() {
             let (controller, key, a) = single("voice-two-remotes").await;
             let b = connect(&controller, "b").await;
-            controller.do_send(AddVoiceSession(9, "a", "x".into()));
-            controller.do_send(AddVoiceSession(9, "b", "y".into()));
-            let event = |ws_id: &str, entity_id: &str, last: bool| {
-                let (entity_id, session_id) = (entity_id.into(), 9);
-                let event = if last {
-                    AssistantEvent::Finished {
-                        entity_id,
-                        session_id,
-                    }
-                } else {
-                    AssistantEvent::Ready {
-                        entity_id,
-                        session_id,
-                    }
-                };
-                DeviceEvent::Assistant {
-                    ws_id: ws_id.into(),
-                    event,
-                }
+            let token_a = add_voice_session(&controller, 9, "a", "x").await;
+            let token_b = add_voice_session(&controller, 9, "b", "y").await;
+            assert_ne!(token_a, token_b);
+            let ready = |entity_id: &str| AssistantEvent::Ready {
+                entity_id: entity_id.into(),
+                session_id: 9,
             };
-            let events = [
-                event("b", "voice_assistant.y", false),
-                event("a", "voice_assistant.x", false),
-                event("b", "voice_assistant.y", true),
-            ];
-            device_events(&controller, events, &[&a, &b]).await;
+            voice_event(&controller, token_b, ready("voice_assistant.y")).await;
+            voice_event(&controller, token_a, ready("voice_assistant.x")).await;
+            voice_event(&controller, token_b, finished("voice_assistant.y", 9)).await;
+            settle(&controller, &[&a, &b]).await;
             assert_eq!(
                 vec![json!({ "type": "ready", "entity_id": "voice_assistant.x", "session_id": 9 })],
                 assistant_events(&a)
@@ -1168,7 +1230,7 @@ mod tests {
             assert!(!has_voice_session(&controller, "b", 9).await);
 
             // A Remote that disconnects takes only its own sessions with it.
-            controller.do_send(AddVoiceSession(9, "b", "y".into()));
+            add_voice_session(&controller, 9, "b", "y").await;
             controller
                 .send(R2SessionDisconnect { id: "a".into() })
                 .await
@@ -1207,29 +1269,194 @@ mod tests {
             assert!(!has_voice_session(&controller, "a", 9).await);
         }
 
+        /// The answer of a started `voice_start` for the session with `token` and its events.
+        /// The device sent `events` before the controller got the answer, and then dropped the
+        /// channel.
+        async fn voice_started(
+            controller: &Addr<Controller>,
+            token: VoiceToken,
+            before: Option<VoiceToken>,
+            events: &[AssistantEvent],
+        ) {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            for event in events {
+                tx.send(event.clone()).expect("send");
+            }
+            drop(tx);
+            let started = StartedVoiceSession {
+                ws_id: "a".into(),
+                session_id: 1,
+                token,
+                before,
+            };
+            let msg = VoiceStarted {
+                started,
+                req_id: 7,
+                events: rx,
+            };
+            controller.send(msg).await.expect("send");
+        }
+
+        /// Wait until Remote `a` has `n` assistant events.
+        async fn assistant_event_count(controller: &Addr<Controller>, a: &TestRemote, n: usize) {
+            crate::test_support::until_async(
+                "the assistant events",
+                async || {
+                    settle(controller, &[a]).await;
+                    assistant_events(a).len()
+                },
+                |&count| count >= n,
+            )
+            .await;
+        }
+
         #[actix::test]
         async fn voice_reply_comes_before_assistant_events() {
             let controller = controller("voice-reply");
             let a = connect(&controller, "a").await;
-            controller.do_send(AddVoiceSession(1, "a", "x".into()));
-            // The device sends these in this order: the reply when Siri started, then the
-            // events of the session.
-            let accepted = DeviceEvent::Accepted(Reply {
-                ws_id: "a".into(),
-                req_id: 7,
-            });
-            let finished = DeviceEvent::Assistant {
-                ws_id: "a".into(),
-                event: AssistantEvent::Finished {
-                    entity_id: "voice_assistant.x".into(),
-                    session_id: 1,
-                },
-            };
-            device_events(&controller, [accepted, finished], &[&a]).await;
+            let token = add_voice_session(&controller, 1, "a", "x").await;
+            // The device sent the event before the controller got the answer.
+            voice_started(
+                &controller,
+                token,
+                None,
+                &[finished("voice_assistant.x", 1)],
+            )
+            .await;
+            assistant_event_count(&controller, &a, 1).await;
             let reply = position(&a, |m| m["req_id"] == 7 && m["code"] == 200);
             let event = position(&a, |m| m["msg"] == "assistant_event");
             assert!(reply.is_some());
             assert!(reply < event, "reply first");
+            assert!(!has_voice_session(&controller, "a", 1).await);
+        }
+
+        /// The device drops the channel of a session without an end event: the Remote gets one
+        /// error event.
+        #[actix::test]
+        async fn closed_voice_channel_ends_the_session_once() {
+            let controller = controller("voice-closed");
+            let a = connect(&controller, "a").await;
+            let token = add_voice_session(&controller, 1, "a", "x").await;
+            voice_started(&controller, token, None, &[]).await;
+            assistant_event_count(&controller, &a, 1).await;
+            assert_eq!(vec![(1, "error".to_owned())], assistant_event_types(&a));
+            assert!(!has_voice_session(&controller, "a", 1).await);
+        }
+
+        /// The Remote starts a session with the id of its running session. The events of the
+        /// old session reach the Remote until the new session started, then they are dropped.
+        #[actix::test]
+        async fn reused_voice_session_id_gets_only_the_events_of_the_new_session() {
+            let (controller, key, a) = single("voice-reused-id").await;
+            let entity_id = EntityKind::VoiceAssistant.entity_id(&key);
+            let old = add_voice_session(&controller, 1, "a", &key).await;
+            let new = controller
+                .send(StartVoiceSession(entity_id.clone()))
+                .await
+                .expect("send")
+                .expect("device");
+            assert_eq!(Some(old), new.before);
+            let ready = AssistantEvent::Ready {
+                entity_id: entity_id.clone(),
+                session_id: 1,
+            };
+            voice_event(&controller, old, ready).await;
+            voice_started(&controller, new.token, new.before, &[]).await;
+            voice_event(&controller, old, finished(&entity_id, 1)).await;
+            assistant_event_count(&controller, &a, 2).await;
+            settle(&controller, &[&a]).await;
+            assert_eq!(
+                vec![(1, "ready".to_owned()), (1, "error".to_owned())],
+                assistant_event_types(&a),
+                "the old ready, and the end of the new session at its closed channel"
+            );
+            assert!(!has_voice_session(&controller, "a", 1).await);
+        }
+
+        /// Run [`Controller::voice_session`] for Remote "a" with session id 1, as a
+        /// `voice_start` does.
+        #[derive(Message)]
+        #[rtype(result = "Option<StartedVoiceSession>")]
+        struct StartVoiceSession(String);
+
+        impl Handler<StartVoiceSession> for Controller {
+            type Result = Option<StartedVoiceSession>;
+            fn handle(&mut self, msg: StartVoiceSession, _: &mut Context<Self>) -> Self::Result {
+                self.voice_session(&msg.0, "a".into(), 1)
+            }
+        }
+
+        /// The session ended before the controller got the answer of its `voice_start`: the
+        /// Remote that disconnected gets nothing, and the session of the removed device gets
+        /// only its error event. The events of the device are not sent.
+        #[actix::test]
+        async fn voice_start_answer_after_the_end_sends_no_events() {
+            let (controller, key, a) = single("voice-late-answer").await;
+            let ready = AssistantEvent::Ready {
+                entity_id: "voice_assistant.x".into(),
+                session_id: 1,
+            };
+            let token = add_voice_session(&controller, 1, "a", &key).await;
+            controller
+                .send(RemoveDevice(key.clone()))
+                .await
+                .expect("send");
+            voice_started(&controller, token, None, std::slice::from_ref(&ready)).await;
+            settle(&controller, &[&a]).await;
+            assert_eq!(vec![(1, "error".to_owned())], assistant_event_types(&a));
+            assert!(!has_voice_session(&controller, "a", 1).await);
+
+            let token = add_voice_session(&controller, 1, "a", "x").await;
+            controller
+                .send(R2SessionDisconnect { id: "a".into() })
+                .await
+                .expect("send");
+            voice_started(&controller, token, None, &[ready]).await;
+            settle(&controller, &[&a]).await;
+            assert_eq!(1, assistant_events(&a).len(), "disconnected");
+            assert!(!has_voice_session(&controller, "a", 1).await);
+        }
+
+        /// A Remote that disconnects aborts its voice sessions on their devices.
+        #[actix::test]
+        async fn disconnected_remote_aborts_its_voice_sessions() {
+            let name = "voice-disconnect";
+            let (controller, key, actor, _a) = with_actor(name).await;
+            voice_start(&controller, &key, &actor, 5).await;
+            controller
+                .send(R2SessionDisconnect { id: "a".into() })
+                .await
+                .expect("send");
+            assert!(!has_voice_session(&controller, "a", 5).await);
+            assert!(!holds_siri(&actor).await, "aborted");
+            let _ = std::fs::remove_dir_all(test_dir(name));
+        }
+
+        /// The Remote disconnects right after its `voice_start`, maybe before the controller got
+        /// the answer: the session ends, and the device ends Siri.
+        #[actix::test]
+        async fn remote_that_disconnects_after_voice_start_aborts_the_session() {
+            let name = "voice-disconnect-early";
+            let (controller, key, actor, _a) = with_actor(name).await;
+            controller.do_send(R2RequestMsg {
+                ws_id: "a".into(),
+                req_id: 3,
+                request: R2Request::EntityCommand,
+                msg_data: Some(json!({
+                    "entity_type": "voice_assistant",
+                    "entity_id": EntityKind::VoiceAssistant.entity_id(&key),
+                    "cmd_id": "voice_start",
+                    "params": { "session_id": 5 },
+                })),
+            });
+            controller
+                .send(R2SessionDisconnect { id: "a".into() })
+                .await
+                .expect("send");
+            assert!(!has_voice_session(&controller, "a", 5).await);
+            assert!(!holds_siri(&actor).await, "aborted");
+            let _ = std::fs::remove_dir_all(test_dir(name));
         }
 
         #[actix::test]
@@ -1239,23 +1466,15 @@ mod tests {
             let b = connect(&controller, "b").await;
             let c = connect(&controller, "c").await;
             event(&controller, "c", R2Event::EnterStandby).await;
-            controller.do_send(AddVoiceSession(2, "a", "x".into()));
-            controller.do_send(AddVoiceSession(3, "c", "x".into()));
-            let finished = |ws_id: &str, session_id| DeviceEvent::Assistant {
-                ws_id: ws_id.into(),
-                event: AssistantEvent::Finished {
-                    entity_id: "voice_assistant.x".into(),
-                    session_id,
-                },
-            };
-            let events = [
-                finished("a", 2),
-                finished("c", 3),
-                // Unknown, or ended by the event before.
-                finished("a", 4),
-                finished("a", 2),
-            ];
-            device_events(&controller, events, &[&a, &b, &c]).await;
+            let token_a = add_voice_session(&controller, 2, "a", "x").await;
+            let token_c = add_voice_session(&controller, 3, "c", "x").await;
+            let entity_id = "voice_assistant.x";
+            voice_event(&controller, token_a, finished(entity_id, 2)).await;
+            voice_event(&controller, token_c, finished(entity_id, 3)).await;
+            // Unknown, or ended by the event before.
+            voice_event(&controller, VoiceToken::next(), finished(entity_id, 4)).await;
+            voice_event(&controller, token_a, finished(entity_id, 2)).await;
+            settle(&controller, &[&a, &b, &c]).await;
             let events = |r: &TestRemote| -> Vec<Value> {
                 r.lock()
                     .expect("lock")

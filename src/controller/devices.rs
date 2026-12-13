@@ -4,10 +4,12 @@
 //! Apple TV devices of the controller: entity states, subscriptions and commands.
 
 use crate::config_store::{DeviceConfig, sort_list_order};
-use crate::controller::{Controller, R2AudioChunkMsg, R2RequestMsg, SendWsMessage, response_text};
+use crate::controller::{
+    Controller, R2AudioChunkMsg, R2RequestMsg, R2Session, SendWsMessage, response_text,
+};
 use crate::device::{
     AppleTvActor, AudioChunk, Browse, Command, CommandOp, Connect, DeviceAddr, DeviceCache,
-    DeviceEvent, DeviceStatus, Disconnect, Reply, Stop, UpdateConfig,
+    DeviceEvent, DeviceStatus, Disconnect, Stop, UpdateConfig, VoiceAbort, VoiceStart, VoiceToken,
 };
 use crate::entities::{self, EntityKind, media_player};
 use crate::errors::ServiceError;
@@ -20,8 +22,10 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::mpsc;
 use uc_api::EntityType;
 use uc_api::intg::ws::BrowseMediaMsgData;
 use uc_api::intg::{
@@ -98,15 +102,41 @@ struct EndVoiceSession(StartedVoiceSession);
 
 /// The voice session entry that a `voice_start` made.
 pub(super) struct StartedVoiceSession {
-    /// The Remote connection and its session id.
-    id: (Arc<str>, u32),
-    /// Device key of the session that had this id before. That session is still active on its
-    /// device if the `voice_start` fails.
-    before: Option<Arc<str>>,
+    /// The Remote connection that sent the `voice_start`.
+    pub ws_id: Arc<str>,
+    /// Session id of that Remote.
+    pub session_id: u32,
+    pub token: VoiceToken,
+    /// The session of the same Remote and session id before. It is still active on its device
+    /// if the `voice_start` fails.
+    pub before: Option<VoiceToken>,
+}
+
+/// The device started a voice session: answer the `voice_start`, then send the assistant events
+/// of the session to the Remote.
+#[derive(Message)]
+#[rtype(result = "()")]
+pub(super) struct VoiceStarted {
+    pub started: StartedVoiceSession,
+    pub req_id: u32,
+    pub events: mpsc::UnboundedReceiver<AssistantEvent>,
+}
+
+/// An assistant event of the voice session with this token. `None` when the device dropped the
+/// channel of the session.
+#[derive(Message)]
+#[rtype(result = "()")]
+pub(super) struct VoiceEvent {
+    pub token: VoiceToken,
+    pub event: Option<AssistantEvent>,
 }
 
 /// An active voice session. The Remote that started it gets the assistant events.
 pub(super) struct VoiceSession {
+    /// The Remote connection that started it.
+    pub ws_id: Arc<str>,
+    /// Session id of that Remote.
+    pub session_id: u32,
     /// Device key.
     pub key: Arc<str>,
 }
@@ -248,22 +278,30 @@ impl Controller {
         let ended = self
             .voice_sessions
             .extract_if(|_, session| *session.key == *key);
-        for ((ws_id, session_id), _) in ended {
-            // As for the other assistant events: not sent to a Remote in standby.
-            let Some(session) = self.sessions.get(&ws_id).filter(|s| !s.standby) else {
-                debug!("[{ws_id}] end of voice session {session_id} not sent: no awake Remote");
-                continue;
-            };
-            let event = AssistantEvent::Error {
-                entity_id: EntityKind::VoiceAssistant.entity_id(key),
-                session_id,
-                data: AssistantError {
-                    code: AssistantErrorCode::ServiceUnavailable,
-                    message: DEVICE_STOPPED.into(),
-                },
-            };
-            if let Some(text) = event_text("assistant_event", EventCategory::Entity, &event) {
-                Self::send_to_session(&ws_id, session, SendWsMessage::Text(text));
+        for (token, session) in ended {
+            forget_voice_id(&mut self.voice_ids, &session, token);
+            let event = device_stopped_event(key, session.session_id);
+            send_assistant_event(&self.sessions, &session.ws_id, session.session_id, &event);
+        }
+    }
+
+    /// Take the voice session with this token out of the voice session lists.
+    fn remove_voice_session(&mut self, token: VoiceToken) -> Option<VoiceSession> {
+        let session = self.voice_sessions.remove(&token)?;
+        forget_voice_id(&mut self.voice_ids, &session, token);
+        Some(session)
+    }
+
+    /// End the voice sessions of a Remote that disconnected. Siri on the Apple TV ends at once,
+    /// not at the audio timeout.
+    pub(super) fn abort_voice_sessions(&mut self, ws_id: &str) {
+        self.voice_ids.retain(|(id, _), _| **id != *ws_id);
+        let ended = self
+            .voice_sessions
+            .extract_if(|_, session| *session.ws_id == *ws_id);
+        for (token, session) in ended {
+            if let Some(device) = self.devices.get(&session.key) {
+                device.addr.do_send(VoiceAbort { token });
             }
         }
     }
@@ -698,25 +736,14 @@ impl Controller {
             Ok(op) => op,
             Err(e) => return_fut_err!(e),
         };
-        let voice_session = match op {
-            CommandOp::VoiceStart { session_id } => {
-                self.voice_session(&command.entity_id, &ws_id, session_id)
-            }
-            CommandOp::Run(_) => None,
-        };
-        let controller = ctx.address();
-        // The device answers a voice command through the controller, so the answer comes
-        // before the assistant events of the session. One exception: the error event of
-        // `end_voice_sessions`, when the device is stopped before the controller gets the answer.
-        let reply = (kind == EntityKind::VoiceAssistant).then_some(Reply { ws_id, req_id });
-        let answered = reply.is_some();
-        // Queued now, so a `voice_start` reaches the device before the audio that follows it.
+        if let CommandOp::VoiceStart { session_id } = op {
+            return self.voice_start(&addr, command.entity_id, ws_id, req_id, session_id, ctx);
+        }
         // `send` queues the command at once: the channel of the device has no limit.
         let request = addr.send(Command {
             kind,
             cmd_id: command.cmd_id,
             op,
-            reply,
         });
         let entity_id = command.entity_id;
         Box::pin(async move {
@@ -724,17 +751,56 @@ impl Controller {
                 .await
                 .unwrap_or_else(|e| Err(ServiceError::from_device_stopped(e)));
             if let Err(e) = result {
-                if let Some(session) = voice_session {
-                    controller.do_send(EndVoiceSession(session));
-                }
-                return command_answer(req_id, &entity_id, answered, e);
-            }
-            if answered {
-                return Ok(None);
+                return command_answer(req_id, &entity_id, false, e);
             }
             // The device answers before the command runs. Errors after this reply are only
             // logged.
             Ok(Some(command_sent(req_id)))
+        })
+    }
+
+    /// Start a voice session with `session_id` of Remote `ws_id` on the device at `addr`, for
+    /// request `req_id`. The controller sends the answer itself with [`VoiceStarted`], so the
+    /// answer comes before the assistant events of the session. One exception: the error event
+    /// of `end_voice_sessions`, when the device is stopped before the controller gets the
+    /// answer.
+    fn voice_start(
+        &mut self,
+        addr: &DeviceAddr,
+        entity_id: String,
+        ws_id: Arc<str>,
+        req_id: u32,
+        session_id: u32,
+        ctx: &Context<Self>,
+    ) -> ResponseFuture<Result<Option<SendWsMessage>, ServiceError>> {
+        let Some(started) = self.voice_session(&entity_id, ws_id, session_id) else {
+            return_fut_err!(ServiceError::NotFound(format!(
+                "Unknown entity: {}",
+                RemoteText(&entity_id)
+            )));
+        };
+        let (events, rx) = mpsc::unbounded_channel();
+        // Queued now, so the start reaches the device before the audio that follows it.
+        let request = addr.send(VoiceStart {
+            token: started.token,
+            session_id,
+            events,
+        });
+        let controller = ctx.address();
+        Box::pin(async move {
+            let result = request
+                .await
+                .unwrap_or_else(|e| Err(ServiceError::from_device_stopped(e)));
+            if let Err(e) = result {
+                controller.do_send(EndVoiceSession(started));
+                return command_answer(req_id, &entity_id, true, e);
+            }
+            controller.do_send(VoiceStarted {
+                started,
+                req_id,
+                events: rx,
+            });
+            Ok(None)
         })
     }
 
@@ -1238,33 +1304,6 @@ impl Controller {
                     self.update_device_state();
                 }
             }
-            DeviceEvent::Accepted(Reply { ws_id, req_id }) => {
-                self.send_r2_response(&ws_id, command_sent(req_id));
-            }
-            DeviceEvent::Assistant { ws_id, event } => {
-                let session_id = assistant_session_id(&event);
-                let last = matches!(
-                    event,
-                    AssistantEvent::Finished { .. } | AssistantEvent::Error { .. }
-                );
-                let id = (ws_id, session_id);
-                let known = if last {
-                    self.voice_sessions.remove(&id).is_some()
-                } else {
-                    self.voice_sessions.contains_key(&id)
-                };
-                let session = known.then(|| self.sessions.get_key_value(&id.0)).flatten();
-                let Some((ws_id, session)) = session.filter(|(_, s)| !s.standby) else {
-                    debug!(
-                        "[{}] assistant_event of voice session {session_id} not sent: no voice session or no awake Remote",
-                        id.0
-                    );
-                    return;
-                };
-                if let Some(text) = event_text("assistant_event", EventCategory::Entity, &event) {
-                    Self::send_to_session(ws_id, session, SendWsMessage::Text(text));
-                }
-            }
         }
     }
 }
@@ -1274,12 +1313,12 @@ impl Handler<R2AudioChunkMsg> for Controller {
 
     fn handle(&mut self, msg: R2AudioChunkMsg, _: &mut Self::Context) {
         let id = (msg.ws_id, msg.session_id);
-        let device = self
-            .voice_sessions
-            .get(&id)
-            .and_then(|v| self.devices.get(&v.key));
+        let target = self.voice_ids.get(&id).and_then(|token| {
+            let session = self.voice_sessions.get(token)?;
+            Some((*token, self.devices.get(&session.key)?))
+        });
         let (ws_id, session_id) = id;
-        let Some(device) = device else {
+        let Some((token, device)) = target else {
             // An end marker can come again after the session has ended.
             if msg.data.is_empty() {
                 debug!("[{ws_id}] End of unknown voice session {session_id}");
@@ -1289,8 +1328,7 @@ impl Handler<R2AudioChunkMsg> for Controller {
             return;
         };
         device.addr.do_send(AudioChunk {
-            ws_id,
-            session_id,
+            token,
             data: msg.data,
         });
     }
@@ -1300,17 +1338,92 @@ impl Handler<EndVoiceSession> for Controller {
     type Result = ();
 
     fn handle(&mut self, msg: EndVoiceSession, _: &mut Self::Context) {
-        let StartedVoiceSession { id, before } = msg.0;
-        match before {
+        let StartedVoiceSession {
+            ws_id,
+            session_id,
+            token,
+            before,
+        } = msg.0;
+        self.voice_sessions.remove(&token);
+        let id = (ws_id, session_id);
+        // A newer `voice_start` of the same id keeps its entry.
+        if self.voice_ids.get(&id).is_some_and(|t| *t != token) {
+            return;
+        }
+        // The session before goes on, unless it ended since the `voice_start`.
+        match before.filter(|b| self.voice_sessions.contains_key(b)) {
+            Some(before) => {
+                self.voice_ids.insert(id, before);
+            }
             None => {
-                self.voice_sessions.remove(&id);
+                self.voice_ids.remove(&id);
             }
-            // The session before goes on, unless it ended since the `voice_start`.
-            Some(key) => {
-                if let Some(session) = self.voice_sessions.get_mut(&id) {
-                    session.key = key;
-                }
+        }
+    }
+}
+
+impl Handler<VoiceStarted> for Controller {
+    type Result = ();
+
+    fn handle(&mut self, msg: VoiceStarted, ctx: &mut Self::Context) {
+        let VoiceStarted {
+            started,
+            req_id,
+            mut events,
+        } = msg;
+        self.send_r2_response(&started.ws_id, command_sent(req_id));
+        // The session before has the id of the new session: its events must not reach the
+        // Remote. On the same device the new session replaced it already, and the abort drops
+        // its queued audio. On another device it would run until its audio times out.
+        if let Some(before) = started.before
+            && let Some(old) = self.voice_sessions.remove(&before)
+            && let Some(device) = self.devices.get(&old.key)
+        {
+            device.addr.do_send(VoiceAbort { token: before });
+        }
+        // The session ended already, for example with a removed device.
+        if !self.voice_sessions.contains_key(&started.token) {
+            return;
+        }
+        let token = started.token;
+        let controller = ctx.address();
+        // Queued after the answer, so the events reach the Remote after it.
+        actix::spawn(async move {
+            while let Some(event) = events.recv().await {
+                controller.do_send(VoiceEvent {
+                    token,
+                    event: Some(event),
+                });
             }
+            controller.do_send(VoiceEvent { token, event: None });
+        });
+    }
+}
+
+impl Handler<VoiceEvent> for Controller {
+    type Result = ();
+
+    fn handle(&mut self, msg: VoiceEvent, _: &mut Self::Context) {
+        let VoiceEvent { token, event } = msg;
+        let Some(event) = event else {
+            // The device stopped without an end event: end the session if it is still active.
+            if let Some(session) = self.remove_voice_session(token) {
+                let event = device_stopped_event(&session.key, session.session_id);
+                send_assistant_event(&self.sessions, &session.ws_id, session.session_id, &event);
+            }
+            return;
+        };
+        let last = matches!(
+            event,
+            AssistantEvent::Finished { .. } | AssistantEvent::Error { .. }
+        );
+        let Some(session) = self.voice_sessions.get(&token) else {
+            debug!("assistant_event not sent: the voice session has ended");
+            return;
+        };
+        send_assistant_event(&self.sessions, &session.ws_id, session.session_id, &event);
+        if last {
+            self.remove_voice_session(token);
         }
     }
 }
@@ -1318,36 +1431,70 @@ impl Handler<EndVoiceSession> for Controller {
 impl Controller {
     /// For a `voice_start` with checked parameters: remember the device of the voice session,
     /// for the audio chunks, and the Remote that started it. Returns the entry, to undo it if the
-    /// command fails.
+    /// command fails, or `None` for an unknown device.
     pub(super) fn voice_session(
         &mut self,
         entity_id: &str,
-        ws_id: &Arc<str>,
+        ws_id: Arc<str>,
         session_id: u32,
     ) -> Option<StartedVoiceSession> {
-        if let Some((key, _)) = EntityKind::parse(entity_id)
-            && let Some((key, _)) = self.devices.get_key_value(key)
-        {
-            let id = (ws_id.clone(), session_id);
-            let before = self
-                .voice_sessions
-                .insert(id.clone(), VoiceSession { key: key.clone() })
-                .map(|v| v.key);
-            return Some(StartedVoiceSession { id, before });
-        }
-        None
+        let (key, _) = EntityKind::parse(entity_id)?;
+        let key = self.devices.get_key_value(key)?.0.clone();
+        let token = VoiceToken::next();
+        let session = VoiceSession {
+            ws_id: ws_id.clone(),
+            session_id,
+            key,
+        };
+        self.voice_sessions.insert(token, session);
+        let before = self.voice_ids.insert((ws_id.clone(), session_id), token);
+        Some(StartedVoiceSession {
+            ws_id,
+            session_id,
+            token,
+            before,
+        })
     }
 }
 
-/// Session id of an assistant event.
-const fn assistant_session_id(event: &AssistantEvent) -> u32 {
-    match event {
-        AssistantEvent::Ready { session_id, .. }
-        | AssistantEvent::SttResponse { session_id, .. }
-        | AssistantEvent::TextResponse { session_id, .. }
-        | AssistantEvent::SpeechResponse { session_id, .. }
-        | AssistantEvent::Finished { session_id, .. }
-        | AssistantEvent::Error { session_id, .. } => *session_id,
+/// Remove the entry of `session` in `voice_ids` if it holds `token`.
+fn forget_voice_id(
+    voice_ids: &mut HashMap<(Arc<str>, u32), VoiceToken>,
+    session: &VoiceSession,
+    token: VoiceToken,
+) {
+    let id = (session.ws_id.clone(), session.session_id);
+    if voice_ids.get(&id) == Some(&token) {
+        voice_ids.remove(&id);
+    }
+}
+
+/// The error event for a voice session of a device that was removed or got a new actor.
+fn device_stopped_event(key: &str, session_id: u32) -> AssistantEvent {
+    AssistantEvent::Error {
+        entity_id: EntityKind::VoiceAssistant.entity_id(key),
+        session_id,
+        data: AssistantError {
+            code: AssistantErrorCode::ServiceUnavailable,
+            message: DEVICE_STOPPED.into(),
+        },
+    }
+}
+
+/// Send an assistant event of voice session `session_id` to Remote `ws_id`. As for the other
+/// events: not sent to a Remote in standby.
+fn send_assistant_event(
+    sessions: &HashMap<Arc<str>, R2Session>,
+    ws_id: &str,
+    session_id: u32,
+    event: &AssistantEvent,
+) {
+    let Some(session) = sessions.get(ws_id).filter(|s| !s.standby) else {
+        debug!("[{ws_id}] assistant_event of voice session {session_id} not sent: no awake Remote");
+        return;
+    };
+    if let Some(text) = event_text("assistant_event", EventCategory::Entity, event) {
+        Controller::send_to_session(ws_id, session, SendWsMessage::Text(text));
     }
 }
 

@@ -22,7 +22,7 @@ use bytes::Bytes;
 use serde_json::{Map, Value};
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use tokio::sync::{mpsc, oneshot};
 use uc_api::intg::AssistantEvent;
 use uc_api::intg::ws::BrowseMediaResponseMsgData;
@@ -85,6 +85,8 @@ pub enum DeviceStatus {
 }
 
 /// Event from a device actor to the controller.
+// `Config` is rare. A box would cost an allocation for each save.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub enum DeviceEvent {
     /// Attributes that might have changed, per entity.
@@ -103,13 +105,6 @@ pub enum DeviceEvent {
         key: Arc<str>,
         status: DeviceStatus,
     },
-    /// For the Remote connection `ws_id`, which started the voice session.
-    Assistant {
-        ws_id: Arc<str>,
-        event: AssistantEvent,
-    },
-    /// A command with a [`Reply`] started. Sent before the events of the command.
-    Accepted(Reply),
     /// A connect has ended while a connection is wanted, with or without a connection, and the
     /// states of the connection that the actor has at that time are sent. Also sent when a
     /// missing protocol connects later. The controller answers held `get_entity_states` requests
@@ -155,11 +150,8 @@ pub struct Command {
     pub kind: EntityKind,
     /// Command name, for the log.
     pub cmd_id: String,
+    /// A [`CommandOp::VoiceStart`] is refused: a voice session needs [`VoiceStart`].
     pub op: CommandOp,
-    /// The request to answer with [`DeviceEvent::Accepted`] when the command started. Set for
-    /// voice assistant commands: the answer must come before their assistant events. The
-    /// controller can send an error event first when it stops the device.
-    pub reply: Option<Reply>,
 }
 
 /// What an entity command does.
@@ -167,15 +159,43 @@ pub struct Command {
 pub enum CommandOp {
     /// A media player, remote or select command.
     Run(RemoteRun),
-    /// Start a Siri session with the session id of the Remote.
+    /// A `voice_start` with the session id of the Remote. The controller sends it to the actor
+    /// as [`VoiceStart`].
     VoiceStart { session_id: u32 },
 }
 
-/// Remote request of a command.
+/// Id of a voice session, made by the driver. Unique in the driver, so equal session ids of two
+/// Remotes stay apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct VoiceToken(u64);
+
+impl VoiceToken {
+    /// A new token, unique in the driver.
+    pub fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// Start a Siri session. Answered when the session started; Siri starts later. The session
+/// sends its assistant events on `events`: [`AssistantEvent::Ready`] when Siri listens, if it
+/// starts, then one [`AssistantEvent::Finished`] or [`AssistantEvent::Error`] at the end. After
+/// an error answer, no event is sent. Otherwise the actor drops `events` without an end event
+/// only when it stops.
 #[derive(Debug)]
-pub struct Reply {
-    pub ws_id: Arc<str>,
-    pub req_id: u32,
+pub struct VoiceStart {
+    pub token: VoiceToken,
+    /// Session id of the Remote, for the assistant events.
+    pub session_id: u32,
+    pub events: mpsc::UnboundedSender<AssistantEvent>,
+}
+
+/// End the voice session with this token, at any stage. Siri does not start, or it ends with
+/// the audio that was sent. The session still sends its end event. An [`AssistantEvent::Ready`]
+/// can still come before it, when Siri was starting.
+#[derive(Debug)]
+pub struct VoiceAbort {
+    pub token: VoiceToken,
 }
 
 /// Browse the apps and the Up Next queue.
@@ -185,13 +205,10 @@ pub struct Browse {
     pub paging: Paging,
 }
 
-/// PCM audio for a Siri session. Empty data ends the session.
+/// PCM audio for a Siri session. Empty data ends the audio.
 #[derive(Debug)]
 pub struct AudioChunk {
-    /// The Remote connection that sends the audio.
-    pub ws_id: Arc<str>,
-    /// Session id of that Remote.
-    pub session_id: u32,
+    pub token: VoiceToken,
     pub data: Bytes,
 }
 
@@ -208,6 +225,8 @@ pub enum DeviceMsg {
         Browse,
         oneshot::Sender<Result<BrowseMediaResponseMsgData, ServiceError>>,
     ),
+    VoiceStart(VoiceStart, oneshot::Sender<Result<(), ServiceError>>),
+    VoiceAbort(VoiceAbort),
     AudioChunk(AudioChunk),
     /// Runs the function on the actor.
     #[cfg(test)]
@@ -235,6 +254,7 @@ device_msg_from!(Connect, Disconnect, SiriModeChanged);
 device_msg_from!(
     Stop(Stop),
     UpdateConfig(UpdateConfig),
+    VoiceAbort(VoiceAbort),
     AudioChunk(AudioChunk)
 );
 
@@ -257,6 +277,14 @@ impl Request for Command {
 
     fn into_msg(self, reply: oneshot::Sender<Self::Reply>) -> DeviceMsg {
         DeviceMsg::Command(self, Some(reply))
+    }
+}
+
+impl Request for VoiceStart {
+    type Reply = Result<(), ServiceError>;
+
+    fn into_msg(self, reply: oneshot::Sender<Self::Reply>) -> DeviceMsg {
+        DeviceMsg::VoiceStart(self, reply)
     }
 }
 

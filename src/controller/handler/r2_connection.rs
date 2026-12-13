@@ -35,8 +35,8 @@ impl Handler<R2SessionDisconnect> for Controller {
         }
         self.sessions.remove(&msg.id);
         self.drop_held_states(&msg.id, ctx);
-        // Its voice sessions cannot get audio or events any more.
-        self.voice_sessions.retain(|(ws_id, _), _| *ws_id != msg.id);
+        // Its voice sessions end, and their devices end Siri.
+        self.abort_voice_sessions(&msg.id);
         self.update_connections(Trigger::Sleep);
     }
 }

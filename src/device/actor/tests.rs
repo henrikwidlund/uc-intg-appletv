@@ -7,7 +7,7 @@ use super::ctx::tests::ready_rx;
 use super::*;
 use crate::artwork::ArtworkStore;
 use crate::config_store::ConfigStore;
-use crate::device::{AudioChunk, Command, Request};
+use crate::device::{AudioChunk, Command, Request, VoiceAbort};
 use crate::test_support::{WAIT_LIMIT, until, until_async_within};
 use ratv::mrp::PlaybackState;
 use serde_json::Value;
@@ -63,6 +63,7 @@ handled_request!(
     Disconnect,
     SiriModeChanged,
     UpdateConfig,
+    VoiceAbort,
     AudioChunk
 );
 
@@ -149,7 +150,7 @@ fn take_seen(events: &mut mpsc::UnboundedReceiver<DeviceEvent>) -> Vec<Seen> {
             DeviceEvent::Status { status, .. } => Some(Seen::Status(status)),
             DeviceEvent::Changes { .. } => Some(Seen::Changes),
             DeviceEvent::Settled { .. } => Some(Seen::Settled),
-            _ => None,
+            DeviceEvent::Config { .. } => None,
         })
         .collect()
 }
@@ -212,33 +213,30 @@ async fn failed_connect_sends_settled_last() {
     .await;
 }
 
-/// Keeps the assistant events: the Remote connection, and the error text or the kind of the
-/// event.
+/// Keeps the assistant events of one voice session: the error text or the kind of each event.
 pub(super) struct AssistantEvents {
-    rx: mpsc::UnboundedReceiver<DeviceEvent>,
-    seen: Vec<(String, String)>,
+    rx: mpsc::UnboundedReceiver<AssistantEvent>,
+    seen: Vec<String>,
 }
 
 impl AssistantEvents {
     /// The events of the returned sender.
-    pub(super) fn new() -> (Self, mpsc::UnboundedSender<DeviceEvent>) {
+    pub(super) fn new() -> (Self, mpsc::UnboundedSender<AssistantEvent>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let seen = Vec::new();
         (Self { rx, seen }, tx)
     }
 
     /// Returns the events so far.
-    pub(super) fn all(&mut self) -> Vec<(String, String)> {
-        while let Ok(msg) = self.rx.try_recv() {
-            if let DeviceEvent::Assistant { ws_id, event } = msg {
-                let text = match event {
-                    AssistantEvent::Error { data, .. } => data.message,
-                    AssistantEvent::Ready { .. } => "ready".into(),
-                    AssistantEvent::Finished { .. } => "finished".into(),
-                    _ => "other".into(),
-                };
-                self.seen.push((ws_id.to_string(), text));
-            }
+    pub(super) fn all(&mut self) -> Vec<String> {
+        while let Ok(event) = self.rx.try_recv() {
+            let text = match event {
+                AssistantEvent::Error { data, .. } => data.message,
+                AssistantEvent::Ready { .. } => "ready".into(),
+                AssistantEvent::Finished { .. } => "finished".into(),
+                _ => "other".into(),
+            };
+            self.seen.push(text);
         }
         self.seen.clone()
     }
@@ -835,7 +833,6 @@ pub(super) fn command(kind: EntityKind, cmd_id: &str, params: Value) -> Command 
         kind,
         cmd_id: cmd_id.into(),
         op,
-        reply: None,
     }
 }
 

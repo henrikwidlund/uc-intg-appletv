@@ -299,9 +299,9 @@ sequenceDiagram
 - Shuffle and repeat that the app does not list are refused before the result, while MRP is open,
   now playing is known and no other command waits or runs. When nothing plays after Home, there
   is no list: the command is accepted and the error is only logged.
-- Voice commands answer through the controller with `DeviceEvent::Accepted`, so the result comes
-  before the assistant events. One exception: when the device is removed before the answer, the
-  error event of the voice session can come first.
+- The controller answers a started `voice_start` itself (`VoiceStarted`), and only then sends
+  the assistant events of the session, so the result comes before them. One exception: when the
+  device is removed before the answer, the error event of the voice session can come first.
 
 ## Siri voice
 
@@ -313,46 +313,57 @@ sequenceDiagram
     participant T as Apple TV (ratv)
 
     R->>C: entity_command voice_start (session_id)
-    C->>D: Command
-    D-->>C: DeviceEvent::Accepted
-    C-->>R: result
+    C->>D: VoiceStart (token, event channel)
+    D-->>C: answer
+    C-->>R: result (VoiceStarted)
     D->>T: start Siri
-    D->>C: DeviceEvent::Assistant: Ready
+    D->>C: Ready (event channel)
     C->>R: assistant_event
     R->>C: binary VoiceData (R2AudioChunkMsg)
-    C->>D: AudioChunk
+    C->>D: AudioChunk (token)
     D->>T: audio
     Note over R,D: Audio that comes before the start of Siri waits in a queue.
     R->>C: binary VoiceEnd (empty chunk)
-    C->>D: AudioChunk
+    C->>D: AudioChunk (token)
     D->>T: finish
-    D->>C: DeviceEvent::Assistant: Finished or Error
+    D->>C: Finished or Error (event channel)
     C->>R: assistant_event
 ```
 
 - The WebSocket connection decodes the binary protobuf messages (`handle_binary_message`). The
   audio must be PCM, 16 bit signed, mono, 16 kHz (`VOICE_SAMPLE_RATE`). A `VoiceBegin` with
   another format ends that session at once. `VoiceEnd` sends an empty chunk, the end marker.
-- The controller keeps the device of each session in `voice_sessions`, by Remote connection and
-  session id. Each Remote counts its own ids. The entry is made at `voice_start`, before the
-  command goes to the actor, so the audio that follows finds the device. Audio of an unknown
-  session is dropped.
+- Each session has a token (`VoiceToken`), unique in the driver. The actor knows a session only
+  by its token, and sends its assistant events on the channel of the session. Each Remote counts
+  its own session ids.
+- The controller keeps each session in `voice_sessions`, by token, with its Remote, session id
+  and device. `voice_ids` gives the token of the latest session of each Remote connection and
+  session id, for the audio. Both entries are made at `voice_start`, before the start goes to
+  the actor, so the audio that follows finds the device. Audio of an unknown session is dropped.
 - The entry ends with the last assistant event (`Finished` or `Error`), when the `voice_start`
   fails, when the Remote disconnects, and when the device is removed or gets a new actor. In the
-  last case the Remote gets an error event (`DEVICE_STOPPED`).
+  last case the Remote gets an error event (`DEVICE_STOPPED`). It gets the same event when the
+  channel of a session closes without an end event.
+- A Remote that disconnects aborts its sessions (`VoiceAbort`). A started `voice_start` with the
+  session id of a running session of the same Remote ends that session in the controller, and
+  aborts it. Its later events are not sent. While that `voice_start` waits for its answer, both
+  sessions are known, so the Remote can get an extra end event for that id. This is accepted.
 - Assistant events go only to the Remote that started the session, and not while it is in
   standby. Siri shows its answer on the TV. No text or speech goes back to the Remote.
 - The actor has one session (`siri`). A new `voice_start` that is accepted replaces it: a
-  replaced session that has not started Siri does not start it. `voice_start` starts a connect
-  if needed. When no connect runs, it needs a connection with the protocol of the Siri mode
-  (`siri_available`), else it fails at once.
+  replaced session that has not started Siri does not start it. The actor keeps the flags of
+  each session whose future runs (`siri_running`), so a `VoiceAbort` also finds a session that
+  it let go of (end marker, replaced or closed connection). An aborted session does not start
+  Siri, or it ends Siri with `finish` before the next audio chunk. Each session sends one end
+  event. `voice_start` starts a connect if needed. When no connect runs, it needs a connection
+  with the protocol of the Siri mode (`siri_available`), else it fails at once.
 - The Siri mode is a driver setting (`SiriMode`): `Auto` uses ratv `start_siri`, `Mrp` uses MRP
   only. The session waits for the connect and the MRP join as described in Device connection.
 - ratv allows one Siri session. A session waits up to 15 s (`SIRI_WAIT`) for the one before to
   end (`siri_lock`). Up to 256 chunks (`SIRI_QUEUE`) wait while Siri starts. More are dropped.
 - Siri ends at the end marker, when no audio comes for 10 s (`SIRI_AUDIO_TIMEOUT`), when the
-  Apple TV ends Siri, or when the session is replaced. An end marker before any audio gives the
-  error "no audio from the Remote".
+  Apple TV ends Siri, or when the session is replaced or aborted. An end marker before any audio
+  gives the error "no audio from the Remote".
 - A `Disconnect` or a reconnect for a new configuration during the wait before the start gives
   the error `SIRI_CLOSED`. A pairing error gives `PAIRING_INVALID`.
 

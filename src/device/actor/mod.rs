@@ -32,7 +32,7 @@ use ratv::mrp::{NowPlaying, Volume};
 use ratv::{AppleTv, Endpoints, Protocol};
 use serde::{Deserialize, Serialize};
 use serde_json::Map;
-use siri::{SiriDrop, SiriSession, siri_available};
+use siri::{SiriDrop, SiriFlags, SiriSession, siri_available};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -217,6 +217,11 @@ pub struct AppleTvActor {
     volume: Option<watch::Receiver<Volume>>,
     seek: Option<Seek>,
     siri: Option<SiriSession>,
+    /// Flags of each Siri session whose future runs, also after the actor let go of it. A
+    /// [`VoiceAbort`] finds its session here.
+    ///
+    /// [`VoiceAbort`]: crate::device::VoiceAbort
+    siri_running: Vec<Arc<SiriFlags>>,
     /// Held while a Siri session exists on the device.
     siri_lock: Arc<tokio::sync::Mutex<()>>,
     /// Commands run one after the other.
@@ -313,6 +318,7 @@ impl AppleTvActor {
             volume: None,
             seek: None,
             siri: None,
+            siri_running: Vec::new(),
             siri_lock: Arc::default(),
             artwork_seq: 0,
             home: None,
@@ -692,6 +698,10 @@ impl AppleTvActor {
             DeviceMsg::Browse(msg, reply) => {
                 let _ = reply.send(self.handle(msg, ctx));
             }
+            DeviceMsg::VoiceStart(msg, reply) => {
+                let _ = reply.send(self.handle(msg, ctx));
+            }
+            DeviceMsg::VoiceAbort(msg) => self.handle(msg, ctx),
             DeviceMsg::AudioChunk(msg) => self.handle(msg, ctx),
             #[cfg(test)]
             DeviceMsg::Run(f) => f(self, ctx),
@@ -703,8 +713,8 @@ impl AppleTvActor {
     }
 
     fn stopped(&mut self, ctx: &mut Ctx<Self>) {
-        // The session futures are dropped with the actor and send no end event. The controller
-        // ends the voice sessions of a device when it stops the actor.
+        // The session futures are dropped with the actor: their event channels close without an
+        // end event. The controller ends the voice sessions of a device when it stops the actor.
         self.close(ctx);
         self.ctx.artwork.remove(&self.key);
         // Messages and spawned futures do not run after this, so no save can follow the delete in

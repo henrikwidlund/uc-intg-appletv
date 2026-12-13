@@ -8,12 +8,11 @@ use super::ctx::Handler;
 use super::{AppleTvActor, COMMAND_MAX_WAIT, Ctx, IntoSpan, PAIRING_INVALID, SEND_AGAIN_DELAY};
 use crate::device::commands::{Call, Planner, check_listed, exec_all};
 use crate::device::state::{Dirty, Power};
-use crate::device::{Command, CommandOp, DeviceEvent, DeviceStatus};
+use crate::device::{Command, CommandOp, DeviceStatus};
 use crate::entities::{EntityKind, remote};
 use crate::errors::ServiceError;
 use log::{debug, info, warn};
 use ratv::{AppleTv, Protocol};
-use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -60,34 +59,14 @@ impl Handler<Command> for AppleTvActor {
     // mailbox run.
     type Result = Result<(), ServiceError>;
 
-    fn handle(&mut self, mut msg: Command, ctx: &mut Ctx<Self>) -> Self::Result {
-        let reply = msg.reply.take();
-        let result = self.command(msg, reply.as_ref().map(|r| &r.ws_id), ctx);
-        // The futures that the command spawned run only after `handle` returns, so this comes
-        // before any event of the command. The controller handles both in order.
-        if result.is_ok()
-            && let Some(reply) = reply
-        {
-            let _ = self.controller.send(DeviceEvent::Accepted(reply));
-        }
-        result
-    }
-}
-
-impl AppleTvActor {
     /// Starts an entity command with checked parameters. Most commands run in the background.
-    /// `remote` is the Remote connection of a voice command.
-    fn command(
-        &mut self,
-        msg: Command,
-        remote: Option<&Arc<str>>,
-        ctx: &mut Ctx<Self>,
-    ) -> Result<(), ServiceError> {
-        let Command {
-            kind, cmd_id, op, ..
-        } = msg;
+    fn handle(&mut self, msg: Command, ctx: &mut Ctx<Self>) -> Self::Result {
+        let Command { kind, cmd_id, op } = msg;
         match op {
-            CommandOp::VoiceStart { session_id } => self.voice_start(session_id, remote, ctx),
+            // No connect starts: the session has no channel for its events.
+            CommandOp::VoiceStart { .. } => Err(ServiceError::InternalServerError(
+                "Voice start without a session channel".into(),
+            )),
             CommandOp::Run(run) => {
                 // Unlisted shuffle or repeat is answered before a connect starts.
                 self.refuse_unlisted(&run)?;
@@ -96,7 +75,9 @@ impl AppleTvActor {
             }
         }
     }
+}
 
+impl AppleTvActor {
     /// Stop the long remote runs that run or wait.
     fn stop_runs(&self) {
         self.stop.send_modify(|n| *n = n.wrapping_add(1));
@@ -636,7 +617,7 @@ mod tests {
         LONG, Run, Slot, Step, command, connected_with_running_command, idle_actor, local,
         status_and_want, step, task,
     };
-    use crate::device::{Connect, DeviceAddr, Disconnect, UpdateConfig};
+    use crate::device::{Connect, DeviceAddr, Disconnect, UpdateConfig, VoiceStart, VoiceToken};
     use crate::entities::command::parse;
     use crate::test_support::until_async_within;
     use ratv::mrp::NowPlaying;
@@ -1270,13 +1251,12 @@ mod tests {
             let actor = idle_actor("voice-keeps-run", None);
             joining(&actor).await;
             actor.send(sequence()).await.unwrap().expect("accepted");
-            let voice = command(
-                EntityKind::VoiceAssistant,
-                "voice_start",
-                serde_json::json!({ "session_id": 1 }),
-            );
-            // The voice command is refused: the test command has no Remote connection.
-            let _ = actor.send(voice).await.unwrap();
+            let voice = VoiceStart {
+                token: VoiceToken::next(),
+                session_id: 1,
+                events: tokio::sync::mpsc::unbounded_channel().0,
+            };
+            actor.send(voice).await.unwrap().expect("accepted");
             // Time for a stop of the run that must not come.
             tokio::time::sleep(SEND_AGAIN_DELAY / 4).await;
             assert_eq!((0, false), queue(&actor).await, "the run holds the lock");
