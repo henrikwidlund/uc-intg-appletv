@@ -2,17 +2,15 @@
 // Copyright (c) 2026 Henrik Widlund
 // SPDX-License-Identifier: MPL-2.0
 
-//! Server modules of the integration driver: WebSocket, artwork route and mDNS advertisement.
+//! Server modules of the integration driver: WebSocket and mDNS advertisement.
 
-mod artwork;
 #[cfg(feature = "mdns")]
 mod mdns;
 mod ws;
 
-pub use artwork::{ArtworkStore, artwork_index};
 #[cfg(feature = "mdns")]
 pub use mdns::publish_service;
-pub use ws::{Authentication, Shutdown, save_local_address, ws_index};
+pub use ws::{Authentication, Shutdown, ws_index};
 
 /// Fallback if no mDNS library is enabled.
 #[cfg(not(feature = "mdns"))]

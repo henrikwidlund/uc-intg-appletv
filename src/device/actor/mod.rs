@@ -17,7 +17,7 @@ use crate::device::commands::Seek;
 use crate::device::state::{AppInfo, Dirty, ItemArtwork, Power, Snapshot};
 use crate::device::{
     Browse, Connect, DeviceAddr, DeviceContext, DeviceEvent, DeviceMsg, DeviceStatus, Disconnect,
-    RemoteAddressChanged, SiriModeChanged, Stop, UpdateConfig, browse, discovery, now,
+    SiriModeChanged, Stop, UpdateConfig, browse, discovery, now,
 };
 use crate::entities::{self, EntityKind};
 use crate::errors::ServiceError;
@@ -34,7 +34,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Map;
 use siri::{SiriDrop, SiriSession, siri_available};
 use std::collections::VecDeque;
-use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
@@ -250,9 +249,9 @@ pub struct AppleTvActor {
     /// Name of the shown artwork file.
     shown_file: Option<Box<str>>,
     item_art: ItemArtwork,
-    /// Cached result of [`Self::find_http_base`], with the Remote address it used. Reset on
-    /// close.
-    http_base: Option<(Option<IpAddr>, String)>,
+    /// Cached result of [`Self::find_artwork_base`]. Reset on close and when the device address
+    /// changes.
+    artwork_base: Option<String>,
     /// Endpoints of the last successful connect, or of the last scan while a protocol is missing.
     /// Tried before discovery on reconnect.
     endpoints: Option<Endpoints>,
@@ -324,7 +323,7 @@ impl AppleTvActor {
             launched_at: None,
             shown_file: None,
             item_art: ItemArtwork::default(),
-            http_base: None,
+            artwork_base: None,
             endpoints: None,
             missing_running: false,
             missing_step: 0,
@@ -405,7 +404,7 @@ impl AppleTvActor {
             dirty |= Dirty::VOLUME;
         }
         if cfg.address != self.cfg.address {
-            self.http_base = None;
+            self.artwork_base = None;
         }
         self.cfg = cfg;
         self.emit(dirty);
@@ -447,7 +446,7 @@ impl AppleTvActor {
                 self.cfg.name
             );
         }
-        self.http_base = None;
+        self.artwork_base = None;
         self.expected_mute = None;
         self.expected_power = None;
         self.missing_running = false;
@@ -682,7 +681,6 @@ impl AppleTvActor {
             DeviceMsg::Connect => self.handle(Connect, ctx),
             DeviceMsg::Disconnect => self.handle(Disconnect, ctx),
             DeviceMsg::SiriModeChanged => self.handle(SiriModeChanged, ctx),
-            DeviceMsg::RemoteAddressChanged => self.handle(RemoteAddressChanged, ctx),
             DeviceMsg::Stop(msg) => self.handle(msg, ctx),
             DeviceMsg::UpdateConfig(msg) => self.handle(msg, ctx),
             DeviceMsg::Command(msg, reply) => {

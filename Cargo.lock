@@ -2971,6 +2971,7 @@ dependencies = [
  "const_format",
  "futures",
  "hostname",
+ "httparse",
  "jiff 1.1.1",
  "log",
  "mdns-sd",

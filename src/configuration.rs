@@ -8,6 +8,7 @@ use crate::{APP_VERSION, built_info};
 use serde::de::value::{self, StrDeserializer};
 use std::env;
 use std::io;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 use uc_api::intg::IntegrationDriverUpdate;
@@ -23,6 +24,9 @@ const ENV_CONFIG_HOME: &str = "UC_CONFIG_HOME";
 const ENV_INTERFACE: &str = "UC_INTEGRATION_INTERFACE";
 /// Environment variable for the HTTP port to listen on.
 pub const ENV_HTTP_PORT: &str = "UC_INTEGRATION_HTTP_PORT";
+/// Environment variable for the port of the artwork listener. Without it, the system picks a free
+/// port.
+pub const ENV_ARTWORK_PORT: &str = "UC_ARTWORK_PORT";
 /// Environment variable to disable mDNS service publishing. Not needed on the Remote.
 pub const ENV_DISABLE_MDNS_PUBLISH: &str = "UC_DISABLE_MDNS_PUBLISH";
 /// Environment variable for Integration-API tracing of text messages: `all`, `in` or `out`.
@@ -44,7 +48,7 @@ pub(crate) const DRIVER_METADATA: &str = include_str!("../resources/driver.json"
 pub struct Settings {
     /// Interface address to listen on.
     pub interface: String,
-    /// HTTP port for the WebSocket server and the artwork route.
+    /// HTTP port for the WebSocket server.
     pub http_port: u16,
     /// `UC_INTEGRATION_HTTP_PORT` is not a port number, so the default port is used.
     pub http_port_invalid: bool,
@@ -103,6 +107,40 @@ impl Settings {
             heartbeat: HeartbeatSettings::default(),
         }
     }
+
+    /// [`Self::interface`] as an IP address, see [`parse_interface`].
+    pub fn interface_ip(&self) -> Option<IpAddr> {
+        parse_interface(&self.interface)
+    }
+}
+
+/// `interface` as an IP address. An IPv6 address can be written with brackets: `[::]`. `None` if
+/// it is not an IP address.
+fn parse_interface(interface: &str) -> Option<IpAddr> {
+    interface
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse()
+        .ok()
+}
+
+/// The port of the artwork listener from `UC_ARTWORK_PORT`. Not set or empty gives `0`: the
+/// system picks a free port. A value that is not a port number is an error.
+pub fn artwork_port() -> io::Result<u16> {
+    artwork_port_from(env::var(ENV_ARTWORK_PORT).ok().as_deref())
+}
+
+/// [`artwork_port`] of an environment value.
+fn artwork_port_from(value: Option<&str>) -> io::Result<u16> {
+    let Some(value) = value.filter(|v| !v.is_empty()) else {
+        return Ok(0);
+    };
+    value.parse().map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Invalid {ENV_ARTWORK_PORT} value {value:?}: {e}"),
+        )
+    })
 }
 
 /// The port from the value of `UC_INTEGRATION_HTTP_PORT`, and `true` if the value is not a port
@@ -225,6 +263,35 @@ mod tests {
         ] {
             assert_eq!((port, invalid), env_http_port(value), "{value:?}");
         }
+    }
+
+    #[test]
+    fn artwork_port_from_the_environment() {
+        for (value, port) in [
+            (None, 0),
+            (Some(""), 0),
+            (Some("0"), 0),
+            (Some("9091"), 9091),
+            (Some("65535"), 65535),
+        ] {
+            assert_eq!(port, artwork_port_from(value).expect("valid"), "{value:?}");
+        }
+        for value in ["65536", "-1", "http", " 9091", "9091\n", "90 91"] {
+            let e = artwork_port_from(Some(value)).expect_err(value);
+            assert_eq!(io::ErrorKind::InvalidInput, e.kind());
+            assert!(e.to_string().contains(ENV_ARTWORK_PORT), "{e}");
+        }
+    }
+
+    #[test]
+    fn parse_interface_reads_addresses() {
+        let ip = parse_interface;
+        assert_eq!(Some(IpAddr::from([0, 0, 0, 0])), ip("0.0.0.0"));
+        assert_eq!(Some(IpAddr::from([192, 0, 2, 9])), ip("192.0.2.9"));
+        assert_eq!("::".parse().ok(), ip("[::]"));
+        assert_eq!("::1".parse().ok(), ip("::1"));
+        assert_eq!(None, ip("eth0"));
+        assert_eq!(None, ip(""));
     }
 
     #[test]

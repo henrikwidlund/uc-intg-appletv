@@ -3,10 +3,8 @@
 
 //! Artwork of the current item: fetch, cache and URL.
 
-use super::ctx::Handler;
 use super::{AppleTvActor, Ctx, IntoSpan};
 use crate::config_store::fnv1a;
-use crate::device::RemoteAddressChanged;
 use crate::device::state::{ARTWORK_SIZE, Dirty};
 use bytes::Bytes;
 use log::{debug, warn};
@@ -231,11 +229,10 @@ impl AppleTvActor {
     /// Show a kept artwork file. Returns `false` if there is no local address for the URL.
     #[must_use]
     fn show_file(&mut self, name: Box<str>, item: u32) -> bool {
-        let remote = self.ctx.remote_ip();
-        if self.http_base.as_ref().is_none_or(|(ip, _)| *ip != remote) {
-            self.http_base = self.find_http_base(remote).map(|base| (remote, base));
+        if self.artwork_base.is_none() {
+            self.artwork_base = self.find_artwork_base();
         }
-        let Some((_, base)) = &self.http_base else {
+        let Some(base) = &self.artwork_base else {
             warn!("[{}] no local address for the artwork URL", self.cfg.name);
             return false;
         };
@@ -255,14 +252,13 @@ impl AppleTvActor {
         self.ctx.artwork.touch(&self.key, name).then(|| name.into())
     }
 
-    /// Base URL of the HTTP server. `remote`: local address of the last Remote connection.
-    fn find_http_base(&self, remote: Option<IpAddr>) -> Option<String> {
-        http_base(
-            self.ctx.http_address,
-            remote,
+    /// Base URL of the artwork listener.
+    fn find_artwork_base(&self) -> Option<String> {
+        artwork_base(
+            self.ctx.artwork_address,
             self.cfg.address,
-            self.ctx.http_ipv6,
-            self.ctx.http_port,
+            self.ctx.artwork_ipv6,
+            self.ctx.artwork_port,
         )
     }
 }
@@ -273,16 +269,14 @@ const fn no_player(e: &ratv::Error) -> bool {
     matches!(e.mrp_device_code(), Some(NO_PLAYER))
 }
 
-/// Base URL of the HTTP server at `port`. The address is the first of:
-/// - `http_address`, the address the server listens on;
-/// - `remote`, the local address that the Remote connected to;
+/// Base URL of the artwork listener at `port`. The address is the first of:
+/// - `artwork_address`, the address the listener listens on;
 /// - the local address on the network of `device`. No packet is sent: connect only selects it.
 ///
-/// A Remote or local address that is unspecified or link-local IPv6 is not used: for link-local,
-/// the URL would need the zone of the Remote.
-fn http_base(
-    http_address: Option<IpAddr>,
-    remote: Option<IpAddr>,
+/// The local address of the route is not used if it is unspecified or link-local IPv6: for
+/// link-local, the URL would need the zone of the Remote.
+fn artwork_base(
+    artwork_address: Option<IpAddr>,
     device: Option<IpAddr>,
     ipv6: bool,
     port: u16,
@@ -290,10 +284,9 @@ fn http_base(
     let usable = |ip: &IpAddr| {
         !ip.is_unspecified() && !matches!(ip, IpAddr::V6(v6) if v6.is_unicast_link_local())
     };
-    let remote = remote.map(|ip| ip.to_canonical()).filter(usable);
-    let ip = http_address.or(remote).or_else(|| {
+    let ip = artwork_address.or_else(|| {
         let device = device?;
-        // An IPv6 address only if the server listens on `::`.
+        // An IPv6 address only if the listener listens on `::`.
         let any = match device {
             IpAddr::V6(_) if ipv6 => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
             _ => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
@@ -305,43 +298,9 @@ fn http_base(
     Some(format!("http://{}", SocketAddr::new(ip, port)))
 }
 
-impl Handler<RemoteAddressChanged> for AppleTvActor {
-    type Result = ();
-
-    /// Show the shown image again with the new address. Without a URL before, use the image
-    /// seen before for the item: its URL could not be built.
-    fn handle(&mut self, _: RemoteAddressChanged, _: &mut Ctx<Self>) {
-        // With a listen address, the URL does not use the Remote address.
-        if self.ctx.http_address.is_some() {
-            return;
-        }
-        let shown = self.s.artwork_url.is_some();
-        let (name, item, kept) = match &self.shown_file {
-            Some(name) if shown => (name.clone(), self.s.artwork_item, self.s.artwork_kept),
-            // Like `update_artwork`, but also without a connection, as in the case above: an
-            // image from the cache only for a playing item with images that the driver fetches.
-            None if !shown
-                && self.s.artwork_fetch
-                && self.s.state.is_some()
-                && self.s.has_item_key() =>
-            {
-                let Some(name) = self.cached_art(self.s.item_key()) else {
-                    return;
-                };
-                (name, self.s.item_seq, false)
-            }
-            _ => return,
-        };
-        if self.show_file(name, item) {
-            self.s.artwork_kept = kept;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::DeviceAddr;
     use crate::device::actor::connect::Link;
     use crate::device::actor::tests::{Run, idle_actor, local};
     use crate::device::state::Power;
@@ -349,21 +308,27 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn http_base_address() {
+    fn artwork_base_address() {
         let lo = IpAddr::from([127, 0, 0, 1]);
         let fixed = IpAddr::from([192, 0, 2, 9]);
-        let base = |a, d, v6| http_base(a, None, d, v6, 8080);
+        let v6_device = IpAddr::from(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
+        let base = |a, d, v6| artwork_base(a, d, v6, 8080);
+        let listen = Some("http://192.0.2.9:8080".into());
         assert_eq!(
-            Some("http://192.0.2.9:8080".into()),
-            base(Some(fixed), Some(lo), false)
+            listen,
+            base(Some(fixed), Some(lo), false),
+            "listen address first"
         );
+        assert_eq!(listen, base(Some(fixed), Some(v6_device), false));
+        assert_eq!(listen, base(Some(fixed), None, false));
+        // The route to the device.
         assert_eq!(
             Some("http://127.0.0.1:8080".into()),
             base(None, Some(lo), false)
         );
         assert_eq!(None, base(None, None, false));
         let lo6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
-        assert_eq!(None, base(None, Some(lo6), false), "server not on ::");
+        assert_eq!(None, base(None, Some(lo6), false), "listener not on ::");
         // Some test hosts have no IPv6.
         if UdpSocket::bind((lo6, 0)).is_ok() {
             assert_eq!(
@@ -371,37 +336,6 @@ mod tests {
                 base(None, Some(lo6), true)
             );
         }
-    }
-
-    #[test]
-    fn http_base_uses_the_remote_address() {
-        let fixed = IpAddr::from([192, 0, 2, 9]);
-        let remote = IpAddr::from([192, 0, 2, 20]);
-        let v6_device = Some(IpAddr::from(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)));
-        let base = |a, r| http_base(a, r, v6_device, false, 8080);
-        assert_eq!(
-            Some("http://192.0.2.9:8080".into()),
-            base(Some(fixed), Some(remote)),
-            "listen address first"
-        );
-        assert_eq!(
-            Some("http://192.0.2.20:8080".into()),
-            base(None, Some(remote))
-        );
-        let mapped = IpAddr::V6(Ipv4Addr::new(192, 0, 2, 20).to_ipv6_mapped());
-        assert_eq!(
-            Some("http://192.0.2.20:8080".into()),
-            base(None, Some(mapped))
-        );
-        let link_local = IpAddr::from(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1));
-        // IPv6 device with the server on 0.0.0.0: no local address is found.
-        assert_eq!(None, base(None, Some(link_local)), "link-local is skipped");
-        assert_eq!(None, base(None, Some(IpAddr::from([0, 0, 0, 0]))));
-        let global6 = IpAddr::from(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x20));
-        assert_eq!(
-            Some("http://[2001:db8::20]:8080".into()),
-            base(None, Some(global6))
-        );
     }
 
     /// A new item: build the artwork URL with the cached base and send the image.
@@ -734,117 +668,23 @@ mod tests {
         .await;
     }
 
+    /// With a listen address, the artwork URL uses it, not the route to the device.
     #[tokio::test]
-    async fn new_remote_address_rebuilds_the_artwork_url() {
-        local(async {
-            let actor = idle_actor("art-remote", None);
-            let url = |actor: &DeviceAddr| {
-                actor.send(Run(|act: &mut AppleTvActor| act.s.artwork_url.clone()))
-            };
-            actor
-                .send(Run(|act: &mut AppleTvActor| {
-                    act.cfg.address = None;
-                    act.s.state = Some(PlaybackState::Playing);
-                    act.s.artwork_fetch = true;
-                    act.s.title = Some("Movie".into());
-                    act.s.item_seq = 1;
-                    let key = act.s.item_key();
-                    let name =
-                        act.ctx
-                            .artwork
-                            .save(&act.key, "art", Some("image/png"), Bytes::new());
-                    act.item_art.remember(key, name.clone());
-                    // No address yet: the image could not be shown.
-                    assert!(!act.show_file(name, 1));
-                    assert!(act.ctx.set_remote_ip(IpAddr::from([192, 0, 2, 20])));
-                }))
-                .await
-                .expect("send");
-            actor.send(RemoteAddressChanged).await.expect("send");
-            let first = url(&actor)
-                .await
-                .expect("send")
-                .expect("cached image shown");
-            assert!(first.starts_with("http://192.0.2.20:0/artwork/"), "{first}");
-
-            actor
-                .send(Run(|act: &mut AppleTvActor| {
-                    // The shown image keeps its item and its kept flag.
-                    act.s.artwork_item = 0;
-                    act.s.artwork_kept = true;
-                    assert!(act.ctx.set_remote_ip(IpAddr::from([192, 0, 2, 21])));
-                }))
-                .await
-                .expect("send");
-            actor.send(RemoteAddressChanged).await.expect("send");
-            let (second, item, kept) = actor
-                .send(Run(|act: &mut AppleTvActor| {
-                    let s = &act.s;
-                    (s.artwork_url.clone(), s.artwork_item, s.artwork_kept)
-                }))
-                .await
-                .expect("send");
-            let second = second.expect("image");
-            assert!(
-                second.starts_with("http://192.0.2.21:0/artwork/"),
-                "{second}"
-            );
-            assert_eq!((0, true), (item, kept));
-
-            // A device URL is not a file of the driver: it stays.
-            actor
-                .send(Run(|act: &mut AppleTvActor| {
-                    act.shown_file = None;
-                    act.s.artwork_url = Some("https://cdn.example/a.jpg".into());
-                    assert!(act.ctx.set_remote_ip(IpAddr::from([192, 0, 2, 22])));
-                }))
-                .await
-                .expect("send");
-            actor.send(RemoteAddressChanged).await.expect("send");
-            let cdn = url(&actor).await.expect("send");
-            assert_eq!(Some("https://cdn.example/a.jpg".into()), cdn);
-
-            // An IPv4 address that comes as IPv6 is stored as IPv4.
-            actor
-                .send(Run(|act: &mut AppleTvActor| {
-                    let mapped = |ip: Ipv4Addr| IpAddr::V6(ip.to_ipv6_mapped());
-                    let lan = Ipv4Addr::new(192, 0, 2, 23);
-                    assert!(act.ctx.set_remote_ip(mapped(lan)));
-                    assert_eq!(Some(IpAddr::V4(lan)), act.ctx.remote_ip());
-                    assert!(!act.ctx.set_remote_ip(IpAddr::V4(lan)), "same address");
-                    assert!(
-                        !act.ctx.set_remote_ip(mapped(Ipv4Addr::LOCALHOST)),
-                        "loopback"
-                    );
-                }))
-                .await
-                .expect("send");
-        })
-        .await;
-    }
-
-    #[tokio::test]
-    async fn listen_address_ignores_the_remote_address() {
+    async fn listen_address_is_the_artwork_host() {
         local(async {
             let actor = idle_actor("art-listen", Some(IpAddr::from([192, 0, 2, 9])));
             let url = actor
                 .send(Run(|act: &mut AppleTvActor| {
+                    act.cfg.address = Some(IpAddr::from([127, 0, 0, 1]));
                     let name =
                         act.ctx
                             .artwork
                             .save(&act.key, "art", Some("image/png"), Bytes::new());
                     assert!(act.show_file(name, 1));
-                    assert!(act.ctx.set_remote_ip(IpAddr::from([192, 0, 2, 20])));
                     act.s.artwork_url.clone()
                 }))
                 .await
                 .expect("send");
-            actor.send(RemoteAddressChanged).await.expect("send");
-            let after = actor
-                .send(Run(|act: &mut AppleTvActor| act.s.artwork_url.clone()))
-                .await
-                .expect("send");
-            assert_eq!(url, after);
             let url = url.expect("image");
             assert!(url.starts_with("http://192.0.2.9:0/artwork/"), "{url}");
         })

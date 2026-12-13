@@ -10,7 +10,7 @@ flowchart LR
     subgraph driver["uc-intg-appletv"]
         ws["WebSocket server<br/>server/ws"]
         mdns["mDNS publish<br/>server/mdns.rs"]
-        art["Artwork in memory<br/>server/artwork.rs"]
+        art["Artwork in memory, own port<br/>artwork/"]
         ctrl["Controller actor<br/>controller/*<br/>sessions, operation mode,<br/>setup, entity state cache"]
         store[("config.json, settings.json,<br/>cache_*.json<br/>config_store.rs")]
         dev["AppleTvActor<br/>one per Apple TV<br/>device/actor/"]
@@ -52,7 +52,8 @@ flowchart LR
   `cache_<device>.json` file per device holds the app list and the audio outputs.
 - `config_store` writes the files on one background thread, so the actors do not wait for the
   disk. `logging` turns the debug log on and off from the setup. `RUST_LOG` overrides it.
-- The artwork route serves images that have no URL. They are kept in memory only.
+- The artwork listener serves images that have no URL, on its own port. They are kept in
+  memory only.
 - `tools/remote-sim` runs the driver against a simulated Remote for tests.
 
 Stop: at SIGTERM, SIGINT or SIGQUIT (Ctrl-C on Windows), the driver tells each Remote connection

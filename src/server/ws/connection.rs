@@ -198,7 +198,6 @@ impl WsConn {
             .send(NewR2Session {
                 addr: sender.clone().recipient(),
                 id: self.id.clone(),
-                local_ip: self.local_ip,
             })
             .await
         {
@@ -897,7 +896,6 @@ mod tests {
     async fn bad_voice_format_ends_only_the_voice_session() {
         let mut conn = WsConn::new(
             "test".into(),
-            None,
             controller("ws-voice"),
             HeartbeatSettings::default(),
             ByteString::new(),
@@ -1254,7 +1252,7 @@ mod tests {
         controller: actix::Addr<crate::controller::Controller>,
         shutdown: crate::server::Shutdown,
     ) -> (std::net::SocketAddr, actix_web::dev::ServerHandle) {
-        use crate::server::{Authentication, save_local_address, ws_index};
+        use crate::server::{Authentication, ws_index};
         use actix_web::{App, HttpServer, web};
 
         let controller = web::Data::new(controller);
@@ -1270,7 +1268,6 @@ mod tests {
                 .app_data(shutdown.clone())
                 .service(ws_index)
         })
-        .on_connect(save_local_address)
         .workers(1)
         .disable_signals()
         .bind(("127.0.0.1", 0))
@@ -1280,29 +1277,6 @@ mod tests {
         let handle = server.handle();
         actix_web::rt::spawn(server);
         (addr, handle)
-    }
-
-    /// The local address of the Remote connection reaches the controller.
-    #[actix::test]
-    async fn remote_connection_address_is_stored() {
-        use crate::controller::test_util::RemoteIp;
-        use crate::test_support::until_async;
-
-        let addr = controller("ws-local-ip");
-        let (server_addr, handle) = start_server(addr.clone());
-
-        let client = tokio::task::spawn_blocking(move || raw::connect(server_addr))
-            .await
-            .expect("client");
-        let stored = until_async(
-            "the stored address",
-            async || addr.send(RemoteIp).await.expect("send"),
-            Option::is_some,
-        )
-        .await;
-        assert_eq!(Some(server_addr.ip()), stored);
-        drop(client);
-        handle.stop(false).await;
     }
 
     /// A driver stop closes each connection with the close code 1001. The wait for the

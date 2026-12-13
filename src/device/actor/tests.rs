@@ -5,12 +5,13 @@
 
 use super::ctx::tests::ready_rx;
 use super::*;
+use crate::artwork::ArtworkStore;
 use crate::config_store::ConfigStore;
 use crate::device::{AudioChunk, Command, Request};
-use crate::server::ArtworkStore;
 use crate::test_support::{WAIT_LIMIT, until, until_async_within};
 use ratv::mrp::PlaybackState;
 use serde_json::Value;
+use std::net::IpAddr;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize};
 use tokio::sync::oneshot;
@@ -61,7 +62,6 @@ handled_request!(
     Connect,
     Disconnect,
     SiriModeChanged,
-    RemoteAddressChanged,
     UpdateConfig,
     AudioChunk
 );
@@ -245,23 +245,23 @@ impl AssistantEvents {
 }
 
 /// An actor that is not connected. It does not connect until it gets `Connect`.
-pub(super) fn idle_actor(name: &str, http_address: Option<IpAddr>) -> DeviceAddr {
-    idle_actor_with(name, http_address, no_controller())
+pub(super) fn idle_actor(name: &str, artwork_address: Option<IpAddr>) -> DeviceAddr {
+    idle_actor_with(name, artwork_address, no_controller())
 }
 
 /// [`idle_actor`] that sends its events to `controller`.
 pub(super) fn idle_actor_with(
     name: &str,
-    http_address: Option<IpAddr>,
+    artwork_address: Option<IpAddr>,
     controller: mpsc::UnboundedSender<DeviceEvent>,
 ) -> DeviceAddr {
-    new_actor(name, http_address, controller).start()
+    new_actor(name, artwork_address, controller).start()
 }
 
 /// An actor that is not started.
 fn new_actor(
     name: &str,
-    http_address: Option<IpAddr>,
+    artwork_address: Option<IpAddr>,
     controller: mpsc::UnboundedSender<DeviceEvent>,
 ) -> AppleTvActor {
     let dir = std::env::temp_dir().join(format!(
@@ -270,13 +270,12 @@ fn new_actor(
     ));
     let ctx = Arc::new(DeviceContext {
         client_name: "test".into(),
-        http_address,
-        http_ipv6: false,
-        http_port: 0,
+        artwork_address,
+        artwork_ipv6: false,
+        artwork_port: 0,
         store: ConfigStore::new(&dir),
         artwork: ArtworkStore::new(dir.join("artwork")),
         siri_mode: AtomicU8::new(0),
-        remote_ip: Mutex::default(),
     });
     let cfg = crate::config_store::tests::device();
     AppleTvActor::new(

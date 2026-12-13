@@ -27,9 +27,10 @@ mod util;
 #[cfg(test)]
 mod wait_limit_tests;
 
+use crate::artwork::ArtworkStore;
 use crate::configuration::{ENV_DISABLE_MDNS_PUBLISH, Settings};
 use crate::controller::Controller;
-use crate::server::{ArtworkStore, Shutdown, publish_service};
+use crate::server::{Shutdown, publish_service};
 use crate::util::bool_from_env;
 use actix::Actor;
 use actix_web::dev::Server;
@@ -37,7 +38,7 @@ use actix_web::{App, HttpServer, web};
 use log::{error, info, warn};
 use startup::{APP_VERSION, built_info};
 use std::io;
-use std::net::TcpListener;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::time::Duration;
 use uc_api::intg::IntegrationDriverUpdate;
 use uc_api::util::text_from_language_map;
@@ -69,6 +70,7 @@ async fn main() -> io::Result<()> {
     if driver_settings.debug_log && !logging::rust_log_sets_filter() {
         info!("Debug log is on");
     }
+    let artwork_port = configuration::artwork_port().inspect_err(|e| error!("{e}"))?;
     let driver_metadata = configuration::get_driver_metadata()
         .inspect_err(|e| error!("Cannot read the driver metadata: {e}"))?;
     let signals =
@@ -79,6 +81,19 @@ async fn main() -> io::Result<()> {
     info!("Listening on: {address}");
 
     let artwork = ArtworkStore::new(settings.config_home.join("artwork"));
+    // A specific address, or all IPv4 addresses. `::` also takes IPv6.
+    let artwork_ip = settings
+        .interface_ip()
+        .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    let artwork_address = SocketAddr::new(artwork_ip, artwork_port);
+    let artwork_listener = tokio::net::TcpListener::bind(artwork_address)
+        .await
+        .inspect_err(|e| error!("Cannot listen for artwork on {artwork_address}: {e}"))?;
+    let artwork_address = artwork_listener
+        .local_addr()
+        .inspect_err(|e| error!("Cannot read the artwork address: {e}"))?;
+    info!("Artwork on port: {}", artwork_address.port());
+    tokio::spawn(artwork::serve(artwork_listener, artwork.clone()));
     let heartbeat = web::Data::new(settings.heartbeat);
     let authentication = web::Data::new(server::Authentication::new(&driver_metadata));
     let api_port = settings.http_port;
@@ -87,11 +102,11 @@ async fn main() -> io::Result<()> {
             settings,
             driver_settings,
             driver_metadata.clone(),
-            artwork.clone(),
+            artwork,
+            artwork_address,
         )
         .start(),
     );
-    let artwork = web::Data::new(artwork);
     let shutdown = Shutdown::default();
     let connections = web::Data::new(shutdown.clone());
 
@@ -100,12 +115,9 @@ async fn main() -> io::Result<()> {
             .app_data(heartbeat.clone())
             .app_data(authentication.clone())
             .app_data(controller.clone())
-            .app_data(artwork.clone())
             .app_data(connections.clone())
             .service(server::ws_index)
-            .service(server::artwork_index)
     })
-    .on_connect(server::save_local_address)
     .workers(1)
     // `run_until_signal` stops the server.
     .disable_signals()

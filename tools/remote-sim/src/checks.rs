@@ -2519,10 +2519,16 @@ async fn http_get(url: &str) -> Result<(String, usize), Fail> {
     Ok((head, body.len() - end - 4))
 }
 
+/// The base of an artwork URL of the driver, with the `/` at its end: the driver listens on
+/// 127.0.0.1 and serves artwork on its own port. `None` for a URL of the app.
+fn driver_artwork_base<'a>(ctx: &Ctx, url: &'a str) -> Option<&'a str> {
+    let at = url.find(&format!("/artwork/{}/", ctx.key))?;
+    url.starts_with("http://127.0.0.1:").then(|| &url[..=at])
+}
+
 /// Read an artwork URL of the driver. Returns a note. A URL of the app is not read.
 async fn fetch_artwork(ctx: &Ctx, url: &str) -> Result<String, Fail> {
-    let own = format!("http://127.0.0.1:{}/", ctx.driver.port);
-    if !url.starts_with(&own) {
+    if driver_artwork_base(ctx, url).is_none() {
         return Ok(format!("URL of the app: {url}"));
     }
     let (head, size) = http_get(url).await?;
@@ -2568,8 +2574,7 @@ pub async fn artwork(ctx: &mut Ctx) -> Check {
         return Err(Fail::skip("no artwork"));
     }
     let note = fetch_artwork(ctx, &url).await?;
-    let own = format!("http://127.0.0.1:{}/", ctx.driver.port);
-    if url.starts_with(&own) {
+    if let Some(own) = driver_artwork_base(ctx, &url) {
         let (missing, _) = http_get(&format!("{own}artwork/{}/missing.png", ctx.key)).await?;
         ensure!(missing.contains(" 404 "), "unknown artwork: {missing}");
     }

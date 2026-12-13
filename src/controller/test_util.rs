@@ -4,11 +4,11 @@
 //! Test helpers: a controller with a temporary configuration directory, and Remotes that collect
 //! the messages they get.
 
+use crate::artwork::ArtworkStore;
 use crate::config_store::DriverSettings;
 use crate::configuration::{HeartbeatSettings, Settings};
 use crate::controller::{Controller, NewR2Session, SendWsMessage};
 use crate::device::{DeviceAddr, DeviceEvent};
-use crate::server::ArtworkStore;
 use crate::test_support::until;
 use actix::{Actor, Addr, Context, Handler, Message, MessageResult, Recipient};
 use serde_json::{Value, json};
@@ -103,18 +103,6 @@ pub(crate) async fn device_events(
     }
 }
 
-/// The stored address of the last Remote connection.
-#[derive(Message)]
-#[rtype(result = "Option<std::net::IpAddr>")]
-pub(crate) struct RemoteIp;
-
-impl Handler<RemoteIp> for Controller {
-    type Result = Option<std::net::IpAddr>;
-    fn handle(&mut self, _: RemoteIp, _: &mut Context<Self>) -> Self::Result {
-        self.device_ctx.remote_ip()
-    }
-}
-
 /// The number of connected Remotes.
 #[derive(Message)]
 #[rtype(result = "usize")]
@@ -205,6 +193,7 @@ pub(crate) fn new_controller(name: &str) -> Controller {
         DriverSettings::default(),
         metadata,
         ArtworkStore::new(dir.join("artwork")),
+        (std::net::Ipv4Addr::LOCALHOST, 0).into(),
     )
 }
 
@@ -215,7 +204,6 @@ pub(crate) async fn connect(controller: &Addr<Controller>, id: &str) -> TestRemo
         .send(NewR2Session {
             addr: remote.recipient(),
             id: id.into(),
-            local_ip: None,
         })
         .await
         .expect("send");

@@ -1,30 +1,24 @@
 // Copyright (c) 2026 Henrik Widlund
 // SPDX-License-Identifier: MPL-2.0
 
-//! HTTP route for artwork that has no URL.
+//! Images from the Apple TV for artwork that has no URL.
 //!
-//! The image from the Apple TV is kept in memory. The last images of each device are kept,
+//! The images are kept in memory. The last images of each device are kept,
 //! so an image that comes again is not stored again. The file name comes from the artwork id,
 //! so the Remote can cache the image.
 
 use crate::config_store::fnv1a;
-use crate::logging::RemoteText;
-use actix_web::http::header;
-use actix_web::{HttpResponse, get, web};
 use bytes::Bytes;
-use log::{debug, warn};
+use log::warn;
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-/// Time the Remote may cache an image. A file name always has the same image.
-const CACHE_CONTROL: &str = "max-age=86400";
-
 /// Images kept per device.
 const KEEP: usize = 16;
 
-/// Images per device, shared between the device actors and the HTTP route.
+/// Images per device, shared between the device actors and the HTTP listener.
 #[derive(Debug, Clone, Default)]
 pub struct ArtworkStore {
     files: Arc<Mutex<HashMap<Box<str>, VecDeque<Image>>>>,
@@ -87,7 +81,7 @@ impl ArtworkStore {
     }
 
     /// The image, if it is kept for the device.
-    fn image(&self, device: &str, name: &str) -> Option<Bytes> {
+    pub(super) fn image(&self, device: &str, name: &str) -> Option<Bytes> {
         self.lock()
             .get(device)?
             .iter()
@@ -123,34 +117,14 @@ fn extension(mime_type: &str) -> &'static str {
     }
 }
 
-fn mime_type(name: &str) -> &'static str {
+/// The MIME type of a file name from [`ArtworkStore::save`].
+pub(super) fn mime_type(name: &str) -> &'static str {
     match name.rsplit('.').next() {
         Some("png") => "image/png",
         Some("heic") => "image/heic",
         Some("webp") => "image/webp",
         _ => "image/jpeg",
     }
-}
-
-/// Serve a kept image of a device.
-#[get("/artwork/{device}/{name}")]
-pub async fn artwork_index(
-    path: web::Path<(String, String)>,
-    store: web::Data<ArtworkStore>,
-) -> HttpResponse {
-    let (device, name) = path.into_inner();
-    let Some(data) = store.image(&device, &name) else {
-        debug!(
-            "Artwork {}/{} is not kept",
-            RemoteText(&device),
-            RemoteText(&name)
-        );
-        return HttpResponse::NotFound().finish();
-    };
-    HttpResponse::Ok()
-        .insert_header((header::CONTENT_TYPE, mime_type(&name)))
-        .insert_header((header::CACHE_CONTROL, CACHE_CONTROL))
-        .body(data)
 }
 
 #[cfg(test)]

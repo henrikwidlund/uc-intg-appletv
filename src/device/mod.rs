@@ -13,15 +13,15 @@ pub mod state;
 pub(crate) use actor::tests::{TestFn, hold_connect, holds_siri};
 pub use actor::{AppleTvActor, DeviceCache};
 
+use crate::artwork::ArtworkStore;
 use crate::config_store::{ConfigStore, DeviceConfig, SiriMode};
 use crate::entities::EntityKind;
 use crate::errors::ServiceError;
-use crate::server::ArtworkStore;
 use bytes::Bytes;
 use serde_json::{Map, Value};
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::{mpsc, oneshot};
 use uc_api::intg::AssistantEvent;
 use uc_api::intg::ws::BrowseMediaResponseMsgData;
@@ -32,18 +32,16 @@ use uc_api::model::Paging;
 pub struct DeviceContext {
     /// Name shown on the Apple TV.
     pub client_name: String,
-    /// Address of the HTTP server for the artwork route. `None` if it listens on all interfaces.
-    pub http_address: Option<IpAddr>,
-    /// The HTTP server listens on `::`, so it can also be reached over IPv6.
-    pub http_ipv6: bool,
-    pub http_port: u16,
+    /// Address of the artwork listener. `None` if it listens on all addresses.
+    pub artwork_address: Option<IpAddr>,
+    /// The artwork listener listens on `::`, so it can also be reached over IPv6.
+    pub artwork_ipv6: bool,
+    /// Port of the artwork listener.
+    pub artwork_port: u16,
     pub store: ConfigStore,
     pub artwork: ArtworkStore,
     /// [`SiriMode`] as `u8`. The setup can change it.
     pub siri_mode: AtomicU8,
-    /// Local address of the last Remote connection, for artwork URLs. The Remote can reach the
-    /// driver there.
-    pub(crate) remote_ip: Mutex<Option<IpAddr>>,
 }
 
 impl DeviceContext {
@@ -54,37 +52,13 @@ impl DeviceContext {
     pub fn set_siri_mode(&self, mode: SiriMode) {
         self.siri_mode.store(mode as u8, Ordering::Relaxed);
     }
-
-    pub fn remote_ip(&self) -> Option<IpAddr> {
-        *self
-            .remote_ip
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Store the address of a new Remote connection. A loopback address does not replace an
-    /// address that is not loopback: otherwise a program on the same host would break the
-    /// artwork of a Remote on the network. Returns `true` if the stored address changed.
-    pub fn set_remote_ip(&self, ip: IpAddr) -> bool {
-        // An IPv4 address can come as an IPv6 address on a `::` listener.
-        let ip = ip.to_canonical();
-        let mut stored = self
-            .remote_ip
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let replace = replaces_remote_ip(*stored, ip);
-        if replace {
-            *stored = Some(ip);
-        }
-        replace
-    }
 }
 
-/// A new Remote address `new` replaces `old`, unless it is the same, or it is a loopback address
-/// and `old` is an address that is not loopback. Both are canonical (see
-/// [`IpAddr::to_canonical`]).
-fn replaces_remote_ip(old: Option<IpAddr>, new: IpAddr) -> bool {
-    old != Some(new) && (!new.is_loopback() || old.is_none_or(|o| o.is_loopback()))
+/// The artwork URL settings for a listener bound to `ip`: the address for the URL host, `None`
+/// for an unspecified address, and whether the listener also takes IPv6 (only for `::`).
+pub fn artwork_host(ip: IpAddr) -> (Option<IpAddr>, bool) {
+    let any = ip.is_unspecified();
+    ((!any).then_some(ip), any && ip.is_ipv6())
 }
 
 /// The pairing does not work with the device at this address: the device rejected the
@@ -157,10 +131,6 @@ pub struct Disconnect;
 #[derive(Debug)]
 pub struct SiriModeChanged;
 
-/// The Remote address in [`DeviceContext`] changed: build the artwork URL again.
-#[derive(Debug)]
-pub struct RemoteAddressChanged;
-
 /// Disconnect and stop the actor.
 #[derive(Debug)]
 pub struct Stop {
@@ -218,7 +188,6 @@ pub enum DeviceMsg {
     Connect,
     Disconnect,
     SiriModeChanged,
-    RemoteAddressChanged,
     Stop(Stop),
     UpdateConfig(UpdateConfig),
     /// With the channel for the answer, if the sender wants it.
@@ -250,7 +219,7 @@ macro_rules! device_msg_from {
     };
 }
 
-device_msg_from!(Connect, Disconnect, SiriModeChanged, RemoteAddressChanged);
+device_msg_from!(Connect, Disconnect, SiriModeChanged);
 device_msg_from!(
     Stop(Stop),
     UpdateConfig(UpdateConfig),
@@ -336,36 +305,15 @@ impl DeviceAddr {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
 
     #[test]
-    fn loopback_does_not_replace_a_network_address() {
-        let lan = IpAddr::from([192, 0, 2, 20]);
-        let other = IpAddr::from([192, 0, 2, 21]);
-        let lo = IpAddr::from([127, 0, 0, 1]);
-        let lo6 = IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
-        assert!(replaces_remote_ip(None, lo), "first address");
-        assert!(replaces_remote_ip(Some(lo), lan));
-        assert!(replaces_remote_ip(Some(lan), other));
-        assert!(replaces_remote_ip(Some(lo), lo6));
-        assert!(!replaces_remote_ip(Some(lan), lan), "same address");
-        assert!(!replaces_remote_ip(Some(lan), lo));
-        assert!(!replaces_remote_ip(Some(lan), lo6));
-    }
-
-    #[test]
-    fn mapped_loopback_does_not_replace_a_network_address() {
-        let mapped = |ip: std::net::Ipv4Addr| IpAddr::V6(ip.to_ipv6_mapped());
-        let lan = std::net::Ipv4Addr::new(192, 0, 2, 20);
-        let canonical = |ip: IpAddr| ip.to_canonical();
-        assert_eq!(IpAddr::V4(lan), canonical(mapped(lan)));
-        let lo = canonical(mapped(std::net::Ipv4Addr::LOCALHOST));
-        assert!(
-            !replaces_remote_ip(Some(IpAddr::V4(lan)), lo),
-            "mapped loopback"
-        );
-        assert!(!replaces_remote_ip(
-            Some(IpAddr::V4(lan)),
-            canonical(mapped(lan))
-        ));
+    fn artwork_host_of_the_listen_address() {
+        let v4 = IpAddr::from([192, 0, 2, 9]);
+        let v6 = IpAddr::from(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 9));
+        assert_eq!((None, false), artwork_host(Ipv4Addr::UNSPECIFIED.into()));
+        assert_eq!((None, true), artwork_host(Ipv6Addr::UNSPECIFIED.into()));
+        assert_eq!((Some(v4), false), artwork_host(v4));
+        assert_eq!((Some(v6), false), artwork_host(v6));
     }
 }

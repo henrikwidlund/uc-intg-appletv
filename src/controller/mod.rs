@@ -13,13 +13,13 @@ pub(crate) mod test_util;
 pub(crate) use handler::driver_version;
 pub use messages::*;
 
+use crate::artwork::ArtworkStore;
 use crate::config_store::{ConfigStore, DriverSettings};
 use crate::configuration::{DEF_SETUP_TIMEOUT_SEC, ENV_SETUP_TIMEOUT, Settings};
 use crate::controller::devices::{Device, HeldStates, VoiceSession};
 use crate::controller::handler::{AbortDriverSetup, SetupState};
-use crate::device::{DeviceContext, DeviceEvent};
+use crate::device::{DeviceContext, DeviceEvent, artwork_host};
 use crate::errors::ServiceError;
-use crate::server::ArtworkStore;
 use actix::prelude::{Actor, Context, Recipient, SendError};
 use actix::{AsyncContext, SpawnHandle};
 use bytestring::ByteString;
@@ -29,9 +29,9 @@ use serde::Serialize;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::env;
-use std::net::IpAddr;
+use std::net::SocketAddr;
+use std::sync::Arc;
 use std::sync::atomic::AtomicU8;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
@@ -198,26 +198,18 @@ impl Controller {
         driver_settings: DriverSettings,
         drv_metadata: IntegrationDriverUpdate,
         artwork: ArtworkStore,
+        artwork_listener: SocketAddr,
     ) -> Self {
         let store = ConfigStore::new(settings.config_home.clone());
-        // An IPv6 address can be written with brackets: `[::]`.
-        let interface = settings
-            .interface
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .parse::<IpAddr>()
-            .ok();
-        let http_address = interface.filter(|ip| !ip.is_unspecified());
-        let http_ipv6 = interface.is_some_and(|ip| ip.is_ipv6() && ip.is_unspecified());
+        let (artwork_address, artwork_ipv6) = artwork_host(artwork_listener.ip());
         let device_ctx = Arc::new(DeviceContext {
-            client_name: settings.client_name.clone(),
-            http_address,
-            http_ipv6,
-            http_port: settings.http_port,
+            client_name: settings.client_name,
+            artwork_address,
+            artwork_ipv6,
+            artwork_port: artwork_listener.port(),
             store: store.clone(),
             artwork,
             siri_mode: AtomicU8::new(driver_settings.siri_mode as u8),
-            remote_ip: Mutex::default(),
         });
         let (device_events, device_events_rx) = mpsc::unbounded_channel();
         Self {
