@@ -16,8 +16,8 @@ use crate::config_store::DeviceConfig;
 use crate::device::commands::Seek;
 use crate::device::state::{AppInfo, Dirty, ItemArtwork, Power, Snapshot};
 use crate::device::{
-    Browse, Connect, DeviceAddr, DeviceContext, DeviceEvent, DeviceMsg, DeviceStatus, Disconnect,
-    SiriModeChanged, Stop, UpdateConfig, browse, discovery, now,
+    Browse, ConfigChanged, Connect, DeviceAddr, DeviceContext, DeviceEvent, DeviceMsg,
+    DeviceStatus, Disconnect, SiriModeChanged, Stop, UpdateConfig, browse, discovery, now,
 };
 use crate::entities::{self, EntityKind};
 use crate::errors::ServiceError;
@@ -171,13 +171,16 @@ pub struct AppleTvActor {
     cfg_version: u64,
     key: Arc<str>,
     ctx: Arc<DeviceContext>,
-    controller: mpsc::UnboundedSender<DeviceEvent>,
+    /// To the link of the device: changes and status.
+    events: mpsc::UnboundedSender<DeviceEvent>,
+    /// To the device manager: configurations to save.
+    configs: mpsc::UnboundedSender<ConfigChanged>,
     tv: Option<AppleTv>,
     s: Snapshot,
     status: DeviceStatus,
     /// Sends each status change. Commands wait on it while a connect runs.
     status_tx: watch::Sender<DeviceStatus>,
-    /// The controller or a command wants a connection. False while `Connected` only in the wait
+    /// A Remote or a command wants a connection. False while `Connected` only in the wait
     /// of a [`Disconnect`].
     want: bool,
     /// The `wanted` value of the last [`DeviceEvent::Status`].
@@ -278,13 +281,15 @@ pub struct AppleTvActor {
 }
 
 impl AppleTvActor {
-    /// `key` is shared with the controller, which uses it to tell this actor from an older one.
+    /// `key` is shared with the device manager, which uses it to tell this actor from an older
+    /// one. `events` goes to the link of the device, `configs` to the device manager.
     pub fn new(
         key: Arc<str>,
         cfg: DeviceConfig,
         cache: DeviceCache,
         ctx: Arc<DeviceContext>,
-        controller: mpsc::UnboundedSender<DeviceEvent>,
+        events: mpsc::UnboundedSender<DeviceEvent>,
+        configs: mpsc::UnboundedSender<ConfigChanged>,
     ) -> Self {
         let mut s = Snapshot {
             name: cfg.name.clone(),
@@ -298,7 +303,8 @@ impl AppleTvActor {
             cfg,
             cfg_version: 0,
             ctx,
-            controller,
+            events,
+            configs,
             tv: None,
             s,
             status: DeviceStatus::Disconnected,
@@ -351,7 +357,7 @@ impl AppleTvActor {
         }
     }
 
-    /// Send the attributes of the dirty groups to the controller.
+    /// Send the attributes of the dirty groups to the link.
     fn emit(&mut self, mut dirty: Dirty) {
         let now = now();
         if dirty.any(
@@ -378,10 +384,7 @@ impl AppleTvActor {
             })
             .collect();
         if !changes.is_empty() {
-            let _ = self.controller.send(DeviceEvent::Changes {
-                key: self.key.clone(),
-                changes,
-            });
+            let _ = self.events.send(DeviceEvent::Changes { changes });
         }
     }
 
@@ -401,8 +404,7 @@ impl AppleTvActor {
         }
         if changed || (status == DeviceStatus::Disconnected && self.shown_want != self.want) {
             self.shown_want = self.want;
-            let _ = self.controller.send(DeviceEvent::Status {
-                key: self.key.clone(),
+            let _ = self.events.send(DeviceEvent::Status {
                 status,
                 wanted: self.want,
             });
@@ -626,8 +628,7 @@ fn recv(
 }
 
 impl AppleTvActor {
-    /// Start the actor as a task on the current thread. Needs a [`tokio::task::LocalSet`], as
-    /// the actix runtime has.
+    /// Start the actor as a task on the current thread. Needs a [`tokio::task::LocalSet`].
     pub fn start(self) -> DeviceAddr {
         let (tx, rx) = mpsc::unbounded_channel();
         tokio::task::spawn_local(self.run(rx));
@@ -724,7 +725,7 @@ impl AppleTvActor {
 
     fn stopped(&mut self, ctx: &mut Ctx<Self>) {
         // The session futures are dropped with the actor: their event channels close without an
-        // end event. The controller ends the voice sessions of a device when it stops the actor.
+        // end event. The voice handler then ends the session with an error.
         self.close(ctx);
         self.ctx.artwork.remove(&self.key);
         // Messages and spawned futures do not run after this, so no save can follow the delete in
@@ -919,9 +920,9 @@ impl Handler<UpdateConfig> for AppleTvActor {
 }
 
 impl Handler<Browse> for AppleTvActor {
-    type Result = Result<uc_api::intg::ws::BrowseMediaResponseMsgData, ServiceError>;
+    type Result = Result<ucr_integration::media::BrowseResult, ServiceError>;
 
     fn handle(&mut self, msg: Browse, _: &mut Ctx<Self>) -> Self::Result {
-        browse::browse(&self.s, msg.media_id.as_deref(), &msg.paging)
+        browse::browse(&self.s, msg.media_id.as_deref(), msg.paging)
     }
 }

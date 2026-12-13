@@ -6,8 +6,8 @@
 //! A user cannot set environment variables on the Remote, so the debug log is a setup option.
 //! Where `RUST_LOG` can be set, for example on a computer, it overrides the option.
 //!
-//! ratv logs with `tracing`. The driver and other crates log with `log`: [`LogTracer`] forwards
-//! these records to the same subscriber.
+//! ratv and ucr-integration log with `tracing`. The driver and other crates log with `log`:
+//! [`LogTracer`] forwards these records to the same subscriber.
 //!
 //! Line layout: `[<UTC time with ms> <level> <target>] <message> <fields> <spans>`, for example
 //! `[2026-11-26T22:04:31.442Z DEBUG ratv::mrp] connected
@@ -35,17 +35,28 @@ use tracing_subscriber::reload;
 const DEFAULT_FILTER: &str = "info";
 /// Log filter of the debug log. A name matches each module that starts with it, so `ratv` also
 /// covers the other ratv crates.
-const DEBUG_FILTER: &str = "info,uc_intg_appletv=debug,ratv=debug";
+const DEBUG_FILTER: &str = "info,uc_intg_appletv=debug,ratv=debug,ucr_integration=debug";
+/// Filter part for the messages that `ucr-integration` traces when `UC_API_MSG_TRACING` is `in`,
+/// `out` or `all`.
+const MSG_TRACING_FILTER: &str = "ucr_integration::msg=debug";
+/// Which messages `ucr-integration` traces: `in`, `out` or `all`.
+const ENV_API_MSG_TRACING: &str = "UC_API_MSG_TRACING";
 
 /// Switch of the log filter. `None` if `RUST_LOG` is set.
 static FILTER: OnceLock<Option<reload::Handle<EnvFilter, Registry>>> = OnceLock::new();
+/// `UC_API_MSG_TRACING` is `in`, `out` or `all`: the filter of the setup option lets the traced
+/// messages through.
+static MSG_TRACING: OnceLock<bool> = OnceLock::new();
 
 /// Start the logger. Call it once, before anything is logged.
 pub fn init(debug: bool) {
     let rust_log = std::env::var("RUST_LOG").ok();
+    let tracing = *MSG_TRACING.get_or_init(|| {
+        std::env::var(ENV_API_MSG_TRACING).is_ok_and(|v| matches!(v.as_str(), "in" | "out" | "all"))
+    });
     let filter = rust_log
         .as_deref()
-        .map_or_else(|| option_filter(debug), env_filter_of);
+        .map_or_else(|| option_filter(debug, tracing), env_filter_of);
     let (filter, handle) = reload::Layer::new(filter);
     let subscriber = Registry::default()
         .with(filter)
@@ -61,8 +72,9 @@ pub fn init(debug: bool) {
 
 /// Turn the debug log on or off. Does nothing if `RUST_LOG` is set.
 pub fn set_debug(on: bool) {
+    let tracing = MSG_TRACING.get().copied().unwrap_or_default();
     if let Some(Some(handle)) = FILTER.get()
-        && handle.reload(option_filter(on)).is_ok()
+        && handle.reload(option_filter(on, tracing)).is_ok()
     {
         log::set_max_level(LevelFilter::current().as_log());
     }
@@ -73,11 +85,20 @@ pub fn rust_log_sets_filter() -> bool {
     FILTER.get().is_some_and(Option::is_none)
 }
 
-/// The filter of the setup option.
-fn option_filter(debug: bool) -> EnvFilter {
-    EnvFilter::builder()
-        .with_regex(false)
-        .parse_lossy(if debug { DEBUG_FILTER } else { DEFAULT_FILTER })
+/// The filter of the setup option. With `msg_tracing`, the messages that `ucr-integration` traces
+/// are logged too.
+fn option_filter(debug: bool, msg_tracing: bool) -> EnvFilter {
+    let filter = if debug { DEBUG_FILTER } else { DEFAULT_FILTER };
+    let filter = EnvFilter::builder().with_regex(false).parse_lossy(filter);
+    if msg_tracing {
+        // A valid directive: the parse cannot fail.
+        match MSG_TRACING_FILTER.parse() {
+            Ok(directive) => filter.add_directive(directive),
+            Err(_) => filter,
+        }
+    } else {
+        filter
+    }
 }
 
 /// The filter of `RUST_LOG`. Bad parts are left out, and each one gives a message on stderr.
@@ -425,7 +446,7 @@ mod tests {
 
     #[test]
     fn line_layout_for_remote_sim() {
-        let (sub, capture) = subscriber(option_filter(true), false);
+        let (sub, capture) = subscriber(option_filter(true, false), false);
         tracing::subscriber::with_default(sub, || {
             tracing::info!(target: "uc_intg_appletv::device::actor", "[A] connected in 20 ms");
             tracing::warn!(target: "uc_intg_appletv", "careful");
@@ -449,7 +470,7 @@ mod tests {
 
     #[test]
     fn span_context_follows_the_message() {
-        let (sub, capture) = subscriber(option_filter(true), false);
+        let (sub, capture) = subscriber(option_filter(true, false), false);
         tracing::subscriber::with_default(sub, || {
             let addr = "10.0.0.1:49152";
             let id = 1_u32;
@@ -487,7 +508,7 @@ mod tests {
             let _entered = span.enter();
             tracing::warn!(target: "ratv::companion::io", "skipped");
         };
-        let (sub, normal) = subscriber(option_filter(false), false);
+        let (sub, normal) = subscriber(option_filter(false, false), false);
         tracing::subscriber::with_default(sub, emit);
         let (sub, module) = subscriber(env_filter_of("ratv::companion=debug"), false);
         tracing::subscriber::with_default(sub, emit);
@@ -509,13 +530,14 @@ mod tests {
         let emit = || {
             let tracer = LogTracer::new();
             for (level, target, text) in [
-                (log::Level::Info, "actix_server::builder", "actix info"),
-                (log::Level::Debug, "actix_server::builder", "actix detail"),
+                (log::Level::Info, "hyper::server", "hyper info"),
+                (log::Level::Debug, "hyper::server", "hyper detail"),
                 (
                     log::Level::Debug,
-                    "uc_intg_appletv::controller",
+                    "uc_intg_appletv::driver",
                     "driver detail",
                 ),
+                (log::Level::Debug, "ucr_integration::msg", "message"),
             ] {
                 tracer.log(
                     &log::Record::builder()
@@ -527,9 +549,11 @@ mod tests {
                 );
             }
         };
-        let (sub, normal) = subscriber(option_filter(false), false);
+        let (sub, normal) = subscriber(option_filter(false, false), false);
         tracing::subscriber::with_default(sub, emit);
-        let (sub, debug) = subscriber(option_filter(true), false);
+        let (sub, debug) = subscriber(option_filter(true, false), false);
+        tracing::subscriber::with_default(sub, emit);
+        let (sub, traced) = subscriber(option_filter(false, true), false);
         tracing::subscriber::with_default(sub, emit);
         let rests = |c: &Capture| -> Vec<String> {
             c.lines()
@@ -537,16 +561,21 @@ mod tests {
                 .map(|l| split_time(l).1.to_owned())
                 .collect()
         };
+        assert_eq!(vec!["INFO  hyper::server] hyper info"], rests(&normal));
         assert_eq!(
-            vec!["INFO  actix_server::builder] actix info"],
-            rests(&normal)
+            vec![
+                "INFO  hyper::server] hyper info",
+                "DEBUG uc_intg_appletv::driver] driver detail",
+                "DEBUG ucr_integration::msg] message",
+            ],
+            rests(&debug)
         );
         assert_eq!(
             vec![
-                "INFO  actix_server::builder] actix info",
-                "DEBUG uc_intg_appletv::controller] driver detail",
+                "INFO  hyper::server] hyper info",
+                "DEBUG ucr_integration::msg] message",
             ],
-            rests(&debug)
+            rests(&traced)
         );
     }
 
@@ -576,7 +605,7 @@ mod tests {
 
     #[test]
     fn journal_lines_have_a_prefix_a_short_time_and_no_level_name() {
-        let (sub, capture) = subscriber(option_filter(true), true);
+        let (sub, capture) = subscriber(option_filter(true, false), true);
         tracing::subscriber::with_default(sub, || {
             tracing::warn!(target: "uc_intg_appletv", "careful");
             tracing::debug!(target: "uc_intg_appletv", "detail");
@@ -588,7 +617,7 @@ mod tests {
         assert_eq!("uc_intg_appletv] detail", split_time_of_day(line).1);
 
         // A line that does not go to the journal has no prefix.
-        let (sub, plain) = subscriber(option_filter(true), false);
+        let (sub, plain) = subscriber(option_filter(true, false), false);
         tracing::subscriber::with_default(sub, || {
             tracing::warn!(target: "uc_intg_appletv", "careful");
         });
@@ -611,7 +640,7 @@ mod tests {
             let _enter = span.enter();
             tracing::info!(target: "uc_intg_appletv", text = %"c\r\nd", "one\ntwo\x1b");
         };
-        let (sub, journal) = subscriber(option_filter(false), true);
+        let (sub, journal) = subscriber(option_filter(false, false), true);
         tracing::subscriber::with_default(sub, emit);
         let lines = journal.lines();
         assert_eq!(1, lines.len(), "{lines:?}");
@@ -621,7 +650,7 @@ mod tests {
             split_time_of_day(line).1
         );
 
-        let (sub, plain) = subscriber(option_filter(false), false);
+        let (sub, plain) = subscriber(option_filter(false, false), false);
         tracing::subscriber::with_default(sub, emit);
         assert_eq!(4, plain.lines().len());
     }
@@ -652,14 +681,15 @@ mod tests {
     fn filters_select_the_lines() {
         let emit = || {
             tracing::debug!(target: "ratv_companion::connection", "ratv detail");
-            tracing::debug!(target: "actix_server", "actix detail");
-            tracing::info!(target: "actix_server", "actix info");
+            tracing::debug!(target: "ucr_integration::engine", "library detail");
+            tracing::debug!(target: "hyper::server", "hyper detail");
+            tracing::info!(target: "hyper::server", "hyper info");
         };
-        let (sub, debug) = subscriber(option_filter(true), false);
+        let (sub, debug) = subscriber(option_filter(true, false), false);
         tracing::subscriber::with_default(sub, emit);
-        let (sub, normal) = subscriber(option_filter(false), false);
+        let (sub, normal) = subscriber(option_filter(false, false), false);
         tracing::subscriber::with_default(sub, emit);
-        let (sub, env) = subscriber(env_filter_of("actix_server=debug,bad=level"), false);
+        let (sub, env) = subscriber(env_filter_of("hyper::server=debug,bad=level"), false);
         tracing::subscriber::with_default(sub, emit);
         let (sub, empty) = subscriber(env_filter_of(""), false);
         tracing::subscriber::with_default(sub, || {
@@ -672,9 +702,12 @@ mod tests {
                 .map(|l| l.rsplit_once("] ").expect("message").1.to_owned())
                 .collect()
         };
-        assert_eq!(vec!["ratv detail", "actix info"], texts(&debug));
-        assert_eq!(vec!["actix info"], texts(&normal));
-        assert_eq!(vec!["actix detail", "actix info"], texts(&env));
+        assert_eq!(
+            vec!["ratv detail", "library detail", "hyper info"],
+            texts(&debug)
+        );
+        assert_eq!(vec!["hyper info"], texts(&normal));
+        assert_eq!(vec!["hyper detail", "hyper info"], texts(&env));
         assert_eq!(vec!["failure"], texts(&empty));
     }
 
@@ -686,7 +719,7 @@ mod tests {
         // callsite off for all threads. A second dispatcher that stays alive stops this.
         static SECOND: OnceLock<tracing::Dispatch> = OnceLock::new();
         SECOND.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new()));
-        let (sub, capture) = subscriber(option_filter(true), false);
+        let (sub, capture) = subscriber(option_filter(true, false), false);
         let _guard = tracing::subscriber::set_default(sub);
         // Another test thread can register a callsite before this dispatcher exists and store it
         // as off after the rebuild of `set_default`. A second rebuild turns it on again.

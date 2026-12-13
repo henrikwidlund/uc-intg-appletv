@@ -94,7 +94,7 @@ fn cache_with_a_missing_list_loads() {
     assert_eq!(0, empty.apps.len());
 }
 
-/// A new position: build the attributes of all entities and send them to the controller.
+/// A new position: build the attributes of all entities and send them to the link.
 #[tokio::test]
 async fn alloc_position_emit() {
     local(async {
@@ -112,7 +112,7 @@ async fn alloc_position_emit() {
                     act.s.elapsed = Some(elapsed);
                     act.s.elapsed_timestamp = Some(now());
                     act.emit(Dirty::POSITION);
-                    // The controller reads each event. So the channel reuses its blocks of 32
+                    // The link reads each event. So the channel reuses its blocks of 32
                     // events, and the send allocates nothing.
                     while events.try_recv().is_ok() {}
                 })
@@ -130,27 +130,24 @@ async fn alloc_position_emit() {
     .await;
 }
 
-/// A channel to the controller that drops all device events.
-fn no_controller() -> mpsc::UnboundedSender<DeviceEvent> {
+/// A channel to the link that drops all device events.
+fn no_link() -> mpsc::UnboundedSender<DeviceEvent> {
     mpsc::unbounded_channel().0
 }
 
-/// A device event without its data.
+/// A device event without its data. A status has its `wanted` flag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Seen {
-    Status(DeviceStatus),
+    Status(DeviceStatus, bool),
     Changes,
-    Settled,
 }
 
-/// The status, changes and settled events that are queued, without their data.
+/// The status and changes events that are queued, without their data.
 fn take_seen(events: &mut mpsc::UnboundedReceiver<DeviceEvent>) -> Vec<Seen> {
     std::iter::from_fn(|| events.try_recv().ok())
-        .filter_map(|msg| match msg {
-            DeviceEvent::Status { status, .. } => Some(Seen::Status(status)),
-            DeviceEvent::Changes { .. } => Some(Seen::Changes),
-            DeviceEvent::Settled { .. } => Some(Seen::Settled),
-            DeviceEvent::Config { .. } => None,
+        .map(|msg| match msg {
+            DeviceEvent::Status { status, wanted } => Seen::Status(status, wanted),
+            DeviceEvent::Changes { .. } => Seen::Changes,
         })
         .collect()
 }
@@ -191,8 +188,8 @@ async fn status_tells_whether_the_connection_is_wanted() {
         actor.send(Disconnect).await.expect("send");
         let statuses: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
             .filter_map(|msg| match msg {
-                DeviceEvent::Status { status, wanted, .. } => Some((status, wanted)),
-                _ => None,
+                DeviceEvent::Status { status, wanted } => Some((status, wanted)),
+                DeviceEvent::Changes { .. } => None,
             })
             .collect();
         assert_eq!(
@@ -207,41 +204,43 @@ async fn status_tells_whether_the_connection_is_wanted() {
     .await;
 }
 
-/// A failed connect ends with `Settled`, after the status and the states. A device that was
-/// not connected sends no states.
+/// A failed connect sends the status, then the states. A device that was not connected sends no
+/// states.
 #[tokio::test]
-async fn failed_connect_sends_settled_last() {
+async fn failed_connect_sends_the_status_and_the_states() {
     local(async {
         use DeviceStatus::{AuthError, Disconnected};
         let failed = Step::ConnectFailed;
         assert_eq!(
-            vec![Seen::Status(Disconnected), Seen::Settled],
-            events_of_a_connect_end("settled-failed", true, false, failed).await
+            vec![Seen::Status(Disconnected, true)],
+            events_of_a_connect_end("connect-end-failed", true, false, failed).await
         );
         let failed = Step::ConnectFailed;
         assert_eq!(
-            vec![Seen::Status(Disconnected), Seen::Changes, Seen::Settled],
-            events_of_a_connect_end("settled-lost", true, true, failed).await
+            vec![Seen::Status(Disconnected, true), Seen::Changes],
+            events_of_a_connect_end("connect-end-lost", true, true, failed).await
         );
         let pairing = Step::PairingFailed;
         assert_eq!(
             vec![
-                Seen::Status(Disconnected),
-                Seen::Status(AuthError),
-                Seen::Settled
+                Seen::Status(Disconnected, true),
+                Seen::Status(AuthError, true)
             ],
-            events_of_a_connect_end("settled-pairing", true, false, pairing).await
+            events_of_a_connect_end("connect-end-pairing", true, false, pairing).await
         );
-        // Not asked to connect: no `Settled`.
+        // Not asked to connect.
         let failed = Step::ConnectFailed;
         assert_eq!(
-            vec![Seen::Status(Disconnected)],
-            events_of_a_connect_end("settled-unwanted", false, false, failed).await
+            vec![Seen::Status(Disconnected, false)],
+            events_of_a_connect_end("connect-end-unwanted", false, false, failed).await
         );
         let pairing = Step::PairingFailed;
         assert_eq!(
-            vec![Seen::Status(Disconnected), Seen::Status(AuthError)],
-            events_of_a_connect_end("settled-unwanted-pairing", false, false, pairing).await
+            vec![
+                Seen::Status(Disconnected, false),
+                Seen::Status(AuthError, false)
+            ],
+            events_of_a_connect_end("connect-end-unwanted-pairing", false, false, pairing).await
         );
     })
     .await;
@@ -278,23 +277,41 @@ impl AssistantEvents {
 
 /// An actor that is not connected. It does not connect until it gets `Connect`.
 pub(super) fn idle_actor(name: &str, artwork_address: Option<IpAddr>) -> DeviceAddr {
-    idle_actor_with(name, artwork_address, no_controller())
+    idle_actor_with(name, artwork_address, no_link())
 }
 
-/// [`idle_actor`] that sends its events to `controller`.
+/// An [`idle_actor`] that shows a connect, without a connect that runs: a command waits for it,
+/// up to [`CONNECT_WAIT`](super::CONNECT_WAIT).
+pub(crate) async fn connecting_actor(name: &str) -> DeviceAddr {
+    let actor = idle_actor(name, None);
+    let connecting = Run(|act: &mut AppleTvActor| {
+        act.want = true;
+        act.set_status(DeviceStatus::Connecting);
+    });
+    actor.send(connecting).await.expect("send");
+    actor
+}
+
+/// The number of commands that wait for a connect or for the command before.
+pub(crate) async fn waiting_commands(actor: &DeviceAddr) -> usize {
+    let waiting = Run(|act: &mut AppleTvActor| act.waiting_cmds);
+    actor.send(waiting).await.expect("send")
+}
+
+/// [`idle_actor`] that sends its events to `link`. Configurations to save are dropped.
 pub(super) fn idle_actor_with(
     name: &str,
     artwork_address: Option<IpAddr>,
-    controller: mpsc::UnboundedSender<DeviceEvent>,
+    link: mpsc::UnboundedSender<DeviceEvent>,
 ) -> DeviceAddr {
-    new_actor(name, artwork_address, controller).start()
+    new_actor(name, artwork_address, link).start()
 }
 
 /// An actor that is not started.
 fn new_actor(
     name: &str,
     artwork_address: Option<IpAddr>,
-    controller: mpsc::UnboundedSender<DeviceEvent>,
+    link: mpsc::UnboundedSender<DeviceEvent>,
 ) -> AppleTvActor {
     let dir = std::env::temp_dir().join(format!(
         "uc-intg-appletv-actor-{name}-{}",
@@ -315,24 +332,9 @@ fn new_actor(
         cfg,
         DeviceCache::default(),
         ctx,
-        controller,
+        link,
+        mpsc::unbounded_channel().0,
     )
-}
-
-/// Makes the actor ignore the result of its running connect, so that a voice start that
-/// waits for the connect keeps waiting. Returns `true` if the actor is connecting.
-pub(crate) async fn hold_connect(actor: &DeviceAddr) -> bool {
-    let hold = Run(|act: &mut AppleTvActor| {
-        act.attempt += 1;
-        act.status == DeviceStatus::Connecting
-    });
-    actor.send(hold).await.expect("send")
-}
-
-/// Returns `true` if the actor holds a Siri session.
-pub(crate) async fn holds_siri(actor: &DeviceAddr) -> bool {
-    let siri = Run(|act: &mut AppleTvActor| act.siri.is_some());
-    actor.send(siri).await.expect("send")
 }
 
 /// Sets the flag when it is dropped.
@@ -751,8 +753,7 @@ async fn loop_runs_nothing_after_stop() {
 async fn loop_ends_when_the_addresses_are_dropped_and_it_is_idle() {
     local(async {
         let (tx, rx) = mpsc::unbounded_channel();
-        let mut task =
-            tokio::task::spawn_local(new_actor("loop-end", None, no_controller()).run(rx));
+        let mut task = tokio::task::spawn_local(new_actor("loop-end", None, no_link()).run(rx));
         let order = Order::default();
         let log = Arc::clone(&order);
         let later = move |_: &mut AppleTvActor, ctx: &mut Ctx<AppleTvActor>| {
@@ -859,14 +860,14 @@ pub(super) fn new_address() -> UpdateConfig {
     UpdateConfig(cfg)
 }
 
-/// A command with checked parameters. Panics on a command that the parse refuses.
+/// A command with checked parameters, as a handler sends it. Panics on a command that the
+/// library or the parse refuses.
 pub(super) fn command(kind: EntityKind, cmd_id: &str, params: Value) -> Command {
-    let op = entities::command::parse(kind, cmd_id, params.as_object())
-        .unwrap_or_else(|e| panic!("{cmd_id}: {e}"));
+    let (name, run) = entities::command::tests::typed(kind, cmd_id, params);
     Command {
         kind,
-        cmd_id: entities::command::json_command_name(kind, cmd_id),
-        op,
+        name,
+        run: run.unwrap_or_else(|e| panic!("{cmd_id}: {e}")),
     }
 }
 

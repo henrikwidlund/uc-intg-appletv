@@ -13,14 +13,13 @@
 //! - [`DeviceEvent::Status`]: [`DeviceHandle::set_connection`], see [`connection`]. A new
 //!   connection is shown after the next changes of the device, see [`CONNECTED_HOLD`].
 
-#![cfg_attr(not(test), allow(dead_code))]
-
 use crate::device::{Connect, DeviceAddr, DeviceEvent, DeviceStatus, Disconnect};
 use crate::driver::position::PositionFilter;
 use crate::entities::{
     EntityKind, SelectKind, SensorKind, media_player, remote, select, sensor, voice,
 };
 use futures::FutureExt;
+use log::debug;
 use serde_json::{Map, Value};
 use std::time::Duration;
 use strum::VariantArray;
@@ -44,6 +43,7 @@ const SELECTS: usize = SelectKind::VARIANTS.len();
 const SENSORS: usize = SensorKind::VARIANTS.len();
 
 /// The entities of one Apple TV in `ucr-integration`.
+#[derive(Clone)]
 pub struct Entities {
     pub media_player: EntityHandle<MediaPlayer>,
     pub remote: EntityHandle<Remote>,
@@ -97,7 +97,7 @@ pub struct DeviceLink {
 impl DeviceLink {
     /// A link for `device`. Take `wanted` with [`DeviceHandle::wanted`] right after the device was
     /// added, before its entities: a Remote can start to use the device as soon as it has an
-    /// entity.
+    /// entity. For a new link of a device that has its entities, take it before the link starts.
     pub fn new(
         device: DeviceHandle,
         wanted: Wanted,
@@ -115,8 +115,9 @@ impl DeviceLink {
         }
     }
 
-    /// Runs the link until the device is removed, the driver stops, or the actor drops its
-    /// sender of the events. At the start, the actor gets [`Connect`] if the device is wanted.
+    /// Runs the link until the device is removed, the driver stops, the actor drops its sender
+    /// of the events, or the device manager stops it. At the start, the actor gets [`Connect`]
+    /// if the device is wanted.
     pub async fn run(mut self) {
         // One clone for each wait: each keeps what it has seen.
         let mut woken = self.wanted.clone();
@@ -142,6 +143,7 @@ impl DeviceLink {
                 woke = woken.woken() => woke.map(|()| asked |= self.wake(&woken)),
                 gone = unwanted.wait_for(false), if asked => gone.map(|()| {
                     asked = false;
+                    debug!("[{}] not used by an awake Remote, disconnecting", self.device.id());
                     self.actor.do_send(Disconnect);
                 }),
             };
@@ -191,7 +193,7 @@ impl DeviceLink {
         hold: std::pin::Pin<&mut tokio::time::Sleep>,
     ) -> Result<(), Error> {
         match event {
-            DeviceEvent::Changes { changes, .. } => {
+            DeviceEvent::Changes { changes } => {
                 for (kind, attrs) in changes {
                     self.update(kind, attrs).await?;
                 }
@@ -199,7 +201,7 @@ impl DeviceLink {
                     *holding = Hold::Changed;
                 }
             }
-            DeviceEvent::Status { status, wanted, .. } => {
+            DeviceEvent::Status { status, wanted } => {
                 *holding = Hold::Off;
                 if status == DeviceStatus::Connected {
                     *holding = Hold::Waiting;
@@ -208,9 +210,6 @@ impl DeviceLink {
                     self.device.set_connection(connection).await?;
                 }
             }
-            // The link does not use them: the configuration and `Settled` are handled outside
-            // the link.
-            DeviceEvent::Config { .. } | DeviceEvent::Settled { .. } => {}
         }
         Ok(())
     }
@@ -253,7 +252,6 @@ mod tests {
     use crate::device::DeviceMsg;
     use crate::test_support::{TestDriver, WAIT_LIMIT, until};
     use serde_json::json;
-    use std::sync::Arc;
     use ucr_integration::entity::{CommandError, NoCommands};
     use ucr_integration::voice::{VoiceError, VoiceSession};
     use ucr_integration_testing::RemoteSimulator;
@@ -349,13 +347,11 @@ mod tests {
     struct Link {
         actor: FakeActor,
         events: mpsc::UnboundedSender<DeviceEvent>,
-        key: Arc<str>,
         run: tokio::task::JoinHandle<()>,
     }
 
     impl Link {
         fn start(device: DeviceHandle, wanted: Wanted, entities: Entities) -> Self {
-            let key: Arc<str> = device.id().into();
             let (tx, rx) = mpsc::unbounded_channel();
             let (events, events_rx) = mpsc::unbounded_channel();
             let link = DeviceLink::new(device, wanted, entities, DeviceAddr::new(tx), events_rx);
@@ -363,7 +359,6 @@ mod tests {
             Self {
                 actor: FakeActor(rx),
                 events,
-                key,
                 run,
             }
         }
@@ -373,12 +368,7 @@ mod tests {
         }
 
         fn status(&self, status: DeviceStatus, wanted: bool) {
-            let key = self.key.clone();
-            self.send(DeviceEvent::Status {
-                key,
-                status,
-                wanted,
-            });
+            self.send(DeviceEvent::Status { status, wanted });
         }
 
         /// Changes of the media player.
@@ -389,9 +379,8 @@ mod tests {
         /// Changes of the entity `kind`.
         fn changes(&self, kind: EntityKind, attrs: Value) {
             let attrs = attrs.as_object().cloned().expect("object");
-            let key = self.key.clone();
             let changes = vec![(kind, attrs)];
-            self.send(DeviceEvent::Changes { key, changes });
+            self.send(DeviceEvent::Changes { changes });
         }
 
         /// Waits until the link has ended.
@@ -405,7 +394,7 @@ mod tests {
 
     /// A driver with the device of `cfg` and its running link.
     async fn linked(cfg: &DeviceConfig) -> (TestDriver, Link) {
-        let driver = TestDriver::start(|builder| builder).await;
+        let driver = TestDriver::start().await;
         let (device, wanted, entities) = add_device(&driver, cfg).await;
         let link = Link::start(device, wanted, entities);
         (driver, link)
@@ -651,7 +640,7 @@ mod tests {
     #[tokio::test]
     async fn a_fast_wake_and_standby_does_not_connect() {
         let cfg = device();
-        let driver = TestDriver::start(|builder| builder).await;
+        let driver = TestDriver::start().await;
         let (device, wanted, entities) = add_device(&driver, &cfg).await;
         let probe = wanted.clone();
         let mut remote = driver.remote().await;
@@ -672,7 +661,7 @@ mod tests {
     #[tokio::test]
     async fn a_device_added_while_a_remote_is_connected_gets_connected() {
         let cfg = device();
-        let driver = TestDriver::start(|builder| builder).await;
+        let driver = TestDriver::start().await;
         let mut remote = driver.remote().await;
         let player = EntityKind::MediaPlayer.entity_id(&cfg.key);
         subscribe(&mut remote, &[&player]).await;
@@ -692,7 +681,7 @@ mod tests {
     #[tokio::test]
     async fn a_standby_after_the_start_disconnects() {
         let cfg = device();
-        let driver = TestDriver::start(|builder| builder).await;
+        let driver = TestDriver::start().await;
         let (device, wanted, entities) = add_device(&driver, &cfg).await;
         let probe = wanted.clone();
         let mut remote = driver.remote().await;
@@ -745,7 +734,7 @@ mod tests {
         stop(driver, [remote]).await;
     }
 
-    /// Changes of each entity kind reach that entity. `Config` and `Settled` change nothing.
+    /// Changes of each entity kind reach that entity.
     #[tokio::test]
     async fn changes_reach_their_entity() {
         let cfg = device();
@@ -758,13 +747,6 @@ mod tests {
         let voice_id = EntityKind::VoiceAssistant.entity_id(&cfg.key);
         subscribe(&mut remote, &[&sensor, &select, &remote_id, &voice_id]).await;
         assert_eq!("Connect", link.actor.next().await);
-        let key = link.key.clone();
-        link.send(DeviceEvent::Config {
-            key: key.clone(),
-            cfg: cfg.clone(),
-            version: 1,
-        });
-        link.send(DeviceEvent::Settled { key });
         link.changes(kind, json!({ "value": "Jazz" }));
         assert_eq!("Jazz", change(&mut remote, &sensor).await["value"]);
         let select_kind = EntityKind::Select(SelectKind::Repeat);
@@ -792,7 +774,7 @@ mod tests {
             .expect("the link does not panic");
         driver.stop().await.expect("a clean stop");
 
-        let driver = TestDriver::start(|builder| builder).await;
+        let driver = TestDriver::start().await;
         let (device, wanted, entities) = add_device(&driver, &cfg).await;
         let link = Link::start(device.clone(), wanted, entities);
         device.remove().await.expect("remove the device");

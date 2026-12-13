@@ -10,8 +10,6 @@
 //! Apple TVs through a [`Network`]. The library runs one flow at a time and ends a flow that
 //! takes longer than the setup timeout.
 
-#![cfg_attr(not(test), allow(dead_code))]
-
 mod pages;
 
 use crate::config_store::{
@@ -51,7 +49,10 @@ pub trait SetupHost: Send + Sync + 'static {
 
     /// Write the list that [`DeviceChange::saved_list`] gives for the devices in memory, then
     /// change the devices in memory to match it, and queue one more save of them: a device can
-    /// have queued an older list during the write. On an error nothing changes.
+    /// have queued an older list during the write. On an error nothing changes. A library
+    /// error after the write is only logged, and the devices in memory are then saved as they
+    /// are. When the driver stops, the written list stays for the next start, unless a device
+    /// queued an older list during the write.
     ///
     /// The setup flow calls it on a task of its own: it runs to its end also when the setup is
     /// aborted during the write, so that memory and disk stay the same. So two calls can run at
@@ -69,7 +70,7 @@ pub enum SaveError {
     /// The device of a [`DeviceChange::Remove`] or [`DeviceChange::Configure`] is not
     /// configured.
     UnknownDevice,
-    /// The write of the configuration failed.
+    /// The write of the configuration failed, or the driver stops.
     Write(io::Error),
 }
 
@@ -380,6 +381,20 @@ pub struct DeviceOptions {
 }
 
 impl DeviceOptions {
+    /// The options of a page with these values.
+    #[cfg(test)]
+    pub(crate) const fn of(
+        device: String,
+        address: Option<IpAddr>,
+        global_volume: Option<bool>,
+    ) -> Self {
+        Self {
+            device,
+            address,
+            global_volume,
+        }
+    }
+
     /// `address`: the parsed address field.
     fn read(values: &impl Values, address: Option<IpAddr>) -> Self {
         Self {

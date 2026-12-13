@@ -4,6 +4,8 @@
 //! The parts of the driver that connect the device actors to `ucr-integration`: the device list,
 //! the link of each device, the command handlers, and the voice handler.
 
+pub mod handlers;
 pub mod link;
+pub mod manager;
 pub mod position;
 pub mod voice;

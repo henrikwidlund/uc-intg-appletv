@@ -9,12 +9,9 @@ use crate::entities::{EntityKind, SelectKind, SensorKind, entity_name, select};
 use ratv::mrp::{AudioFormat, AudioTier, PlaybackState};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
-use uc_api::SensorDeviceClass;
-use uc_api::intg::AvailableIntgEntity;
 use ucr_integration::entity as lib;
 
-/// The sensor entity `kind` of a device, for `ucr-integration`.
-#[cfg_attr(not(test), allow(dead_code))]
+/// The sensor entity `kind` of a device.
 pub fn entity(cfg: &DeviceConfig, kind: SensorKind) -> lib::Entity<lib::Sensor> {
     let class = if is_binary(kind) {
         lib::SensorDeviceClass::Binary
@@ -28,7 +25,6 @@ pub fn entity(cfg: &DeviceConfig, kind: SensorKind) -> lib::Entity<lib::Sensor> 
 
 /// Typed update from the attributes of [`attributes`]. A `null` value is "no value". Unknown
 /// attributes and values that do not fit are left out. `None` if nothing is left.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn update(attrs: Map<String, Value>) -> Option<lib::SensorUpdate> {
     use lib::SensorState as S;
     let mut update = lib::SensorUpdate::new();
@@ -48,16 +44,6 @@ pub fn update(attrs: Map<String, Value>) -> Option<lib::SensorUpdate> {
         any = true;
     }
     any.then_some(update)
-}
-
-pub fn definition(mut entity: AvailableIntgEntity, kind: SensorKind) -> AvailableIntgEntity {
-    let class = if is_binary(kind) {
-        SensorDeviceClass::Binary
-    } else {
-        SensorDeviceClass::Custom
-    };
-    entity.device_class = Some(class.as_ref().into());
-    entity
 }
 
 const fn is_binary(kind: SensorKind) -> bool {

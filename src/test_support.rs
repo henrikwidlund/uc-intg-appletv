@@ -4,14 +4,14 @@
 //! The wait helpers of the tests, see [`WAIT_LIMIT`], and [`TestDriver`], a driver of
 //! `ucr-integration` for tests that talk to it as a Remote.
 
-use crate::configuration::DRIVER_METADATA;
+use crate::configuration;
 use crate::startup::APP_VERSION;
 use std::fmt::Debug;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-use ucr_integration::{DriverMetadata, Integration, IntegrationBuilder, IntegrationHandle};
+use ucr_integration::{Integration, IntegrationBuilder, IntegrationHandle};
 use ucr_integration_testing::RemoteSimulator;
 
 /// Time limit of the wait-until loops of the tests: [`until`], [`until_with`], [`until_async`]
@@ -32,6 +32,11 @@ use ucr_integration_testing::RemoteSimulator;
 /// other helpers fail when paused time moved faster than real time in the wait. This check
 /// misses a wrong use when a poll takes more than [`POLL`] of real time.
 pub const WAIT_LIMIT: Duration = Duration::from_secs(15);
+
+/// Limit for an answer that must come at once, without a wait for a device: a test checks it in
+/// an `assert`. A fake device that the code waits for never answers, so that wait ends only at
+/// [`WAIT_LIMIT`].
+pub const AT_ONCE: Duration = Duration::from_secs(5);
 
 /// How often the wait helpers check their condition.
 const POLL: Duration = Duration::from_millis(20);
@@ -168,6 +173,11 @@ pub struct TestDriver {
 }
 
 impl TestDriver {
+    /// Starts the driver with the default settings of [`Self::start_with`].
+    pub async fn start() -> Self {
+        Self::start_with(|builder| builder).await
+    }
+
     /// Starts the driver. `configure` sets a setup flow or other settings of the builder.
     ///
     /// A setup has no time limit, so that a valid `UC_SETUP_TIMEOUT` does not change a test; each
@@ -176,10 +186,10 @@ impl TestDriver {
     /// The library reads its environment variables at the start: an invalid
     /// `UC_INTEGRATION_HTTP_PORT`, `UC_INTEGRATION_INTERFACE` or `UC_SETUP_TIMEOUT` makes the start
     /// fail, and a valid `UC_API_MSG_TRACING` is used.
-    pub async fn start(configure: impl FnOnce(IntegrationBuilder) -> IntegrationBuilder) -> Self {
-        let metadata = DriverMetadata::from_json(DRIVER_METADATA)
-            .expect("valid driver.json")
-            .with_version(APP_VERSION);
+    pub async fn start_with(
+        configure: impl FnOnce(IntegrationBuilder) -> IntegrationBuilder,
+    ) -> Self {
+        let metadata = configuration::driver_metadata().expect("valid driver.json");
         let builder = Integration::builder(metadata)
             .listen(([127, 0, 0, 1], 0))
             .mdns(false)
@@ -229,9 +239,10 @@ impl TestDriver {
 mod tests {
     use super::*;
 
+    /// `bind` takes our `driver.json`, and the Remote gets it.
     #[tokio::test]
     async fn test_driver_answers_with_the_driver_metadata() {
-        let driver = TestDriver::start(|builder| builder).await;
+        let driver = TestDriver::start().await;
         let mut remote = driver.remote().await;
         let answer = remote
             .request("get_driver_version", None)
@@ -242,6 +253,16 @@ mod tests {
         assert_eq!(APP_VERSION, answer["msg_data"]["version"]["driver"]);
         remote.close().await;
         driver.stop().await.expect("a clean stop");
+    }
+
+    /// A stop closes each Remote connection with the close code 1001 (going away).
+    #[tokio::test]
+    async fn stop_closes_the_remotes_with_1001() {
+        let driver = TestDriver::start().await;
+        let mut remote = driver.remote().await;
+        let (stopped, close) = tokio::join!(driver.stop(), remote.expect_close());
+        stopped.expect("a clean stop");
+        assert_eq!(Some(1001), close.expect("a close"));
     }
 
     #[tokio::test(start_paused = true)]

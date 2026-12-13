@@ -10,7 +10,7 @@ pub mod discovery;
 pub mod state;
 
 #[cfg(test)]
-pub(crate) use actor::tests::{TestFn, hold_connect, holds_siri};
+pub(crate) use actor::tests::{TestFn, connecting_actor, local, waiting_commands};
 pub use actor::{AppleTvActor, DeviceCache};
 
 use crate::artwork::ArtworkStore;
@@ -25,8 +25,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use tokio::sync::{mpsc, oneshot};
 use uc_api::intg::AssistantEvent;
-use uc_api::intg::ws::BrowseMediaResponseMsgData;
-use uc_api::model::Paging;
+use ucr_integration::media::{BrowseResult, Paging};
 
 /// Shared settings of all device actors.
 #[derive(Debug)]
@@ -68,6 +67,10 @@ pub const fn pairing_not_valid(e: &ratv::Error) -> bool {
     e.is_auth() || e.is_other_device()
 }
 
+/// Text of the error for a request to a device actor that has stopped: the device was removed,
+/// or it got a new actor at a restore of a backup.
+pub const DEVICE_STOPPED: &str = "The Apple TV was removed or changed.";
+
 /// Current time in MRP time, for playback positions.
 pub fn now() -> f64 {
     ratv::mrp::cocoa_time(std::time::SystemTime::now())
@@ -84,39 +87,35 @@ pub enum DeviceStatus {
     AuthError,
 }
 
-/// Event from a device actor to the controller.
-// `Config` is rare. A box would cost an allocation for each save.
-#[allow(clippy::large_enum_variant)]
+/// Event from a device actor to the link of its device.
 #[derive(Debug)]
 pub enum DeviceEvent {
     /// Attributes that might have changed, per entity.
     Changes {
-        key: Arc<str>,
         changes: Vec<(EntityKind, Map<String, Value>)>,
-    },
-    /// The configuration changed and must be saved.
-    Config {
-        key: Arc<str>,
-        cfg: DeviceConfig,
-        /// Number of [`UpdateConfig`] messages the actor has handled.
-        version: u64,
     },
     /// The connection status changed. Also sent when the status stays
     /// [`DeviceStatus::Disconnected`] and `wanted` changes: a disconnect was asked for after the
     /// connection was lost.
     Status {
-        key: Arc<str>,
         status: DeviceStatus,
         /// A connection is wanted: a Remote or a command asked for it, and no disconnect was asked
         /// for since. With [`DeviceStatus::Disconnected`], `true` means that the connection was
         /// lost, could not be made, or is made again for a new configuration.
         wanted: bool,
     },
-    /// A connect has ended while a connection is wanted, with or without a connection, and the
-    /// states of the connection that the actor has at that time are sent. Also sent when a
-    /// missing protocol connects later. The controller answers held `get_entity_states` requests
-    /// then.
-    Settled { key: Arc<str> },
+}
+
+/// The device found new values on the network: the configuration changed and must be saved.
+/// Sent by a device actor to the device manager.
+#[derive(Debug)]
+pub struct ConfigChanged {
+    /// The key of the actor that sent it.
+    pub key: Arc<str>,
+    /// The configuration with the new values.
+    pub cfg: DeviceConfig,
+    /// Number of [`UpdateConfig`] messages the actor has handled.
+    pub version: u64,
 }
 
 /// Connect, and stay connected. If connected, read the state again.
@@ -148,25 +147,15 @@ pub struct SaveCacheNow;
 #[derive(Debug)]
 pub struct UpdateConfig(pub DeviceConfig);
 
-/// Entity command with checked parameters, see [`crate::entities::command::parse`]. Answered
-/// when it started; most commands run later.
+/// Entity command with checked parameters, see [`crate::entities::command`]. Answered when it
+/// started; most commands run later.
 #[derive(Debug)]
 pub struct Command {
     pub kind: EntityKind,
     /// Command name, for the log.
-    pub cmd_id: &'static str,
-    /// A [`CommandOp::VoiceStart`] is refused: a voice session needs [`VoiceStart`].
-    pub op: CommandOp,
-}
-
-/// What an entity command does.
-#[derive(Debug, Clone, PartialEq)]
-pub enum CommandOp {
-    /// A media player, remote or select command.
-    Run(RemoteRun),
-    /// A `voice_start` with the session id of the Remote. The controller sends it to the actor
-    /// as [`VoiceStart`].
-    VoiceStart { session_id: u32 },
+    pub name: &'static str,
+    /// What the media player, remote or select command does.
+    pub run: RemoteRun,
 }
 
 /// Id of a voice session, made by the driver. Unique in the driver, so equal session ids of two
@@ -176,7 +165,7 @@ pub struct VoiceToken(u64);
 
 impl VoiceToken {
     /// A new token, unique in the driver.
-    pub fn next() -> Self {
+    fn next() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         Self(NEXT.fetch_add(1, Ordering::Relaxed))
     }
@@ -234,6 +223,7 @@ pub struct VoiceAbort {
 #[derive(Debug)]
 pub struct Browse {
     pub media_id: Option<String>,
+    /// Checked by the library: the page is 1 or more, the limit is 1 to 100.
     pub paging: Paging,
 }
 
@@ -253,10 +243,7 @@ pub enum DeviceMsg {
     UpdateConfig(UpdateConfig),
     /// With the channel for the answer, if the sender wants it.
     Command(Command, Option<oneshot::Sender<Result<(), ServiceError>>>),
-    Browse(
-        Browse,
-        oneshot::Sender<Result<BrowseMediaResponseMsgData, ServiceError>>,
-    ),
+    Browse(Browse, oneshot::Sender<Result<BrowseResult, ServiceError>>),
     VoiceStart(VoiceStart, oneshot::Sender<Result<(), ServiceError>>),
     VoiceAbort(VoiceAbort),
     AudioChunk(AudioChunk),
@@ -321,7 +308,7 @@ impl Request for VoiceStart {
 }
 
 impl Request for Browse {
-    type Reply = Result<BrowseMediaResponseMsgData, ServiceError>;
+    type Reply = Result<BrowseResult, ServiceError>;
 
     fn into_msg(self, reply: oneshot::Sender<Self::Reply>) -> DeviceMsg {
         DeviceMsg::Browse(self, reply)
@@ -365,12 +352,6 @@ impl DeviceAddr {
     #[cfg(test)]
     pub(crate) fn connected(&self) -> bool {
         !self.tx.is_closed()
-    }
-
-    /// An address without an actor. Messages to it are dropped.
-    #[cfg(test)]
-    pub(crate) fn closed() -> Self {
-        Self::new(mpsc::unbounded_channel().0)
     }
 }
 

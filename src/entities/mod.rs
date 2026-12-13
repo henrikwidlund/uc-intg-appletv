@@ -13,12 +13,9 @@ pub mod select;
 pub mod sensor;
 pub mod voice;
 
-use crate::config_store::DeviceConfig;
 use crate::device::state::{Dirty, Snapshot};
 use serde_json::{Map, Value};
-use std::collections::HashMap;
 use uc_api::EntityType;
-use uc_api::intg::AvailableIntgEntity;
 
 /// Longest entity id that this driver makes. A rule of this driver, not a limit of the Remote.
 #[cfg(test)]
@@ -112,6 +109,7 @@ impl EntityKind {
     }
 
     /// Parse an entity id into the device key and the entity kind.
+    #[cfg(test)]
     pub fn parse(entity_id: &str) -> Option<(&str, Self)> {
         let mut parts = entity_id.splitn(3, '.');
         let ty = parts.next()?;
@@ -126,37 +124,6 @@ impl EntityKind {
             _ => return None,
         };
         Some((key, kind))
-    }
-}
-
-/// Build all entity definitions of an Apple TV.
-pub fn definitions(cfg: &DeviceConfig) -> Vec<AvailableIntgEntity> {
-    EntityKind::all()
-        .map(|kind| definition(cfg, kind))
-        .collect()
-}
-
-/// Build the definition of one entity.
-pub fn definition(cfg: &DeviceConfig, kind: EntityKind) -> AvailableIntgEntity {
-    let entity = AvailableIntgEntity {
-        entity_id: kind.entity_id(&cfg.key),
-        device_id: None,
-        entity_type: kind.entity_type(),
-        device_class: None,
-        name: HashMap::from([("en".to_string(), entity_name(&cfg.name, kind))]),
-        icon: None,
-        description: None,
-        features: None,
-        area: None,
-        options: None,
-        attributes: None,
-    };
-    match kind {
-        EntityKind::MediaPlayer => media_player::definition(entity),
-        EntityKind::Remote => remote::definition(entity),
-        EntityKind::VoiceAssistant => voice::definition(entity),
-        EntityKind::Select(_) => entity,
-        EntityKind::Sensor(s) => sensor::definition(entity, s),
     }
 }
 
@@ -241,7 +208,7 @@ fn texts(items: Vec<Value>) -> impl Iterator<Item = String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::config_store::KEY_LEN;
+    use crate::config_store::{DeviceConfig, KEY_LEN};
     use crate::device::state::{AppInfo, Power};
     use crate::test_support::TestDriver;
     use ratv::mrp::{MediaType, PlaybackState, RepeatMode, ShuffleMode};
@@ -258,9 +225,9 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// Adds the typed entity `kind` of `cfg` to `device`, with handlers that accept each
+    /// Adds the entity `kind` of `cfg` to `device`, with handlers that accept each
     /// command.
-    async fn add_typed(
+    async fn add_entity(
         device: &DeviceHandle,
         cfg: &DeviceConfig,
         kind: EntityKind,
@@ -291,17 +258,17 @@ pub(crate) mod tests {
         }
     }
 
-    /// The definitions that a Remote gets from a driver with all typed entities of `cfg`.
+    /// The definitions that a Remote gets from a driver with all entities of `cfg`.
     /// Fails the test when the library refuses an entity.
     pub(crate) async fn available_entities(cfg: &DeviceConfig) -> Vec<Value> {
-        let driver = TestDriver::start(|builder| builder).await;
+        let driver = TestDriver::start().await;
         let device = driver
             .handle()
             .add_device(cfg.key.clone())
             .await
             .expect("add the device");
         for kind in EntityKind::all() {
-            if let Err(e) = add_typed(&device, cfg, kind).await {
+            if let Err(e) = add_entity(&device, cfg, kind).await {
                 panic!("{kind:?} is refused: {e}");
             }
         }
@@ -319,24 +286,10 @@ pub(crate) mod tests {
             .clone()
     }
 
-    /// A definition with each field that is `null` left out. No features or options is the same
-    /// as an empty list or map, and an option of `null` is not set.
-    fn definition_fields(entity: &Value) -> Value {
-        let mut fields = entity.as_object().cloned().expect("an object");
-        fields.retain(|_, v| !v.is_null());
-        let mut options = entity["options"].as_object().cloned().unwrap_or_default();
-        options.retain(|_, v| !v.is_null());
-        fields.insert("options".into(), options.into());
-        fields
-            .entry("features")
-            .or_insert_with(|| Value::Array(Vec::new()));
-        Value::Object(fields)
-    }
-
-    /// Each typed entity is accepted by the library, and a Remote gets its JSON definition. The
-    /// only difference: POWER sends the `toggle` command of the remote entity.
+    /// Each entity is accepted by the library, with its id, type, name, features, device class and
+    /// options.
     #[tokio::test]
-    async fn typed_entities_have_the_json_definitions() {
+    async fn entities_are_accepted() {
         let cfg = crate::config_store::tests::device();
         let available = available_entities(&cfg).await;
         assert_eq!(EntityKind::all().count(), available.len());
@@ -346,23 +299,52 @@ pub(crate) mod tests {
                 .iter()
                 .find(|e| e["entity_id"] == id.as_str())
                 .unwrap_or_else(|| panic!("{id} is not available"));
-            let mut expected = serde_json::to_value(definition(&cfg, kind)).expect("json");
-            if kind == EntityKind::Remote {
-                let mapping = expected["options"]["button_mapping"]
-                    .as_array_mut()
-                    .expect("button mapping");
-                for entry in mapping {
-                    if entry["button"] == "POWER" {
-                        assert_eq!("TOGGLE", entry["short_press"]["cmd_id"]);
-                        entry["short_press"]["cmd_id"] = "remote.toggle".into();
-                    }
-                }
+            assert_eq!(kind.entity_type().as_ref(), typed["entity_type"], "{id}");
+            assert_eq!(entity_name(&cfg.name, kind), typed["name"]["en"], "{id}");
+            let expected = definition(kind);
+            for (key, value) in expected.as_object().expect("map") {
+                assert_eq!(*value, typed[key], "{id} {key}");
             }
-            assert_eq!(
-                definition_fields(&expected),
-                definition_fields(typed),
-                "{id}"
-            );
+        }
+    }
+
+    /// The features, device class and options that a Remote gets for `kind`. The `remote` tests
+    /// check the options of the remote entity.
+    fn definition(kind: EntityKind) -> Value {
+        use strum::VariantArray;
+        let simple: Vec<&str> = media_player::SimpleCommand::VARIANTS
+            .iter()
+            .map(AsRef::as_ref)
+            .collect();
+        match kind {
+            EntityKind::MediaPlayer => json!({
+                "device_class": "tv",
+                "features": [
+                    "on_off", "toggle", "play_pause", "stop", "next", "previous", "fast_forward",
+                    "rewind", "seek", "repeat", "shuffle", "media_duration", "media_position",
+                    "media_title", "media_artist", "media_album", "media_image_url", "media_type",
+                    "home", "menu", "context_menu", "guide", "dpad", "channel_switcher",
+                    "select_source", "select_sound_mode", "audio_track", "subtitle", "play_media",
+                    "browse_media", "volume", "volume_up_down", "mute_toggle", "mute", "unmute",
+                ],
+                "options": { "simple_commands": simple, "stable_id_support": 1 },
+            }),
+            EntityKind::Remote => json!({ "features": ["send_cmd", "on_off", "toggle"] }),
+            EntityKind::VoiceAssistant => json!({
+                "features": [],
+                "options": {
+                    "audio_cfg": { "channels": 1, "sample_format": "I16", "sample_rate": 16000 },
+                },
+            }),
+            EntityKind::Select(_) => {
+                json!({ "features": [], "device_class": null, "options": null })
+            }
+            EntityKind::Sensor(SensorKind::IsLive | SensorKind::VolumeControl) => {
+                json!({ "features": [], "device_class": "binary", "options": null })
+            }
+            EntityKind::Sensor(_) => {
+                json!({ "features": [], "device_class": "custom", "options": null })
+            }
         }
     }
 
@@ -637,31 +619,6 @@ pub(crate) mod tests {
                 let id = kind.entity_id(&key);
                 prop_assert_eq!(Some((key.as_str(), kind)), EntityKind::parse(&id));
             }
-        }
-
-        /// Entity types, and one that is not used.
-        const TYPES: &[&str] = &[
-            "media_player",
-            "remote",
-            "voice_assistant",
-            "select",
-            "sensor",
-            "light",
-        ];
-
-        /// A type with no, one or two parts after it, or any text.
-        fn id() -> impl Strategy<Value = String> {
-            prop_oneof![
-                (prop::sample::select(TYPES), "(\\.\\w{0,4}(\\.\\w{0,16})?)?")
-                    .prop_map(|(ty, rest)| format!("{ty}{rest}")),
-                any::<String>(),
-            ]
-        }
-
-        /// Ids with known and unknown types, with and without a suffix, and any text: no panic.
-        #[proptest]
-        fn parse_never_panics(#[strategy(id())] id: String) {
-            let _ = EntityKind::parse(&id);
         }
     }
 }

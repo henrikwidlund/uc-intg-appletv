@@ -2,15 +2,14 @@
 // Copyright (c) 2026 Henrik Widlund
 // SPDX-License-Identifier: MPL-2.0
 
-//! Service error with conversions from common errors.
+//! Service error, its conversion from ratv errors and to the `CommandError` of the library.
 
-use crate::device::DeviceStopped;
-use crate::logging::RemoteError;
-use actix::MailboxError;
-use log::error;
+use crate::device::{DEVICE_STOPPED, DeviceStopped};
+use crate::logging::{RemoteError, error_text};
 use ratv::mrp::Command;
 use std::fmt;
 use std::io::ErrorKind;
+use ucr_integration::entity::CommandError;
 
 /// Text for a request that was not sent because the Apple TV does not read.
 pub const NOT_SENT: &str = "Apple TV does not read, not sent";
@@ -42,17 +41,14 @@ const fn command_name(command: Command) -> &'static str {
     }
 }
 
-/// Errors returned to the Remote as WebSocket error responses.
+/// Errors of the device actors and the handlers. The handlers answer the Remote with the
+/// [`CommandError`] of each.
 ///
 /// A text can hold text from the Remote. `Display` and `Debug` write each text through
 /// [`RemoteError`], so a log line with the error is short and on one line.
 #[derive(PartialEq, Eq, thiserror::Error, strum::IntoStaticStr)]
 #[cfg_attr(test, derive(strum::EnumIter))]
 pub enum ServiceError {
-    #[error("Internal server error: {}", RemoteError(.0))]
-    InternalServerError(String),
-    #[error("Serialization error: {}", RemoteError(.0))]
-    SerializationError(String),
     #[error("Bad request: {}", RemoteError(.0))]
     BadRequest(String),
     #[error("Not found: {}", RemoteError(.0))]
@@ -73,43 +69,12 @@ impl fmt::Debug for ServiceError {
         let name: &'static str = self.into();
         // No `_` arm, so a new variant must be added to one of the arms.
         match self {
-            Self::InternalServerError(e)
-            | Self::SerializationError(e)
-            | Self::BadRequest(e)
+            Self::BadRequest(e)
             | Self::NotFound(e)
             | Self::ServiceUnavailable(e)
             | Self::NotSupported(e) => write!(f, "{name}({})", RemoteError(e)),
             Self::NotConnected | Self::Timeout => f.write_str(name),
         }
-    }
-}
-
-impl From<std::io::Error> for ServiceError {
-    fn from(error: std::io::Error) -> Self {
-        match error.kind() {
-            ErrorKind::NotFound => Self::NotFound(error.to_string()),
-            ErrorKind::AlreadyExists | ErrorKind::InvalidInput | ErrorKind::InvalidData => {
-                Self::BadRequest(error.to_string())
-            }
-            ErrorKind::ConnectionRefused
-            | ErrorKind::ConnectionReset
-            | ErrorKind::ConnectionAborted
-            | ErrorKind::NotConnected
-            | ErrorKind::AddrInUse
-            | ErrorKind::AddrNotAvailable => Self::ServiceUnavailable(error.to_string()),
-            ErrorKind::TimedOut => Self::Timeout,
-            _ => {
-                error!("Internal error: {error:?}");
-                Self::InternalServerError(error.to_string())
-            }
-        }
-    }
-}
-
-/// Error of a message to an actix actor.
-impl From<MailboxError> for ServiceError {
-    fn from(e: MailboxError) -> Self {
-        Self::InternalServerError(format!("Internal message error: {e}"))
     }
 }
 
@@ -119,11 +84,7 @@ impl ServiceError {
         // No `_` arm, so a new variant must be added to one of the arms.
         match self {
             Self::NotSupported(_) | Self::BadRequest(_) | Self::NotFound(_) => true,
-            Self::InternalServerError(_)
-            | Self::SerializationError(_)
-            | Self::NotConnected
-            | Self::ServiceUnavailable(_)
-            | Self::Timeout => false,
+            Self::NotConnected | Self::ServiceUnavailable(_) | Self::Timeout => false,
         }
     }
 
@@ -139,23 +100,30 @@ impl ServiceError {
             Self::NotSupported(_)
             | Self::BadRequest(_)
             | Self::NotFound(_)
-            | Self::InternalServerError(_)
-            | Self::SerializationError(_)
             | Self::ServiceUnavailable(_) => false,
         }
     }
 
     /// Error for a message to a device actor that was not handled.
     pub fn from_device_stopped(_: DeviceStopped) -> Self {
-        // The device actor is stopped: the device was removed or replaced.
-        Self::NotFound("The Apple TV was removed or reconfigured".into())
+        // The device actor is stopped: the device was removed or got a new actor.
+        Self::NotFound(DEVICE_STOPPED.into())
     }
 }
 
-impl From<serde_json::Error> for ServiceError {
-    fn from(e: serde_json::Error) -> Self {
-        // The text can hold text from the Remote. `Display` cuts and escapes it.
-        Self::SerializationError(e.to_string())
+/// The answer to the Remote. Each text goes through [`error_text`], so it is short and on one
+/// line. [`ServiceError::NotSupported`] is 501, as the library answers an unknown command.
+impl From<ServiceError> for CommandError {
+    fn from(e: ServiceError) -> Self {
+        // No `_` arm, so a new variant must be added to one of the arms.
+        match e {
+            ServiceError::BadRequest(text) => Self::BadRequest(error_text(text)),
+            ServiceError::NotFound(text) => Self::NotFound(error_text(text)),
+            ServiceError::NotConnected => Self::ServiceUnavailable(e.to_string()),
+            ServiceError::ServiceUnavailable(text) => Self::ServiceUnavailable(error_text(text)),
+            ServiceError::Timeout => Self::Timeout,
+            ServiceError::NotSupported(text) => Self::NotImplemented(error_text(text)),
+        }
     }
 }
 
@@ -214,12 +182,6 @@ mod tests {
         for e in ServiceError::iter() {
             // No `_` arm, so a new variant must be added here.
             let e = match e {
-                ServiceError::InternalServerError(_) => {
-                    ServiceError::InternalServerError(long.clone())
-                }
-                ServiceError::SerializationError(_) => {
-                    ServiceError::SerializationError(long.clone())
-                }
                 ServiceError::BadRequest(_) => ServiceError::BadRequest(long.clone()),
                 ServiceError::NotFound(_) => ServiceError::NotFound(long.clone()),
                 ServiceError::ServiceUnavailable(_) => {
@@ -353,8 +315,6 @@ mod tests {
             assert!(e.is_refusal(), "{e}");
         }
         for e in [
-            ServiceError::InternalServerError(String::new()),
-            ServiceError::SerializationError(String::new()),
             ServiceError::NotConnected,
             ServiceError::ServiceUnavailable(String::new()),
             ServiceError::Timeout,
@@ -364,15 +324,46 @@ mod tests {
     }
 
     #[test]
-    fn mailbox_errors() {
-        assert!(matches!(
-            ServiceError::from(MailboxError::Closed),
-            ServiceError::InternalServerError(_)
-        ));
+    fn device_stopped_error() {
         assert_eq!(
-            ServiceError::NotFound("The Apple TV was removed or reconfigured".into()),
+            ServiceError::NotFound("The Apple TV was removed or changed.".into()),
             ServiceError::from_device_stopped(DeviceStopped)
         );
+    }
+
+    /// Each error keeps its kind and its text, short and on one line.
+    #[test]
+    fn command_errors() {
+        let long = format!("a\nb{}", "x".repeat(400));
+        let cut = error_text(long.clone());
+        assert!(cut.len() < long.len() && !cut.contains('\n'), "{cut}");
+        for e in ServiceError::iter() {
+            // No `_` arm, so a new variant must be added here.
+            let (e, expected) = match e {
+                ServiceError::BadRequest(_) => (
+                    ServiceError::BadRequest(long.clone()),
+                    CommandError::BadRequest(cut.clone()),
+                ),
+                ServiceError::NotFound(_) => (
+                    ServiceError::NotFound(long.clone()),
+                    CommandError::NotFound(cut.clone()),
+                ),
+                ServiceError::NotConnected => (
+                    ServiceError::NotConnected,
+                    CommandError::ServiceUnavailable("Apple TV is not connected".into()),
+                ),
+                ServiceError::ServiceUnavailable(_) => (
+                    ServiceError::ServiceUnavailable(long.clone()),
+                    CommandError::ServiceUnavailable(cut.clone()),
+                ),
+                ServiceError::Timeout => (ServiceError::Timeout, CommandError::Timeout),
+                ServiceError::NotSupported(_) => (
+                    ServiceError::NotSupported(long.clone()),
+                    CommandError::NotImplemented(cut.clone()),
+                ),
+            };
+            assert_eq!(expected, CommandError::from(e));
+        }
     }
 
     #[test]

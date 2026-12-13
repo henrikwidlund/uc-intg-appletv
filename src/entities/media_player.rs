@@ -15,10 +15,9 @@ use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::str::FromStr;
 use std::time::Duration;
-use uc_api::intg::AvailableIntgEntity;
 use uc_api::{
     MediaContentType, MediaPlayerAttribute as Attr, MediaPlayerCommand as Cmd,
-    MediaPlayerDeviceClass, MediaPlayerFeature as F, MediaPlayerOptionField, MediaPlayerRepeatMode,
+    MediaPlayerRepeatMode,
 };
 use ucr_integration::entity as lib;
 
@@ -60,52 +59,8 @@ pub enum SimpleCommand {
     PreviousChapter,
 }
 
-const FEATURES: &[F] = &[
-    F::OnOff,
-    F::Toggle,
-    F::PlayPause,
-    F::Stop,
-    F::Next,
-    F::Previous,
-    F::FastForward,
-    F::Rewind,
-    F::Seek,
-    F::Repeat,
-    F::Shuffle,
-    F::MediaDuration,
-    F::MediaPosition,
-    F::MediaTitle,
-    F::MediaArtist,
-    F::MediaAlbum,
-    F::MediaImageUrl,
-    F::MediaType,
-    F::Home,
-    F::Menu,
-    F::ContextMenu,
-    F::Guide,
-    F::DPad,
-    F::ChannelSwitcher,
-    F::SelectSource,
-    F::SelectSoundMode,
-    F::AudioTrack,
-    F::Subtitle,
-    F::PlayMedia,
-    F::BrowseMedia,
-];
-
-const VOLUME_FEATURES: &[F] = &[
-    F::Volume,
-    F::VolumeUpDown,
-    F::MuteToggle,
-    F::Mute,
-    F::Unmute,
-];
-
-/// Browse and play media ids are always stable: bit 0.
-const STABLE_ID_SUPPORT: u8 = 1;
-
-/// [`FEATURES`] and [`VOLUME_FEATURES`] as library features, in the same order.
-const TYPED_FEATURES: &[lib::MediaPlayerFeature] = {
+/// The features of the media player, the volume features last.
+const FEATURES: &[lib::MediaPlayerFeature] = {
     use lib::MediaPlayerFeature as T;
     &[
         T::OnOff,
@@ -146,43 +101,17 @@ const TYPED_FEATURES: &[lib::MediaPlayerFeature] = {
     ]
 };
 
-/// The media player entity of a device, for `ucr-integration`.
-#[cfg_attr(not(test), allow(dead_code))]
+/// The media player entity of a device.
 pub fn entity(cfg: &DeviceConfig) -> lib::Entity<lib::MediaPlayer> {
     use strum::VariantArray;
 
     let kind = EntityKind::MediaPlayer;
     lib::MediaPlayer::entity(kind.entity_id(&cfg.key), entity_name(&cfg.name, kind))
         .with_device_class(lib::MediaPlayerDeviceClass::Tv)
-        .with_features(TYPED_FEATURES.iter().copied())
+        .with_features(FEATURES.iter().copied())
         .with_simple_commands(SimpleCommand::VARIANTS.iter().map(AsRef::as_ref))
-        // Browse ids are always stable, see [`STABLE_ID_SUPPORT`]. Search is not offered.
+        // Browse and play media ids are always stable. Search is not offered.
         .with_stable_ids(lib::StableIds::Always, lib::StableIds::Never)
-}
-
-pub fn definition(mut entity: AvailableIntgEntity) -> AvailableIntgEntity {
-    use strum::VariantArray;
-
-    entity.device_class = Some(MediaPlayerDeviceClass::TV.as_ref().into());
-    entity.features = Some(
-        FEATURES
-            .iter()
-            .chain(VOLUME_FEATURES)
-            .map(|f| f.as_ref().to_string())
-            .collect(),
-    );
-    let simple: Vec<&str> = SimpleCommand::VARIANTS.iter().map(AsRef::as_ref).collect();
-    let mut options = Map::new();
-    options.insert(
-        MediaPlayerOptionField::SimpleCommands.as_ref().into(),
-        json!(simple),
-    );
-    options.insert(
-        MediaPlayerOptionField::StableIdSupport.as_ref().into(),
-        json!(STABLE_ID_SUPPORT),
-    );
-    entity.options = Some(options);
-    entity
 }
 
 /// Entity state of the media player.
@@ -301,8 +230,8 @@ fn position_attributes(
             duration.map_or(0, |d| d.round() as u64).into(),
         );
     }
-    // Without a time, the controller or the position pre-filter of the link sets the time of
-    // now when it sends the position, see [`position_text`].
+    // Without a time, the position pre-filter of the link sets the time of now when it sends
+    // the position, see [`position_text`].
     let at = at.and_then(cocoa_timestamp).map(position_text);
     set(
         out,
@@ -359,6 +288,7 @@ pub fn position_text(time: jiff::Timestamp) -> String {
 }
 
 /// [`position_text`] of now.
+#[cfg(test)]
 pub fn position_timestamp() -> String {
     position_text(jiff::Timestamp::now())
 }
@@ -366,7 +296,6 @@ pub fn position_timestamp() -> String {
 /// Typed update from the attributes of [`attributes`]. Unknown attributes and values that do not
 /// fit are left out, also a `null` volume, mute or position time: the library has no `null`
 /// for them. `None` if nothing is left.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn update(attrs: Map<String, Value>) -> Option<lib::MediaPlayerUpdate> {
     let mut update = lib::MediaPlayerUpdate::new();
     let mut any = false;
@@ -600,14 +529,21 @@ impl Action {
     }
 }
 
-/// Map a media player command to an action.
-pub fn command(cmd_id: &str, params: Option<&Map<String, Value>>) -> Result<Action, ServiceError> {
+/// Map the name of a media player command without parameters to an action: a simple command,
+/// or a command id of the Integration API. A command that needs a parameter gives "Missing
+/// parameter: {name}". The remote entity sends its commands by name.
+pub fn named(cmd_id: &str) -> Result<Action, ServiceError> {
     if let Ok(simple) = SimpleCommand::from_str(cmd_id) {
         return Ok(simple_command(simple));
     }
     let cmd = Cmd::from_str(cmd_id).map_err(|_| {
         ServiceError::BadRequest(format!("Unknown command: {}", RemoteText(cmd_id)))
     })?;
+    let missing = |name: &str| {
+        Err(ServiceError::BadRequest(format!(
+            "Missing parameter: {name}"
+        )))
+    };
     let action = match cmd {
         Cmd::On => Action::On,
         Cmd::Off => Action::Off,
@@ -618,44 +554,15 @@ pub fn command(cmd_id: &str, params: Option<&Map<String, Value>>) -> Result<Acti
         Cmd::Next => Action::Next,
         Cmd::FastForward => Action::FastForwardBegin,
         Cmd::Rewind => Action::RewindBegin,
-        Cmd::Seek => {
-            let position = param_f64(params, "media_position")?;
-            if position < 0.0 {
-                return Err(invalid_param("media_position"));
-            }
-            Action::Seek(position)
-        }
-        Cmd::Volume => {
-            let v = param_f64(params, "volume")?;
-            if !(0.0..=100.0).contains(&v) {
-                return Err(invalid_param("volume"));
-            }
-            Action::Volume(v.round() as u8)
-        }
+        Cmd::Seek => return missing("media_position"),
+        Cmd::Volume => return missing("volume"),
         Cmd::VolumeUp => Action::VolumeUp,
         Cmd::VolumeDown => Action::VolumeDown,
         Cmd::MuteToggle => Action::MuteToggle,
         Cmd::Mute => Action::Mute(true),
         Cmd::Unmute => Action::Mute(false),
-        Cmd::Repeat => {
-            let mode = MediaPlayerRepeatMode::from_str(param_str(params, "repeat")?)
-                .map_err(|_| invalid_param("repeat"))?;
-            Action::Repeat(match mode {
-                MediaPlayerRepeatMode::Off => RepeatMode::Off,
-                MediaPlayerRepeatMode::All => RepeatMode::All,
-                MediaPlayerRepeatMode::One => RepeatMode::One,
-            })
-        }
-        Cmd::Shuffle => {
-            let on = param(params, "shuffle")?
-                .as_bool()
-                .ok_or_else(|| invalid_param("shuffle"))?;
-            Action::Shuffle(if on {
-                ShuffleMode::Songs
-            } else {
-                ShuffleMode::Off
-            })
-        }
+        Cmd::Repeat => return missing("repeat"),
+        Cmd::Shuffle => return missing("shuffle"),
         Cmd::ChannelUp => Action::Press(Key::ChannelUp),
         Cmd::ChannelDown => Action::Press(Key::ChannelDown),
         Cmd::CursorUp => Action::Press(Key::Up),
@@ -669,19 +576,19 @@ pub fn command(cmd_id: &str, params: Option<&Map<String, Value>>) -> Result<Acti
         Cmd::ContextMenu => Action::ContextMenu,
         Cmd::Guide => Action::Press(Key::Guide),
         Cmd::Back => Action::Press(Key::Menu),
-        Cmd::SelectSource => Action::SelectSource(param_str(params, "source")?.into()),
-        Cmd::SelectSoundMode => Action::SelectSoundMode(param_str(params, "mode")?.into()),
+        Cmd::SelectSource => return missing("source"),
+        Cmd::SelectSoundMode => return missing("mode"),
         Cmd::AudioTrack => Action::CycleAudioTrack,
         Cmd::Subtitle => Action::CycleSubtitle,
-        Cmd::PlayMedia => Action::PlayMedia(param_str(params, "media_id")?.into()),
+        Cmd::PlayMedia => return missing("media_id"),
         _ => return Err(ServiceError::NotSupported(cmd_id.into())),
     };
     Ok(action)
 }
 
 /// Map a media player command of the library to an action. The library has checked the
-/// parameters.
-#[cfg_attr(not(test), allow(dead_code))]
+/// parameters. A simple command that this driver does not have is not supported (501), as the
+/// library answers an unknown command id.
 pub fn action(cmd: lib::MediaPlayerCommand) -> Result<Action, ServiceError> {
     use lib::MediaPlayerCommand as C;
     Ok(match cmd {
@@ -730,7 +637,7 @@ pub fn action(cmd: lib::MediaPlayerCommand) -> Result<Action, ServiceError> {
         C::Simple(name) => match SimpleCommand::from_str(&name) {
             Ok(simple) => simple_command(simple),
             Err(_) => {
-                return Err(ServiceError::BadRequest(format!(
+                return Err(ServiceError::NotSupported(format!(
                     "Unknown command: {}",
                     RemoteText(&name)
                 )));
@@ -743,7 +650,6 @@ pub fn action(cmd: lib::MediaPlayerCommand) -> Result<Action, ServiceError> {
 /// Name of a media player command of the library, for the log: the command id, or the name of
 /// a simple command. `"simple"` for a simple command that this driver does not have, `"digit"`
 /// for a digit above 9, and `"unknown"` for a command that this driver does not know.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn command_name(cmd: &lib::MediaPlayerCommand) -> &'static str {
     use lib::MediaPlayerCommand as C;
     let wire: &'static Cmd = match cmd {
@@ -837,44 +743,6 @@ const fn simple_command(cmd: SimpleCommand) -> Action {
         SimpleCommand::NextChapter => Action::NextChapter,
         SimpleCommand::PreviousChapter => Action::PreviousChapter,
     }
-}
-
-/// Value of a required parameter. The rule for all required command parameters: a parameter that
-/// is absent gives "Missing parameter: {name}". A parameter that is present with a wrong type or
-/// a bad value gives [`invalid_param`]. JSON `null` is present. An optional parameter with a bad
-/// value uses its default.
-pub fn param<'a>(
-    params: Option<&'a Map<String, Value>>,
-    name: &str,
-) -> Result<&'a Value, ServiceError> {
-    params
-        .and_then(|p| p.get(name))
-        .ok_or_else(|| ServiceError::BadRequest(format!("Missing parameter: {name}")))
-}
-
-/// Error "Invalid parameter: {name}", see [`param`].
-pub fn invalid_param(name: &str) -> ServiceError {
-    ServiceError::BadRequest(format!("Invalid parameter: {name}"))
-}
-
-/// Text parameter, see [`param`].
-pub fn param_str<'a>(
-    params: Option<&'a Map<String, Value>>,
-    name: &str,
-) -> Result<&'a str, ServiceError> {
-    param(params, name)?
-        .as_str()
-        .ok_or_else(|| invalid_param(name))
-}
-
-/// Number parameter, see [`param`]. `NaN` and infinite values are rejected.
-fn param_f64(params: Option<&Map<String, Value>>, name: &str) -> Result<f64, ServiceError> {
-    let value = param(params, name)?;
-    value
-        .as_f64()
-        .or_else(|| value.as_str().and_then(|s| s.trim().parse().ok()))
-        .filter(|v: &f64| v.is_finite())
-        .ok_or_else(|| invalid_param(name))
 }
 
 #[cfg(test)]
@@ -1094,7 +962,9 @@ mod tests {
     fn invalid_commands() {
         // The library gives an unknown command id as a simple command.
         assert_eq!(
-            Err(ServiceError::BadRequest("Unknown command: \"foo\"".into())),
+            Err(ServiceError::NotSupported(
+                "Unknown command: \"foo\"".into()
+            )),
             typed("foo", json!({}))
         );
         assert_eq!(
@@ -1105,21 +975,6 @@ mod tests {
             lib::CommandError::BadRequest("missing parameter: volume".into()),
             refused("volume", json!({}))
         );
-    }
-
-    /// Each command of the library gives the same action or error as the JSON command with the
-    /// same id and valid parameters.
-    #[test]
-    fn typed_commands_match_the_json_commands() {
-        use strum::{VariantArray, VariantNames};
-        let names = Cmd::VARIANTS
-            .iter()
-            .copied()
-            .chain(SimpleCommand::VARIANTS.iter().map(AsRef::as_ref));
-        let p = params(all_params());
-        for name in names {
-            assert_eq!(command(name, Some(&p)), typed(name, all_params()), "{name}");
-        }
     }
 
     /// The name of each command of the library is its command id, or the name of the simple
@@ -1189,81 +1044,21 @@ mod tests {
         );
     }
 
+    /// A command name maps to the same action as the command of the library. A command that
+    /// needs a parameter is missing it, an unknown name is a bad request.
     #[test]
-    fn json_map_commands() {
+    fn named_commands() {
+        use strum::{VariantArray, VariantNames};
+        assert_eq!(Ok(Action::Press(Key::Up)), named("cursor_up"));
+        assert_eq!(Ok(Action::Press(Key::Menu)), named("back"));
+        assert_eq!(Ok(Action::ControlCenter), named("menu"));
+        assert_eq!(Ok(Action::ContextMenu), named("context_menu"));
         assert_eq!(
-            Action::Press(Key::Up),
-            command("cursor_up", None).expect("ok")
+            Ok(Action::Hold(Key::PlayPause, Duration::from_secs(1))),
+            named("PLAY_PAUSE_HOLD")
         );
-        assert_eq!(Action::Press(Key::Menu), command("back", None).expect("ok"));
-        assert_eq!(Action::ControlCenter, command("menu", None).expect("ok"));
-        assert_eq!(
-            Action::ContextMenu,
-            command("context_menu", None).expect("ok")
-        );
-        assert_eq!(
-            Action::Hold(Key::PlayPause, Duration::from_secs(1)),
-            command("PLAY_PAUSE_HOLD", None).expect("ok")
-        );
-        assert!(command("TOP_MENU", None).is_err());
-        assert_eq!(
-            Action::FastForwardBegin,
-            command("fast_forward", None).expect("ok")
-        );
-        assert_eq!(
-            Action::Skip(false),
-            command("SKIP_BACKWARD", None).expect("ok")
-        );
-    }
-
-    #[test]
-    fn json_map_commands_with_params() {
-        let p = params(json!({ "volume": 42.4 }));
-        assert_eq!(Action::Volume(42), command("volume", Some(&p)).expect("ok"));
-        let p = params(json!({ "volume": "100" }));
-        assert_eq!(
-            Action::Volume(100),
-            command("volume", Some(&p)).expect("ok")
-        );
-        let p = params(json!({ "media_position": 61 }));
-        assert_eq!(Action::Seek(61.0), command("seek", Some(&p)).expect("ok"));
-        let p = params(json!({ "repeat": "ONE" }));
-        assert_eq!(
-            Action::Repeat(RepeatMode::One),
-            command("repeat", Some(&p)).expect("ok")
-        );
-        let p = params(json!({ "shuffle": true }));
-        assert_eq!(
-            Action::Shuffle(ShuffleMode::Songs),
-            command("shuffle", Some(&p)).expect("ok")
-        );
-        let p = params(json!({ "source": "Music" }));
-        assert_eq!(
-            Action::SelectSource("Music".into()),
-            command("select_source", Some(&p)).expect("ok")
-        );
-    }
-
-    #[test]
-    fn json_invalid_commands() {
-        assert!(matches!(
-            command("foo", None),
-            Err(ServiceError::BadRequest(_))
-        ));
-        assert!(matches!(
-            command("volume", None),
-            Err(ServiceError::BadRequest(_))
-        ));
-        assert!(matches!(
-            command("eject", None),
-            Err(ServiceError::NotSupported(_))
-        ));
-    }
-
-    #[test]
-    fn json_parameter_error_texts() {
-        let bad = |text: &str| Err(ServiceError::BadRequest(text.into()));
-        // An absent parameter is missing, with and without other parameters.
+        assert_eq!(Ok(Action::FastForwardBegin), named("fast_forward"));
+        assert_eq!(Ok(Action::Skip(false)), named("SKIP_BACKWARD"));
         for (cmd, name) in [
             ("seek", "media_position"),
             ("volume", "volume"),
@@ -1273,61 +1068,33 @@ mod tests {
             ("select_sound_mode", "mode"),
             ("play_media", "media_id"),
         ] {
-            let missing = bad(&format!("Missing parameter: {name}"));
-            assert_eq!(missing, command(cmd, None), "{cmd}");
-            let p = params(json!({ "other": 1 }));
-            assert_eq!(missing, command(cmd, Some(&p)), "{cmd}");
-            // JSON `null` is present, so it is invalid.
-            let p = params(json!({ name: null }));
             assert_eq!(
-                bad(&format!("Invalid parameter: {name}")),
-                command(cmd, Some(&p)),
+                Err(ServiceError::BadRequest(format!(
+                    "Missing parameter: {name}"
+                ))),
+                named(cmd),
                 "{cmd}"
             );
         }
-        // A wrong type or a bad value is invalid.
-        for (cmd, name, value) in [
-            ("seek", "media_position", json!(true)),
-            ("seek", "media_position", json!(-1)),
-            ("volume", "volume", json!("loud")),
-            ("volume", "volume", json!(101)),
-            ("repeat", "repeat", json!(1)),
-            ("repeat", "repeat", json!("SOME")),
-            ("shuffle", "shuffle", json!("true")),
-            ("select_source", "source", json!(1)),
-            ("select_sound_mode", "mode", json!(["a"])),
-            ("play_media", "media_id", json!({})),
-        ] {
-            let p = params(json!({ name: value }));
-            assert_eq!(
-                bad(&format!("Invalid parameter: {name}")),
-                command(cmd, Some(&p)),
-                "{cmd} {value}"
-            );
+        assert_eq!(
+            Err(ServiceError::BadRequest(
+                "Unknown command: \"TOP_MENU\"".into()
+            )),
+            named("TOP_MENU")
+        );
+        assert_eq!(
+            Err(ServiceError::NotSupported("eject".into())),
+            named("eject")
+        );
+        // Each command without parameters gives the action of the library command.
+        let names = Cmd::VARIANTS
+            .iter()
+            .copied()
+            .chain(SimpleCommand::VARIANTS.iter().map(AsRef::as_ref));
+        for name in names {
+            let Ok(action) = named(name) else { continue };
+            assert_eq!(Ok(action), typed(name, json!({})), "{name}");
         }
-    }
-
-    #[test]
-    fn json_invalid_numbers() {
-        for (cmd, p) in [
-            ("volume", json!({ "volume": 150 })),
-            ("volume", json!({ "volume": -1 })),
-            ("volume", json!({ "volume": "NaN" })),
-            ("volume", json!({ "volume": "inf" })),
-            ("seek", json!({ "media_position": -5 })),
-            ("seek", json!({ "media_position": "NaN" })),
-            ("seek", json!({ "media_position": "-inf" })),
-        ] {
-            assert!(
-                matches!(
-                    command(cmd, Some(&params(p.clone()))),
-                    Err(ServiceError::BadRequest(_))
-                ),
-                "{cmd} {p}"
-            );
-        }
-        let p = params(json!({ "media_position": 0 }));
-        assert_eq!(Action::Seek(0.0), command("seek", Some(&p)).expect("ok"));
     }
 
     #[test]

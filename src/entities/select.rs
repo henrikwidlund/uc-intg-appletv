@@ -5,17 +5,15 @@
 
 use crate::config_store::DeviceConfig;
 use crate::device::state::{Dirty, Snapshot};
-use crate::entities::media_player::{SelectOp, current_app, param_str};
+use crate::entities::media_player::{SelectOp, current_app};
 use crate::entities::{EntityKind, SelectKind, entity_name, texts};
 use crate::errors::ServiceError;
-use crate::logging::RemoteText;
 use ratv::mrp::{
     LanguageOption, QueueItem, RepeatMode, ShuffleMode, SubtitleState, language_index, same_rate,
     subtitle_state,
 };
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
-use std::str::FromStr;
 use uc_api::SelectCommand;
 use ucr_integration::entity as lib;
 
@@ -191,39 +189,13 @@ pub fn current(s: &Snapshot, kind: SelectKind, now: f64) -> Option<Cow<'_, str>>
     }
 }
 
-/// Map a select command.
-pub fn command(
-    cmd_id: &str,
-    params: Option<&Map<String, Value>>,
-) -> Result<SelectOp, ServiceError> {
-    let cmd = SelectCommand::from_str(cmd_id).map_err(|_| {
-        ServiceError::BadRequest(format!("Unknown command: {}", RemoteText(cmd_id)))
-    })?;
-    // Optional: `true` if it is absent or has a bad value.
-    let cycle = || {
-        params
-            .and_then(|p| p.get("cycle"))
-            .and_then(Value::as_bool)
-            .unwrap_or(true)
-    };
-    Ok(match cmd {
-        SelectCommand::SelectOption => SelectOp::Option(param_str(params, "option")?.into()),
-        SelectCommand::SelectFirst => SelectOp::First,
-        SelectCommand::SelectLast => SelectOp::Last,
-        SelectCommand::SelectNext => SelectOp::Next { cycle: cycle() },
-        SelectCommand::SelectPrevious => SelectOp::Previous { cycle: cycle() },
-    })
-}
-
-/// The select entity `kind` of a device, for `ucr-integration`.
-#[cfg_attr(not(test), allow(dead_code))]
+/// The select entity `kind` of a device.
 pub fn entity(cfg: &DeviceConfig, kind: SelectKind) -> lib::Entity<lib::Select> {
     let kind = EntityKind::Select(kind);
     lib::Select::entity(kind.entity_id(&cfg.key), entity_name(&cfg.name, kind))
 }
 
 /// Map a select command of the library. The library has checked the parameters.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn op(cmd: lib::SelectCommand) -> Result<SelectOp, ServiceError> {
     use lib::SelectCommand as C;
     Ok(match cmd {
@@ -238,7 +210,6 @@ pub fn op(cmd: lib::SelectCommand) -> Result<SelectOp, ServiceError> {
 
 /// Name of a select command of the library, for the log: the command id. `"unknown"` for a
 /// command that this driver does not know.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn command_name(cmd: &lib::SelectCommand) -> &'static str {
     use lib::SelectCommand as C;
     let wire: &'static SelectCommand = match cmd {
@@ -254,7 +225,6 @@ pub fn command_name(cmd: &lib::SelectCommand) -> &'static str {
 
 /// Typed update from the attributes of [`attributes`]. Unknown attributes and values that do not
 /// fit are left out. `None` if nothing is left.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn update(attrs: Map<String, Value>) -> Option<lib::SelectUpdate> {
     use lib::SelectState as S;
     let mut update = lib::SelectUpdate::new();
@@ -1046,75 +1016,16 @@ mod tests {
         assert_eq!(Ok(SelectOp::Last), typed("select_last", json!({})));
     }
 
-    /// Each command of the library gives the same operation as the JSON command with the same
-    /// id and parameters, and its name is the command id.
+    /// Each select command of the Integration API is taken, and its name is the command id.
     #[test]
-    fn typed_commands_match_the_json_commands() {
+    fn each_command_is_taken_with_its_name() {
         use strum::VariantNames;
         let params = json!({ "option": "b", "cycle": false });
-        let map = params.as_object().cloned();
         for name in SelectCommand::VARIANTS {
             let cmd = library(name, params.clone()).expect("the library takes the command");
             assert_eq!(*name, command_name(&cmd));
-            assert_eq!(command(name, map.as_ref()), op(cmd), "{name}");
+            assert!(op(cmd).is_ok(), "{name}");
         }
-    }
-
-    #[test]
-    fn json_option_parameter_errors() {
-        let bad = |text: &str| Err(ServiceError::BadRequest(text.into()));
-        assert_eq!(
-            bad("Missing parameter: option"),
-            command("select_option", None)
-        );
-        let p = json!({}).as_object().cloned();
-        assert_eq!(
-            bad("Missing parameter: option"),
-            command("select_option", p.as_ref())
-        );
-        for value in [json!(null), json!(1), json!(["a"])] {
-            let p = json!({ "option": value }).as_object().cloned();
-            assert_eq!(
-                bad("Invalid parameter: option"),
-                command("select_option", p.as_ref()),
-                "{value}"
-            );
-        }
-    }
-
-    #[test]
-    fn json_bad_cycle_parameter_uses_its_default() {
-        for value in [json!("no"), json!(null), json!(0)] {
-            let p = json!({ "cycle": value }).as_object().cloned();
-            assert_eq!(
-                Ok(SelectOp::Next { cycle: true }),
-                command("select_next", p.as_ref()),
-                "{value}"
-            );
-            assert_eq!(
-                Ok(SelectOp::Previous { cycle: true }),
-                command("select_previous", p.as_ref()),
-                "{value}"
-            );
-        }
-    }
-
-    #[test]
-    fn json_select_commands() {
-        let p = json!({ "option": "b" }).as_object().cloned();
-        assert_eq!(
-            SelectOp::Option("b".into()),
-            command("select_option", p.as_ref()).expect("ok")
-        );
-        let p = json!({ "cycle": false }).as_object().cloned();
-        assert_eq!(
-            SelectOp::Next { cycle: false },
-            command("select_next", p.as_ref()).expect("ok")
-        );
-        assert_eq!(
-            SelectOp::Previous { cycle: true },
-            command("select_previous", None).expect("ok")
-        );
     }
 
     #[test]

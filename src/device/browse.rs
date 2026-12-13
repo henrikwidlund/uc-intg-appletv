@@ -6,9 +6,7 @@
 use crate::device::state::Snapshot;
 use crate::errors::ServiceError;
 use crate::logging::RemoteText;
-use uc_api::intg::ws::BrowseMediaResponseMsgData;
-use uc_api::model::{Pagination, Paging};
-use uc_api::{BrowseMediaItem, MediaClass};
+use ucr_integration::media::{BrowseResult, MediaItem, Paging};
 
 /// Media id prefix of an app. The rest is the bundle id.
 pub const APP_PREFIX: &str = "app:";
@@ -19,31 +17,35 @@ const ROOT: &str = "root";
 const APPS: &str = "apps";
 const UP_NEXT: &str = "up_next";
 
-/// Largest page size: the upper limit of the Remote API.
-const MAX_LIMIT: u32 = 100;
-
-/// Browse one level. A page below 1 counts as page 1. The page size is kept in 1 to
-/// [`MAX_LIMIT`].
+/// Browse one level: the item `media_id` with the items of the page that `paging` asks for, and
+/// the number of its items. No `media_id`, or an empty one, is the top level. The library checks
+/// the paging: the page is 1 or more, the limit is 1 to 100.
 pub fn browse(
     s: &Snapshot,
     media_id: Option<&str>,
-    paging: &Paging,
-) -> Result<BrowseMediaResponseMsgData, ServiceError> {
-    // `Paging::offset` is not used: it wraps for page 0, and without a limit it counts 1 item
-    // for each page.
-    let page = paging.page().max(1);
-    let page_size = paging.limit().clamp(1, MAX_LIMIT);
-    let limit = page_size as usize;
-    let offset = ((page - 1) as usize).saturating_mul(limit);
-    let (mut root, count, items) = match media_id.unwrap_or(ROOT) {
+    paging: Paging,
+) -> Result<BrowseResult, ServiceError> {
+    let (media, total) = page(s, media_id, paging)?;
+    Ok(BrowseResult::new(media).total(total))
+}
+
+/// The item of [`browse`] with the items of the page, and the number of its items.
+fn page(
+    s: &Snapshot,
+    media_id: Option<&str>,
+    paging: Paging,
+) -> Result<(MediaItem, u32), ServiceError> {
+    let offset = paging.offset();
+    let limit = paging.limit as usize;
+    let (root, count, items): (MediaItem, usize, Vec<MediaItem>) = match media_id.unwrap_or(ROOT) {
         ROOT | "" => {
             let items = [
-                directory(APPS, "Apps", MediaClass::App),
-                directory(UP_NEXT, "Up Next", MediaClass::Playlist),
+                directory(APPS, "Apps", "app"),
+                directory(UP_NEXT, "Up Next", "playlist"),
             ];
             let count = items.len();
             (
-                directory(ROOT, "Apple TV", MediaClass::Directory),
+                directory(ROOT, "Apple TV", "directory"),
                 count,
                 items.into_iter().skip(offset).take(limit).collect(),
             )
@@ -54,20 +56,13 @@ pub fn browse(
                 .iter()
                 .skip(offset)
                 .take(limit)
-                .map(|a| BrowseMediaItem {
-                    can_play: Some(true),
-                    ..item(
-                        format!("{APP_PREFIX}{}", a.bundle_id),
-                        a.name.clone(),
-                        MediaClass::App,
-                    )
+                .map(|a| {
+                    MediaItem::new(format!("{APP_PREFIX}{}", a.bundle_id), a.name.as_str())
+                        .media_class("app")
+                        .playable()
                 })
                 .collect();
-            (
-                directory(APPS, "Apps", MediaClass::App),
-                s.apps.len(),
-                items,
-            )
+            (directory(APPS, "Apps", "app"), s.apps.len(), items)
         }
         UP_NEXT => {
             let playable = s.up_next.iter().filter_map(|q| Some((q.id.as_deref()?, q)));
@@ -75,25 +70,22 @@ pub fn browse(
             let items = playable
                 .skip(offset)
                 .take(limit)
-                .map(|(id, q)| BrowseMediaItem {
-                    artist: q.artist.clone().filter(|a| !a.is_empty()),
-                    duration: q.duration.map(|d| d.max(0.0).round() as u32),
-                    can_play: Some(true),
-                    ..item(
-                        format!("{QUEUE_PREFIX}{id}"),
-                        q.title
-                            .clone()
-                            .filter(|t| !t.is_empty())
-                            .unwrap_or_else(|| "Unknown".into()),
-                        MediaClass::Track,
-                    )
+                .map(|(id, q)| {
+                    let title = q.title.as_deref().filter(|t| !t.is_empty());
+                    let mut item =
+                        MediaItem::new(format!("{QUEUE_PREFIX}{id}"), title.unwrap_or("Unknown"))
+                            .media_class("track")
+                            .playable();
+                    if let Some(artist) = q.artist.as_deref().filter(|a| !a.is_empty()) {
+                        item = item.artist(artist);
+                    }
+                    if let Some(duration) = q.duration {
+                        item = item.duration(duration.max(0.0).round() as u32);
+                    }
+                    item
                 })
                 .collect();
-            (
-                directory(UP_NEXT, "Up Next", MediaClass::Playlist),
-                count,
-                items,
-            )
+            (directory(UP_NEXT, "Up Next", "playlist"), count, items)
         }
         other => {
             return Err(ServiceError::NotFound(format!(
@@ -102,36 +94,12 @@ pub fn browse(
             )));
         }
     };
-    root.items = Some(items);
-    Ok(BrowseMediaResponseMsgData {
-        media: Some(root),
-        pagination: Pagination::new(count as u32, page_size, page),
-    })
+    Ok((root.items(items), u32::try_from(count).unwrap_or(u32::MAX)))
 }
 
-fn directory(id: &str, title: &str, class: MediaClass) -> BrowseMediaItem {
-    BrowseMediaItem {
-        can_browse: Some(true),
-        ..item(id.into(), title.into(), class)
-    }
-}
-
-const fn item(media_id: String, title: String, class: MediaClass) -> BrowseMediaItem {
-    BrowseMediaItem {
-        media_id,
-        title,
-        subtitle: None,
-        artist: None,
-        album: None,
-        media_class: Some(class),
-        media_type: None,
-        can_browse: None,
-        can_play: None,
-        can_search: None,
-        thumbnail: None,
-        duration: None,
-        items: None,
-    }
+/// An item that can be browsed.
+fn directory(id: &str, title: &str, class: &str) -> MediaItem {
+    MediaItem::new(id, title).media_class(class).browsable()
 }
 
 #[cfg(test)]
@@ -139,63 +107,98 @@ mod tests {
     use super::*;
     use crate::device::state::AppInfo;
     use ratv::mrp::QueueItem;
+    use serde_json::{Value, json};
 
-    #[test]
-    fn browse_root_and_apps() {
-        let s = Snapshot {
-            apps: (0..15)
+    /// The item of a page as JSON, with the number of items.
+    fn page_json(s: &Snapshot, media_id: Option<&str>, paging: Paging) -> (Value, u32) {
+        let (media, total) = page(s, media_id, paging).expect("ok");
+        (serde_json::to_value(media).expect("json"), total)
+    }
+
+    /// The ids of the items of a page.
+    fn ids(media: &Value) -> Vec<&str> {
+        media["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|i| i["media_id"].as_str().expect("id"))
+            .collect()
+    }
+
+    fn apps(n: usize) -> Snapshot {
+        Snapshot {
+            apps: (0..n)
                 .map(|i| AppInfo {
                     bundle_id: format!("id{i}"),
                     name: format!("App {i}"),
                 })
                 .collect(),
             ..Snapshot::default()
-        };
-        let root = browse(&s, None, &Paging::default()).expect("ok");
-        assert_eq!(2, root.media.expect("media").items.expect("items").len());
-
-        let page = browse(&s, Some(APPS), &Paging::new(2, 10)).expect("ok");
-        let items = page.media.expect("media").items.expect("items");
-        assert_eq!(5, items.len());
-        assert_eq!("app:id10", items[0].media_id);
-        assert_eq!(Some(15), page.pagination.count);
-        assert!(browse(&s, Some("x"), &Paging::default()).is_err());
+        }
     }
 
     #[test]
+    fn browse_root_and_apps() {
+        let s = apps(15);
+        let (root, total) = page_json(&s, None, Paging::default());
+        assert_eq!(2, total);
+        assert_eq!(
+            json!({
+                "media_id": "root",
+                "title": "Apple TV",
+                "media_class": "directory",
+                "can_browse": true,
+                "items": [
+                    { "media_id": "apps", "title": "Apps", "media_class": "app", "can_browse": true },
+                    {
+                        "media_id": "up_next",
+                        "title": "Up Next",
+                        "media_class": "playlist",
+                        "can_browse": true
+                    },
+                ],
+            }),
+            root
+        );
+        assert_eq!(root, page_json(&s, Some(""), Paging::default()).0);
+
+        let (apps, total) = page_json(&s, Some(APPS), Paging::new(2, 10));
+        assert_eq!(15, total);
+        assert_eq!(
+            vec!["app:id10", "app:id11", "app:id12", "app:id13", "app:id14"],
+            ids(&apps)
+        );
+        assert_eq!(
+            json!({ "media_id": "app:id10", "title": "App 10", "media_class": "app", "can_play": true }),
+            apps["items"][0]
+        );
+        assert!(matches!(
+            browse(&s, Some("x"), Paging::default()),
+            Err(ServiceError::NotFound(_))
+        ));
+    }
+
+    /// The page and limit that the library gives: the page starts at its offset, a page after
+    /// the last one is empty, and the total is the number of all items.
+    #[test]
     fn paging_edges() {
-        let s = Snapshot {
-            apps: (0..150)
-                .map(|i| AppInfo {
-                    bundle_id: format!("id{i}"),
-                    name: format!("App {i}"),
-                })
-                .collect(),
-            ..Snapshot::default()
-        };
-        // Page and limit, then the first id, the item count, and the limit and page of the
-        // answer.
-        for (page, limit, first, len, out_limit, out_page) in [
-            // Without a limit, a page has 10 items.
-            (Some(2), None, Some("app:id10"), 10, 10, 2),
-            (None, None, Some("app:id0"), 10, 10, 1),
-            // Page 0 counts as page 1.
-            (Some(0), Some(10), Some("app:id0"), 10, 10, 1),
-            // The limit is kept in 1 to 100.
-            (Some(1), Some(0), Some("app:id0"), 1, 1, 1),
-            (Some(2), Some(u32::MAX), Some("app:id100"), 50, 100, 2),
-            // A page after the last one is empty.
-            (Some(u32::MAX), Some(u32::MAX), None, 0, 100, u32::MAX),
-            (Some(16), Some(10), None, 0, 10, 16),
+        let s = apps(150);
+        // Page and limit, then the first id and the item count.
+        for (page, limit, first, len) in [
+            (1, 10, Some("app:id0"), 10),
+            (2, 10, Some("app:id10"), 10),
+            (1, 1, Some("app:id0"), 1),
+            (2, 100, Some("app:id100"), 50),
+            (15, 10, Some("app:id140"), 10),
+            (16, 10, None, 0),
+            (u32::MAX, 100, None, 0),
         ] {
-            let what = format!("page {page:?}, limit {limit:?}");
-            let answer = browse(&s, Some(APPS), &Paging::new(page, limit)).expect("ok");
-            let items = answer.media.expect("media").items.expect("items");
-            assert_eq!(len, items.len(), "{what}");
-            assert_eq!(first, items.first().map(|i| i.media_id.as_str()), "{what}");
-            assert_eq!(Some(150), answer.pagination.count, "{what}");
-            assert_eq!(out_limit, answer.pagination.limit, "{what}");
-            assert_eq!(out_page, answer.pagination.page, "{what}");
+            let what = format!("page {page}, limit {limit}");
+            let (media, total) = page_json(&s, Some(APPS), Paging::new(page, limit));
+            let ids = ids(&media);
+            assert_eq!(len, ids.len(), "{what}");
+            assert_eq!(first, ids.first().copied(), "{what}");
+            assert_eq!(150, total, "{what}");
         }
     }
 
@@ -204,43 +207,68 @@ mod tests {
         let mut a = QueueItem::default();
         a.id = Some("1".into());
         a.title = Some("Song".into());
+        a.artist = Some("Band".into());
+        a.duration = Some(61.6);
+        let mut b = QueueItem::default();
+        b.id = Some("2".into());
+        b.artist = Some(String::new());
+        b.duration = Some(-1.0);
         let s = Snapshot {
-            up_next: vec![QueueItem::default(), a],
+            up_next: vec![QueueItem::default(), a, b],
             ..Snapshot::default()
         };
-        let page = browse(&s, Some(UP_NEXT), &Paging::default()).expect("ok");
-        let items = page.media.expect("media").items.expect("items");
-        assert_eq!(1, items.len());
-        assert_eq!("queue:1", items[0].media_id);
+        let (media, total) = page_json(&s, Some(UP_NEXT), Paging::default());
+        assert_eq!(2, total);
+        assert_eq!(
+            json!([
+                {
+                    "media_id": "queue:1",
+                    "title": "Song",
+                    "artist": "Band",
+                    "media_class": "track",
+                    "can_play": true,
+                    "duration": 62
+                },
+                {
+                    "media_id": "queue:2",
+                    "title": "Unknown",
+                    "media_class": "track",
+                    "can_play": true,
+                    "duration": 0
+                },
+            ]),
+            media["items"]
+        );
     }
 
     // The `#[proptest]` macro writes paths that the lint finds too long.
     #[allow(unused_qualifications)]
     mod props {
-        use super::super::{APPS, MAX_LIMIT, ROOT, UP_NEXT, browse};
+        use super::super::{APPS, ROOT, UP_NEXT, page};
         use crate::device::state::{AppInfo, Snapshot};
         use proptest::prelude::*;
         use ratv::mrp::QueueItem;
         use test_strategy::proptest;
-        use uc_api::model::Paging;
+        use ucr_integration::media::Paging;
 
-        /// A page or a limit: none, small values, the edge values, or any value.
-        fn number() -> impl Strategy<Value = Option<u32>> {
-            prop_oneof![
-                Just(None),
-                (0u32..5).prop_map(Some),
-                Just(Some(MAX_LIMIT)),
-                Just(Some(u32::MAX)),
-                any::<u32>().prop_map(Some),
-            ]
+        /// A page: small values, the largest value, or any value. Page 0, which the library
+        /// refuses, checks that there is no panic.
+        fn page_number() -> impl Strategy<Value = u32> {
+            prop_oneof![0u32..5, Just(u32::MAX), any::<u32>()]
         }
 
-        /// Any page and limit on each level: no panic, the page and the limit of the answer are
-        /// in their ranges, and the answer has the items of that page.
+        /// A limit: the library gives 1 to 100. 0 and the largest value, which the library does
+        /// not give, check that there is no panic.
+        fn limit() -> impl Strategy<Value = u32> {
+            prop_oneof![0u32..5, Just(100), 1u32..=100, Just(u32::MAX)]
+        }
+
+        /// Any page and limit, on each level: no panic, the total is the number of all items, and
+        /// the answer has the number of items of that page.
         #[proptest]
         fn paging_never_panics(
-            #[strategy(number())] page: Option<u32>,
-            #[strategy(number())] limit: Option<u32>,
+            #[strategy(page_number())] number: u32,
+            #[strategy(limit())] limit: u32,
             #[strategy(0usize..130)] apps: usize,
             #[strategy(0usize..130)] queue: usize,
             #[strategy(prop::sample::select(&[ROOT, APPS, UP_NEXT][..]))] level: &'static str,
@@ -266,16 +294,12 @@ mod tests {
                 APPS => apps,
                 _ => queue,
             };
-            let answer = browse(&s, Some(level), &Paging::new(page, limit)).expect("ok");
-            let items = answer.media.expect("media").items.expect("items");
-            let p = answer.pagination;
-            prop_assert!((1..=MAX_LIMIT).contains(&p.limit));
-            prop_assert!(p.page >= 1);
-            prop_assert_eq!(Some(count as u32), p.count);
-            let offset = (u64::from(p.page) - 1) * u64::from(p.limit);
-            let expected = (count as u64)
-                .saturating_sub(offset)
-                .min(u64::from(p.limit));
+            let (media, total) = page(&s, Some(level), Paging::new(number, limit)).expect("ok");
+            prop_assert_eq!(count as u32, total);
+            let media = serde_json::to_value(media).expect("json");
+            let items = media["items"].as_array().expect("items");
+            let offset = u64::from(number.saturating_sub(1)) * u64::from(limit);
+            let expected = (count as u64).saturating_sub(offset).min(u64::from(limit));
             prop_assert_eq!(expected, items.len() as u64);
         }
     }

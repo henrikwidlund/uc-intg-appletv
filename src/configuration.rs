@@ -3,55 +3,37 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! Driver settings from environment variables and the compiled-in driver metadata.
+//!
+//! `ucr-integration` reads the variables of the Integration API itself: the interface and port to
+//! listen on, message tracing, mDNS and the setup timeout.
 
 use crate::{APP_VERSION, built_info};
-use serde::de::value::{self, StrDeserializer};
 use std::env;
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
-use std::time::Duration;
-use uc_api::intg::IntegrationDriverUpdate;
+use ucr_integration::DriverMetadata;
 
-/// Environment variable for the driver setup flow timeout in seconds. `0` disables the timeout.
-pub const ENV_SETUP_TIMEOUT: &str = "UC_SETUP_TIMEOUT";
-/// Default driver setup flow timeout in seconds. The Remote aborts a setup itself, so this is
-/// only a fallback.
-pub const DEF_SETUP_TIMEOUT_SEC: u64 = 3600;
 /// Environment variable for the configuration directory. The Remote sets it.
 const ENV_CONFIG_HOME: &str = "UC_CONFIG_HOME";
-/// Environment variable for the network interface to listen on.
+/// Environment variable for the network interface to listen on. `ucr-integration` reads it too.
 const ENV_INTERFACE: &str = "UC_INTEGRATION_INTERFACE";
-/// Environment variable for the HTTP port to listen on.
-pub const ENV_HTTP_PORT: &str = "UC_INTEGRATION_HTTP_PORT";
 /// Environment variable for the port of the artwork listener. Without it, the system picks a free
 /// port.
 pub const ENV_ARTWORK_PORT: &str = "UC_ARTWORK_PORT";
-/// Environment variable to disable mDNS service publishing. Not needed on the Remote.
-pub const ENV_DISABLE_MDNS_PUBLISH: &str = "UC_DISABLE_MDNS_PUBLISH";
-/// Environment variable for Integration-API tracing of text messages: `all`, `in` or `out`.
-///
-/// **Attention:** only for debugging. Messages can contain personal data. PINs and backups are
-/// hidden.
-pub const ENV_API_MSG_TRACING: &str = "UC_API_MSG_TRACING";
 /// Environment variable for the client name shown on the Apple TV.
 pub const ENV_CLIENT_NAME: &str = "UC_CLIENT_NAME";
-
-const DEF_INTERFACE: &str = "0.0.0.0";
-pub const DEF_HTTP_PORT: u16 = 9090;
+/// Environment variable that turns off the mDNS advertisement. `ucr-integration` reads it.
+const ENV_DISABLE_MDNS: &str = "UC_DISABLE_MDNS_PUBLISH";
 
 /// Compiled-in driver metadata in JSON format.
-pub(crate) const DRIVER_METADATA: &str = include_str!("../resources/driver.json");
+const DRIVER_METADATA: &str = include_str!("../resources/driver.json");
 
 /// Driver settings.
 #[derive(Debug, Clone)]
 pub struct Settings {
-    /// Interface address to listen on.
+    /// Interface address to listen on, from `UC_INTEGRATION_INTERFACE`. Empty when not set.
     pub interface: String,
-    /// HTTP port for the WebSocket server.
-    pub http_port: u16,
-    /// `UC_INTEGRATION_HTTP_PORT` is not a port number, so the default port is used.
-    pub http_port_invalid: bool,
     /// Directory for the configuration files.
     pub config_home: PathBuf,
     /// Name shown on the Apple TV for pairing and connections.
@@ -59,33 +41,13 @@ pub struct Settings {
     /// Control characters were removed from `UC_CLIENT_NAME`. White space at the ends does not
     /// count.
     pub client_name_changed: bool,
-    /// WebSocket heartbeat settings.
-    pub heartbeat: HeartbeatSettings,
-}
-
-/// WebSocket heartbeat settings for sending ping frames.
-#[derive(Debug, Clone, Copy)]
-pub struct HeartbeatSettings {
-    /// How often ping frames are sent.
-    pub interval: Duration,
-    /// Time without client activity before the connection is closed.
-    pub timeout: Duration,
-}
-
-impl Default for HeartbeatSettings {
-    fn default() -> Self {
-        Self {
-            interval: Duration::from_secs(20),
-            timeout: Duration::from_secs(40),
-        }
-    }
+    /// `UC_DISABLE_MDNS_PUBLISH` turns off the mDNS advertisement.
+    pub mdns_disabled: bool,
 }
 
 impl Settings {
     /// Read the settings from the environment.
     pub fn from_env() -> Self {
-        let env_port = env::var(ENV_HTTP_PORT).ok();
-        let (http_port, http_port_invalid) = env_http_port(env_port.as_deref());
         let env_name = env::var(ENV_CLIENT_NAME).ok();
         let (client_name, client_name_changed) = env_client_name(env_name.as_deref());
         let client_name = client_name
@@ -97,31 +59,38 @@ impl Settings {
             .unwrap_or_else(|| "Remote".into());
 
         Self {
-            interface: env::var(ENV_INTERFACE).unwrap_or_else(|_| DEF_INTERFACE.into()),
-            http_port,
-            http_port_invalid,
+            interface: env::var(ENV_INTERFACE).unwrap_or_default(),
             config_home: env::var_os(ENV_CONFIG_HOME)
                 .map_or_else(|| PathBuf::from("."), PathBuf::from),
             client_name,
             client_name_changed,
-            heartbeat: HeartbeatSettings::default(),
+            mdns_disabled: mdns_disabled(env::var(ENV_DISABLE_MDNS).ok().as_deref()),
         }
     }
 
     /// [`Self::interface`] as an IP address, see [`parse_interface`].
-    pub fn interface_ip(&self) -> Option<IpAddr> {
+    pub fn interface_ip(&self) -> io::Result<IpAddr> {
         parse_interface(&self.interface)
     }
 }
 
-/// `interface` as an IP address. An IPv6 address can be written with brackets: `[::]`. `None` if
-/// it is not an IP address.
-fn parse_interface(interface: &str) -> Option<IpAddr> {
-    interface
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .parse()
-        .ok()
+/// `interface` as an IP address, with the rule of `ucr-integration`: empty gives all IPv4
+/// addresses, a value that is not an IP address is an error.
+fn parse_interface(interface: &str) -> io::Result<IpAddr> {
+    if interface.is_empty() {
+        return Ok(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    }
+    interface.parse().map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Invalid {ENV_INTERFACE} value {interface:?}: {e}"),
+        )
+    })
+}
+
+/// `true` or `1` turns off the mDNS advertisement, with the rule of `ucr-integration`.
+fn mdns_disabled(value: Option<&str>) -> bool {
+    matches!(value, Some("true" | "1"))
 }
 
 /// The port of the artwork listener from `UC_ARTWORK_PORT`. Not set or empty gives `0`: the
@@ -141,19 +110,6 @@ fn artwork_port_from(value: Option<&str>) -> io::Result<u16> {
             format!("Invalid {ENV_ARTWORK_PORT} value {value:?}: {e}"),
         )
     })
-}
-
-/// The port from the value of `UC_INTEGRATION_HTTP_PORT`, and `true` if the value is not a port
-/// number. Then the port is [`DEF_HTTP_PORT`]. White space at the ends does not count. No value
-/// or an empty value gives the default port and `false`. Port `0` is kept: the system then
-/// chooses a free port.
-fn env_http_port(value: Option<&str>) -> (u16, bool) {
-    let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else {
-        return (DEF_HTTP_PORT, false);
-    };
-    value
-        .parse()
-        .map_or((DEF_HTTP_PORT, true), |port| (port, false))
 }
 
 /// `name` without control characters and without spaces at the ends. `None` if nothing is left.
@@ -179,32 +135,25 @@ fn env_client_name(value: Option<&str>) -> (Option<String>, bool) {
     (name, changed)
 }
 
-/// Get the driver metadata from the compiled-in `driver.json`.
-pub fn get_driver_metadata() -> Result<IntegrationDriverUpdate, io::Error> {
-    let mut driver: IntegrationDriverUpdate =
-        serde_json::from_str(DRIVER_METADATA).map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("Invalid driver.json: {e}"),
-            )
-        })?;
-
-    driver.token = None;
-    driver.version = Some(APP_VERSION.to_string());
+/// The driver metadata from the compiled-in `driver.json`, with the version of this build and the
+/// release date of a release build.
+pub fn driver_metadata() -> Result<DriverMetadata, ucr_integration::Error> {
+    let metadata = DriverMetadata::from_json(DRIVER_METADATA)?.with_version(APP_VERSION);
     // Set by the release build.
-    if let Some(date) = built_info::RELEASE_DATE {
-        // Parsed by the date type of `uc_api`, so the driver does not name it.
-        let date = serde::Deserialize::deserialize(StrDeserializer::<value::Error>::new(date))
-            .map_err(|e| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("Invalid UC_RELEASE_DATE {date}: {e}"),
-                )
-            })?;
-        driver.release_date = Some(date);
-    }
+    let Some(date) = built_info::RELEASE_DATE else {
+        return Ok(metadata);
+    };
+    release_date(date).map(|date| metadata.with_release_date(date))
+}
 
-    Ok(driver)
+/// `date` if it is a date of the form `YYYY-MM-DD`.
+fn release_date(date: &str) -> Result<&str, ucr_integration::Error> {
+    match date.parse::<jiff::civil::Date>() {
+        Ok(_) if date.len() == "YYYY-MM-DD".len() => Ok(date),
+        _ => Err(ucr_integration::Error::InvalidMetadata(format!(
+            "Invalid UC_RELEASE_DATE {date:?}"
+        ))),
+    }
 }
 
 #[cfg(test)]
@@ -247,25 +196,6 @@ mod tests {
     }
 
     #[test]
-    fn env_http_port_flags_invalid_values() {
-        for (value, port, invalid) in [
-            (None, DEF_HTTP_PORT, false),
-            (Some(""), DEF_HTTP_PORT, false),
-            (Some("  "), DEF_HTTP_PORT, false),
-            (Some("8080"), 8080, false),
-            (Some(" 8080\n"), 8080, false),
-            (Some("0"), 0, false),
-            (Some("65535"), 65535, false),
-            (Some("65536"), DEF_HTTP_PORT, true),
-            (Some("-1"), DEF_HTTP_PORT, true),
-            (Some("80 80"), DEF_HTTP_PORT, true),
-            (Some("http"), DEF_HTTP_PORT, true),
-        ] {
-            assert_eq!((port, invalid), env_http_port(value), "{value:?}");
-        }
-    }
-
-    #[test]
     fn artwork_port_from_the_environment() {
         for (value, port) in [
             (None, 0),
@@ -285,25 +215,62 @@ mod tests {
 
     #[test]
     fn parse_interface_reads_addresses() {
-        let ip = parse_interface;
+        let ip = |value| parse_interface(value).ok();
+        assert_eq!(Some(IpAddr::from([0, 0, 0, 0])), ip(""));
         assert_eq!(Some(IpAddr::from([0, 0, 0, 0])), ip("0.0.0.0"));
         assert_eq!(Some(IpAddr::from([192, 0, 2, 9])), ip("192.0.2.9"));
-        assert_eq!("::".parse().ok(), ip("[::]"));
         assert_eq!("::1".parse().ok(), ip("::1"));
-        assert_eq!(None, ip("eth0"));
-        assert_eq!(None, ip(""));
+        assert_eq!(None, ip("[::]"));
+        let e = parse_interface("eth0").expect_err("not an address");
+        assert_eq!(io::ErrorKind::InvalidInput, e.kind());
+        assert!(e.to_string().contains("UC_INTEGRATION_INTERFACE"), "{e}");
+    }
+
+    /// The library takes `driver.json`. `TestDriver` binds with this metadata, so each protocol
+    /// test checks that the library accepts it.
+    #[test]
+    fn driver_metadata_is_valid() {
+        let driver = driver_metadata().expect("valid driver.json");
+        assert_eq!("appletv_rs", driver.driver_id());
+        assert_eq!(APP_VERSION, driver.version());
+        // The library keeps it without a check. The Remote shows it as the first setup page.
+        let json: serde_json::Value = serde_json::from_str(DRIVER_METADATA).expect("json");
+        assert!(json["setup_data_schema"].is_object());
+        // A release build sets the date of `UC_RELEASE_DATE`.
+        if let Some(date) = built_info::RELEASE_DATE {
+            let driver = serde_json::to_value(&driver).expect("json");
+            assert_eq!(date, driver["release_date"]);
+        }
     }
 
     #[test]
-    fn driver_metadata_is_valid() {
-        let driver = get_driver_metadata().expect("valid driver.json");
-        assert_eq!(Some("appletv_rs"), driver.driver_id.as_deref());
-        let name = driver.name.as_ref().and_then(|n| n.get("en"));
-        assert_eq!(Some("Apple TV (Rust)"), name.map(String::as_str));
-        assert!(driver.setup_data_schema.is_some());
-        if let Some(date) = built_info::RELEASE_DATE {
-            let set = driver.release_date.map(|d| d.to_string());
-            assert_eq!(Some(date), set.as_deref());
+    fn mdns_is_disabled_by_true_or_1() {
+        assert!(mdns_disabled(Some("true")));
+        assert!(mdns_disabled(Some("1")));
+        for value in [
+            None,
+            Some(""),
+            Some("false"),
+            Some("0"),
+            Some("TRUE"),
+            Some(" 1"),
+        ] {
+            assert!(!mdns_disabled(value), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn release_date_must_be_a_date() {
+        assert_eq!("2026-12-13", release_date("2026-12-13").expect("valid"));
+        for date in [
+            "",
+            "2026-13-01",
+            "2026-12-1",
+            "20261213",
+            "2026-12-13 ",
+            "13.12.2026",
+        ] {
+            assert!(release_date(date).is_err(), "{date:?}");
         }
     }
 }

@@ -532,7 +532,7 @@ impl Handler<AudioChunk> for AppleTvActor {
 mod tests {
     use super::*;
     use crate::device::actor::tests::{
-        AssistantEvents, Run, Step, command, idle_actor, local, new_address, status_and_want, step,
+        AssistantEvents, Run, Step, idle_actor, local, new_address, status_and_want, step,
     };
     use crate::device::{Connect, DeviceAddr, Disconnect};
     use std::sync::atomic::AtomicU32;
@@ -865,27 +865,6 @@ mod tests {
                 .unwrap();
             assert!(kept);
             assert!(events.all().is_empty(), "no event for a refused start");
-        })
-        .await;
-    }
-
-    /// A `voice_start` as a [`Command`](crate::device::Command) has no channel for its events.
-    /// It is refused and starts no connect.
-    #[tokio::test]
-    async fn voice_command_without_a_session_channel_does_not_connect() {
-        local(async {
-            let actor = idle_actor("voice-no-channel", None);
-            let params = serde_json::json!({ "session_id": 1 });
-            let cmd = command(EntityKind::VoiceAssistant, "voice_start", params);
-            assert!(matches!(
-                actor.send(cmd).await.unwrap(),
-                Err(ServiceError::InternalServerError(_))
-            ));
-            assert_eq!(
-                (DeviceStatus::Disconnected, false),
-                status_and_want(&actor).await
-            );
-            assert_eq!((false, 0), sessions(&actor).await);
         })
         .await;
     }

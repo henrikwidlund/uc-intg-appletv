@@ -8,7 +8,7 @@ use super::ctx::Handler;
 use super::{AppleTvActor, COMMAND_MAX_WAIT, Ctx, IntoSpan, PAIRING_INVALID, SEND_AGAIN_DELAY};
 use crate::device::commands::{Call, Planner, check_listed, exec_all};
 use crate::device::state::{Dirty, Power};
-use crate::device::{Command, CommandOp, DeviceStatus};
+use crate::device::{Command, DeviceStatus};
 use crate::entities::{EntityKind, remote};
 use crate::errors::ServiceError;
 use log::{debug, info, warn};
@@ -61,19 +61,11 @@ impl Handler<Command> for AppleTvActor {
 
     /// Starts an entity command with checked parameters. Most commands run in the background.
     fn handle(&mut self, msg: Command, ctx: &mut Ctx<Self>) -> Self::Result {
-        let Command { kind, cmd_id, op } = msg;
-        match op {
-            // No connect starts: the session has no channel for its events.
-            CommandOp::VoiceStart { .. } => Err(ServiceError::InternalServerError(
-                "Voice start without a session channel".into(),
-            )),
-            CommandOp::Run(run) => {
-                // Unlisted shuffle or repeat is answered before a connect starts.
-                self.refuse_unlisted(&run)?;
-                self.connect_for_command(ctx);
-                self.start_run(kind, cmd_id, run, ctx)
-            }
-        }
+        let Command { kind, name, run } = msg;
+        // Unlisted shuffle or repeat is answered before a connect starts.
+        self.refuse_unlisted(&run)?;
+        self.connect_for_command(ctx);
+        self.start_run(kind, name, run, ctx)
     }
 }
 
@@ -127,7 +119,7 @@ impl AppleTvActor {
     fn start_run(
         &mut self,
         kind: EntityKind,
-        cmd_id: &'static str,
+        name: &'static str,
         run: remote::RemoteRun,
         ctx: &mut Ctx<Self>,
     ) -> Result<(), ServiceError> {
@@ -137,7 +129,7 @@ impl AppleTvActor {
             let e = not_connected(self.status);
             // This command gets an OK answer, so this line is the only warning.
             if e.answers_ok() {
-                warn!("[{}] {} not sent: {e}", self.cfg.name, cmd_id);
+                warn!("[{}] {} not sent: {e}", self.cfg.name, name);
             }
             return Err(e);
         }
@@ -186,7 +178,7 @@ impl AppleTvActor {
             }
             let Some(guard) = guard else {
                 let reason = Skip::Stopped;
-                info!("[{}] {} not sent: {reason}", act.cfg.name, cmd_id);
+                info!("[{}] {} not sent: {reason}", act.cfg.name, name);
                 return;
             };
             // A `Disconnect` after the command waits for it if it runs (see `Start::running`).
@@ -197,7 +189,7 @@ impl AppleTvActor {
                 ..start
             };
             if let Some(reason) = act.skip_reason(check) {
-                info!("[{}] {} not sent: {reason}", act.cfg.name, cmd_id);
+                info!("[{}] {} not sent: {reason}", act.cfg.name, name);
                 return;
             }
             let generation = act.generation;
@@ -205,7 +197,7 @@ impl AppleTvActor {
                 running: act.status == DeviceStatus::Connected,
                 ..check
             };
-            act.run_command(cmd_id, run, guard, check, ctx, move |mut end, act, ctx| {
+            act.run_command(name, run, guard, check, ctx, move |mut end, act, ctx| {
                 // The lock is kept, so a later command cannot run before this one.
                 if let Some(e) = end.first_error.take() {
                     act.send_again(end, e, check, generation, ctx);
@@ -242,7 +234,7 @@ impl AppleTvActor {
         ctx: &mut Ctx<Self>,
     ) {
         let RunEnd {
-            guard, cmd_id, run, ..
+            guard, name, run, ..
         } = end;
         let start = Start {
             again: true,
@@ -253,14 +245,14 @@ impl AppleTvActor {
         let delay = until_stopped(tokio::time::sleep(SEND_AGAIN_DELAY), stop, start.epoch);
         ctx.spawn(delay, move |_, act, ctx| {
             if let Some(reason @ (Skip::Stopped | Skip::Disconnect)) = act.skip_reason(start) {
-                info!("[{}] {} not sent: {reason}", act.cfg.name, cmd_id);
+                info!("[{}] {} not sent: {reason}", act.cfg.name, name);
                 return;
             }
             // The Remote does not want the device now.
             if !act.want {
                 warn!(
                     "[{}] {} failed: {error} (device not wanted)",
-                    act.cfg.name, cmd_id
+                    act.cfg.name, name
                 );
                 return;
             }
@@ -270,18 +262,18 @@ impl AppleTvActor {
                 // No connect starts after a pairing error.
                 if act.tv.is_none() {
                     let e = not_connected(act.status);
-                    warn!("[{}] {} failed: {e}", act.cfg.name, cmd_id);
+                    warn!("[{}] {} failed: {e}", act.cfg.name, name);
                     return;
                 }
                 if act.generation == generation {
                     warn!(
                         "[{}] {} failed: {error} (no new connection)",
-                        act.cfg.name, cmd_id
+                        act.cfg.name, name
                     );
                     return;
                 }
             }
-            info!("[{}] {} not sent, sending again", act.cfg.name, cmd_id);
+            info!("[{}] {} not sent, sending again", act.cfg.name, name);
             let wait = connect_ended(connecting, JoinWait::Deadline);
             let wait = until_stopped(wait, act.stop.subscribe(), start.epoch);
             ctx.spawn(wait, move |_, act, ctx| {
@@ -289,38 +281,38 @@ impl AppleTvActor {
                     // The user asked for the stop, the disconnect or the new
                     // configuration, so it is no failure.
                     Some(reason @ (Skip::Stopped | Skip::Disconnect)) => {
-                        info!("[{}] {} not sent: {reason}", act.cfg.name, cmd_id);
+                        info!("[{}] {} not sent: {reason}", act.cfg.name, name);
                         return;
                     }
                     _ if !act.want => {
                         warn!(
                             "[{}] {} failed: {error} (device not wanted)",
-                            act.cfg.name, cmd_id
+                            act.cfg.name, name
                         );
                         return;
                     }
                     Some(reason @ Skip::TooLate) => {
-                        warn!("[{}] {} failed: {error} ({reason})", act.cfg.name, cmd_id);
+                        warn!("[{}] {} failed: {error} ({reason})", act.cfg.name, name);
                         return;
                     }
                     None => {}
                 }
-                act.run_command(cmd_id, run, guard, start, ctx, |_, _, _| {});
+                act.run_command(name, run, guard, start, ctx, |_, _, _| {});
             });
         });
     }
 
     /// Log the error of a command. `send_again`: it is sent once more, so it is only info.
-    fn log_failure(&self, cmd_id: &str, e: &ServiceError, send_again: bool) {
+    fn log_failure(&self, name: &str, e: &ServiceError, send_again: bool) {
         // The error text can hold text from the Remote. `Display` cuts and escapes it.
         if e.is_refusal() {
             // The device refused it in its current state, or the item is gone, for example
             // from Up Next.
-            info!("[{}] {cmd_id} not run: {e}", self.cfg.name);
+            info!("[{}] {name} not run: {e}", self.cfg.name);
         } else if send_again {
-            info!("[{}] {cmd_id} failed: {e}", self.cfg.name);
+            info!("[{}] {name} failed: {e}", self.cfg.name);
         } else {
-            warn!("[{}] {cmd_id} failed: {e}", self.cfg.name);
+            warn!("[{}] {name} failed: {e}", self.cfg.name);
         }
     }
 }
@@ -333,7 +325,7 @@ struct RunEnd {
     /// The command lock. Kept while the command is sent again.
     guard: tokio::sync::OwnedMutexGuard<()>,
     /// The command name and its checked parameters, to send it again.
-    cmd_id: &'static str,
+    name: &'static str,
     run: remote::RemoteRun,
 }
 
@@ -508,7 +500,7 @@ impl AppleTvActor {
     /// logged at info, not warn.
     fn run_command<C>(
         &mut self,
-        cmd_id: &'static str,
+        name: &'static str,
         run: remote::RemoteRun,
         guard: tokio::sync::OwnedMutexGuard<()>,
         start: Start,
@@ -539,7 +531,7 @@ impl AppleTvActor {
             begins_seek,
         } = match &prepared {
             Ok((_, calls)) => {
-                debug!("[{}] {} -> {calls:?}", self.cfg.name, cmd_id);
+                debug!("[{}] {} -> {calls:?}", self.cfg.name, name);
                 Expect::from_calls(calls)
             }
             Err(_) => Expect::default(),
@@ -562,12 +554,12 @@ impl AppleTvActor {
                 Ok(true) => Ok(()),
                 Ok(false) => {
                     let reason = Skip::Stopped;
-                    info!("[{}] {cmd_id} {reason}", act.cfg.name);
+                    info!("[{}] {name} {reason}", act.cfg.name);
                     // The device state after a partial run is not known.
                     Err(ServiceError::ServiceUnavailable("stopped".into()))
                 }
                 Err(e) => {
-                    act.log_failure(cmd_id, &e, send_again);
+                    act.log_failure(name, &e, send_again);
                     Err(e)
                 }
             };
@@ -602,7 +594,7 @@ impl AppleTvActor {
             let end = RunEnd {
                 first_error,
                 guard,
-                cmd_id,
+                name,
                 run,
             };
             then(end, act, ctx);
@@ -618,7 +610,7 @@ mod tests {
         status_and_want, step, task,
     };
     use crate::device::{Connect, DeviceAddr, Disconnect, UpdateConfig, VoiceStart, VoiceToken};
-    use crate::entities::command::parse;
+    use crate::entities::command::tests::Library;
     use crate::test_support::until_async_within;
     use ratv::mrp::NowPlaying;
     use serde_json::Value;
@@ -629,8 +621,8 @@ mod tests {
     async fn alloc_command_parse_and_plan() {
         local(async {
             let actor = idle_actor("alloc-command", None);
-            let play = (EntityKind::MediaPlayer, "play_pause", Value::Null);
-            let key = (
+            let play = Library::of(EntityKind::MediaPlayer, "play_pause", Value::Null);
+            let key = Library::of(
                 EntityKind::Remote,
                 "send_cmd",
                 serde_json::json!({ "command": "CURSOR_UP" }),
@@ -638,12 +630,14 @@ mod tests {
             let counts = actor
                 .send(Run(move |act: &mut AppleTvActor| {
                     act.s.power = Power::On;
-                    let mut count = |(kind, cmd_id, params): &(EntityKind, &str, Value)| {
+                    let mut count = |cmd: &Library| {
+                        // Each run needs its own command, as the library gives it. The clones
+                        // are made before the count: the warm-up run and the counted runs.
+                        let runs = crate::util::alloc_count::RUNS as usize + 1;
+                        let mut cmds = vec![cmd.clone(); runs];
                         let (calls, allocs) = crate::util::alloc_count::measure(|| {
-                            let op = parse(*kind, cmd_id, params.as_object());
-                            let Ok(CommandOp::Run(run)) = op else {
-                                panic!("not a run: {op:?}");
-                            };
+                            let (_, run) = cmds.pop().expect("a command for each run").parse();
+                            let run = run.expect("a run");
                             act.plan(&run).expect("plan")
                         });
                         assert_eq!(1, calls.len(), "{calls:?}");
@@ -692,12 +686,7 @@ mod tests {
                             serde_json::json!({ "repeat": "ALL" }),
                         ),
                     ]
-                    .map(|msg| {
-                        let CommandOp::Run(run) = msg.op else {
-                            panic!("not a run");
-                        };
-                        act.refuse_unlisted(&run)
-                    })
+                    .map(|msg| act.refuse_unlisted(&msg.run))
                 }))
                 .await
                 .expect("send");

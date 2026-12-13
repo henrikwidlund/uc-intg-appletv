@@ -12,45 +12,38 @@ publish = false
 default = ["mdns"]
 # mDNS service publishing. The Remote needs it to find the driver.
 # Pure Rust, works on all platforms and in cross builds.
-mdns = ["dep:mdns-sd", "ucr-integration/mdns"]
+mdns = ["ucr-integration/mdns"]
 # Trace logs with the full Apple TV messages, and debug logs with the fields of MRP messages during
 # Siri. They can hold text input and account names: only for tests, never in a release.
 sensitive-logs = ["ratv/sensitive-logs"]
 
 [dependencies]
-uc_api = { git = "https://github.com/unfoldedcircle/api-model-rs", tag = "v0.24.0", features = ["prost"] }
+uc_api = { git = "https://github.com/unfoldedcircle/api-model-rs", tag = "v0.24.0" }
 ratv = { git = "https://github.com/henrikwidlund/ratv", rev = "3c5b05d075ec1d13f3b5193c12196acb9475a5bb", features = ["opus"] }
 # The Integration API server. A commit of `main`: no release has the crate yet.
 ucr-integration = { git = "https://github.com/unfoldedcircle/integration-rust-library", rev = "57352b85013c00522ebf4938f656b9e5230c74f6", default-features = false }
 
-# WebSocket server
-actix = "0.13"
-actix-web = { version = "4.20", default-features = false, features = ["macros"] }
-actix-ws = "0.4"
 bytes = "1.12"
 futures = { version = "0.3", default-features = false, features = ["std"] }
 # Pin projection for the futures of the device actor context.
 pin-project-lite = "0.2"
 tokio = { version = "1.54", features = ["io-util", "macros", "net", "rt", "signal", "sync", "time"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
-prost = "0.14"
 
 # Request heads of the artwork listener.
 httparse = "1.10"
 
-# mDNS publishing
+# The default name shown on the Apple TV.
 hostname = "0.4"
 
 # JSON (de)serialization
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
-rust-fsm = "0.8"
 const_format = "0.2"
 strum = { version = "0.28", features = ["derive"] }
 thiserror = "2.0"
 jiff = { version = "1.0", default-features = false, features = ["serde", "std"] }
-bytestring = "1.6"
 
 # Logging. ratv logs with tracing. The driver and other crates log with `log`: tracing-log
 # forwards these records to the tracing subscriber.
@@ -58,7 +51,6 @@ tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "parking_lot", "smallvec", "tracing-log"] }
 tracing-log = { version = "0.2", default-features = false, features = ["log-tracer", "std"] }
 log = "0.4"
-mdns-sd = { version = "0.22", optional = true }
 
 [dev-dependencies]
 # Plays the Remote in tests of the driver on ucr-integration.
@@ -68,13 +60,14 @@ tokio = { version = "1.54", features = ["rt", "test-util"] }
 # Counts the allocations of the calling thread in the `alloc_` tests. It sets the global allocator
 # of the test build.
 allocation-counter = "0.8"
-# Property tests of Remote input, backups, the message trace and the device actor scheduling.
+# Property tests of Remote input, backups, log texts, artwork requests, browse paging, command plans
+# and the device actor scheduling.
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 # `#[proptest]` test functions, which rustfmt formats.
 test-strategy = "0.4"
 
 [build-dependencies]
-built = { version = "0.9", features = ["cargo-lock"] }
+built = "0.9"
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -92,7 +85,7 @@ unimplemented = "warn"
 unreachable = "warn"
 exit = "warn"
 unwrap_used = "warn"
-# `pub(crate)` in private modules is allowed. `macro_rules!` macros need it for `use` re-exports.
+# `pub(crate)` in private modules is allowed.
 redundant_pub_crate = "allow"
 # `mul_add` is slow on CPUs without FMA.
 suboptimal_flops = "allow"
@@ -102,8 +95,8 @@ multiple_crate_versions = "allow"
 significant_drop_tightening = "allow"
 # Needs `repository` and other fields that are not set.
 cargo_common_metadata = "allow"
-# Each actix runtime has one thread: the controller and the devices run on the main thread, the
-# connections on the server worker thread. Futures do not need to be `Send`.
+# The device actors and the device manager run as local tasks on the main thread. Their futures do
+# not need to be `Send`.
 future_not_send = "allow"
 module_name_repetitions = "allow"
 missing_errors_doc = "allow"
@@ -111,7 +104,7 @@ missing_panics_doc = "allow"
 cast_possible_truncation = "allow"
 cast_precision_loss = "allow"
 cast_sign_loss = "allow"
-# Actix and device actor handlers take messages by value.
+# Device actor handlers take messages by value.
 needless_pass_by_value = "allow"
 
 [profile.release]

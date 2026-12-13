@@ -390,7 +390,7 @@ fn waits_use_the_wait_limit() {
             };
             let kind = match stem {
                 "test_support" => Kind::Helpers,
-                "tests" | "test_util" => Kind::Test,
+                "tests" => Kind::Test,
                 _ if stem.ends_with("_tests") => Kind::Test,
                 _ => Kind::Code,
             };

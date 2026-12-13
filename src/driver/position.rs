@@ -9,8 +9,6 @@
 //! playing with a length, the Remote counts on from the pair. Each pair that the actor builds
 //! from one MRP value has the same start (time minus position), so it is not sent again.
 
-#![cfg_attr(not(test), allow(dead_code))]
-
 use crate::entities::media_player::position_text;
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{Map, Value};
@@ -35,19 +33,19 @@ const SAME_START_TOLERANCE: SignedDuration = SignedDuration::from_millis(1);
 
 /// A position pair that was sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Pair {
-    pub position: u64,
+struct Pair {
+    position: u64,
     /// `None` for a time that is not a valid time text.
-    pub time: Option<Timestamp>,
+    time: Option<Timestamp>,
 }
 
 /// What the Remotes have of the position of a media player: the last pair that was sent, and
 /// the last known state and length.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct Shown<'a> {
-    pub pair: Option<Pair>,
-    pub state: Option<&'a str>,
-    pub duration: Option<u64>,
+struct Shown<'a> {
+    pair: Option<Pair>,
+    state: Option<&'a str>,
+    duration: Option<u64>,
 }
 
 /// True if the position in `attrs` gives the Remotes nothing new against `shown`. Each Remote
@@ -65,7 +63,7 @@ pub struct Shown<'a> {
 ///
 /// A new state or length always sends the pair: the library counts on from the time of a state
 /// change. Without a known state, only the same position and time are not new.
-pub fn same_position(shown: Shown<'_>, attrs: &Map<String, Value>) -> bool {
+fn same_position(shown: Shown<'_>, attrs: &Map<String, Value>) -> bool {
     let (Some(time), Some(position)) = (attrs.get(POSITION_UPDATED_AT), attrs.get(MEDIA_POSITION))
     else {
         return false;
@@ -127,56 +125,6 @@ fn same_start(time: Timestamp, position: u64, sent_time: Timestamp, sent_positio
     time.duration_since(sent_time)
         .checked_sub(SignedDuration::from_secs(moved))
         .is_some_and(|offset| (-SAME_START_TOLERANCE..=SAME_START_TOLERANCE).contains(&offset))
-}
-
-/// The position and time of a playing media player with a length, counted on to `now`: the
-/// position grows by the whole seconds from `media_position_updated_at` to `now`, and the time by
-/// the same seconds, so the time stays in the last second. The position stops at the length
-/// (`media_duration`), with the time at which it reached the length. Both pairs have the same
-/// start, see [`same_position`].
-///
-/// `None` when the state is not `PLAYING`, the position is not a whole number of 0 or more, the
-/// length is 0 or not there, the time is not a valid text, the time is not at least 1 s before
-/// `now`, or the position is at or after the length.
-pub fn counted_pair(attrs: &Map<String, Value>, now: Timestamp) -> Option<(u64, Timestamp)> {
-    if attrs.get(STATE).and_then(Value::as_str) != Some("PLAYING") {
-        return None;
-    }
-    let position = attrs.get(MEDIA_POSITION).and_then(Value::as_u64)?;
-    let duration = attrs
-        .get(MEDIA_DURATION)
-        .and_then(Value::as_u64)
-        .filter(|&duration| duration > 0)?;
-    let time = attrs
-        .get(POSITION_UPDATED_AT)
-        .and_then(Value::as_str)
-        .and_then(|text| text.parse::<Timestamp>().ok())?;
-    // `as_secs` rounds toward zero: whole seconds rounded down for a time in the past.
-    let elapsed = u64::try_from(now.duration_since(time).as_secs()).ok()?;
-    let step = if position.saturating_add(elapsed) >= duration {
-        // Also 0 when the position is at or after the length.
-        duration.saturating_sub(position)
-    } else {
-        elapsed
-    };
-    if step == 0 {
-        return None;
-    }
-    let new_time = time
-        .checked_add(SignedDuration::from_secs(i64::try_from(step).ok()?))
-        .ok()?;
-    Some((position.saturating_add(step), new_time))
-}
-
-/// The first attributes of an entity: a position without a time gets the time of now, so that
-/// the Remote has a time for the position.
-pub fn stamp_first_position(attrs: &mut Map<String, Value>) {
-    if attrs.contains_key(MEDIA_POSITION)
-        && let Some(time) = attrs.get_mut(POSITION_UPDATED_AT)
-        && time.is_null()
-    {
-        stamp(time);
-    }
 }
 
 /// Set `time` to the time of now, and return that time.
@@ -251,6 +199,57 @@ mod tests {
     use super::*;
     use crate::entities::media_player;
     use serde_json::json;
+
+    /// The position and time of a playing media player with a length, counted on to `now`: the
+    /// position grows by the whole seconds from `media_position_updated_at` to `now`, and the
+    /// time by the same seconds, so the time stays in the last second. The position stops at the
+    /// length (`media_duration`), with the time at which it reached the length. Both pairs have
+    /// the same start, see [`same_position`]. The oracle of the parity test with the count of the
+    /// library.
+    ///
+    /// `None` when the state is not `PLAYING`, the position is not a whole number of 0 or more,
+    /// the length is 0 or not there, the time is not a valid text, the time is not at least 1 s
+    /// before `now`, or the position is at or after the length.
+    fn counted_pair(attrs: &Map<String, Value>, now: Timestamp) -> Option<(u64, Timestamp)> {
+        if attrs.get(STATE).and_then(Value::as_str) != Some("PLAYING") {
+            return None;
+        }
+        let position = attrs.get(MEDIA_POSITION).and_then(Value::as_u64)?;
+        let duration = attrs
+            .get(MEDIA_DURATION)
+            .and_then(Value::as_u64)
+            .filter(|&duration| duration > 0)?;
+        let time = attrs
+            .get(POSITION_UPDATED_AT)
+            .and_then(Value::as_str)
+            .and_then(|text| text.parse::<Timestamp>().ok())?;
+        // `as_secs` rounds toward zero: whole seconds rounded down for a time in the past.
+        let elapsed = u64::try_from(now.duration_since(time).as_secs()).ok()?;
+        let step = if position.saturating_add(elapsed) >= duration {
+            // Also 0 when the position is at or after the length.
+            duration.saturating_sub(position)
+        } else {
+            elapsed
+        };
+        if step == 0 {
+            return None;
+        }
+        let new_time = time
+            .checked_add(SignedDuration::from_secs(i64::try_from(step).ok()?))
+            .ok()?;
+        Some((position.saturating_add(step), new_time))
+    }
+
+    /// The first attributes of an entity: a position without a time gets the time of now, so that
+    /// the Remote has a time for the position.
+    fn stamp_first_position(attrs: &mut Map<String, Value>) {
+        if attrs.contains_key(MEDIA_POSITION)
+            && let Some(time) = attrs.get_mut(POSITION_UPDATED_AT)
+            && time.is_null()
+        {
+            stamp(time);
+        }
+    }
 
     fn map(v: Value) -> Map<String, Value> {
         v.as_object().cloned().expect("object")
@@ -730,7 +729,7 @@ mod tests {
             CommandError, EntityHandle, MediaPlayer, MediaPlayerCommand,
         };
 
-        let driver = TestDriver::start(|builder| builder).await;
+        let driver = TestDriver::start().await;
         // (id, state, length)
         let cases = [
             ("media_player.playing", "PLAYING", 100),

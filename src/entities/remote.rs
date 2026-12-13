@@ -9,12 +9,10 @@ use crate::entities::media_player::{self, Action, SimpleCommand};
 use crate::entities::{EntityKind, entity_name};
 use crate::errors::ServiceError;
 use crate::logging::RemoteText;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use std::str::FromStr;
 use std::time::Duration;
-use uc_api::intg::{
-    AvailableIntgEntity, IntgRemoteCommand, IntgRemoteFeature, IntgRemoteOptionField,
-};
+use uc_api::intg::IntgRemoteCommand;
 use ucr_integration::entity as lib;
 use ucr_integration::entity::ui::{ButtonMapping, Item, Page, PhysicalButton, UiCommand};
 
@@ -71,37 +69,7 @@ fn simple_commands() -> impl Iterator<Item = &'static str> {
         .chain(SimpleCommand::VARIANTS.iter().map(AsRef::as_ref))
 }
 
-pub fn definition(mut entity: AvailableIntgEntity) -> AvailableIntgEntity {
-    entity.features = Some(
-        [
-            IntgRemoteFeature::SendCmd,
-            IntgRemoteFeature::OnOff,
-            IntgRemoteFeature::Toggle,
-        ]
-        .iter()
-        .map(|f| f.as_ref().to_string())
-        .collect(),
-    );
-    let simple: Vec<&str> = simple_commands().collect();
-    let mut options = Map::new();
-    options.insert(
-        IntgRemoteOptionField::SimpleCommands.as_ref().into(),
-        json!(simple),
-    );
-    options.insert(
-        IntgRemoteOptionField::ButtonMapping.as_ref().into(),
-        button_mapping(),
-    );
-    options.insert(
-        IntgRemoteOptionField::UserInterface.as_ref().into(),
-        json!({ "pages": [main_page()] }),
-    );
-    entity.options = Some(options);
-    entity
-}
-
-/// The remote entity of a device, for `ucr-integration`.
-#[cfg_attr(not(test), allow(dead_code))]
+/// The remote entity of a device.
 pub fn entity(cfg: &DeviceConfig) -> lib::Entity<lib::Remote> {
     let kind = EntityKind::Remote;
     lib::Remote::entity(kind.entity_id(&cfg.key), entity_name(&cfg.name, kind))
@@ -111,8 +79,8 @@ pub fn entity(cfg: &DeviceConfig) -> lib::Entity<lib::Remote> {
             lib::RemoteFeature::Toggle,
         ])
         .with_simple_commands(simple_commands())
-        .with_button_mapping(typed_button_mapping())
-        .with_user_interface(lib::ui::UserInterface::new().page(typed_main_page()))
+        .with_button_mapping(button_mapping())
+        .with_user_interface(lib::ui::UserInterface::new().page(main_page()))
 }
 
 /// Entity state of the remote.
@@ -126,34 +94,9 @@ pub fn state(s: &Snapshot) -> &'static str {
     }
 }
 
-fn button_mapping() -> Value {
-    let short =
-        |button: &str, cmd: &str| json!({ "button": button, "short_press": { "cmd_id": cmd } });
-    json!([
-        short("BACK", "BACK"),
-        short("DPAD_DOWN", "CURSOR_DOWN"),
-        short("DPAD_LEFT", "CURSOR_LEFT"),
-        short("DPAD_RIGHT", "CURSOR_RIGHT"),
-        short("DPAD_MIDDLE", "CURSOR_ENTER"),
-        short("DPAD_UP", "CURSOR_UP"),
-        short("VOLUME_UP", "VOLUME_UP"),
-        short("VOLUME_DOWN", "VOLUME_DOWN"),
-        short("MUTE", "MUTE_TOGGLE"),
-        short("POWER", "TOGGLE"),
-        short("PREV", SimpleCommand::RewindBegin.as_ref()),
-        short("PLAY", "PLAY_PAUSE"),
-        short("NEXT", SimpleCommand::FastForwardBegin.as_ref()),
-        short("STOP", "STOP"),
-        short("MENU", "CONTEXT_MENU"),
-        short("CHANNEL_UP", "CHANNEL_UP"),
-        short("CHANNEL_DOWN", "CHANNEL_DOWN"),
-        short("HOME", "HOME"),
-    ])
-}
-
-/// [`button_mapping`] for `ucr-integration`. POWER sends the `toggle` command of the entity: a
+/// The commands of the physical buttons. POWER sends the `toggle` command of the entity: a
 /// button can only send a simple command or a command of the entity.
-fn typed_button_mapping() -> [ButtonMapping; 18] {
+fn button_mapping() -> [ButtonMapping; 18] {
     use PhysicalButton as B;
     let short = |button, cmd: &str| ButtonMapping::new(button).short_press(cmd);
     [
@@ -178,8 +121,8 @@ fn typed_button_mapping() -> [ButtonMapping; 18] {
     ]
 }
 
-/// [`main_page`] for `ucr-integration`.
-fn typed_main_page() -> Page {
+/// The page of the remote entity in the Remote UI.
+fn main_page() -> Page {
     let item = |y: u32, cmd: &str, text: &str| Item::text(text).command(cmd).at(0, y).size(1, 1);
     Page::new("apple_tv_commands_main", "Main")
         .grid(1, 4)
@@ -191,29 +134,6 @@ fn typed_main_page() -> Page {
             "Control Center",
         ))
         .item(item(3, "GUIDE", "Guide"))
-}
-
-fn main_page() -> Value {
-    let item = |y: u8, cmd: &str, text: &str| {
-        json!({
-            "command": { "cmd_id": cmd },
-            "location": { "x": 0, "y": y },
-            "size": { "height": 1, "width": 1 },
-            "text": text,
-            "type": "text",
-        })
-    };
-    json!({
-        "page_id": "apple_tv_commands_main",
-        "name": "Main",
-        "grid": { "width": 1, "height": 4 },
-        "items": [
-            item(0, SimpleCommand::AppSwitcher.as_ref(), "App Switcher"),
-            item(1, SimpleCommand::Screensaver.as_ref(), "Screensaver"),
-            item(2, SimpleCommand::ControlCenter.as_ref(), "Control Center"),
-            item(3, "GUIDE", "Guide"),
-        ],
-    })
 }
 
 /// Commands of the remote entity.
@@ -247,64 +167,9 @@ impl RemoteRun {
     }
 }
 
-/// Map a remote entity command.
-pub fn command(
-    cmd_id: &str,
-    params: Option<&Map<String, Value>>,
-) -> Result<RemoteRun, ServiceError> {
-    let cmd = IntgRemoteCommand::from_str(cmd_id).map_err(|_| {
-        ServiceError::BadRequest(format!("Unknown command: {}", RemoteText(cmd_id)))
-    })?;
-    let single = RemoteRun::once;
-    match cmd {
-        IntgRemoteCommand::On => Ok(single(Action::On)),
-        IntgRemoteCommand::Off => Ok(single(Action::Off)),
-        IntgRemoteCommand::Toggle => Ok(single(Action::Toggle)),
-        IntgRemoteCommand::SendCmd => {
-            let command = media_player::param_str(params, "command")?;
-            let action = with_hold(map_command(command)?, hold(params));
-            Ok(RemoteRun {
-                actions: vec![action],
-                repeat: repeat(params),
-                delay: delay(params),
-            })
-        }
-        IntgRemoteCommand::SendCmdSequence => {
-            let sequence = media_player::param(params, "sequence")?
-                .as_array()
-                .ok_or_else(|| media_player::invalid_param("sequence"))?;
-            let repeat = repeat(params);
-            let presses = (sequence.len() as u64).saturating_mul(repeat);
-            if presses > MAX_PRESSES {
-                return Err(ServiceError::BadRequest(format!(
-                    "Sequence too long: {presses} presses, the limit is {MAX_PRESSES}"
-                )));
-            }
-            let hold = hold(params);
-            let actions = sequence
-                .iter()
-                .map(|c| {
-                    c.as_str()
-                        .ok_or_else(|| media_player::invalid_param("sequence"))
-                        .and_then(map_command)
-                        .map(|a| with_hold(a, hold))
-                })
-                .collect::<Result<_, _>>()?;
-            Ok(RemoteRun {
-                actions,
-                repeat,
-                delay: delay(params),
-            })
-        }
-        // Not offered: a new command for the device ends a long run.
-        IntgRemoteCommand::StopSend => Err(ServiceError::NotSupported(cmd_id.into())),
-    }
-}
-
 /// Map a remote command of the library. The library has checked the parameters and limits them
 /// to its own maximums. This applies the limits of this driver and the `repeat: 4` rule, see
 /// [`limit_repeat`].
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn run(cmd: lib::RemoteCommand) -> Result<RemoteRun, ServiceError> {
     use lib::RemoteCommand as C;
     let single = RemoteRun::once;
@@ -354,7 +219,6 @@ pub fn run(cmd: lib::RemoteCommand) -> Result<RemoteRun, ServiceError> {
 
 /// Name of a remote command of the library, for the log: the command id. `"unknown"` for a
 /// command that this driver does not know.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn command_name(cmd: &lib::RemoteCommand) -> &'static str {
     use lib::RemoteCommand as C;
     let wire: &'static IntgRemoteCommand = match cmd {
@@ -369,7 +233,6 @@ pub fn command_name(cmd: &lib::RemoteCommand) -> &'static str {
 }
 
 /// Typed update from the attributes of the remote: its state. `None` without a known state.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn update(attrs: Map<String, Value>) -> Option<lib::RemoteUpdate> {
     use lib::RemoteState as S;
     let state = match attrs.get("state")?.as_str()? {
@@ -391,22 +254,17 @@ fn map_command(command: &str) -> Result<Action, ServiceError> {
         )));
     }
     if SimpleCommand::from_str(command).is_ok() {
-        return media_player::command(command, None);
+        return media_player::named(command);
     }
     // Lowercase on the stack. A longer name is not a known command.
     let mut buf = [0u8; MAX_COMMAND_LEN];
     let Some(lower) = buf.get_mut(..command.len()) else {
-        return media_player::command(command, None);
+        return media_player::named(command);
     };
     lower.copy_from_slice(command.as_bytes());
     lower.make_ascii_lowercase();
     // Only ASCII letters changed, so the bytes are still UTF-8.
-    media_player::command(std::str::from_utf8(lower).unwrap_or(command), None)
-}
-
-/// Repeat count of the JSON command, see [`limit_repeat`].
-fn repeat(params: Option<&Map<String, Value>>) -> u64 {
-    limit_repeat(param_u64(params, "repeat"))
+    media_player::named(std::str::from_utf8(lower).unwrap_or(command))
 }
 
 /// The repeat count that is used: 0 is 1, at most [`MAX_REPEAT`]. The Remote sends 4 for a held
@@ -419,11 +277,6 @@ const fn limit_repeat(repeat: u64) -> u64 {
     }
 }
 
-/// Time before a key is released. 0 is a normal press.
-fn hold(params: Option<&Map<String, Value>>) -> Duration {
-    Duration::from_millis(param_u64(params, "hold")).min(MAX_HOLD)
-}
-
 /// Hold the key of `action` for `hold`. Actions without a key are not changed. `hold` does not
 /// apply to the volume keys and `PLAY_PAUSE_KEY`: see [`Action::key`]. For a hold action, `hold`
 /// replaces its time.
@@ -434,25 +287,11 @@ fn with_hold(action: Action, hold: Duration) -> Action {
     }
 }
 
-fn delay(params: Option<&Map<String, Value>>) -> Duration {
-    Duration::from_millis(param_u64(params, "delay")).min(MAX_DELAY)
-}
-
-/// Optional number parameter. 0 if it is absent or has a bad value.
-fn param_u64(params: Option<&Map<String, Value>>, name: &str) -> u64 {
-    params
-        .and_then(|p| p.get(name))
-        .and_then(|v| {
-            v.as_u64()
-                .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
-        })
-        .unwrap_or(0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use ratv::Key;
+    use serde_json::json;
 
     fn params(v: Value) -> Map<String, Value> {
         v.as_object().cloned().expect("object")
@@ -484,8 +323,8 @@ mod tests {
         )
     }
 
-    /// The definition of the typed remote entity, as a Remote gets it.
-    async fn typed_definition() -> Value {
+    /// The definition of the remote entity, as a Remote gets it.
+    async fn definition() -> Value {
         let cfg = crate::config_store::tests::device();
         let available = crate::entities::tests::available_entities(&cfg).await;
         available
@@ -496,7 +335,7 @@ mod tests {
 
     #[tokio::test]
     async fn ui_page_commands_are_known() {
-        let entity = typed_definition().await;
+        let entity = definition().await;
         let pages = entity["options"]["user_interface"]["pages"]
             .as_array()
             .expect("pages");
@@ -510,11 +349,25 @@ mod tests {
             let run = ui_command_run(&item["command"]);
             assert!(run.is_ok(), "{item}: {run:?}");
         }
+        let shown: Vec<(&str, &str)> = items
+            .iter()
+            .map(|i| {
+                let cmd = i["command"]["cmd_id"].as_str().expect("cmd_id");
+                (cmd, i["text"].as_str().expect("text"))
+            })
+            .collect();
+        let expected = [
+            ("APP_SWITCHER", "App Switcher"),
+            ("SCREENSAVER", "Screensaver"),
+            ("CONTROL_CENTER", "Control Center"),
+            ("GUIDE", "Guide"),
+        ];
+        assert_eq!(expected.as_slice(), shown.as_slice());
     }
 
     #[tokio::test]
     async fn advertised_commands_are_known() {
-        let entity = typed_definition().await;
+        let entity = definition().await;
         let options = &entity["options"];
         let simple = options["simple_commands"]
             .as_array()
@@ -538,6 +391,34 @@ mod tests {
                 assert_eq!(vec![Action::Toggle], run.expect("ok").actions);
             }
         }
+        let buttons: Vec<(&str, &str)> = mapping
+            .iter()
+            .map(|e| {
+                let button = e["button"].as_str().expect("button");
+                (button, e["short_press"]["cmd_id"].as_str().expect("cmd_id"))
+            })
+            .collect();
+        let expected = [
+            ("BACK", "BACK"),
+            ("DPAD_DOWN", "CURSOR_DOWN"),
+            ("DPAD_LEFT", "CURSOR_LEFT"),
+            ("DPAD_RIGHT", "CURSOR_RIGHT"),
+            ("DPAD_MIDDLE", "CURSOR_ENTER"),
+            ("DPAD_UP", "CURSOR_UP"),
+            ("VOLUME_UP", "VOLUME_UP"),
+            ("VOLUME_DOWN", "VOLUME_DOWN"),
+            ("MUTE", "MUTE_TOGGLE"),
+            ("POWER", "remote.toggle"),
+            ("PREV", "REWIND_BEGIN"),
+            ("PLAY", "PLAY_PAUSE"),
+            ("NEXT", "FAST_FORWARD_BEGIN"),
+            ("STOP", "STOP"),
+            ("MENU", "CONTEXT_MENU"),
+            ("CHANNEL_UP", "CHANNEL_UP"),
+            ("CHANNEL_DOWN", "CHANNEL_DOWN"),
+            ("HOME", "HOME"),
+        ];
+        assert_eq!(expected.as_slice(), buttons.as_slice());
     }
 
     #[test]
@@ -852,266 +733,6 @@ mod tests {
     }
 
     #[test]
-    fn json_send_cmd() {
-        let p = params(json!({ "command": "CURSOR_UP", "repeat": 3, "delay": 100 }));
-        let run = command("send_cmd", Some(&p)).expect("ok");
-        assert_eq!(vec![Action::Press(Key::Up)], run.actions);
-        assert_eq!(3, run.repeat);
-        assert_eq!(Duration::from_millis(100), run.delay);
-    }
-
-    #[test]
-    fn json_long_runs() {
-        let run = |v: Value| command("send_cmd", Some(&params(v))).expect("ok");
-        assert!(!run(json!({ "command": "HOME" })).is_long());
-        assert!(run(json!({ "command": "HOME", "repeat": 2 })).is_long());
-        assert!(!run(json!({ "command": "HOME", "delay": 100 })).is_long());
-        assert!(run(json!({ "command": "HOME", "hold": 1000 })).is_long());
-        let p = params(json!({ "sequence": ["HOME", "BACK"] }));
-        assert!(
-            command("send_cmd_sequence", Some(&p))
-                .expect("ok")
-                .is_long()
-        );
-        let p = params(json!({ "sequence": ["HOME"] }));
-        assert!(
-            !command("send_cmd_sequence", Some(&p))
-                .expect("ok")
-                .is_long()
-        );
-    }
-
-    #[test]
-    fn json_repeat_quirk() {
-        for (value, expected) in [(0, 1), (1, 1), (4, 1), (5, 5), (50, MAX_REPEAT)] {
-            let p = params(json!({ "command": "HOME", "repeat": value }));
-            assert_eq!(
-                expected,
-                command("send_cmd", Some(&p)).expect("ok").repeat,
-                "repeat {value}"
-            );
-        }
-    }
-
-    #[test]
-    fn json_hold_turns_key_into_long_press() {
-        let p = params(json!({ "command": "CURSOR_ENTER", "hold": 2000 }));
-        let run = command("send_cmd", Some(&p)).expect("ok");
-        assert_eq!(
-            vec![Action::Hold(Key::Select, Duration::from_secs(2))],
-            run.actions
-        );
-
-        let p = params(json!({ "command": "CONTEXT_MENU" }));
-        let run = command("send_cmd", Some(&p)).expect("ok");
-        assert_eq!(vec![Action::ContextMenu], run.actions);
-    }
-
-    #[test]
-    fn json_play_pause_hold() {
-        let p = params(json!({ "command": "PLAY_PAUSE_HOLD" }));
-        let run = command("send_cmd", Some(&p)).expect("ok");
-        assert_eq!(
-            vec![Action::Hold(Key::PlayPause, Duration::from_secs(1))],
-            run.actions
-        );
-        assert!(run.is_long());
-        // `hold` sets another time.
-        let p = params(json!({ "command": "PLAY_PAUSE_HOLD", "hold": 2000 }));
-        assert_eq!(
-            vec![Action::Hold(Key::PlayPause, Duration::from_secs(2))],
-            command("send_cmd", Some(&p)).expect("ok").actions
-        );
-    }
-
-    #[test]
-    fn json_hold_and_delay_are_limited() {
-        let p = params(json!({ "command": "CURSOR_ENTER", "hold": u64::MAX, "delay": "999999" }));
-        let run = command("send_cmd", Some(&p)).expect("ok");
-        assert_eq!(
-            vec![Action::Hold(
-                Key::Select,
-                Duration::from_millis(MAX_HOLD_MS)
-            )],
-            run.actions
-        );
-        assert_eq!(Duration::from_millis(MAX_DELAY_MS), run.delay);
-
-        let p = params(json!({ "sequence": ["HOME"], "delay": 60_000 }));
-        let run = command("send_cmd_sequence", Some(&p)).expect("ok");
-        assert_eq!(Duration::from_millis(MAX_DELAY_MS), run.delay);
-    }
-
-    #[test]
-    fn json_sequence() {
-        let p = params(json!({ "sequence": ["HOME", "APP_SWITCHER", "cursor_down"] }));
-        let run = command("send_cmd_sequence", Some(&p)).expect("ok");
-        assert_eq!(
-            vec![
-                Action::Press(Key::Home),
-                Action::AppSwitcher,
-                Action::Press(Key::Down)
-            ],
-            run.actions
-        );
-
-        // `hold` is used for each key. Actions without a key stay as they are.
-        let p = params(json!({ "sequence": ["HOME", "APP_SWITCHER"], "hold": 500 }));
-        let run = command("send_cmd_sequence", Some(&p)).expect("ok");
-        let hold = Duration::from_millis(500);
-        assert_eq!(
-            vec![Action::Hold(Key::Home, hold), Action::AppSwitcher],
-            run.actions
-        );
-    }
-
-    #[test]
-    fn json_hold_does_not_apply_to_volume_and_play_pause_key() {
-        for (name, action) in [
-            ("VOLUME_UP", Action::VolumeUp),
-            ("VOLUME_DOWN", Action::VolumeDown),
-            ("PLAY_PAUSE_KEY", Action::PlayPauseKey),
-        ] {
-            let p = params(json!({ "command": name, "hold": 1000 }));
-            let run = command("send_cmd", Some(&p)).expect("ok");
-            assert_eq!(vec![action], run.actions, "{name}");
-            assert!(!run.is_long(), "{name}");
-        }
-    }
-
-    #[test]
-    fn json_sequence_press_limit() {
-        let run = |len: usize, repeat: u64| {
-            let p = params(json!({ "sequence": vec!["HOME"; len], "repeat": repeat }));
-            command("send_cmd_sequence", Some(&p))
-        };
-        let refused = |presses: u64| {
-            Err(ServiceError::BadRequest(format!(
-                "Sequence too long: {presses} presses, the limit is 200"
-            )))
-        };
-        assert_eq!(200, run(200, 1).expect("ok").actions.len());
-        assert_eq!(refused(201), run(201, 1));
-        assert_eq!(10, run(10, 20).expect("ok").actions.len());
-        assert_eq!(refused(220), run(11, 20));
-        // The repeat count that is used counts: 0 and 4 are 1, and 20 is the highest.
-        assert!(run(200, 0).is_ok());
-        assert!(run(200, 4).is_ok());
-        assert_eq!(refused(400), run(200, 2));
-        assert_eq!(refused(220), run(11, 50));
-        // Each command counts, also one that is no key.
-        let p = params(json!({ "sequence": vec!["APP_SWITCHER"; 201] }));
-        assert_eq!(refused(201), command("send_cmd_sequence", Some(&p)));
-        // The limit is checked before the command names.
-        let p = params(json!({ "sequence": vec!["no_command"; 201] }));
-        assert_eq!(refused(201), command("send_cmd_sequence", Some(&p)));
-        // `send_cmd` has no such limit: its repeat limit is lower.
-        let p = params(json!({ "command": "HOME", "repeat": 20 }));
-        assert!(command("send_cmd", Some(&p)).is_ok());
-    }
-
-    #[test]
-    fn json_parameter_error_texts() {
-        let bad = |text: &str| Err(ServiceError::BadRequest(text.into()));
-        for (cmd, name) in [("send_cmd", "command"), ("send_cmd_sequence", "sequence")] {
-            let missing = bad(&format!("Missing parameter: {name}"));
-            assert_eq!(missing, command(cmd, None), "{cmd}");
-            let p = params(json!({ "repeat": 2 }));
-            assert_eq!(missing, command(cmd, Some(&p)), "{cmd}");
-            // JSON `null` is present, so it is invalid. So is a wrong type.
-            for value in [json!(null), json!(1), json!({})] {
-                let p = params(json!({ name: value }));
-                assert_eq!(
-                    bad(&format!("Invalid parameter: {name}")),
-                    command(cmd, Some(&p)),
-                    "{cmd} {value}"
-                );
-            }
-        }
-        // A sequence entry that is no text.
-        for entry in [json!(null), json!(1)] {
-            let p = params(json!({ "sequence": ["HOME", entry] }));
-            assert_eq!(
-                bad("Invalid parameter: sequence"),
-                command("send_cmd_sequence", Some(&p))
-            );
-        }
-        // An unknown name keeps its own text.
-        let p = params(json!({ "sequence": ["HOME", "no_command"] }));
-        assert_eq!(
-            bad("Unknown command: \"no_command\""),
-            command("send_cmd_sequence", Some(&p))
-        );
-    }
-
-    #[test]
-    fn json_bad_optional_parameters_use_their_defaults() {
-        let expected = RemoteRun {
-            actions: vec![Action::Press(Key::Select)],
-            repeat: 1,
-            delay: Duration::ZERO,
-        };
-        for bad in [
-            json!({ "repeat": "x", "hold": -1, "delay": null }),
-            json!({ "repeat": null, "hold": "x", "delay": -1 }),
-            json!({ "repeat": -1, "hold": null, "delay": "x" }),
-            json!({ "repeat": 1.5, "hold": [1], "delay": {} }),
-        ] {
-            let mut p = params(bad.clone());
-            p.insert("command".into(), "CURSOR_ENTER".into());
-            assert_eq!(Ok(expected.clone()), command("send_cmd", Some(&p)), "{bad}");
-            p.insert("sequence".into(), json!(["CURSOR_ENTER"]));
-            assert_eq!(
-                Ok(expected.clone()),
-                command("send_cmd_sequence", Some(&p)),
-                "{bad}"
-            );
-        }
-    }
-
-    #[test]
-    fn json_rejects_remote_prefix() {
-        let p = params(json!({ "command": "remote.on" }));
-        assert!(command("send_cmd", Some(&p)).is_err());
-    }
-
-    #[test]
-    fn json_ui_page_commands_are_known() {
-        let page = main_page();
-        let items = page["items"].as_array().expect("items");
-        assert_eq!(page["grid"]["height"].as_u64(), Some(items.len() as u64));
-        for item in items {
-            let cmd = item["command"]["cmd_id"].as_str().expect("cmd_id");
-            assert!(map_command(cmd).is_ok(), "{cmd}");
-        }
-    }
-
-    #[test]
-    fn json_advertised_commands_are_known() {
-        let cfg = crate::config_store::tests::device();
-        let entity = crate::entities::definition(&cfg, EntityKind::Remote);
-        let options = entity.options.expect("options");
-        let simple = options["simple_commands"]
-            .as_array()
-            .expect("simple_commands");
-        let mut names: Vec<&str> = simple.iter().map(|c| c.as_str().expect("name")).collect();
-        for cmd in &names {
-            assert!(map_command(cmd).is_ok(), "{cmd}");
-        }
-        assert!(names.contains(&"UNMUTE"));
-        names.sort_unstable();
-        let count = names.len();
-        names.dedup();
-        assert_eq!(count, names.len(), "repeated simple command");
-        assert_eq!(Action::Mute(false), map_command("UNMUTE").expect("ok"));
-        let mapping = button_mapping();
-        for entry in mapping.as_array().expect("mapping") {
-            let cmd = entry["short_press"]["cmd_id"].as_str().expect("cmd_id");
-            assert!(map_command(cmd).is_ok(), "{cmd}");
-        }
-    }
-
-    #[test]
     fn typed_update_has_the_state() {
         for (s, state) in [
             ("ON", lib::RemoteState::On),
@@ -1130,7 +751,7 @@ mod tests {
     // The `#[proptest]` macro writes paths that the lint finds too long.
     #[allow(unused_qualifications)]
     mod props {
-        use super::super::{Action, MAX_DELAY, MAX_HOLD, MAX_REPEAT, command, run};
+        use super::super::{Action, MAX_DELAY, MAX_HOLD, MAX_REPEAT, run};
         use super::{library, params};
         use crate::entities::media_player::SimpleCommand;
         use proptest::prelude::*;
@@ -1184,9 +805,8 @@ mod tests {
             ]
         }
 
-        /// Any command name, repeat, delay and hold for both send commands, as JSON commands and
-        /// as commands of the library: no panic, and the values stay in the limits of this
-        /// driver.
+        /// Any command name, repeat, delay and hold for both send commands of the library: no
+        /// panic, and the values stay in the limits of this driver.
         #[proptest]
         fn send_limits(
             #[strategy(name())] name: String,
@@ -1204,12 +824,7 @@ mod tests {
             p.insert("repeat".into(), repeat);
             p.insert("delay".into(), delay);
             p.insert("hold".into(), hold);
-            let json = command(cmd_id, Some(&p));
-            let typed = library(cmd_id, Value::from(p)).map(run);
-            for run in [json.ok(), typed.ok().and_then(Result::ok)]
-                .into_iter()
-                .flatten()
-            {
+            if let Ok(Ok(run)) = library(cmd_id, Value::from(p)).map(run) {
                 prop_assert!((1..=MAX_REPEAT).contains(&run.repeat));
                 prop_assert!(run.delay <= MAX_DELAY);
                 for action in &run.actions {
@@ -1221,8 +836,8 @@ mod tests {
         }
 
         /// Any command id, with or without parameters, a `command` of any kind, and a `sequence`
-        /// that is a list of names and other values or no list: no panic, for the JSON command
-        /// and for the command of the library.
+        /// that is a list of names and other values or no list: no panic for the command of the
+        /// library.
         #[proptest]
         fn command_never_panics(
             #[strategy(prop_oneof![
@@ -1239,10 +854,8 @@ mod tests {
             sequence: Value,
             with_params: bool,
         ) {
-            let p = params(json!({ "command": cmd, "sequence": sequence }));
-            let _ = command(&cmd_id, with_params.then_some(&p));
             let p = if with_params {
-                Value::from(p)
+                json!({ "command": cmd, "sequence": sequence })
             } else {
                 Value::Null
             };
@@ -1261,9 +874,6 @@ mod tests {
             let cmd = library("send_cmd_sequence", json!({ "sequence": names })).expect("sequence");
             let run = run(cmd).expect("sequence");
             prop_assert_eq!(names.len(), run.actions.len());
-            let p = params(json!({ "sequence": names }));
-            let json_run = command("send_cmd_sequence", Some(&p)).expect("sequence");
-            prop_assert_eq!(run, json_run);
         }
     }
 }

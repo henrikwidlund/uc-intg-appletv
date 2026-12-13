@@ -8,9 +8,8 @@
 //! actor ends the session. When the session is aborted, or the library drops the handler, the
 //! actor gets a [`VoiceAbort`] and ends Siri itself.
 
-#![cfg_attr(not(test), allow(dead_code))]
-
-use crate::device::{AudioChunk, DeviceAddr, VoiceAbort, VoiceStart, VoiceToken};
+use crate::device::{AudioChunk, DEVICE_STOPPED, DeviceAddr, VoiceAbort, VoiceStart, VoiceToken};
+use crate::driver::handlers::ActorAddr;
 use crate::entities::voice::{VOICE_SAMPLE_RATE, siri_audio};
 use crate::errors::ServiceError;
 use bytes::Bytes;
@@ -19,25 +18,22 @@ use tokio::sync::mpsc;
 use uc_api::intg::{AssistantError, AssistantErrorCode, AssistantEvent};
 use ucr_integration::voice::{AudioConfig, VoiceError, VoiceHandler, VoiceSession};
 
-/// Text of the error for a voice session whose device actor stopped: the device was removed or
-/// changed.
-const DEVICE_STOPPED: &str = "The Apple TV was removed or changed.";
-
 /// The voice handler of the voice assistant entity of one Apple TV.
 pub struct SiriVoice {
-    addr: DeviceAddr,
+    actor: ActorAddr,
 }
 
 impl SiriVoice {
-    /// A handler that runs Siri on the device actor at `addr`.
-    pub const fn new(addr: DeviceAddr) -> Self {
-        Self { addr }
+    /// A handler that runs Siri on the device actor of `actor`. A session stays with the actor
+    /// that it started on.
+    pub const fn new(actor: ActorAddr) -> Self {
+        Self { actor }
     }
 }
 
 impl VoiceHandler for SiriVoice {
     async fn session(&self, session: VoiceSession) -> Result<(), VoiceError> {
-        relay(&self.addr, session).await
+        relay(&self.actor.get(), session).await
     }
 }
 
@@ -200,9 +196,7 @@ fn start_error(e: ServiceError) -> VoiceError {
         ServiceError::ServiceUnavailable(text) => VoiceError::service_unavailable(text),
         ServiceError::NotConnected => VoiceError::service_unavailable(e.to_string()),
         ServiceError::Timeout => VoiceError::timeout(e.to_string()),
-        ServiceError::InternalServerError(text)
-        | ServiceError::SerializationError(text)
-        | ServiceError::BadRequest(text)
+        ServiceError::BadRequest(text)
         | ServiceError::NotFound(text)
         | ServiceError::NotSupported(text) => VoiceError::unexpected(text),
     }
@@ -337,12 +331,15 @@ mod tests {
     /// A driver with the voice assistant [`ENTITY`], whose handler sends to the returned fake
     /// actor.
     async fn driver() -> (TestDriver, FakeActor) {
-        let driver = TestDriver::start(|builder| builder).await;
+        let driver = TestDriver::start().await;
         let (tx, rx) = mpsc::unbounded_channel();
         let entity = VoiceAssistant::entity(ENTITY, "Siri").with_audio(siri_audio());
         driver
             .handle()
-            .add_voice_assistant(entity, SiriVoice::new(DeviceAddr::new(tx)))
+            .add_voice_assistant(
+                entity,
+                SiriVoice::new(ActorAddr::fixed(DeviceAddr::new(tx))),
+            )
             .await
             .expect("add the entity");
         (driver, FakeActor(rx))
@@ -579,7 +576,7 @@ mod tests {
     }
 
     /// A device that is removed stops its actor: the session ends with one error, before the
-    /// answer to the start, and after it.
+    /// answer to the start, after it, and after the end of the audio.
     #[tokio::test]
     async fn removed_device_ends_the_session_with_one_error() {
         let (driver, mut actor) = driver().await;
@@ -603,6 +600,17 @@ mod tests {
         ready(&start);
         assert_eq!(("ready".into(), 3), event_type(&mut remote).await);
         // The actor stops: the event channel closes without an end event.
+        drop(start);
+        assert_eq!(expected, error_event(&mut remote).await);
+        assert!(actor.idle(), "no abort for a stopped actor");
+
+        // The actor stops after it got all audio.
+        voice_start(&mut remote, 4).await;
+        let start = actor.start(Ok(())).await;
+        ready(&start);
+        assert_eq!(("ready".into(), 4), event_type(&mut remote).await);
+        remote.voice_end(4).await.unwrap();
+        assert!(actor.chunk().await.data.is_empty(), "the end marker");
         drop(start);
         assert_eq!(expected, error_event(&mut remote).await);
         assert!(actor.idle(), "no abort for a stopped actor");
@@ -678,10 +686,6 @@ mod tests {
                 ),
                 E::NotConnected => (e, K::ServiceUnavailable, "Apple TV is not connected"),
                 E::Timeout => (e, K::Timeout, "Timeout"),
-                E::InternalServerError(_) => {
-                    (E::InternalServerError("x".into()), K::Unexpected, "x")
-                }
-                E::SerializationError(_) => (E::SerializationError("x".into()), K::Unexpected, "x"),
                 E::BadRequest(_) => (E::BadRequest("x".into()), K::Unexpected, "x"),
                 E::NotFound(_) => (E::NotFound("x".into()), K::Unexpected, "x"),
                 E::NotSupported(_) => (E::NotSupported("x".into()), K::Unexpected, "x"),

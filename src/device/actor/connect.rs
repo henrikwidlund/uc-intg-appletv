@@ -12,7 +12,7 @@ use super::{
 };
 use crate::config_store::DeviceConfig;
 use crate::device::state::{Dirty, Power};
-use crate::device::{DeviceEvent, DeviceStatus, discovery, pairing_not_valid};
+use crate::device::{ConfigChanged, DeviceStatus, discovery, pairing_not_valid};
 use crate::errors::network_down;
 use futures::StreamExt;
 use log::{debug, info, warn};
@@ -121,11 +121,7 @@ impl AppleTvActor {
                 && act.cfg_version == version
             {
                 act.set_config(cfg.clone());
-                let _ = act.controller.send(DeviceEvent::Config {
-                    key: act.key.clone(),
-                    cfg,
-                    version,
-                });
+                act.config_changed(cfg, version);
             }
             // The rest of the result of an old attempt is not used.
             if act.attempt != attempt {
@@ -185,25 +181,21 @@ impl AppleTvActor {
         self.endpoints = None;
         self.lost_connection(ctx);
         self.set_status(DeviceStatus::AuthError);
-        if self.want {
-            self.settled();
-        }
     }
 
     /// A connect failed for another reason. It is tried again later.
     pub(super) fn connect_failed(&mut self, ctx: &mut Ctx<Self>) {
         self.lost_connection(ctx);
-        if self.want {
-            self.settled();
-        }
         self.schedule_reconnect(ctx);
     }
 
-    /// Tell the controller that a connect has ended and that the states of that end are sent,
-    /// see [`DeviceEvent::Settled`].
-    fn settled(&self) {
-        let _ = self.controller.send(DeviceEvent::Settled {
+    /// Send the configuration that the device found on the network to the device manager, which
+    /// saves it. `version` is the [`Self::cfg_version`] of the connect that found it.
+    fn config_changed(&self, cfg: DeviceConfig, version: u64) {
+        let _ = self.configs.send(ConfigChanged {
             key: self.key.clone(),
+            cfg,
+            version,
         });
     }
 
@@ -340,8 +332,6 @@ impl AppleTvActor {
         // Before the first MRP value, the channel has only Companion data: the wait for ratv runs.
         self.first_state_wait(np_known && !self.mrp_first, ctx);
         self.emit(dirty);
-        // After the connection states. `read_power` above can send a power change before them.
-        self.settled();
 
         self.scan_outputs(ctx);
         self.timers.poll = Some(ctx.run_interval(POLL_INTERVAL, Self::poll));
@@ -715,11 +705,7 @@ impl AppleTvActor {
                 && act.cfg_version == version
             {
                 act.set_config(cfg.clone());
-                let _ = act.controller.send(DeviceEvent::Config {
-                    key: act.key.clone(),
-                    cfg,
-                    version,
-                });
+                act.config_changed(cfg, version);
             }
             if act.generation != generation {
                 // Dropping the handle closes it in the background.

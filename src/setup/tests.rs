@@ -724,7 +724,7 @@ impl Setup {
         let host = Arc::new(FakeHost::new(&dir));
         let network = Arc::<FakeNetwork>::default();
         let flow = AppleTvSetup::new(Arc::clone(&host), Arc::clone(&network));
-        let driver = TestDriver::start(|builder| builder.setup(flow)).await;
+        let driver = TestDriver::start_with(|builder| builder.setup(flow)).await;
         Self {
             driver,
             host,

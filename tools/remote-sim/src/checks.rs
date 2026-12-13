@@ -6558,11 +6558,19 @@ mod tests {
         );
     }
 
+    /// The driver closes a connection after 40 s without a message: the default idle timeout
+    /// of `ucr-integration`.
     #[test]
     fn idle_time_is_longer_than_the_driver_timeout() {
-        let src = code_part(include_str!("../../../src/configuration.rs"));
-        assert!(src.contains("interval: Duration::from_secs(20),"));
-        assert!(src.contains("timeout: Duration::from_secs(40),"));
+        let main = code_part(include_str!("../../../src/main.rs"));
+        assert!(
+            main.contains("Integration::builder("),
+            "the builder is not in main.rs"
+        );
+        assert!(
+            !main.contains(".heartbeat("),
+            "the driver sets its own heartbeat"
+        );
         const { assert!(IDLE_SECS > 40) };
     }
 
@@ -6591,25 +6599,23 @@ mod tests {
         .map(code_part)
         .join("\n");
         let actor = ("src/device/actor/", actor_src.as_str());
-        let connection = (
-            "src/server/ws/connection.rs",
-            include_str!("../../../src/server/ws/connection.rs"),
-        );
-        let setup = (
-            "src/controller/handler/setup.rs",
-            include_str!("../../../src/controller/handler/setup.rs"),
+        let manager = (
+            "src/driver/manager.rs",
+            include_str!("../../../src/driver/manager.rs"),
         );
         let config_store = (
             "src/config_store.rs",
             include_str!("../../../src/config_store.rs"),
         );
         // The command ids come from the Remote.
-        let send_cmd = |t: &str| t.replacen("send_cmd", "{cmd_id}", 1);
-        let select = |t: &str| t.replacen("select_option", "{cmd_id}", 1);
+        let send_cmd = |t: &str| t.replacen("send_cmd", "{name}", 1);
+        let select = |t: &str| t.replacen("select_option", "{name}", 1);
         let play_pause = |t: &str| t.replacen("play_pause", "{}", 1);
         let (mode, auto) = SIRI_AUTO.split_once(' ').unwrap();
         let debug_log = DEBUG_ON.strip_suffix(" on").unwrap();
         assert_eq!(Some(debug_log), DEBUG_OFF.strip_suffix(" off"));
+        // The `]` ends the target of the log line.
+        let debug_log = debug_log.strip_prefix("] ").unwrap();
         let config_file = BAD_CONFIG.strip_suffix(".bad-").unwrap();
         let (woke, read_again) = WOKE_READ_AGAIN.split_once(": ").unwrap();
         let mut texts = vec![
@@ -6660,12 +6666,12 @@ mod tests {
                 format!("{DID_NOT_CONNECT}: {{e}}"),
                 actor,
             ),
-            ("SEND_STOPPED", "] {cmd_id} {reason}\"".to_owned(), actor),
+            ("SEND_STOPPED", "] {name} {reason}\"".to_owned(), actor),
             (
                 "SEND_STOPPED",
                 format!(
                     "Self::Stopped => \"{}",
-                    send_cmd(SEND_STOPPED).trim_start_matches("{cmd_id} ")
+                    send_cmd(SEND_STOPPED).trim_start_matches("{name} ")
                 ),
                 actor,
             ),
@@ -6697,11 +6703,6 @@ mod tests {
             ),
             (
                 "NOT_CONNECTED",
-                "] Sending error response for: {error:?}\"".to_owned(),
-                connection,
-            ),
-            (
-                "NOT_CONNECTED",
                 format!("    {NOT_CONNECTED},"),
                 ("src/errors.rs", include_str!("../../../src/errors.rs")),
             ),
@@ -6724,39 +6725,11 @@ mod tests {
                 format!("Self::{auto} => \"{auto} ("),
                 config_store,
             ),
-            ("VOICE_BEGIN", format!("] {VOICE_BEGIN}{{}})"), connection),
-            (
-                "VOICE_END",
-                format!("] {VOICE_END}{{session_id}}): {{}}{VOICE_CHUNKS}{{}}{VOICE_BYTES}, "),
-                connection,
-            ),
-            (
-                "WS_NEW",
-                format!("\"{WS_NEW}{{client_id}}\""),
-                (
-                    "src/server/ws/mod.rs",
-                    include_str!("../../../src/server/ws/mod.rs"),
-                ),
-            ),
-            ("WS_STOPPED", format!("\"[{{}}]{WS_STOPPED}\""), connection),
-            (
-                "WS_CLOSE_FRAME",
-                format!("] {WS_CLOSE_FRAME}. Reason: "),
-                connection,
-            ),
-            (
-                "WS_DISCONNECTED",
-                format!("] {WS_DISCONNECTED}\""),
-                (
-                    "src/controller/handler/r2_connection.rs",
-                    include_str!("../../../src/controller/handler/r2_connection.rs"),
-                ),
-            ),
-            ("RUST_LOG_USED", format!(", {RUST_LOG_USED}\""), setup),
+            ("RUST_LOG_USED", format!(", {RUST_LOG_USED}\""), manager),
             (
                 "DEBUG_ON",
                 format!("{debug_log} {{}}\", if on {{ \"on\" }} else {{ \"off\" }}"),
-                setup,
+                manager,
             ),
             (
                 "DEBUG_AT_START",
