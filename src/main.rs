@@ -79,17 +79,6 @@ async fn run() -> io::Result<()> {
 
     let store = ConfigStore::new(settings.config_home.clone());
     let artwork = ArtworkStore::new(settings.config_home.join("artwork"));
-    // A specific address, or all IPv4 addresses. `::` also takes IPv6.
-    let artwork_ip = settings.interface_ip().inspect_err(|e| error!("{e}"))?;
-    let artwork_address = SocketAddr::new(artwork_ip, artwork_port);
-    let artwork_listener = tokio::net::TcpListener::bind(artwork_address)
-        .await
-        .inspect_err(|e| error!("Cannot listen for artwork on {artwork_address}: {e}"))?;
-    let artwork_address = artwork_listener
-        .local_addr()
-        .inspect_err(|e| error!("Cannot read the artwork address: {e}"))?;
-    info!("Artwork on port: {}", artwork_address.port());
-    tokio::spawn(artwork::serve(artwork_listener, artwork.clone()));
 
     let (host, requests) = manager::host();
     let network = Ratv {
@@ -104,6 +93,18 @@ async fn run() -> io::Result<()> {
         .map_err(io::Error::other)?;
     info!("Listening on: {}", integration.local_addr());
 
+    // The address of the Integration API: a specific address, or all IPv4 addresses. `::` also
+    // takes IPv6.
+    let artwork_address = SocketAddr::new(integration.local_addr().ip(), artwork_port);
+    let artwork_listener = tokio::net::TcpListener::bind(artwork_address)
+        .await
+        .inspect_err(|e| error!("Cannot listen for artwork on {artwork_address}: {e}"))?;
+    let artwork_address = artwork_listener
+        .local_addr()
+        .inspect_err(|e| error!("Cannot read the artwork address: {e}"))?;
+    info!("Artwork on port: {}", artwork_address.port());
+    tokio::spawn(artwork::serve(artwork_listener, artwork.clone()));
+
     let (artwork_host, artwork_ipv6) = artwork_host(artwork_address.ip());
     let ctx = Arc::new(DeviceContext {
         client_name: settings.client_name,
@@ -114,17 +115,15 @@ async fn run() -> io::Result<()> {
         artwork,
         siri_mode: AtomicU8::new(driver_settings.siri_mode as u8),
     });
-    let mut manager = Manager::new(
+    let manager = Manager::new(
         integration.handle(),
         ctx,
         driver_settings,
         Box::new(manager::start_apple_tv),
-    );
-    manager
-        .load()
-        .await
-        .inspect_err(|e| error!("Cannot add the devices: {e}"))
-        .map_err(io::Error::other)?;
+    )
+    .await
+    .inspect_err(|e| error!("Cannot add the devices: {e}"))
+    .map_err(io::Error::other)?;
     tokio::task::spawn_local(manager.run(requests));
 
     // The first signal stops the driver: it closes each Remote connection with the close code

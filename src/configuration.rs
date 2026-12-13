@@ -10,14 +10,11 @@
 use crate::{APP_VERSION, built_info};
 use std::env;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use ucr_integration::DriverMetadata;
 
 /// Environment variable for the configuration directory. The Remote sets it.
 const ENV_CONFIG_HOME: &str = "UC_CONFIG_HOME";
-/// Environment variable for the network interface to listen on. `ucr-integration` reads it too.
-const ENV_INTERFACE: &str = "UC_INTEGRATION_INTERFACE";
 /// Environment variable for the port of the artwork listener. Without it, the system picks a free
 /// port.
 pub const ENV_ARTWORK_PORT: &str = "UC_ARTWORK_PORT";
@@ -32,8 +29,6 @@ const DRIVER_METADATA: &str = include_str!("../resources/driver.json");
 /// Driver settings.
 #[derive(Debug, Clone)]
 pub struct Settings {
-    /// Interface address to listen on, from `UC_INTEGRATION_INTERFACE`. Empty when not set.
-    pub interface: String,
     /// Directory for the configuration files.
     pub config_home: PathBuf,
     /// Name shown on the Apple TV for pairing and connections.
@@ -59,7 +54,6 @@ impl Settings {
             .unwrap_or_else(|| "Remote".into());
 
         Self {
-            interface: env::var(ENV_INTERFACE).unwrap_or_default(),
             config_home: env::var_os(ENV_CONFIG_HOME)
                 .map_or_else(|| PathBuf::from("."), PathBuf::from),
             client_name,
@@ -67,25 +61,6 @@ impl Settings {
             mdns_disabled: mdns_disabled(env::var(ENV_DISABLE_MDNS).ok().as_deref()),
         }
     }
-
-    /// [`Self::interface`] as an IP address, see [`parse_interface`].
-    pub fn interface_ip(&self) -> io::Result<IpAddr> {
-        parse_interface(&self.interface)
-    }
-}
-
-/// `interface` as an IP address, with the rule of `ucr-integration`: empty gives all IPv4
-/// addresses, a value that is not an IP address is an error.
-fn parse_interface(interface: &str) -> io::Result<IpAddr> {
-    if interface.is_empty() {
-        return Ok(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-    }
-    interface.parse().map_err(|e| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("Invalid {ENV_INTERFACE} value {interface:?}: {e}"),
-        )
-    })
 }
 
 /// `true` or `1` turns off the mDNS advertisement, with the rule of `ucr-integration`.
@@ -211,19 +186,6 @@ mod tests {
             assert_eq!(io::ErrorKind::InvalidInput, e.kind());
             assert!(e.to_string().contains(ENV_ARTWORK_PORT), "{e}");
         }
-    }
-
-    #[test]
-    fn parse_interface_reads_addresses() {
-        let ip = |value| parse_interface(value).ok();
-        assert_eq!(Some(IpAddr::from([0, 0, 0, 0])), ip(""));
-        assert_eq!(Some(IpAddr::from([0, 0, 0, 0])), ip("0.0.0.0"));
-        assert_eq!(Some(IpAddr::from([192, 0, 2, 9])), ip("192.0.2.9"));
-        assert_eq!("::1".parse().ok(), ip("::1"));
-        assert_eq!(None, ip("[::]"));
-        let e = parse_interface("eth0").expect_err("not an address");
-        assert_eq!(io::ErrorKind::InvalidInput, e.kind());
-        assert!(e.to_string().contains("UC_INTEGRATION_INTERFACE"), "{e}");
     }
 
     /// The library takes `driver.json`. `TestDriver` binds with this metadata, so each protocol

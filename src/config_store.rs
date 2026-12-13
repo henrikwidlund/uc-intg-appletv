@@ -301,11 +301,9 @@ impl SiriMode {
 /// caller logs the error of a file that cannot be read or parsed, and uses the defaults.
 pub fn load_settings(dir: &Path) -> io::Result<DriverSettings> {
     let path = dir.join(SETTINGS_FILE);
-    let e = match read_json(&path) {
-        Ok(settings) => return Ok(settings.unwrap_or_default()),
-        Err(e) => e,
-    };
-    Err(io::Error::new(e.kind(), read_error_text(&path, &e)))
+    read_json(&path)
+        .map(Option::unwrap_or_default)
+        .map_err(|e| io::Error::new(e.kind(), read_error_text(&path, &e)))
 }
 
 /// Reads and writes the configuration files.
@@ -356,14 +354,8 @@ impl ConfigStore {
     /// thread.
     pub fn save_devices(&self, devices: &mut [&DeviceConfig]) -> io::Result<SaveWait> {
         sort_list_order(devices);
-        let data = serde_json::to_vec_pretty(&devices).map_err(io::Error::other)?;
         let (tx, rx) = oneshot::channel();
-        self.writer.send(Job::Write {
-            path: self.dir.join(CONFIG_FILE),
-            data,
-            private: true,
-            done: Some(tx),
-        });
+        self.write_json(self.dir.join(CONFIG_FILE), devices, true, Some(tx))?;
         info!("Saving the configuration with {} device(s)", devices.len());
         Ok(SaveWait(rx))
     }
@@ -372,12 +364,12 @@ impl ConfigStore {
     /// only logged. Use it where no caller waits for the result.
     pub fn queue_devices(&self, devices: &mut [&DeviceConfig]) -> io::Result<()> {
         sort_list_order(devices);
-        self.write_json(self.dir.join(CONFIG_FILE), devices, true)
+        self.write_json(self.dir.join(CONFIG_FILE), devices, true, None)
     }
 
     /// Queue the save of the driver settings. A write error is only logged.
     pub fn save_settings(&self, settings: DriverSettings) -> io::Result<()> {
-        self.write_json(self.dir.join(SETTINGS_FILE), &settings, false)
+        self.write_json(self.dir.join(SETTINGS_FILE), &settings, false, None)
     }
 
     /// Load the cache of a device. A missing or broken file gives `None`.
@@ -395,7 +387,7 @@ impl ConfigStore {
 
     /// Save the cache of a device. Write errors are only logged.
     pub fn save_cache<T: Serialize>(&self, key: &str, cache: &T) -> io::Result<()> {
-        self.write_json(self.cache_path(key), cache, false)
+        self.write_json(self.cache_path(key), cache, false, None)
     }
 
     /// Delete the cache of a device.
@@ -422,19 +414,21 @@ impl ConfigStore {
         self.dir.join(format!("cache_{key}.json"))
     }
 
-    /// Serialize the value and queue the write. Returns only serialization errors.
+    /// Serialize the value and queue the write. Returns only serialization errors. `done` gets
+    /// the write result, see [`Job::Write`].
     fn write_json<T: Serialize + ?Sized>(
         &self,
         path: PathBuf,
         value: &T,
         private: bool,
+        done: Option<oneshot::Sender<io::Result<()>>>,
     ) -> io::Result<()> {
         let data = serde_json::to_vec_pretty(value).map_err(io::Error::other)?;
         self.writer.send(Job::Write {
             path,
             data,
             private,
-            done: None,
+            done,
         });
         Ok(())
     }

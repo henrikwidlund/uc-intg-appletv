@@ -12,7 +12,7 @@
 //! cache; its library device, entities and subscriptions stay. The command and voice handlers
 //! find the current actor through an [`ActorAddr`]. Each actor has its own [`DeviceLink`].
 
-use crate::config_store::{ConfigStore, DeviceConfig, DriverSettings, SaveWait, sort_list_order};
+use crate::config_store::{DeviceConfig, DriverSettings, SaveWait};
 use crate::device::{
     AppleTvActor, ConfigChanged, DeviceAddr, DeviceCache, DeviceContext, DeviceEvent, DeviceMsg,
     SiriModeChanged, Stop, UpdateConfig,
@@ -33,7 +33,7 @@ use strum::VariantArray;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::AbortHandle;
 use ucr_integration::entity::NoCommands;
-use ucr_integration::{DeviceConnection, DeviceHandle, Error, IntegrationHandle};
+use ucr_integration::{DeviceConnection, DeviceHandle, Error, IntegrationHandle, Wanted};
 
 /// What a new device actor gets.
 pub struct ActorStart {
@@ -65,6 +65,9 @@ pub fn start_apple_tv(start: ActorStart) -> DeviceAddr {
 
 /// One configured Apple TV.
 struct Device {
+    /// The key that the current actor got: a [`ConfigChanged`] of an old actor has another key
+    /// instance.
+    key: Arc<str>,
     cfg: DeviceConfig,
     /// Number of [`UpdateConfig`] messages sent to the current actor.
     cfg_version: u64,
@@ -163,11 +166,8 @@ impl SetupHost for ManagerHost {
 /// The configured devices, see the module docs.
 pub struct Manager {
     integration: IntegrationHandle,
-    store: ConfigStore,
     ctx: Arc<DeviceContext>,
     settings: DriverSettings,
-    /// By the key that the current actor of each device got: a [`ConfigChanged`] of an old actor
-    /// has another key instance.
     devices: HashMap<Arc<str>, Device>,
     start_actor: StartActor,
     configs: mpsc::UnboundedSender<ConfigChanged>,
@@ -177,40 +177,35 @@ pub struct Manager {
 // The manager runs as a local task: `StartActor` is not `Send`.
 #[allow(clippy::future_not_send)]
 impl Manager {
-    /// A manager without devices. `start_actor` starts each device actor, see
-    /// [`start_apple_tv`].
-    pub fn new(
-        integration: IntegrationHandle,
-        ctx: Arc<DeviceContext>,
-        settings: DriverSettings,
-        start_actor: StartActor,
-    ) -> Self {
-        let (configs, configs_rx) = mpsc::unbounded_channel();
-        Self {
-            integration,
-            store: ctx.store.clone(),
-            ctx,
-            settings,
-            devices: HashMap::new(),
-            start_actor,
-            configs,
-            configs_rx,
-        }
-    }
-
-    /// Add the devices of `config.json`, each with its saved cache.
+    /// A manager with the devices of `config.json`, each with its saved cache. `start_actor`
+    /// starts each device actor, see [`start_apple_tv`].
     ///
     /// # Errors
     ///
     /// An error of the library, see [`Self::add`].
-    pub async fn load(&mut self) -> Result<(), Error> {
-        let devices = self.store.load_devices();
+    pub async fn new(
+        integration: IntegrationHandle,
+        ctx: Arc<DeviceContext>,
+        settings: DriverSettings,
+        start_actor: StartActor,
+    ) -> Result<Self, Error> {
+        let (configs, configs_rx) = mpsc::unbounded_channel();
+        let devices = ctx.store.load_devices();
         info!("{} configured Apple TV devices", devices.len());
+        let mut manager = Self {
+            integration,
+            ctx,
+            settings,
+            devices: HashMap::with_capacity(devices.len()),
+            start_actor,
+            configs,
+            configs_rx,
+        };
         for cfg in devices {
-            let cache = self.store.load_cache(&cfg.key).unwrap_or_default();
-            self.add(cfg, cache).await?;
+            let cache = manager.ctx.store.load_cache(&cfg.key).unwrap_or_default();
+            manager.add(cfg, cache).await?;
         }
-        Ok(())
+        Ok(manager)
     }
 
     /// Handle the requests of the setup flow and the configurations of the actors. Ends when
@@ -262,10 +257,10 @@ impl Manager {
     }
 
     fn state(&self) -> HostState {
-        let mut devices: Vec<&DeviceConfig> = self.devices.values().map(|d| &d.cfg).collect();
-        sort_list_order(&mut devices);
+        let mut devices: Vec<DeviceConfig> = self.devices.values().map(|d| d.cfg.clone()).collect();
+        devices.sort_unstable_by(DeviceConfig::cmp_list_order);
         HostState {
-            devices: devices.into_iter().cloned().collect(),
+            devices,
             settings: self.settings,
         }
     }
@@ -293,21 +288,21 @@ impl Manager {
             }
             info!("Siri mode: {}", settings.siri_mode.label());
         }
-        if let Err(e) = self.store.save_settings(settings) {
+        if let Err(e) = self.ctx.store.save_settings(settings) {
             warn!("Saving the settings failed: {e}");
         }
     }
 
     /// Start the write of the list of `change`, see [`DeviceChange::saved_list`].
     fn save(&self, change: DeviceChange) -> Result<(DeviceChange, SaveWait), SaveError> {
-        let wait = {
-            let Some(mut list) = change.saved_list(self.devices.values().map(|d| &d.cfg)) else {
-                return Err(SaveError::UnknownDevice);
-            };
-            self.store
-                .save_devices(&mut list)
-                .map_err(SaveError::Write)?
+        let Some(mut list) = change.saved_list(self.devices.values().map(|d| &d.cfg)) else {
+            return Err(SaveError::UnknownDevice);
         };
+        let wait = self
+            .ctx
+            .store
+            .save_devices(&mut list)
+            .map_err(SaveError::Write)?;
         Ok((change, wait))
     }
 
@@ -329,33 +324,20 @@ impl Manager {
                 self.remove(&key).await?;
             }
             DeviceChange::Restore(list) => {
-                let keys: Vec<Arc<str>> = self.devices.keys().cloned().collect();
-                for key in keys {
-                    if !list.iter().any(|c| *c.key == *key) {
-                        self.remove(&key).await?;
-                    }
-                }
+                self.remove_where(|key| !list.iter().any(|c| c.key == key))
+                    .await?;
                 // Removed devices delete their cache files. A kept device gets a new actor with
                 // an empty cache.
                 for cfg in list {
-                    if self.devices.contains_key(cfg.key.as_str()) {
-                        self.replace(cfg).await?;
-                    } else {
-                        self.add(cfg, DeviceCache::default()).await?;
+                    match self.devices.remove(cfg.key.as_str()) {
+                        Some(device) => self.replace(device, cfg).await?,
+                        None => self.add(cfg, DeviceCache::default()).await?,
                     }
                 }
             }
             DeviceChange::Paired { cfg, replace_all } => {
                 if replace_all {
-                    let keys: Vec<Arc<str>> = self
-                        .devices
-                        .keys()
-                        .filter(|k| ***k != *cfg.key)
-                        .cloned()
-                        .collect();
-                    for key in keys {
-                        self.remove(&key).await?;
-                    }
+                    self.remove_where(|key| key != cfg.key).await?;
                 }
                 if let Some(device) = self.devices.get_mut(cfg.key.as_str()) {
                     let renamed = device.cfg.name != cfg.name;
@@ -391,8 +373,7 @@ impl Manager {
         // device as soon as it has an entity.
         let wanted = handle.wanted();
         let key: Arc<str> = cfg.key.as_str().into();
-        let (events, events_rx) = mpsc::unbounded_channel();
-        let addr = self.start(key.clone(), cfg.clone(), cache, events);
+        let (addr, events) = self.start(key.clone(), cfg.clone(), cache);
         let actor = watch::Sender::new(addr.clone());
         let entities = match add_entities(&handle, &cfg, &actor).await {
             Ok(entities) => entities,
@@ -404,9 +385,9 @@ impl Manager {
                 return Err(e);
             }
         };
-        let link = DeviceLink::new(handle.clone(), wanted, entities.clone(), addr, events_rx);
-        let link = tokio::task::spawn_local(link.run()).abort_handle();
+        let link = spawn_link(&handle, wanted, &entities, addr, events);
         let device = Device {
+            key: key.clone(),
             cfg,
             cfg_version: 0,
             actor,
@@ -418,20 +399,14 @@ impl Manager {
         Ok(())
     }
 
-    /// Give the device with the key of `cfg` a new actor with an empty cache. The library device,
-    /// its entities and their subscriptions stay. The old actor keeps the cache file: the new
-    /// actor writes the same file.
-    async fn replace(&mut self, cfg: DeviceConfig) -> Result<(), Error> {
-        // Removed first: `insert` keeps the old key, and the configurations are matched by the
-        // key instance.
-        let Some((_, mut device)) = self.devices.remove_entry(cfg.key.as_str()) else {
-            return Ok(());
-        };
+    /// Give `device`, which the caller took out of the map, a new actor for `cfg` with an empty
+    /// cache, and put it back. The library device, its entities and their subscriptions stay.
+    /// The old actor keeps the cache file: the new actor writes the same file.
+    async fn replace(&mut self, mut device: Device, cfg: DeviceConfig) -> Result<(), Error> {
         device.stop(false);
         // Before the first wait, so that no command or voice session goes to the old actor.
         let key: Arc<str> = cfg.key.as_str().into();
-        let (events, events_rx) = mpsc::unbounded_channel();
-        let addr = self.start(key.clone(), cfg.clone(), DeviceCache::default(), events);
+        let (addr, events) = self.start(key.clone(), cfg.clone(), DeviceCache::default());
         device.actor.send_replace(addr.clone());
         // The old link is gone. A pairing error of the old actor must not stay.
         let disconnected = device
@@ -440,14 +415,8 @@ impl Manager {
             .await;
         let renamed = device.cfg.name != cfg.name;
         let wanted = device.handle.wanted();
-        let link = DeviceLink::new(
-            device.handle.clone(),
-            wanted,
-            device.entities.clone(),
-            addr,
-            events_rx,
-        );
-        device.link = tokio::task::spawn_local(link.run()).abort_handle();
+        device.link = spawn_link(&device.handle, wanted, &device.entities, addr, events);
+        device.key = key.clone();
         device.cfg = cfg;
         device.cfg_version = 0;
         let result = if renamed && disconnected.is_ok() {
@@ -469,21 +438,33 @@ impl Manager {
         device.handle.remove().await
     }
 
+    /// [`Self::remove`] each device with a key that `remove` gives `true` for.
+    async fn remove_where(&mut self, mut remove: impl FnMut(&str) -> bool) -> Result<(), Error> {
+        let keys: Vec<Arc<str>> = self.devices.keys().filter(|k| remove(k)).cloned().collect();
+        for key in keys {
+            self.remove(&key).await?;
+        }
+        Ok(())
+    }
+
+    /// Start an actor that starts with `cache`. Returns its address and the receiver of its
+    /// events, for [`spawn_link`].
     fn start(
         &self,
         key: Arc<str>,
         cfg: DeviceConfig,
         cache: DeviceCache,
-        events: mpsc::UnboundedSender<DeviceEvent>,
-    ) -> DeviceAddr {
-        (self.start_actor)(ActorStart {
+    ) -> (DeviceAddr, mpsc::UnboundedReceiver<DeviceEvent>) {
+        let (events, events_rx) = mpsc::unbounded_channel();
+        let addr = (self.start_actor)(ActorStart {
             key,
             cfg,
             cache,
             ctx: self.ctx.clone(),
             events,
             configs: self.configs.clone(),
-        })
+        });
+        (addr, events_rx)
     }
 
     /// Take the values that the device found on the network, and save them.
@@ -491,11 +472,11 @@ impl Manager {
         let ConfigChanged { key, cfg, version } = changed;
         // From a removed or replaced actor, or from an actor that did not handle the last
         // `UpdateConfig` yet: it has old values.
-        let current = self
+        let Some(device) = self
             .devices
-            .get_key_value(&*key)
-            .is_some_and(|(k, d)| Arc::ptr_eq(k, &key) && d.cfg_version == version);
-        let Some(device) = self.devices.get_mut(&*key).filter(|_| current) else {
+            .get_mut(&*key)
+            .filter(|d| Arc::ptr_eq(&d.key, &key) && d.cfg_version == version)
+        else {
             return Ok(());
         };
         let own = &mut device.cfg;
@@ -521,10 +502,22 @@ impl Manager {
     /// the manager does not wait for the disk. A write error is only logged.
     fn queue_devices(&self) {
         let mut devices: Vec<&DeviceConfig> = self.devices.values().map(|d| &d.cfg).collect();
-        if let Err(e) = self.store.queue_devices(&mut devices) {
+        if let Err(e) = self.ctx.store.queue_devices(&mut devices) {
             warn!("Saving the configuration failed: {e}");
         }
     }
+}
+
+/// Run the link of the actor at `addr` on a local task.
+fn spawn_link(
+    handle: &DeviceHandle,
+    wanted: Wanted,
+    entities: &Entities,
+    addr: DeviceAddr,
+    events: mpsc::UnboundedReceiver<DeviceEvent>,
+) -> AbortHandle {
+    let link = DeviceLink::new(handle.clone(), wanted, entities.clone(), addr, events);
+    tokio::task::spawn_local(link.run()).abort_handle()
 }
 
 /// Add the 26 entities of the device of `cfg`, with handlers that send to `actor`.
@@ -603,7 +596,7 @@ mod tests {
     use crate::artwork::ArtworkStore;
     use crate::config_store::device_key;
     use crate::config_store::tests::device;
-    use crate::config_store::{SiriMode, load_settings};
+    use crate::config_store::{ConfigStore, SiriMode, load_settings};
     use crate::device::{DeviceStatus, SaveCacheNow, local};
     use crate::entities::entity_name;
     use crate::entities::voice::VOICE_SAMPLE_RATE;
@@ -731,8 +724,9 @@ mod tests {
             let flow = AppleTvSetup::new(Arc::new(host.clone()), network);
             let driver = TestDriver::start_with(|builder| builder.setup(flow)).await;
             let settings = DriverSettings::default();
-            let mut manager = Manager::new(driver.handle().clone(), ctx.clone(), settings, start);
-            manager.load().await.expect("load the devices");
+            let manager = Manager::new(driver.handle().clone(), ctx.clone(), settings, start)
+                .await
+                .expect("load the devices");
             tokio::task::spawn_local(manager.run(requests));
             Self {
                 driver,
