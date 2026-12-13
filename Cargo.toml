@@ -21,7 +21,7 @@ sensitive-logs = ["ratv/sensitive-logs"]
 uc_api = { git = "https://github.com/unfoldedcircle/api-model-rs", tag = "v0.24.0" }
 ratv = { git = "https://github.com/henrikwidlund/ratv", rev = "3c5b05d075ec1d13f3b5193c12196acb9475a5bb", features = ["opus"] }
 # The Integration API server. A commit of `main`: no release has the crate yet.
-ucr-integration = { git = "https://github.com/unfoldedcircle/integration-rust-library", rev = "57352b85013c00522ebf4938f656b9e5230c74f6", default-features = false }
+ucr-integration = { git = "https://github.com/unfoldedcircle/integration-rust-library", rev = "637a4e204710464e7def32e3c00adf86255cf642", default-features = false }
 
 bytes = "1.12"
 futures = { version = "0.3", default-features = false, features = ["std"] }
@@ -54,7 +54,7 @@ log = "0.4"
 
 [dev-dependencies]
 # Plays the Remote in tests of the driver on ucr-integration.
-ucr-integration-testing = { git = "https://github.com/unfoldedcircle/integration-rust-library", rev = "57352b85013c00522ebf4938f656b9e5230c74f6" }
+ucr-integration-testing = { git = "https://github.com/unfoldedcircle/integration-rust-library", rev = "637a4e204710464e7def32e3c00adf86255cf642" }
 # Paused time in tests.
 tokio = { version = "1.54", features = ["rt", "test-util"] }
 # Counts the allocations of the calling thread in the `alloc_` tests. It sets the global allocator

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! The position pre-filter of the media player: drops a position pair that gives the Remotes
-//! nothing new, so that the library does not send it and does not count on from a new base.
+//! nothing new, so that the library does not send it.
 //!
 //! The actor sends the position as a pair: the position in whole seconds and the time at which
 //! the Apple TV was at that position. While playing with a length, the Remote counts on from the
@@ -46,9 +46,9 @@ pub struct PositionFilter {
 }
 
 impl PositionFilter {
-    /// True if `position` gives the Remotes nothing new. Each Remote has the shown pair, or a
-    /// pair counted on from it. The position is not new if `state` and `duration` are the
-    /// known ones or `None`, and:
+    /// True if `position` gives the Remotes nothing new. Each Remote has the shown pair and
+    /// counts on from it while `PLAYING` with a length. The position is not new if `state` and
+    /// `duration` are the known ones or `None`, and:
     /// - the position and the time are those of the shown pair.
     /// - while `PLAYING` with a length (counted on), with a time: the position starts at the same
     ///   time as the shown one (time minus position is the same, see [`same_start`]). The Remote
@@ -59,8 +59,10 @@ impl PositionFilter {
     ///   at the same time as the shown one, as the Apple TV can send new values with the same
     ///   start for live content.
     ///
-    /// A new state or length always sends the pair: the library counts on from the time of a
-    /// state change. Without a known state, only the same position and time are not new.
+    /// A new state or length always sends the pair: the Remote counts on from the time of the
+    /// pair, so the time must be fresh with the new state or length. Without a known state, only
+    /// the same position and time are not new.
+    /// After [`Self::forget_pair`], each position is new.
     fn same_position(
         &self,
         state: Option<MediaPlayerState>,
@@ -91,6 +93,13 @@ impl PositionFilter {
             Some(time) => seconds == sent.position || (playing && starts_same(time)),
             None => !counting && seconds == sent.position,
         }
+    }
+
+    /// Forgets the sent pair, so that the next pair is sent. For a wake of a Remote and for a new
+    /// connection: a Remote can show an old pair as the position of now, and the filter would
+    /// leave out each pair with the start of the old one.
+    pub const fn forget_pair(&mut self) {
+        self.pair = None;
     }
 
     /// The update of a media player for the library. A position pair that gives the Remotes
@@ -149,40 +158,6 @@ mod tests {
 
     /// Attribute with the time of the position.
     const POSITION_UPDATED_AT: &str = "media_position_updated_at";
-
-    /// The position and time of a playing media player with a length, counted on to `now`: the
-    /// position grows by the whole seconds from the time of the pair to `now`, and the time by
-    /// the same seconds, so the time stays in the last second. The position stops at the length,
-    /// with the time at which it reached the length. Both pairs have the same start, see
-    /// [`PositionFilter::same_position`]. The oracle of the parity test with the count of the
-    /// library.
-    ///
-    /// `None` when the state is not `PLAYING`, the length is 0 or not there, there is no
-    /// position or no time, the time is not at least 1 s before `now`, or the position is at or
-    /// after the length.
-    fn counted_pair(change: &PlayerChange, now: Timestamp) -> Option<(u32, Timestamp)> {
-        if change.state != Some(S::Playing) {
-            return None;
-        }
-        let Position { seconds, at } = change.position?;
-        let time = at?;
-        let duration = change.duration.filter(|&duration| duration > 0)?;
-        // `as_secs` rounds toward zero: whole seconds rounded down for a time in the past.
-        let elapsed = u32::try_from(now.duration_since(time).as_secs()).ok()?;
-        let step = if seconds.saturating_add(elapsed) >= duration {
-            // Also 0 when the position is at or after the length.
-            duration.saturating_sub(seconds)
-        } else {
-            elapsed
-        };
-        if step == 0 {
-            return None;
-        }
-        let new_time = time
-            .checked_add(SignedDuration::from_secs(i64::from(step)))
-            .ok()?;
-        Some((seconds.saturating_add(step), new_time))
-    }
 
     /// A change with a state.
     fn state(state: S) -> PlayerChange {
@@ -294,8 +269,9 @@ mod tests {
         assert!(!sends_pair(&mut filter, pair(11, Some(1.0))));
     }
 
-    /// The library counts on from the time of each state change, so a pair with a new state or
-    /// length is sent, also with the same position and time or the same start.
+    /// A pair with a new state or length is sent, also with the same position and time or the
+    /// same start, so that the Remote counts on from a fresh time, see
+    /// [`PositionFilter::same_position`].
     #[test]
     fn a_state_change_with_the_same_start_still_sends_the_pair() {
         let first = || full(S::Playing, Some(300), 85, Some(0.0));
@@ -423,6 +399,30 @@ mod tests {
         assert!(sends_pair(&mut paused, playing(S::Paused, 90, 5.0)));
     }
 
+    /// After [`PositionFilter::forget_pair`], the next pair is sent, also with the same start.
+    /// The pairs after it are filtered again. The state and the length are kept.
+    #[test]
+    fn a_forgotten_pair_sends_the_next_pair() {
+        let playing = |position, secs| full(S::Playing, Some(300), position, Some(secs));
+        let mut filter = filter_after(playing(85, 0.0));
+        assert!(!sends_pair(&mut filter, pair(90, Some(5.0))));
+        filter.forget_pair();
+        let left = apply(&mut filter, pair(95, Some(10.0)));
+        assert_eq!(json!(95), left[MEDIA_POSITION]);
+        assert_eq!(json!(time_after(10.0)), left[POSITION_UPDATED_AT]);
+        assert!(!sends_pair(&mut filter, pair(96, Some(11.0))));
+        assert_eq!(
+            (Some(S::Playing), Some(300)),
+            (filter.state, filter.duration)
+        );
+        // Paused: the same position goes out once more.
+        let mut paused = filter_after(full(S::Paused, Some(300), 40, None));
+        assert!(!sends_pair(&mut paused, pair(40, None)));
+        paused.forget_pair();
+        assert!(sends_pair(&mut paused, pair(40, None)));
+        assert!(!sends_pair(&mut paused, pair(40, None)));
+    }
+
     /// The pair that the actor sends while playing has the same start for each second of the
     /// same MRP value, so it is sent once.
     #[test]
@@ -484,46 +484,6 @@ mod tests {
         assert!(change.position.is_some_and(|p| p.at.is_some()));
         let expected = MediaPlayer::attributes(change.clone().into_update());
         assert_eq!(expected, apply(&mut PositionFilter::default(), change));
-    }
-
-    #[test]
-    fn counted_pair_of_a_playing_position() {
-        let now: Timestamp = "2026-12-11T10:00:05.900000Z".parse().expect("time");
-        let playing = |state, duration| full(state, duration, 10, Some(0.0));
-        let change = playing(S::Playing, Some(100));
-        assert_eq!(Some((15, at(5.0))), counted_pair(&change, now));
-
-        // At most to the length, with the time at which it reached the length.
-        let short = playing(S::Playing, Some(12));
-        assert_eq!(Some((12, at(2.0))), counted_pair(&short, now));
-
-        // Not counted: less than 1 s, not playing, at the length, a time after now, no time.
-        let soon: Timestamp = "2026-12-11T10:00:01.200000Z".parse().expect("time");
-        assert_eq!(None, counted_pair(&change, soon));
-        assert_eq!(None, counted_pair(&playing(S::Paused, Some(100)), now));
-        assert_eq!(None, counted_pair(&playing(S::Playing, Some(10)), now));
-        let early: Timestamp = "2026-12-11T09:59:00Z".parse().expect("time");
-        assert_eq!(None, counted_pair(&change, early));
-        let no_time = full(S::Playing, Some(100), 10, None);
-        assert_eq!(None, counted_pair(&no_time, now));
-        // Live content has a length of 0 or none: the Remote does not count on.
-        assert_eq!(None, counted_pair(&playing(S::Playing, Some(0)), now));
-        assert_eq!(None, counted_pair(&playing(S::Playing, None), now));
-    }
-
-    /// The counted pair has the start of the sent pair, so the next actor pair with that start
-    /// is not sent.
-    #[test]
-    fn an_actor_pair_after_a_counted_send_is_not_sent() {
-        let now: Timestamp = "2026-12-11T10:00:21.900000Z".parse().expect("time");
-        let first = || full(S::Playing, Some(300), 2, Some(0.0));
-        assert_eq!(Some((23, at(21.0))), counted_pair(&first(), now));
-        let mut filter = filter_after(first());
-        let sent = filter.pair;
-        assert!(!sends_pair(&mut filter, pair(23, Some(21.0))));
-        assert!(!sends_pair(&mut filter, pair(24, Some(22.0))));
-        assert_eq!(sent, filter.pair);
-        assert!(sends_pair(&mut filter, pair(40, Some(22.0))));
     }
 
     /// The first position of an entity: a position without a time gets the time of now, so that
@@ -594,93 +554,5 @@ mod tests {
             crate::util::alloc_count::measure(|| filter.apply(pair(86, Some(1.0))));
         assert_eq!(None, left);
         assert_eq!(0, allocs.blocks, "{allocs:?}");
-    }
-
-    /// [`counted_pair`] counts on as the library does when it sends a kept position later: whole
-    /// seconds since the report, at most to the length. The library counts from the time it got
-    /// the report and gives the counted position the time of the send. It also counts on
-    /// live content (a length of 0), which [`counted_pair`] does not.
-    #[tokio::test]
-    async fn counted_pair_matches_the_library_count() {
-        use crate::test_support::TestDriver;
-        use ucr_integration::entity::{CommandError, EntityHandle, MediaPlayerCommand};
-
-        let driver = TestDriver::start().await;
-        // (id, state, length)
-        let cases = [
-            ("media_player.playing", S::Playing, 100),
-            ("media_player.short", S::Playing, 11),
-            ("media_player.paused", S::Paused, 100),
-            ("media_player.live", S::Playing, 0),
-        ];
-        let mut reported = Vec::new();
-        for (id, state, length) in cases {
-            let entity = driver
-                .handle()
-                .add_entity(
-                    MediaPlayer::entity(id, id),
-                    |_: EntityHandle<MediaPlayer>, _: MediaPlayerCommand| async {
-                        Ok::<(), CommandError>(())
-                    },
-                )
-                .await
-                .expect("add the entity");
-            let now = Timestamp::now();
-            let now = Timestamp::from_microsecond(now.as_microsecond()).expect("time");
-            let change = PlayerChange {
-                state: Some(state),
-                duration: Some(length),
-                position: Some(Position {
-                    seconds: 10,
-                    at: Some(now),
-                }),
-                ..PlayerChange::default()
-            };
-            let update = PositionFilter::default()
-                .apply(change.clone())
-                .expect("an update");
-            entity.update(update).await.expect("update");
-            reported.push((id, change));
-        }
-        // Part of the time check: the library counts whole seconds, so 1.5 s give 1 s.
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-        let mut remote = driver.remote().await;
-        let before = Timestamp::now();
-        let answer = remote
-            .request(
-                "subscribe_events",
-                Some(json!({ "entity_ids": cases.map(|(id, ..)| id) })),
-            )
-            .await
-            .expect("an answer");
-        assert_eq!(200, answer["code"], "{answer}");
-        let mut counted = Map::new();
-        for _ in &cases {
-            let event = remote.expect_event("entity_change").await.expect("event");
-            let data = &event["msg_data"];
-            let id = data["entity_id"].as_str().expect("id").to_owned();
-            counted.insert(id, data["attributes"][MEDIA_POSITION].clone());
-        }
-        let after = Timestamp::now();
-        for (id, change) in &reported {
-            let library = counted[*id].as_u64().expect("a position");
-            if *id == "media_player.live" {
-                assert_eq!(None, counted_pair(change, after), "{id}");
-                assert!(library > 10, "{id}: {library}");
-                continue;
-            }
-            let ours =
-                |now| counted_pair(change, now).map_or(10, |(position, _)| u64::from(position));
-            // The library counts from the time it got the report, so on a slow machine it can be
-            // one second behind.
-            assert!(
-                (ours(before).saturating_sub(1)..=ours(after)).contains(&library),
-                "{id}: library {library}, ours {}..={}",
-                ours(before),
-                ours(after)
-            );
-        }
-        remote.close().await;
-        driver.stop().await.expect("a clean stop");
     }
 }

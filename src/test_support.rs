@@ -179,8 +179,9 @@ impl TestDriver {
 
     /// Starts the driver. `configure` sets a setup flow or other settings of the builder.
     ///
-    /// A setup has no time limit, so that a valid `UC_SETUP_TIMEOUT` does not change a test; each
-    /// wait of the Remote ends after [`WAIT_LIMIT`]. `configure` can set a limit.
+    /// A setup has no time limit, and `configure` can set one. A valid `UC_SETUP_TIMEOUT`
+    /// overrides it, so a test run must not set it. Each wait of the Remote ends after
+    /// [`WAIT_LIMIT`].
     ///
     /// The library reads its environment variables at the start: an invalid
     /// `UC_INTEGRATION_HTTP_PORT`, `UC_INTEGRATION_INTERFACE` or `UC_SETUP_TIMEOUT` makes the start

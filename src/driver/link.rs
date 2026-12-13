@@ -10,7 +10,8 @@
 //!   `false`): the actor gets [`DeviceMsg::Disconnect`]. The link waits for the value, not for a
 //!   change, so a short wake that ends while the link handles an event is not missed.
 //! - [`DeviceEvent::Changes`]: the updates go to [`EntityHandle::update`], the one of the media
-//!   player through the position pre-filter.
+//!   player through the position pre-filter. Each wake and each [`DeviceStatus::Connected`]
+//!   make the filter send the next position pair, see [`PositionFilter::forget_pair`].
 //! - [`DeviceEvent::Status`]: [`DeviceHandle::set_connection`], see [`connection`]. A new
 //!   connection is shown after the next changes of the device, see [`CONNECTED_HOLD`].
 
@@ -141,7 +142,10 @@ impl DeviceLink {
                     self.holding = Hold::Off;
                     self.device.set_connection(DeviceConnection::Connected).await
                 }
-                woke = woken.woken() => woke.map(|()| asked |= self.wake(&woken)),
+                woke = woken.woken() => woke.map(|()| {
+                    self.position.forget_pair();
+                    asked |= self.wake(&woken);
+                }),
                 gone = unwanted.wait_for(false), if asked => gone.map(|()| {
                     asked = false;
                     debug!("[{}] not used by an awake Remote, disconnecting", self.device.id());
@@ -195,6 +199,7 @@ impl DeviceLink {
             DeviceEvent::Status { status, wanted } => {
                 self.holding = Hold::Off;
                 if status == DeviceStatus::Connected {
+                    self.position.forget_pair();
                     self.holding = Hold::Waiting;
                     self.hold.as_mut().reset(Instant::now() + CONNECTED_HOLD);
                 } else if let Some(connection) = connection(status, wanted) {
@@ -675,6 +680,65 @@ mod tests {
             json!({ "media_title": "Song" }),
             change(&mut remote, &player).await
         );
+        stop(driver, [remote]).await;
+    }
+
+    /// A wake and a new connection make the link send the next pair, also with the same start.
+    #[tokio::test]
+    async fn a_wake_and_a_connection_send_the_next_pair() {
+        let cfg = device();
+        let (driver, mut link) = linked(&cfg).await;
+        let mut remote = driver.remote().await;
+        let player = EntityKind::MediaPlayer.entity_id(&cfg.key);
+        subscribe(&mut remote, &[&player]).await;
+        assert_eq!("Connect", link.actor.next().await);
+        let start: jiff::Timestamp = "2026-12-11T10:00:00Z".parse().expect("time");
+        // A pair at `seconds` with the start of the first pair.
+        let playing = |seconds: u32| PlayerChange {
+            state: Some(S::Playing),
+            duration: Some(300),
+            position: Some(Position {
+                seconds,
+                at: Some(
+                    start
+                        .checked_add(jiff::SignedDuration::from_secs(i64::from(seconds)))
+                        .expect("time"),
+                ),
+            }),
+            ..PlayerChange::default()
+        };
+        // The pair at `seconds` is filtered: the next change of the player is the title.
+        let filtered = async |link: &Link, remote: &mut RemoteSimulator, seconds| {
+            link.player(playing(seconds));
+            link.player(with_title(&format!("Song {seconds}")));
+            let left = change(remote, &player).await;
+            assert_eq!(json!({ "media_title": format!("Song {seconds}") }), left);
+        };
+        link.player(playing(10));
+        assert_eq!(
+            json!(10),
+            change(&mut remote, &player).await["media_position"]
+        );
+        filtered(&link, &mut remote, 11).await;
+
+        event(&mut remote, "enter_standby").await;
+        assert_eq!("Disconnect", link.actor.next().await);
+        event(&mut remote, "exit_standby").await;
+        assert_eq!("Connect", link.actor.next().await);
+        link.player(playing(20));
+        assert_eq!(
+            json!(20),
+            change(&mut remote, &player).await["media_position"]
+        );
+        filtered(&link, &mut remote, 21).await;
+
+        link.status(DeviceStatus::Connected, true);
+        link.player(playing(30));
+        assert_eq!(
+            json!(30),
+            change(&mut remote, &player).await["media_position"]
+        );
+        filtered(&link, &mut remote, 31).await;
         stop(driver, [remote]).await;
     }
 

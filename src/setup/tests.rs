@@ -1369,7 +1369,7 @@ async fn an_abort_before_the_save_saves_nothing() {
 
 #[tokio::test]
 async fn remove_reset_and_add_change_the_devices() {
-    local(async {
+    local(Box::pin(async {
         let cfg = device();
         let mut other = device();
         other.id = "02:00:00:00:00:01".into();
@@ -1416,13 +1416,13 @@ async fn remove_reset_and_add_change_the_devices() {
         assert_eq!(vec![new_key.clone()], setup.keys().await);
         let saved: Vec<String> = setup.saved().into_iter().map(|c| c.key).collect();
         assert_eq!(vec![new_key], saved);
-    })
+    }))
     .await;
 }
 
 #[tokio::test]
 async fn restore_action_and_configure_link() {
-    local(async {
+    local(Box::pin(async {
         let cfg = device();
         let setup = Setup::start("restore-link", &[&cfg]).await;
         let mut remote = setup.remote().await;
@@ -1460,7 +1460,7 @@ async fn restore_action_and_configure_link() {
         );
         assert_eq!(vec![other.key.clone()], setup.keys().await);
         assert_eq!(vec![other], setup.saved());
-    })
+    }))
     .await;
 }
 
