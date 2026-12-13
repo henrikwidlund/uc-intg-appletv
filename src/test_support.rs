@@ -169,16 +169,20 @@ pub struct TestDriver {
 impl TestDriver {
     /// Starts the driver. `configure` sets a setup flow or other settings of the builder.
     ///
+    /// A setup has no time limit, so that a valid `UC_SETUP_TIMEOUT` does not change a test; each
+    /// wait of the Remote ends after [`WAIT_LIMIT`]. `configure` can set a limit.
+    ///
     /// The library reads its environment variables at the start: an invalid
     /// `UC_INTEGRATION_HTTP_PORT`, `UC_INTEGRATION_INTERFACE` or `UC_SETUP_TIMEOUT` makes the start
-    /// fail, and a valid `UC_SETUP_TIMEOUT` or `UC_API_MSG_TRACING` is used.
+    /// fail, and a valid `UC_API_MSG_TRACING` is used.
     pub async fn start(configure: impl FnOnce(IntegrationBuilder) -> IntegrationBuilder) -> Self {
         let metadata = DriverMetadata::from_json(DRIVER_METADATA)
             .expect("valid driver.json")
             .with_version(APP_VERSION);
         let builder = Integration::builder(metadata)
             .listen(([127, 0, 0, 1], 0))
-            .mdns(false);
+            .mdns(false)
+            .setup_timeout(Duration::ZERO);
         let integration = configure(builder).bind().await.expect("bind the driver");
         let addr = integration.local_addr();
         let (stop, stopped) = oneshot::channel::<()>();

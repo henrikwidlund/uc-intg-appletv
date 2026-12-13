@@ -3022,6 +3022,7 @@ dependencies = [
  "bytes",
  "formatjs_icu_messageformat",
  "futures-util",
+ "mdns-sd",
  "prost",
  "serde",
  "serde_json",
