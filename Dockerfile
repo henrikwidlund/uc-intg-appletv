@@ -5,8 +5,9 @@ WORKDIR /src
 # matters for the Remote build.
 ENV CARGO_PROFILE_RELEASE_LTO=thin \
     CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
-# Build the dependencies first. A local build caches this layer until Cargo.toml, Cargo.lock or build.rs change.
-COPY Cargo.toml Cargo.lock build.rs ./
+# Build the dependencies first. A local build caches this layer until Cargo.toml, Cargo.lock or the
+# build script change.
+COPY Cargo.toml Cargo.lock build.rs build_version.rs ./
 RUN mkdir src && echo 'fn main() {}' > src/main.rs && \
     cargo build --release --locked
 COPY . .

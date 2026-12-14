@@ -507,6 +507,25 @@ mod tests {
         stop(driver, [remote, second]).await;
     }
 
+    /// A session start is one wake: the subscription connects, and the first `connect` event of
+    /// the session does not connect again. A later `connect` event is a wake and connects.
+    #[tokio::test]
+    async fn the_first_connect_event_of_a_session_is_no_second_wake() {
+        let cfg = device();
+        let (driver, mut link) = linked(&cfg).await;
+        let mut remote = driver.remote().await;
+        let player = EntityKind::MediaPlayer.entity_id(&cfg.key);
+        subscribe(&mut remote, &[&player]).await;
+        assert_eq!("Connect", link.actor.next().await);
+        event(&mut remote, "connect").await;
+        // Time for a connect that must not come.
+        tokio::time::sleep(QUIET).await;
+        assert!(link.actor.idle());
+        event(&mut remote, "connect").await;
+        assert_eq!("Connect", link.actor.next().await);
+        stop(driver, [remote]).await;
+    }
+
     /// `Connecting` and a disconnect that was asked for keep the states. A lost connection makes
     /// the entities unavailable.
     #[tokio::test]

@@ -10,10 +10,14 @@ use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 
+#[path = "build_version.rs"]
+mod build_version;
+
 /// The files and folders that go into the build. A change in one of them runs this script again
 /// and sets the dirty flag.
-const BUILD_INPUTS: [&str; 6] = [
+const BUILD_INPUTS: [&str; 7] = [
     "build.rs",
+    "build_version.rs",
     "Cargo.toml",
     "Cargo.lock",
     ".cargo",
@@ -24,47 +28,46 @@ const BUILD_INPUTS: [&str; 6] = [
 fn main() {
     rerun_if_git_changed();
 
-    // A build without git, for example in Docker, gets the version from `UC_VERSION`.
-    let (git_version, git_dirty) = match env::var("UC_VERSION") {
-        Ok(v) if !v.trim().is_empty() => (Some(v.trim().trim_start_matches('v').to_owned()), false),
-        _ => (get_git_version(), is_git_dirty()),
-    };
+    let version = version();
+    build_version::check_length(&version).unwrap_or_else(|e| panic!("{e}"));
     let release_date = env::var("UC_RELEASE_DATE")
         .ok()
         .filter(|d| !d.trim().is_empty());
 
     built::write_built_file().expect("Failed to acquire build-time information");
 
-    // Write git info to `git_built.rs`, next to the file of the `built` crate.
-    write_git_info(
-        git_version.as_deref(),
-        git_dirty,
-        release_date.as_deref().map(str::trim),
-    );
+    // Write the version and the release date to `git_built.rs`, next to the file of the `built`
+    // crate.
+    write_git_info(&version, release_date.as_deref().map(str::trim));
 }
 
+/// The version of the driver: `UC_VERSION` without a leading `v`, else the version from git, else
+/// the package version with `-non-git`. A build without git, for example in Docker, gets the
+/// version from `UC_VERSION`.
+fn version() -> String {
+    match env::var("UC_VERSION") {
+        Ok(v) if !v.trim().is_empty() => v.trim().trim_start_matches('v').to_owned(),
+        _ => get_git_version().map_or_else(
+            || format!("{}-non-git", env::var("CARGO_PKG_VERSION").unwrap()),
+            |v| build_version::fit_version(&v, is_git_dirty()).unwrap_or_else(|e| panic!("{e}")),
+        ),
+    }
+}
+
+/// The output of `git describe` without the leading `v`, or the commit hash when there is no
+/// version tag.
 fn get_git_version() -> Option<String> {
-    // First, try to get version from git
-    if let Ok(output) = Command::new("git")
-        .args(["describe", "--match", "v[0-9]*", "--tags", "HEAD"])
+    let output = Command::new("git")
+        .args([
+            "describe", "--match", "v[0-9]*", "--tags", "--long", "--always", "HEAD",
+        ])
         .output()
-        && output.status.success()
-        && let Ok(version) = String::from_utf8(output.stdout)
-    {
-        return Some(version.trim().trim_start_matches('v').to_string());
+        .ok()?;
+    if !output.status.success() {
+        return None;
     }
-
-    // Fallback: try to get commit hash only
-    if let Ok(output) = Command::new("git")
-        .args(["rev-parse", "--short", "HEAD"])
-        .output()
-        && output.status.success()
-        && let Ok(commit) = String::from_utf8(output.stdout)
-    {
-        return Some(commit.trim().to_string());
-    }
-
-    None
+    let version = String::from_utf8(output.stdout).ok()?;
+    Some(version.trim().trim_start_matches('v').to_owned())
 }
 
 /// Run the build script again when the commit or tags change.
@@ -129,18 +132,13 @@ fn is_git_dirty() -> bool {
         .is_ok_and(|s| s.code() == Some(1))
 }
 
-fn write_git_info(git_version: Option<&str>, git_dirty: bool, release_date: Option<&str>) {
+fn write_git_info(version: &str, release_date: Option<&str>) {
     let out_dir = env::var("OUT_DIR").unwrap();
     let dest_path = Path::new(&out_dir).join("git_built.rs");
     let mut f = File::create(&dest_path).unwrap();
 
-    writeln!(f, "// Git information generated at build time").unwrap();
-    writeln!(
-        f,
-        "pub const GIT_VERSION: Option<&'static str> = {git_version:?};"
-    )
-    .unwrap();
-    writeln!(f, "pub const GIT_DIRTY: bool = {git_dirty};").unwrap();
+    writeln!(f, "// Version information generated at build time").unwrap();
+    writeln!(f, "pub const VERSION: &str = {version:?};").unwrap();
     writeln!(
         f,
         "pub const RELEASE_DATE: Option<&'static str> = {release_date:?};"

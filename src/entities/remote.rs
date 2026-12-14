@@ -245,11 +245,11 @@ fn map_command(command: &str) -> Result<Action, ServiceError> {
     media_player::named(command)
 }
 
-/// The repeat count that is used: 0 is 1, at most [`MAX_REPEAT`]. The Remote sends 4 for a held
-/// button: this is changed to 1 until the Remote is fixed.
+/// The repeat count that is used: at most [`MAX_REPEAT`]. The library gives at least 1. The
+/// Remote sends 4 for a held button: this is changed to 1 until the Remote is fixed.
 const fn limit_repeat(repeat: u64) -> u64 {
     match repeat {
-        0 | 4 => 1,
+        4 => 1,
         r if r > MAX_REPEAT => MAX_REPEAT,
         r => r,
     }

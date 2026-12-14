@@ -111,24 +111,14 @@ fn env_client_name(value: Option<&str>) -> (Option<String>, bool) {
 }
 
 /// The driver metadata from the compiled-in `driver.json`, with the version of this build and the
-/// release date of a release build.
+/// release date of a release build. The library checks both when the driver starts.
 pub fn driver_metadata() -> Result<DriverMetadata, ucr_integration::Error> {
     let metadata = DriverMetadata::from_json(DRIVER_METADATA)?.with_version(APP_VERSION);
     // Set by the release build.
-    let Some(date) = built_info::RELEASE_DATE else {
-        return Ok(metadata);
-    };
-    release_date(date).map(|date| metadata.with_release_date(date))
-}
-
-/// `date` if it is a date of the form `YYYY-MM-DD`.
-fn release_date(date: &str) -> Result<&str, ucr_integration::Error> {
-    match date.parse::<jiff::civil::Date>() {
-        Ok(_) if date.len() == "YYYY-MM-DD".len() => Ok(date),
-        _ => Err(ucr_integration::Error::InvalidMetadata(format!(
-            "Invalid UC_RELEASE_DATE {date:?}"
-        ))),
-    }
+    Ok(match built_info::RELEASE_DATE {
+        Some(date) => metadata.with_release_date(date),
+        None => metadata,
+    })
 }
 
 #[cfg(test)]
@@ -219,21 +209,6 @@ mod tests {
             Some(" 1"),
         ] {
             assert!(!mdns_disabled(value), "{value:?}");
-        }
-    }
-
-    #[test]
-    fn release_date_must_be_a_date() {
-        assert_eq!("2026-12-13", release_date("2026-12-13").expect("valid"));
-        for date in [
-            "",
-            "2026-13-01",
-            "2026-12-1",
-            "20261213",
-            "2026-12-13 ",
-            "13.12.2026",
-        ] {
-            assert!(release_date(date).is_err(), "{date:?}");
         }
     }
 }

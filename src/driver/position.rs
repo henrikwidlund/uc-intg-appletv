@@ -104,7 +104,8 @@ impl PositionFilter {
 
     /// The update of a media player for the library. A position pair that gives the Remotes
     /// nothing new (see [`Self::same_position`]) is left out. A pair without a time gets the time
-    /// of now: the library has no `null` time. `None` if nothing is left.
+    /// of now: the start check needs a time, and the library adds a time only when the position or
+    /// the state changed. `None` if nothing is left.
     pub fn apply(&mut self, change: PlayerChange) -> Option<MediaPlayerUpdate> {
         let PlayerChange {
             update,

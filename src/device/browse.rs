@@ -76,7 +76,7 @@ fn page(
                         MediaItem::new(format!("{QUEUE_PREFIX}{id}"), title.unwrap_or("Unknown"))
                             .media_class("track")
                             .playable();
-                    if let Some(artist) = q.artist.as_deref().filter(|a| !a.is_empty()) {
+                    if let Some(artist) = q.artist.as_deref() {
                         item = item.artist(artist);
                     }
                     if let Some(duration) = q.duration {
@@ -229,6 +229,9 @@ mod tests {
                 {
                     "media_id": "queue:2",
                     "title": "Unknown",
+                    // The driver passes an empty artist on; the library leaves it out when it
+                    // sends the item.
+                    "artist": "",
                     "media_class": "track",
                     "can_play": true,
                     "duration": 0

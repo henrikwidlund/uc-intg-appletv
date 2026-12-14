@@ -472,8 +472,8 @@ sequenceDiagram
     position, up to 1 ms apart) as the sent pair.
   - Not playing, or playing with a length of 0 or no length (live content): the same position,
     with or without a time. While playing, also a pair with the same start.
-- A pair that the pre-filter sends gets the time of now if it has no time: the library has no
-  `null` time.
+- A pair that the pre-filter sends gets the time of now if it has no time: the start check needs
+  a time, and the library adds a time only when the position or the state changed.
 - The library keeps the pair as it was sent and does not count it on. It sends that pair each time
   it sends the kept state (the answer of `get_entity_states`, a new subscription, the missed
   changes). After its wake the Remote can show that old pair as the current position. So the link
