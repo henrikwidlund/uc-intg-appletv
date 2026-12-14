@@ -430,7 +430,7 @@ cargo fmt --all --check --manifest-path tools/remote-sim/Cargo.toml
 cargo clippy --locked --all-targets --manifest-path tools/remote-sim/Cargo.toml -- -D warnings
 cargo test --locked --manifest-path tools/remote-sim/Cargo.toml --no-fail-fast
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --document-private-items --manifest-path tools/remote-sim/Cargo.toml
-cargo llvm-cov --locked --all-features --summary-only --ignore-filename-regex '(test_support|test_util|tests)\.rs' --fail-under-lines 75
+cargo llvm-cov --locked --all-features --summary-only --ignore-filename-regex '(test_support|send_checks|tests)\.rs' --fail-under-lines 75
 cargo deny check
 cargo deny --manifest-path tools/remote-sim/Cargo.toml check
 cargo audit

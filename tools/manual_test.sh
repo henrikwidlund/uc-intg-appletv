@@ -38,7 +38,7 @@ BIN="$PWD/target/release/uc-intg-appletv"
 DRIVER_PID=""
 SELECTION="$*"
 STEP=0
-# Debug lines of the driver show artwork, outputs and languages.
+# Debug lines of the driver show artwork, outputs, languages and the Siri mode.
 DRIVER_LOG_LEVEL="info,uc_intg_appletv=debug"
 
 echo "Where does the driver run?"
@@ -169,12 +169,12 @@ real_ids() {
 }
 
 recent_log() {
-    # Log lines of the driver from this run, without the HTTP server lines.
+    # Log lines of the driver from this run, without the Remote connect lines of the library.
     if [[ -z "$LOG" ]] || [[ ! -f "$LOG" ]]; then
         echo "No log file. Look in the RustRover console for lines with: ${1:-any text}"
         return
     fi
-    tail -c "+$((LOG_START + 1))" "$LOG" | grep -v "actix_server" | grep -E "${1:-.}" | tail -n "${2:-15}"
+    tail -c "+$((LOG_START + 1))" "$LOG" | grep -vE '\] Remote (dis)?connected' | grep -E "${1:-.}" | tail -n "${2:-15}"
 }
 
 on_exit() {
@@ -301,7 +301,7 @@ if [[ "$IDE" = 1 ]]; then
 "The Mac and the Remote are on the same network as the Apple TV.
 On the Apple TV: Settings > AirPlay and HomeKit > Allow Access = Anyone on the Same Network." \
 "Start the driver in RustRover with the run configuration from above." \
-"The log shows 'Listening on: 0.0.0.0:9090' and 'Registered mDNS service'." \
+"The log shows 'Listening on: 0.0.0.0:9090' and 'advertising with mDNS'." \
 "recent_log 'Listening on|mDNS|WARN|ERROR'"
 else
     step "Build and start the driver" \
@@ -529,7 +529,7 @@ step "Siri" \
 "Hold the voice button on the Remote and say 'What is the weather today'. Release." \
 "Siri shows on the TV and answers.
 The Remote shows that the voice command ended (no error).
-The log shows 'mode Auto'." \
+The log shows 'mode Auto (Companion, else MRP)', then 'chunks', and no 'Siri failed' or WARN line." \
 "recent_log 'Siri|voice|WARN|ERROR'"
 
 step "Siri off on the Apple TV" \
