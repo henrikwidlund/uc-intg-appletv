@@ -33,6 +33,10 @@ their notes only on GitHub.
   `UC_ARTWORK_PORT` or `UC_SETUP_TIMEOUT` has a value that cannot be used.
   `UC_INTEGRATION_INTERFACE` must be an IP address.
 
+### Fixed
+
+- A second Siri press right after the first one could fail with "no audio".
+
 ## [0.0.4-pre04] - 2026-12-11
 
 ### Changed
