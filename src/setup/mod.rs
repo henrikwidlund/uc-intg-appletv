@@ -8,7 +8,7 @@
 //! [`AppleTvSetup`] runs the pages one after the other on a [`SetupContext`]. It reads and
 //! changes the devices and settings of the driver through a [`ManagerHost`], and finds and pairs
 //! Apple TVs through a [`Network`]. The library runs one flow at a time and ends a flow that
-//! takes longer than the setup timeout.
+//! takes longer than `UC_SETUP_TIMEOUT`, if it is set.
 
 mod pages;
 
@@ -296,17 +296,6 @@ fn check_config_action(
 /// Shown for invalid restore data. It must not contain the data.
 const RESTORE_FAILED: &str = "Restore failed or invalid backup data. Please try again.";
 
-/// Read access to the values of a setup page.
-trait Values {
-    fn value(&self, id: &str) -> Option<&str>;
-}
-
-impl Values for InputValues {
-    fn value(&self, id: &str) -> Option<&str> {
-        self.get(id)
-    }
-}
-
 /// The values of the options page of a configured device.
 #[derive(Debug)]
 pub struct DeviceOptions {
@@ -320,11 +309,11 @@ pub struct DeviceOptions {
 
 impl DeviceOptions {
     /// `address`: the parsed address field.
-    fn read(values: &impl Values, address: Option<IpAddr>) -> Self {
+    fn read(values: &InputValues, address: Option<IpAddr>) -> Self {
         Self {
-            device: values.value("device").unwrap_or_default().to_owned(),
+            device: values.get("device").unwrap_or_default().to_owned(),
             address,
-            global_volume: values.value("global_volume").map(|v| v == "true"),
+            global_volume: values.get("global_volume").map(|v| v == "true"),
         }
     }
 }
@@ -404,11 +393,11 @@ fn paired_config(
 
 /// The settings of a page with the debug log and Siri mode fields. A missing value, or an
 /// unknown Siri mode, keeps the setting.
-fn page_settings(values: &impl Values, current: DriverSettings) -> DriverSettings {
+fn page_settings(values: &InputValues, current: DriverSettings) -> DriverSettings {
     DriverSettings {
-        debug_log: parse_bool(values.value("debug_log"), current.debug_log),
+        debug_log: parse_bool(values.get("debug_log"), current.debug_log),
         siri_mode: values
-            .value("siri_mode")
+            .get("siri_mode")
             .and_then(|id| id.parse().ok())
             .unwrap_or(current.siri_mode),
     }

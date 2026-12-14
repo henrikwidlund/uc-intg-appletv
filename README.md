@@ -169,7 +169,7 @@ The driver reads these environment variables:
 | `UC_ARTWORK_PORT`          | picked by the system | Port for the images that the Apple TV sends without a URL.                  |
 | `UC_DISABLE_MDNS_PUBLISH`  | `false`              | `true` or `1`: do not announce the driver with mDNS.                        |
 | `UC_MDNS_LOCAL_HOSTNAME`   | `appletv-rs.local.`  | Host name in the mDNS announcement.                                         |
-| `UC_SETUP_TIMEOUT`         | `300`                | Setup timeout in seconds. `0` disables it.                                  |
+| `UC_SETUP_TIMEOUT`         | none                 | Setup timeout in seconds. `0` or not set: no limit.                         |
 | `UC_CLIENT_NAME`           | host name            | Name shown on the Apple TV for the pairing. Control characters are removed. |
 | `UC_API_MSG_TRACING`       | off                  | Log the WebSocket messages: `all`, `in` or `out`.                           |
 | `RUST_LOG`                 | `info`               | Log level, for example `info,uc_intg_appletv=debug`.                        |

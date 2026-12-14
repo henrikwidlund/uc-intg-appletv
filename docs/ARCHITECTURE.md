@@ -133,8 +133,8 @@ stateDiagram-v2
   is paired. Restore always replaces the configured devices with the ones of the backup.
 - The library runs one setup at a time. Another Remote gets an error while a setup runs. The
   library aborts the setup when its Remote sends `abort_driver_setup` or disconnects, and when the
-  setup takes longer than `UC_SETUP_TIMEOUT` (default 300 s, `0` turns it off). An abort drops a
-  running scan or pairing (`or_abort`).
+  setup takes longer than `UC_SETUP_TIMEOUT` (no limit by default, `0` turns it off). An abort
+  drops a running scan or pairing (`or_abort`).
 - The first page of a first setup and the `ConfigMode` page (`config_mode`) also set the debug log
   and the Siri mode. They are saved in `settings.json` at once. A new Siri mode goes to each actor
   (`SiriModeChanged`).

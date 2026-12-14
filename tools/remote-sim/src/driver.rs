@@ -136,7 +136,12 @@ impl Driver {
             .env("UC_CONFIG_HOME", &self.dir)
             .env("UC_INTEGRATION_INTERFACE", self.interface.to_string())
             .env("UC_INTEGRATION_HTTP_PORT", self.port.to_string())
-            .env("UC_DISABLE_MDNS_PUBLISH", "true");
+            .env("UC_DISABLE_MDNS_PUBLISH", "true")
+            // The library has no setup time limit by default. `setup_timeout` checks this one.
+            .env(
+                "UC_SETUP_TIMEOUT",
+                crate::checks::SETUP_TIMEOUT_SECS.to_string(),
+            );
         match rust_log {
             RustLog::Set => command.env(
                 "RUST_LOG",

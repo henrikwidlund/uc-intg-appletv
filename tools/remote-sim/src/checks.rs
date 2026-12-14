@@ -5527,8 +5527,9 @@ pub async fn abort_setup(ctx: &mut Ctx) -> Check {
     ))
 }
 
-/// Time in s after which the library ends a setup that waits for input.
-const SETUP_TIMEOUT_SECS: u64 = 300;
+/// Time in s after which the library ends a setup that waits for input. The driver gets it as
+/// `UC_SETUP_TIMEOUT`.
+pub const SETUP_TIMEOUT_SECS: u64 = 300;
 
 /// A setup that waits for input ends after [`SETUP_TIMEOUT_SECS`] with one end event that is not
 /// OK. A command works after it. Waits 305 s, so it runs only with `--only setup_timeout`.

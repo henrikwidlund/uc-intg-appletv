@@ -154,7 +154,8 @@ Some checks in detail:
 - `driver_restart` also checks, while a video plays, that the image comes again on a new artwork
   port.
 - `setup_timeout` starts a setup and waits 305 s for its end by timeout. Then a command must work.
-  It runs only with `--only setup_timeout`.
+  remote-sim starts the driver with `UC_SETUP_TIMEOUT=300`. It runs only with
+  `--only setup_timeout`.
 
 ## Questions on the terminal
 

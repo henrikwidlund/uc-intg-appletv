@@ -1836,6 +1836,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
+name = "rust-fsm"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c5404b670164c08c8759ac4c712951c610a23c0f7a02c5d4ad97a62c9a84659"
+
+[[package]]
 name = "rustc_version"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2459,13 +2465,14 @@ dependencies = [
 [[package]]
 name = "ucr-integration"
 version = "0.1.0"
-source = "git+https://github.com/unfoldedcircle/integration-rust-library?rev=2011451e3fe219b49603441cd2172221431e4ad4#2011451e3fe219b49603441cd2172221431e4ad4"
+source = "git+https://github.com/unfoldedcircle/integration-rust-library?rev=98127dedf2dba2687a006073970170e986ef9e49#98127dedf2dba2687a006073970170e986ef9e49"
 dependencies = [
  "bytes",
  "formatjs_icu_messageformat",
  "futures-util",
  "mdns-sd",
  "prost",
+ "rust-fsm",
  "serde",
  "serde_json",
  "thiserror",
@@ -2479,7 +2486,7 @@ dependencies = [
 [[package]]
 name = "ucr-integration-testing"
 version = "0.1.0"
-source = "git+https://github.com/unfoldedcircle/integration-rust-library?rev=2011451e3fe219b49603441cd2172221431e4ad4#2011451e3fe219b49603441cd2172221431e4ad4"
+source = "git+https://github.com/unfoldedcircle/integration-rust-library?rev=98127dedf2dba2687a006073970170e986ef9e49#98127dedf2dba2687a006073970170e986ef9e49"
 dependencies = [
  "futures-util",
  "serde_json",

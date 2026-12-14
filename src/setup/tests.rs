@@ -8,18 +8,11 @@ use crate::device::{ConfigChanged, local};
 use crate::driver::manager::tests::{Actors, Running, fake_actors};
 use crate::test_support::{until, until_async};
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use strum::VariantArray;
 use ucr_integration_testing::RemoteSimulator;
-
-impl Values for HashMap<String, String> {
-    fn value(&self, id: &str) -> Option<&str> {
-        self.get(id).map(String::as_str)
-    }
-}
 
 #[test]
 fn pin_error_refuses_empty_and_non_digit_pins() {
@@ -201,11 +194,8 @@ fn found(id: &str, address: Option<IpAddr>, known_ids: &[&str]) -> Found {
     }
 }
 
-fn page(values: &[(&str, &str)]) -> HashMap<String, String> {
-    values
-        .iter()
-        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-        .collect()
+fn page(values: &[(&str, &str)]) -> InputValues {
+    values.iter().copied().collect()
 }
 
 /// The options of `values` with the typed `address`.
