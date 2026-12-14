@@ -88,6 +88,11 @@ Some checks in detail:
   `media_duration` to 0 while a title shows. The result names the app that played.
 - `wake_home` pauses the video and presses Home. Then it checks that the driver shows no old item
   after a wake onto the Home Screen.
+- `home_source` presses Home while an app plays. Within 10 s the driver must show no source and
+  nothing playing, and the second connection must not keep an app without a title. An app that
+  keeps playing or keeps a paused item with a title on the Home Screen skips the check. Then it
+  opens Music and sends PLAY: the driver must show Music playing within 15 s. If Music does not
+  play, that part is skipped. At the end it pauses and presses Home.
 - `sleep_clear` pauses the video, sends `off` and waits up to 180 s until the second connection
   shows the Apple TV asleep. Then it sends `on`. The driver must log the wake clear and the state
   read after the wake, clear the title and keep it cleared for 3 s. PLAY must bring the title
@@ -119,12 +124,12 @@ Some checks in detail:
   and the rate must not change.
 - If MRP or Companion of the second connection is closed, checks that need content (`playback`,
   `item_position`, `languages`, `artwork`, `wake_command`, `wake_artwork`, `wake_flicker`,
-  `screensaver_play`, `speed`, `unlisted`, `home_playing`, `wake_home`, `sleep_clear`) and
-  `third_party` turn the Apple TV on and open the second connection again. If the new connection
-  fails, `screensaver_play`, `speed`, `unlisted` and `third_party` skip, and the other checks add a
-  note to the result and compare less. Other errors fail the check. `power`, `siri_wake` and
-  `siri_direct` do not open the second connection again: they need its Companion connection,
-  which stays open in standby.
+  `screensaver_play`, `speed`, `unlisted`, `home_playing`, `wake_home`, `sleep_clear`,
+  `home_source`) and `third_party` turn the Apple TV on and open the second connection again. If
+  the new connection fails, `screensaver_play`, `speed`, `unlisted` and `third_party` skip, and
+  the other checks add a note to the result and compare less. Other errors fail the check.
+  `power`, `siri_wake` and `siri_direct` do not open the second connection again: they need its
+  Companion connection, which stays open in standby.
 - While MRP of the second connection is closed, a check does not compare the playback state, the
   rate, now playing and the volume with it. The result then has the note "the second connection
   has no MRP".

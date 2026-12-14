@@ -4491,6 +4491,161 @@ async fn home_artist_album(ctx: &mut Ctx) -> Result<String, Fail> {
     ))
 }
 
+/// Bundle id of the Music app.
+const MUSIC: &str = "com.apple.TVMusic";
+
+/// HOME while an app plays: the driver must show no source and the second connection, which
+/// stays open, must not keep an app without a title. Then the Music app opens and plays through
+/// the driver; if it does not play, that part is a skip in the note. At the end it pauses and
+/// presses HOME.
+pub async fn home_source(ctx: &mut Ctx) -> Check {
+    need_content(ctx, Content::Playing, PlaybackSeen::Driver).await?;
+    ensure_playing(ctx).await?;
+    let mp = ctx.mp();
+    let app = ctx.client.text(&mp, "source");
+    if app.is_empty() {
+        return Err(Fail::skip("the driver shows no app"));
+    }
+    let result = home_source_steps(ctx, &mp, &app).await;
+    let end = async {
+        if mp_state(ctx) == "PLAYING" {
+            set_play_state(ctx, "PAUSED").await?;
+        }
+        press(ctx, "HOME").await
+    }
+    .await;
+    match (result, end) {
+        (Ok(note), Err(e)) => Err(Fail::new(format!("{note}, but at the end: {}", e.msg))),
+        (result, _) => result,
+    }
+}
+
+/// The part of [`home_source`] after the content check.
+async fn home_source_steps(ctx: &mut Ctx, mp: &str, app: &str) -> Check {
+    let start = Instant::now();
+    press(ctx, "HOME").await?;
+    let deadline = start + Duration::from_secs(10);
+    loop {
+        let source = ctx.client.text(mp, "source");
+        let state = mp_state(ctx);
+        let driver_clear = source.is_empty() && state != "PLAYING";
+        let kept = no_title_app(ctx);
+        if driver_clear && kept.is_none() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            if compare_oracle(ctx)
+                .is_some_and(|o| o.playback_state() == Some(PlaybackState::Playing))
+            {
+                return Err(Fail::skip(format!(
+                    "{app} keeps playing on the Home Screen"
+                )));
+            }
+            // Some apps pause on HOME and keep their item. The driver then shows it, as the
+            // second connection does.
+            if let Some(o) = compare_oracle(ctx)
+                && o.now_playing()
+                    .title
+                    .as_deref()
+                    .is_some_and(|t| !t.is_empty())
+                && o.app_text().as_deref() == Some(source.as_str())
+            {
+                return Err(Fail::skip(format!(
+                    "{app} keeps a paused item on the Home Screen, as on the second connection; \
+                     use an app that stops on HOME"
+                )));
+            }
+            ensure!(
+                driver_clear,
+                "10 s after HOME the driver shows source {source:?}, state {state} (before HOME \
+                 {app}), Apple TV {}",
+                oracle_now(ctx)
+            );
+            return Err(Fail::new(format!(
+                "10 s after HOME the second connection keeps {} without a title and not \
+                 playing ({}), expected no app",
+                kept.unwrap_or_default(),
+                oracle_now(ctx)
+            )));
+        }
+        ctx.client.listen_ms(200).await?;
+    }
+    let home = format!(
+        "no source {} ms after HOME (before {app}), Apple TV {}",
+        start.elapsed().as_millis(),
+        oracle_now(ctx)
+    );
+    Ok(match music_plays(ctx, mp).await? {
+        Ok(note) => format!("{home}, {note}"),
+        Err(why) => format!("{home}, Music SKIP: {why}"),
+    })
+}
+
+/// The app of now playing on the second connection when it has no title and is not Playing or
+/// Seeking. After HOME, ratv gives no app then. `None` also without MRP.
+fn no_title_app(ctx: &Ctx) -> Option<String> {
+    let o = compare_oracle(ctx)?;
+    let np = o.now_playing();
+    let title = np.title.as_deref().is_some_and(|t| !t.is_empty());
+    let plays = matches!(
+        np.state,
+        Some(PlaybackState::Playing | PlaybackState::Seeking)
+    );
+    if title || plays { None } else { o.app_text() }
+}
+
+/// App and state of now playing on the second connection, for a result text.
+fn oracle_now(ctx: &Ctx) -> String {
+    compare_oracle(ctx).map_or_else(
+        || NO_ORACLE_MRP.to_owned(),
+        |o| format!("app {:?}, state {:?}", o.app_text(), o.playback_state()),
+    )
+}
+
+/// Open Music and send PLAY through the driver. Waits up to 15 s until the driver shows Music
+/// PLAYING. Returns a note, or in the inner `Err` the reason to skip, for example when Music has
+/// nothing to play. A FAIL when the driver does not show Music, or does not show it playing
+/// while the second connection does.
+async fn music_plays(ctx: &mut Ctx, mp: &str) -> Result<Result<String, String>, Fail> {
+    let music = ctx
+        .oracle
+        .as_ref()
+        .and_then(|o| o.app_name(MUSIC))
+        .unwrap_or("Music")
+        .to_owned();
+    if !has_value(ctx, mp, "source_list", &music) {
+        return Ok(Err(format!("{music} is not in the source list")));
+    }
+    mp_command(ctx, "select_source", json!({ "source": music })).await?;
+    ctx.client.wait_text(mp, "source", 10, &music).await?;
+    let start = Instant::now();
+    mp_command(ctx, "PLAY", json!({})).await?;
+    let deadline = start + Duration::from_secs(15);
+    loop {
+        if ctx.client.text(mp, "source") == music && mp_state(ctx) == "PLAYING" {
+            return Ok(Ok(format!(
+                "{music} PLAYING {} ms after PLAY",
+                start.elapsed().as_millis()
+            )));
+        }
+        if Instant::now() >= deadline {
+            let device_plays = compare_oracle(ctx).and_then(MrpView::active_app) == Some(&music);
+            ensure!(
+                !device_plays,
+                "{music} plays on the Apple TV, the driver shows source {:?}, state {} 15 s \
+                 after PLAY",
+                ctx.client.text(mp, "source"),
+                mp_state(ctx)
+            );
+            return Ok(Err(format!(
+                "{music} does not play 15 s after PLAY (nothing queued?), Apple TV {}",
+                oracle_now(ctx)
+            )));
+        }
+        ctx.client.listen_ms(200).await?;
+    }
+}
+
 /// Text that `say` speaks for the Siri checks.
 const SIRI_TEXT: &str = "What time is it";
 /// Time Siri can take to answer after the audio ends. The prompt in [`siri_answer`] says 20 s.

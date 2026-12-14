@@ -41,7 +41,7 @@ use std::time::{Duration, Instant};
 use ws::Client;
 
 /// All steps in the order of [`run`].
-const STEPS: [&str; 51] = [
+const STEPS: [&str; 52] = [
     "metadata",
     "setup_input",
     "setup",
@@ -70,6 +70,7 @@ const STEPS: [&str; 51] = [
     "home_playing",
     "wake_home",
     "sleep_clear",
+    "home_source",
     "third_party",
     "siri_wake",
     "siri_direct",
@@ -1359,6 +1360,8 @@ async fn middle_steps(ctx: &mut Ctx) {
     ctx.step("home_playing", checks::home_playing).await;
     ctx.step("wake_home", checks::wake_home).await;
     ctx.step("sleep_clear", checks::sleep_clear).await;
+    // Ends on the Home Screen with nothing playing: the last check that needs playback.
+    ctx.step("home_source", checks::home_source).await;
     // Needs a person, so only with `--only third_party`.
     ctx.step("third_party", checks::third_party).await;
     // Siri can cover the video, so it runs after the other checks that need playback.
