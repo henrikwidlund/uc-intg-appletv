@@ -36,6 +36,7 @@ their notes only on GitHub.
 ### Fixed
 
 - A second Siri press right after the first one could fail with "no audio".
+- After the Home Screen, the Remote sometimes showed an app that did not play.
 
 ## [0.0.4-pre04] - 2026-12-11
 
