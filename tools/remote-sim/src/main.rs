@@ -365,10 +365,11 @@ impl Ctx {
         format!("sensor.{}.{kind}", self.key)
     }
 
-    /// Connect a new Remote, like a Remote that wakes up.
+    /// Connect a new Remote, like a Remote that wakes up. The checks send the `connect` event
+    /// after the subscription, as the Remote does.
     pub async fn reconnect(&mut self) -> Result<(), Fail> {
         self.client = Client::connect(self.driver.port).await?;
-        self.client.send_event("connect").await
+        Ok(())
     }
 
     fn runs(&self, name: &str) -> bool {

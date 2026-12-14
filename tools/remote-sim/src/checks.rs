@@ -122,11 +122,13 @@ async fn entity_ids(ctx: &mut Ctx) -> Result<BTreeSet<String>, Fail> {
         .collect())
 }
 
+/// Subscribes to all entities, sends `connect` and reads the states, in the order of the Remote.
 async fn subscribe_all(ctx: &mut Ctx) -> Result<usize, Fail> {
     let ids: Vec<String> = entity_ids(ctx).await?.into_iter().collect();
     ctx.client
         .request_ok("subscribe_events", json!({ "entity_ids": ids }))
         .await?;
+    ctx.client.send_event("connect").await?;
     ctx.client.refresh_states().await?;
     Ok(ids.len())
 }
@@ -875,7 +877,6 @@ pub async fn entities(ctx: &mut Ctx) -> Check {
 const PAIRING_INVALID: &str = "pairing is not valid anymore";
 
 pub async fn states(ctx: &mut Ctx) -> Check {
-    ctx.client.send_event("connect").await?;
     let count = subscribe_all(ctx).await?;
     let state = match wait_available(ctx, 30).await {
         Ok(state) => state,
@@ -1207,6 +1208,7 @@ pub async fn remote_wake(ctx: &mut Ctx) -> Check {
     ctx.reconnect().await?;
     // No entity ids: all entities. The later checks need the events.
     ctx.client.request_ok("subscribe_events", json!({})).await?;
+    ctx.client.send_event("connect").await?;
     ctx.client.refresh_states().await?;
     let first = mp_state(ctx);
     ensure!(
@@ -5254,9 +5256,9 @@ pub async fn ws_driver_restart(ctx: &mut Ctx) -> Check {
         while connected < ended {
             connected = client.wait_connected(10).await?;
         }
-        client.send_event("connect").await?;
         // The driver sends the states of subscribed entities only. No entity ids: all entities.
         client.request_ok("subscribe_events", json!({})).await?;
+        client.send_event("connect").await?;
         let states = client.request_ok("get_entity_states", Value::Null).await?;
         ensure!(
             states.as_array().is_some_and(|s| !s.is_empty()),
