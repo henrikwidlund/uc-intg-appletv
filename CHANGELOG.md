@@ -12,6 +12,27 @@ their notes only on GitHub.
 
 ## [Unreleased]
 
+### Changed
+
+- The driver runs on the integration library of Unfolded Circle.
+- Images that the Apple TV sends without a URL come from a separate port. `UC_ARTWORK_PORT` sets
+  a fixed port.
+- The image URLs have the address that this computer uses to reach the Apple TV, or the address
+  of `UC_INTEGRATION_INTERFACE` when it is a specific address.
+- The driver announces itself with mDNS with the host name `appletv-rs.local.`.
+  `UC_MDNS_LOCAL_HOSTNAME` changes it.
+- Command parameters are checked more strictly. A value of the wrong type or out of its range
+  gives an error. A `repeat`, `hold` or `delay` of a remote command above its limit is lowered to
+  the limit.
+- `stop_send` is not supported.
+- An unknown button name in `send_cmd` or `send_cmd_sequence` is answered as not
+  supported.
+- The power button of the Remote sends the toggle command of the remote entity.
+- The setup ends after 5 minutes by default.
+- The driver does not start when `UC_INTEGRATION_INTERFACE`, `UC_INTEGRATION_HTTP_PORT`,
+  `UC_ARTWORK_PORT` or `UC_SETUP_TIMEOUT` has a value that cannot be used.
+  `UC_INTEGRATION_INTERFACE` must be an IP address.
+
 ## [0.0.4-pre04] - 2026-12-11
 
 ### Changed

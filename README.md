@@ -161,22 +161,34 @@ After the driver starts, add it on the Remote:
 
 The driver reads these environment variables:
 
-| Variable                   | Default             | Description                                                                |
-|----------------------------|---------------------|----------------------------------------------------------------------------|
-| `UC_CONFIG_HOME`           | working directory   | Folder for the configuration and cache files.                              |
-| `UC_INTEGRATION_INTERFACE` | `0.0.0.0`           | Network interface to listen on.                                            |
-| `UC_INTEGRATION_HTTP_PORT` | `9090`              | WebSocket and artwork port.                                                |
-| `UC_DISABLE_MDNS_PUBLISH`  | `false`             | Do not announce the driver with mDNS.                                      |
-| `UC_SETUP_TIMEOUT`         | `3600`              | Setup timeout in seconds. `0` disables it.                                 |
-| `UC_CLIENT_NAME`           | host name           | Name shown on the Apple TV for the pairing. Control characters are removed. |
-| `UC_API_MSG_TRACING`       | off                 | Log WebSocket text messages: `all`, `in` or `out`. Needs debug log level.  |
-| `RUST_LOG`                 | `info`              | Log level, for example `info,uc_intg_appletv=debug`.                       |
+| Variable                   | Default              | Description                                                                 |
+|----------------------------|----------------------|-----------------------------------------------------------------------------|
+| `UC_CONFIG_HOME`           | working directory    | Folder for the configuration and cache files.                               |
+| `UC_INTEGRATION_INTERFACE` | all IPv4 addresses   | IP address to listen on. Also the address in the image URLs, see below.     |
+| `UC_INTEGRATION_HTTP_PORT` | `9090`               | WebSocket port.                                                             |
+| `UC_ARTWORK_PORT`          | picked by the system | Port for the images that the Apple TV sends without a URL.                  |
+| `UC_DISABLE_MDNS_PUBLISH`  | `false`              | `true` or `1`: do not announce the driver with mDNS.                        |
+| `UC_MDNS_LOCAL_HOSTNAME`   | `appletv-rs.local.`  | Host name in the mDNS announcement.                                         |
+| `UC_SETUP_TIMEOUT`         | `300`                | Setup timeout in seconds. `0` disables it.                                  |
+| `UC_CLIENT_NAME`           | host name            | Name shown on the Apple TV for the pairing. Control characters are removed. |
+| `UC_API_MSG_TRACING`       | off                  | Log the WebSocket messages: `all`, `in` or `out`.                           |
+| `RUST_LOG`                 | `info`               | Log level, for example `info,uc_intg_appletv=debug`.                        |
 
-Without `UC_CLIENT_NAME` and without a usable host name, the name is `Remote`. A
-`UC_INTEGRATION_HTTP_PORT` value that is not a port number writes a warning to the log at start.
-An empty value gives the default with no warning. A `UC_SETUP_TIMEOUT` value that is not a number
-of seconds, also an empty value, writes a warning when a setup starts. In both cases the default
-value is used.
+An empty variable counts as not set. Without `UC_CLIENT_NAME` and without a usable host name, the
+name is `Remote`.
+
+When `UC_INTEGRATION_INTERFACE`, `UC_INTEGRATION_HTTP_PORT`, `UC_ARTWORK_PORT` or
+`UC_SETUP_TIMEOUT` has a value that cannot be used, the driver does not start and logs an error.
+A value with spaces cannot be used. `UC_INTEGRATION_INTERFACE` must be an IP address, for example
+`192.168.1.20` or `::`, without brackets. A host name or an interface name does not work.
+
+Set `UC_ARTWORK_PORT` for a fixed artwork port, for example when a firewall must allow it. The image
+URLs have the address of `UC_INTEGRATION_INTERFACE` when it is a specific address (not `0.0.0.0` or
+`::`). Otherwise they have the address that this computer uses to reach the Apple TV. The Remote
+must be able to reach that address and port.
+
+`UC_API_MSG_TRACING` works at each log level. When `RUST_LOG` is set, add
+`ucr_integration::msg=debug` to it.
 
 `config.json` contains the pairing keys. On Linux and macOS, only the owner can read it.
 The folder also holds `settings.json` (debug log and Siri protocol) and the cache files. Artwork
@@ -186,9 +198,9 @@ device has, is skipped with an error in the log; the file is not changed.
 A `settings.json` that cannot be read gives the default settings; the next save writes a new file
 over it, if it can.
 
-The driver does not check who connects. Each client that can reach the port can send commands, run
-the setup and read the backup with the pairing keys. Run the driver only on a network that you
-trust.
+The driver does not check who connects. Each client that can reach the WebSocket port can send
+commands, run the setup and read the backup with the pairing keys. Run the driver only on a
+network that you trust.
 
 ### Docker
 
@@ -202,14 +214,16 @@ docker run -d --name uc-intg-appletv --network host \
 ```
 
 - The configuration is in `/data`. Keep `UC_CONFIG_HOME` at `/data`.
-- The port is 9090. Set `UC_INTEGRATION_HTTP_PORT` to change it.
+- The WebSocket port is 9090. Set `UC_INTEGRATION_HTTP_PORT` to change it.
 - The image runs as user `65532`. A named volume works as it is. For a folder on the host, give
   that user write access.
 - `--network host` lets the driver find the Apple TV and announce itself with mDNS. It works on
   Linux only.
-- Without host networking, publish the port with `-p 9090:9090` and add
+- Without host networking, publish the WebSocket port with `-p 9090:9090` and add
   `-e UC_DISABLE_MDNS_PUBLISH=true`. Add the driver to the Remote with the IP address of the
-  computer. Enter the IP address of the Apple TV in the setup.
+  computer. Enter the IP address of the Apple TV in the setup. Images that the Apple TV sends
+  without a URL do not show: their URL has the address of the container, which the Remote cannot
+  reach. Use host networking to see them.
 - The image has no shell. To change a setting, use the variables in the table above.
 
 ## Known limits
@@ -229,12 +243,15 @@ docker run -d --name uc-intg-appletv --network host \
 - Fast-forward and rewind depend on the app. In Disney+ they skip forward and back instead.
   HBO Max and Netflix do not support them. Skip works in all three.
 - For remote commands, `repeat` is at most 20, `hold` at most 10 seconds and `delay` at most
-  5 seconds. A higher value is lowered to the limit.
+  5 seconds. A higher value is lowered to the limit. A `repeat` of 4 runs once: the Remote sends
+  4 for a held button.
+- Command parameters must have the right type and range. For example, a number as text or a
+  volume above 100 gives an error. The remote limits above are lowered, not refused.
 - A button sequence (`send_cmd_sequence`) can have at most 200 presses: the number of entries in
   `sequence` times the repeat value that the driver uses. A sequence with more presses is refused.
 - A new command for the Apple TV ends a button sequence, a repeat or a hold that still runs. The
-  new command then runs. In a macro or an activity, add a delay after a sequence, so that the
-  next command for the same Apple TV does not end it.
+  new command then runs. `stop_send` is not supported. In a macro or an activity, add a delay
+  after a sequence, so that the next command for the same Apple TV does not end it.
 - The audio output list starts with the Apple TV alone. Then come the groups of the Apple TV with
   1, 2, 3 and 4 other devices. A group size is in the list only if all groups of that size fit in
   64 entries in total; the first size that does not fit ends the list. The current group is
@@ -264,8 +281,9 @@ For an error report, turn on the debug log. Either:
 - Turn on _Debug log_ on the _Restore_ page of a new setup.
 - Or run the setup again, turn on _Debug log_ and choose _Save settings_.
 
-The driver and ratv then write more lines to the log. It takes effect at once and stays on after a
-restart. Turn it off the same way when you are done. `RUST_LOG` overrides this setting.
+The driver, ratv and ucr-integration then write more lines to the log. It takes effect at once and
+stays on after a restart. Turn it off the same way when you are done. `RUST_LOG` overrides this
+setting.
 
 [Log format](#log-format) explains the log lines.
 
@@ -313,15 +331,18 @@ Nested spans are joined with `:`, for example
 addr=192.168.1.20:49152}` (one line).
 
 - `device{name=...}`: the Apple TV that the driver works with.
-- `setup{ws=...}`: the setup of the Remote connection with this id. The id is the address of the
-  Remote and the number of the connection, for example `192.168.1.30:51234#7`.
+- `setup`: the search and the pairing in the setup.
+- `conn{id=... peer=...}`: a Remote connection. ucr-integration adds it to the lines of the
+  connection task. `id` is the number of the connection, `peer` the address of the Remote. Other
+  lines of ucr-integration about a connection have the field `conn=<id>`.
 - `session{...}`: the ratv connection, pairing or connect. Each session gets its own `id`, so all
   lines of one connection have the same `id`.
 
 `device` and `setup` spans start only at debug level: with the debug log on, or with `RUST_LOG`
-set to `info,uc_intg_appletv=debug,ratv=debug`. `session` spans are on at every level, so ratv
-warnings show their connection. A `RUST_LOG` without a global level that turns on only ratv
-modules, for example `ratv::mrp=debug`, turns them off: add `ratv=info` to it.
+set to `info,uc_intg_appletv=debug,ratv=debug`. `session` spans are on at every level and `conn`
+spans when info lines are on, so warnings show their connection. A `RUST_LOG` without a global level
+that turns on only some modules, for example `ratv::mrp=debug`, turns them off: add
+`ratv=info,ucr_integration=info` to it.
 
 A connection keeps the spans it got when it connected. After the debug log is turned on or off, or
 after the Apple TV is renamed, its lines show the new spans from the next connect.
@@ -352,6 +373,9 @@ Needs Rust 1.100 or later.
 ```shell
 cargo build --release
 ```
+
+The default feature `mdns` announces the driver with mDNS. A build with `--no-default-features`
+does not announce it.
 
 On an arm64 Linux host, set `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=cc` for a plain
 `cargo build`: `.cargo/config.toml` sets the linker of the Remote toolchain for that target.
