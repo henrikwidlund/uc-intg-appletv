@@ -1033,7 +1033,9 @@ fn volume_mismatches(ctx: &Ctx, oracle: MrpView<'_>, out: &mut Vec<String>) {
 }
 
 /// Compare the title and the app that plays. On the Home Screen with nothing playing, the driver
-/// clears an old paused item: an empty title or source is then accepted.
+/// clears an old paused item: an empty title or source is then accepted. An empty source is also
+/// accepted when the second connection has no title and does not play: ratv may keep the last app
+/// on a connection that was open when nothing started to play, and drop it on a new connection.
 fn now_playing_mismatches(ctx: &Ctx, oracle: MrpView<'_>, out: &mut Vec<String>) {
     let c = &ctx.client;
     let mp = ctx.mp();
@@ -1054,8 +1056,13 @@ fn now_playing_mismatches(ctx: &Ctx, oracle: MrpView<'_>, out: &mut Vec<String>)
     }
     if let Some(name) = np.app.as_deref().and_then(|b| oracle.oracle().app_name(b)) {
         let source = c.text(&mp, "source");
-        if source != name && !(home && cleared(c.attr(&mp, "source"))) {
-            out.push(format!("source {source:?}, Apple TV {name:?}"));
+        let idle = np.state != Some(PlaybackState::Playing)
+            && np.title.as_deref().is_none_or(str::is_empty);
+        if source != name && !((home || idle) && cleared(c.attr(&mp, "source"))) {
+            out.push(format!(
+                "source {source:?}, Apple TV {name:?} ({:?})",
+                np.state
+            ));
         }
     }
 }

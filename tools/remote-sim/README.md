@@ -52,7 +52,8 @@ The checks include:
 - Shuffle, repeat and rates that the playing app does not list.
 
 When the second connection shows the Home Screen and nothing plays, the checks accept a cleared
-title and source on the driver. `standby` requires title, image and source cleared.
+title and source on the driver. A cleared source is also accepted when the second connection has
+no title and does not play. `standby` requires title, image and source cleared.
 
 Some checks in detail:
 
