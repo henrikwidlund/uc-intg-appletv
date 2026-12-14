@@ -10,13 +10,13 @@
 use crate::driver::log::{DriverLog, LogTail, RawLog, driver_log, has_any, log_after};
 use crate::driver::{Driver, LogMark, RustLog};
 use crate::oracle::{Content, Modes, MrpView, NO_ORACLE_MRP, Oracle, plays};
-use crate::ws::{Client, Raw, field_ids, field_value};
+use crate::ws::{Client, Raw, field_ids, field_value, is_stop};
 use crate::{Check, Ctx, Fail};
 use ratv::companion::AttentionState;
 use ratv::mrp::{PlaybackState, same_rate};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::sleep;
@@ -195,12 +195,27 @@ fn closed_lines(driver: &Driver, mark: LogMark) -> String {
 
 /// Wait up to `secs` until a driver line after `mark` has `pattern` in its message.
 async fn wait_log(ctx: &mut Ctx, mark: LogMark, pattern: &str, secs: u64) -> Result<(), Fail> {
+    wait_log_any(ctx, mark, &[pattern], secs).await
+}
+
+/// [`wait_log`] for a line with any of `patterns`.
+async fn wait_log_any(
+    ctx: &mut Ctx,
+    mark: LogMark,
+    patterns: &[&str],
+    secs: u64,
+) -> Result<(), Fail> {
     let deadline = Instant::now() + Duration::from_secs(secs);
     let mut tail = LogTail::new(mark);
-    while !tail.read(&ctx.driver).contains(pattern) {
+    loop {
+        let log = tail.read(&ctx.driver);
+        if patterns.iter().any(|p| log.contains(p)) {
+            break;
+        }
         ensure!(
             Instant::now() < deadline,
-            "no driver log line with '{pattern}' in {secs} s"
+            "no driver log line with '{}' in {secs} s",
+            patterns.join("' or '")
         );
         ctx.client.listen_ms(100).await?;
     }
@@ -819,13 +834,17 @@ pub async fn setup_restore(ctx: &mut Ctx) -> Check {
         "restore page: {page}"
     );
     // A wrong text keeps the page.
-    ctx.client
-        .answer(json!({ "restore_data": "not a backup" }))
-        .await?;
+    let wrong = "not a backup";
+    ctx.client.answer(json!({ "restore_data": wrong })).await?;
     let again = ctx.client.next_page(10).await?;
     ensure!(
         field_ids(&again).contains(&"restore_data".to_owned()),
         "no restore page after a wrong text: {again}"
+    );
+    // The pasted text can be a backup with credentials: the page must not show it again.
+    ensure!(
+        !again.to_string().contains(wrong),
+        "the restore page after a wrong text shows the pasted text: {again}"
     );
     ctx.client.answer(json!({ "restore_data": backup })).await?;
     ctx.client.setup_done(20).await?;
@@ -1124,10 +1143,12 @@ pub async fn standby(ctx: &mut Ctx) -> Check {
         "state in standby: {in_standby}"
     );
     let mark = ctx.driver.log_len();
+    ctx.client.clear_events();
     ctx.client.send_event("exit_standby").await?;
     let took = wait_joined(ctx, mark, Instant::now(), 8).await?;
     ctx.client.refresh_states().await?;
     let after = wait_available(ctx, 5).await?;
+    not_unavailable(ctx, "the wake")?;
     let mut nothing = "";
     if ctx.oracle.is_some() {
         verify(ctx, 5).await?.note_only();
@@ -1156,8 +1177,49 @@ pub async fn standby(ctx: &mut Ctx) -> Check {
             nothing = ", nothing plays and no old item is shown";
         }
     }
+    let command = command_in_standby(ctx).await?;
     Ok(format!(
-        "full connect {took} ms after exit_standby, state {after}{nothing}"
+        "full connect {took} ms after exit_standby, state {after}{nothing}; {command}"
+    ))
+}
+
+/// FAIL if an `entity_change` since [`Client::clear_events`] made the media player
+/// `UNAVAILABLE`. `what` names the action for the text.
+///
+/// [`Client::clear_events`]: crate::ws::Client::clear_events
+fn not_unavailable(ctx: &Ctx, what: &str) -> Result<(), Fail> {
+    ensure!(
+        !ctx.client.was_unavailable(&ctx.mp()),
+        "the media player was UNAVAILABLE during {what}"
+    );
+    Ok(())
+}
+
+/// Driver log line when no awake Remote uses the device and the driver closes the connection.
+const LINK_DISCONNECT: &str = "not used by an awake Remote, disconnecting";
+
+/// A command while the Remote sleeps: the driver connects for it. Then the Remote sends
+/// `enter_standby` again, and the result tells whether the connection closes in 5 s. This is
+/// only reported. The Remote wakes at the end.
+async fn command_in_standby(ctx: &mut Ctx) -> Result<String, Fail> {
+    remote_sleep(ctx).await?;
+    let mark = ctx.driver.log_len();
+    press(ctx, "HOME").await?;
+    wait_log(ctx, mark, CONNECTED, 15).await?;
+    let asleep = ctx.driver.log_len();
+    ctx.client.send_event("enter_standby").await?;
+    ctx.client.listen(5).await?;
+    let log = driver_log(&ctx.driver, asleep);
+    let closed = log.has_any(&CLOSED) || log.contains(LINK_DISCONNECT);
+    ctx.client.send_event("exit_standby").await?;
+    ctx.client.refresh_states().await?;
+    wait_available(ctx, 15).await?;
+    // Time for a connect after the wake.
+    ctx.client.listen(2).await?;
+    Ok(format!(
+        "HOME in standby connected the driver, after a second enter_standby the connection {} \
+         in 5 s",
+        if closed { "closed" } else { "stayed open" }
     ))
 }
 
@@ -1217,6 +1279,8 @@ pub async fn remote_wake(ctx: &mut Ctx) -> Check {
     );
     let state = wait_available(ctx, 10).await?;
     let took = start.elapsed().as_millis();
+    // The new client has seen no event before the wake.
+    not_unavailable(ctx, "the wake")?;
     Ok(format!(
         "first state {first}, {state} after {took} ms, subscribed without ids"
     ))
@@ -1274,15 +1338,24 @@ fn after_quick_wake(log: &DriverLog) -> Result<(), String> {
 }
 
 /// The standby and wake events of [`quick_wake`], up to the last standby and the wait after it.
+/// After the wait, the driver log must show that the driver closed the connection after the
+/// last `enter_standby`.
 async fn standby_burst(ctx: &mut Ctx) -> Result<(), Fail> {
     remote_sleep(ctx).await?;
+    let mut last = ctx.driver.log_len();
     for (awake, asleep) in QUICK_GAPS_MS {
         ctx.client.send_event("exit_standby").await?;
         ctx.client.listen_ms(awake).await?;
+        last = ctx.driver.log_len();
         ctx.client.send_event("enter_standby").await?;
         ctx.client.listen_ms(asleep).await?;
     }
-    ctx.client.listen(QUICK_SETTLE_SECS).await
+    ctx.client.listen(QUICK_SETTLE_SECS).await?;
+    ensure!(
+        driver_log(&ctx.driver, last).contains(LINK_DISCONNECT),
+        "no {LINK_DISCONNECT:?} line {QUICK_SETTLE_SECS} s after the last enter_standby"
+    );
+    Ok(())
 }
 
 /// The Remote wakes and goes to standby again with short gaps, so a standby comes while a connect
@@ -1291,6 +1364,7 @@ async fn standby_burst(ctx: &mut Ctx) -> Result<(), Fail> {
 /// player as available and agree with the second connection if there is one. If the burst fails,
 /// the Remote wakes again.
 pub async fn quick_wake(ctx: &mut Ctx) -> Check {
+    ctx.client.clear_events();
     if let Err(e) = standby_burst(ctx).await {
         // Wake the Remote again, else the next checks run in standby. The first error counts.
         let mark = ctx.driver.log_len();
@@ -1307,6 +1381,7 @@ pub async fn quick_wake(ctx: &mut Ctx) -> Check {
     after_quick_wake(&driver_log(&ctx.driver, mark)).map_err(Fail::new)?;
     ctx.client.refresh_states().await?;
     let state = wait_available(ctx, 5).await?;
+    not_unavailable(ctx, "the standby and wake events")?;
     let values = if ctx.oracle.is_some() {
         match verify(ctx, 5).await? {
             Seen::Yes => ", values agree with the second connection",
@@ -1453,6 +1528,40 @@ pub async fn remote_commands(ctx: &mut Ctx) -> Check {
         )
         .await?;
     ctx.client.listen_ms(800).await?;
+    // A sequence with repeat: 2 x 2 presses with a wait between each two.
+    let mark = ctx.driver.log_len();
+    ctx.client
+        .command_ok(
+            "remote",
+            &remote,
+            "send_cmd_sequence",
+            json!({ "sequence": ["CURSOR_LEFT", "CURSOR_RIGHT"], "repeat": 2, "delay": 100 }),
+        )
+        .await?;
+    let sequence = planned(ctx, mark, "send_cmd_sequence").await?;
+    ensure!(
+        sequence == (4, 3),
+        "send_cmd_sequence with repeat 2: {} presses and {} waits planned, 4 and 3 expected",
+        sequence.0,
+        sequence.1
+    );
+    ctx.client.listen_ms(800).await?;
+    // The Remote sends repeat 4 for a held button: the driver sends one press.
+    let mark = ctx.driver.log_len();
+    ctx.client
+        .command_ok(
+            "remote",
+            &remote,
+            "send_cmd",
+            json!({ "command": "CURSOR_RIGHT", "repeat": 4 }),
+        )
+        .await?;
+    let (presses, _) = planned(ctx, mark, "send_cmd").await?;
+    ensure!(
+        presses == 1,
+        "send_cmd with repeat 4: {presses} presses planned, 1 expected"
+    );
+    ctx.client.listen_ms(500).await?;
     // Hold: a long press on HOME opens Control Center.
     ctx.client
         .command_ok(
@@ -1473,10 +1582,65 @@ pub async fn remote_commands(ctx: &mut Ctx) -> Check {
     )
     .await?;
     ensure!(code == 501, "unknown command: code {code}");
+    let code = command_code(
+        ctx,
+        "remote",
+        &remote,
+        "send_cmd",
+        json!({ "command": "PLAY_PAUSE_HOLD" }),
+    )
+    .await?;
+    ensure!(code == 200, "PLAY_PAUSE_HOLD: code {code}");
+    ctx.client.listen_ms(1500).await?;
+    let toggle = if ctx.opt.no_power {
+        "toggle not tested: --no-power"
+    } else {
+        remote_toggle(ctx).await?;
+        "toggle turns off and on"
+    };
     press(ctx, "HOME").await?;
     Ok(format!(
-        "repeat 3 answered after {repeat} ms, stop_send gives 501, a new command stops a run, unknown command gives 501"
+        "repeat 3 answered after {repeat} ms, stop_send gives 501, a new command stops a run, \
+         unknown command gives 501, a sequence with repeat 2 and repeat 4 run as planned, \
+         PLAY_PAUSE_HOLD gives 200, {toggle}"
     ))
+}
+
+/// Start of the run plan in the driver debug line `[<device>] <command> -> [<calls>]`, after the
+/// command name.
+const PLAN_START: &str = " -> [";
+
+/// Wait up to 3 s for the run plan of the command `name` in the driver log after `mark`. Returns
+/// the number of key presses and of waits in the first plan.
+async fn planned(ctx: &mut Ctx, mark: LogMark, name: &str) -> Result<(usize, usize), Fail> {
+    let head = format!("] {name}{PLAN_START}");
+    wait_log(ctx, mark, &head, 3).await?;
+    let log = driver_log(&ctx.driver, mark);
+    let lines = log.lines_with(&[head.as_str()]);
+    let calls = lines
+        .first()
+        .and_then(|l| l.split_once(&head))
+        .map_or("", |(_, calls)| calls);
+    Ok((
+        calls.matches("Press(").count(),
+        calls.matches("Sleep(").count(),
+    ))
+}
+
+/// The `toggle` command of the remote entity turns the Apple TV off, and then on again.
+async fn remote_toggle(ctx: &mut Ctx) -> Result<(), Fail> {
+    let remote = ctx.remote();
+    let mp = ctx.mp();
+    ctx.client
+        .command_ok("remote", &remote, "toggle", json!({}))
+        .await?;
+    ctx.client.wait_text(&mp, "state", 15, "OFF").await?;
+    wait_power(ctx, false, 10).await?;
+    ctx.client
+        .command_ok("remote", &remote, "toggle", json!({}))
+        .await?;
+    ctx.client.wait_attr(&mp, "state", 15, is_on_state).await?;
+    wait_power(ctx, true, 10).await
 }
 
 pub async fn simple_commands(ctx: &mut Ctx) -> Check {
@@ -2553,11 +2717,20 @@ async fn http_get(url: &str) -> Result<(String, usize), Fail> {
     Ok((head, body.len() - end - 4))
 }
 
-/// The base of an artwork URL of the driver, with the `/` at its end: the driver listens on
-/// 127.0.0.1 and serves artwork on its own port. `None` for a URL of the app.
+/// The base of an artwork URL of the driver, with the `/` at its end: the driver serves artwork
+/// on the address that it listens on, with its own port. `None` for a URL of the app.
 fn driver_artwork_base<'a>(ctx: &Ctx, url: &'a str) -> Option<&'a str> {
     let at = url.find(&format!("/artwork/{}/", ctx.key))?;
-    url.starts_with("http://127.0.0.1:").then(|| &url[..=at])
+    // For example `127.0.0.1:0` or `[::1]:0`.
+    let host = std::net::SocketAddr::new(ctx.driver.interface, 0).to_string();
+    let prefix = format!("http://{}", host.strip_suffix('0')?);
+    url.starts_with(&prefix).then(|| &url[..=at])
+}
+
+/// The port of an `http://` URL. `None` without one.
+fn url_port(url: &str) -> Option<&str> {
+    let host = url.strip_prefix("http://")?.split('/').next()?;
+    host.rsplit_once(':').map(|(_, port)| port)
 }
 
 /// Read an artwork URL of the driver. Returns a note. A URL of the app is not read.
@@ -2765,6 +2938,8 @@ const PLAY_PAUSE_FAILED_ERROR: &str = "play_pause failed:";
 /// Driver log text when a command is answered OK but not done because the Apple TV is not
 /// connected.
 const NOT_CONNECTED: &str = "not done, the answer is OK: Apple TV is not connected";
+/// Driver log line when a command connects a device that is not connected.
+const CONNECT_FOR_COMMAND: &str = "command while disconnected, connecting";
 
 /// Parts of driver log lines when play_pause after a wake does not work.
 const WAKE_COMMAND_BAD: [&str; 3] = [NOT_CONNECTED, DID_NOT_CONNECT, PLAY_PAUSE_NOT_SENT];
@@ -3130,7 +3305,61 @@ pub async fn wake_flicker(ctx: &mut Ctx) -> Check {
         e
     })?;
     set_play_state(ctx, "PLAYING").await?;
+    notes.push(wake_while_awake(ctx).await?);
     Ok(notes.join(", "))
+}
+
+/// Largest difference in s between the position of the driver and of the second connection.
+const POSITION_GAP_LIMIT: f64 = 1.0;
+
+/// Difference in s between the position that the driver shows now (`media_position` plus the
+/// time since `media_position_updated_at`, at rate 1) and the position of the second connection
+/// now. For an item that plays. `None` without a position on either side.
+fn position_gap(ctx: &Ctx) -> Option<f64> {
+    let mp = ctx.mp();
+    let shown = position(ctx)?;
+    let updated = sends::time_of(&ctx.client.text(&mp, POSITION_UPDATED_AT))?;
+    let now = SystemTime::now();
+    let now_us = i64::try_from(now.duration_since(std::time::UNIX_EPOCH).ok()?.as_micros()).ok()?;
+    let driver = shown + (now_us - updated) as f64 / 1e6;
+    let device = compare_oracle(ctx)?
+        .now_playing()
+        .position(ratv::mrp::cocoa_time(now))?;
+    Some((driver - device).abs())
+}
+
+/// FAIL if [`position_gap`] is more than [`POSITION_GAP_LIMIT`]. Returns a note with the gap.
+fn check_position_gap(ctx: &Ctx, what: &str) -> Result<String, Fail> {
+    match position_gap(ctx) {
+        Some(gap) => {
+            if gap > POSITION_GAP_LIMIT {
+                return Err(Fail::new(format!(
+                    "{what}: the driver position is {gap:.2} s from the second connection"
+                )));
+            }
+            Ok(format!(
+                "{what}: position {gap:.2} s from the second connection"
+            ))
+        }
+        None => Ok(format!("{what}: position not compared")),
+    }
+}
+
+/// `exit_standby` without an `enter_standby` before it, while the video plays and the driver is
+/// connected. The item must not be cleared, and the position must agree with the second
+/// connection.
+async fn wake_while_awake(ctx: &mut Ctx) -> Result<String, Fail> {
+    let mark = ctx.driver.log_len();
+    ctx.client.send_event("exit_standby").await?;
+    ctx.client.listen(3).await?;
+    let log = driver_log(&ctx.driver, mark);
+    let cleared = log.lines_with(&ITEM_CLEARED);
+    ensure!(
+        cleared.is_empty(),
+        "wake while awake: cleared: {}",
+        cleared.join(" | ")
+    );
+    check_position_gap(ctx, "wake while awake")
 }
 
 /// One standby and wake of [`wake_flicker`] in `state`. Needs [`Client::watch`] of `mp`.
@@ -3175,8 +3404,14 @@ async fn wake_without_flicker(ctx: &mut Ctx, mp: &str, state: &str) -> Result<St
     if let Some(text) = zero_after_wake(&changes, title, state_before, position, duration) {
         return Err(Fail::new(format!("{state}: {text}")));
     }
+    let gap = if state == "PLAYING" {
+        format!(", {}", check_position_gap(ctx, state)?)
+    } else {
+        String::new()
+    };
     Ok(format!(
-        "{state}: no clear, no position or duration 0 in {} changes, connected after {took} ms",
+        "{state}: no clear, no position or duration 0 in {} changes, connected after {took} \
+         ms{gap}",
         changes.len()
     ))
 }
@@ -4638,13 +4873,19 @@ pub async fn siri_wake(ctx: &mut Ctx) -> Check {
         return Err(Fail::skip("Siri is off on the Apple TV"));
     }
     let pcm = siri_speech(ctx).await?;
+    in_auto_mode(ctx, async |ctx: &mut Ctx| siri_session(ctx, &pcm).await).await
+}
+
+/// Run `check` in the Siri mode Auto. If the mode was another, set it back after `check`, also
+/// after an error.
+async fn in_auto_mode(ctx: &mut Ctx, check: impl AsyncFnOnce(&mut Ctx) -> Check) -> Check {
     // Already Auto: the setup is not touched.
     if siri_mode(ctx) == "auto" {
-        return siri_session(ctx, &pcm).await;
+        return check(ctx).await;
     }
     let (old, set) = set_siri_mode(ctx, "auto").await?;
     let result = match set {
-        Ok(()) => siri_session(ctx, &pcm).await,
+        Ok(()) => check(ctx).await,
         Err(e) => Err(Fail::new(format!("Siri mode Auto: {}", e.msg))),
     };
     // Set the old mode back, also after an error. The first error is returned.
@@ -4776,6 +5017,349 @@ async fn siri_session(ctx: &mut Ctx, pcm: &[u8]) -> Check {
             msg: format!("{}; {sent_note}, {voice}", e.msg),
             skip: e.skip,
         })
+}
+
+/// A longer question for [`siri_cases`].
+const SIRI_LONG_TEXT: &str = "What will the weather be like in Stockholm tomorrow afternoon";
+
+/// Siri sessions through the driver that end in unusual ways, in the Auto mode:
+/// 1. a long phrase;
+/// 2. the end message before the ready event;
+/// 3. a second `voice_start` right after the audio of a session;
+/// 4. `enter_standby` right after the audio of a session;
+/// 5. the Remote connection closes right after the audio of a session.
+///
+/// The audio always ends right after the speech: Siri held past its end locks the TV on tvOS
+/// 27. After the cases, the owner says once whether the TV is left in Siri.
+pub async fn siri_cases(ctx: &mut Ctx) -> Check {
+    if ctx.oracle.as_ref().and_then(Oracle::siri_enabled) == Some(false) {
+        return Err(Fail::skip("Siri is off on the Apple TV"));
+    }
+    let dir = ctx.driver.dir.clone();
+    let no_say = || Fail::skip("no `say` command to make the speech");
+    let short = speech(&dir, SIRI_TEXT, SILENCE_AFTER_MS)
+        .await?
+        .ok_or_else(no_say)?;
+    let long = speech(&dir, SIRI_LONG_TEXT, SILENCE_AFTER_MS)
+        .await?
+        .ok_or_else(no_say)?;
+    in_auto_mode(ctx, async |ctx: &mut Ctx| {
+        siri_case_steps(ctx, &short, &long).await
+    })
+    .await
+}
+
+/// The cases of [`siri_cases`]. After an error the next cases do not run, but the owner is
+/// still asked.
+async fn siri_case_steps(ctx: &mut Ctx, short: &[u8], long: &[u8]) -> Check {
+    turn_on(ctx).await?;
+    ctx.client.clear_events();
+    let mut notes = Vec::new();
+    let mut result = Ok(());
+    for case in 1..=5 {
+        let done = match case {
+            1 => siri_long(ctx, long).await,
+            2 => siri_end_before_ready(ctx).await,
+            3 => siri_second_start(ctx, short).await,
+            4 => siri_standby(ctx, short).await,
+            _ => siri_dropped(ctx, short).await,
+        };
+        match done {
+            Ok(note) => notes.push(format!("({case}) {note}")),
+            Err(e) => {
+                result = Err(Fail::new(format!("({case}) {}", e.msg)));
+                break;
+            }
+        }
+    }
+    if result.is_ok() {
+        let voice = ctx.voice();
+        ctx.client.refresh_states().await?;
+        if ctx.client.was_unavailable(&voice) || ctx.client.text(&voice, "state") == "UNAVAILABLE" {
+            result = Err(Fail::new("the voice entity was UNAVAILABLE"));
+        }
+    }
+    let keys = Ask::Question {
+        yes: "the TV shows no Siri",
+        no: "Siri or a dimmed overlay still shows",
+        skip: SKIP_CHECK,
+    };
+    let tv = match ask(ctx, keys, "Is the TV free of Siri?").await? {
+        Answer::No => {
+            let left = "the TV is left in Siri: press Siri on a remote, then Back twice";
+            result = result.and(Err(Fail::new(left)));
+            left
+        }
+        Answer::Yes => "the TV is not left in Siri",
+        _ => "the TV was not checked",
+    };
+    let notes = notes.join("; ");
+    match result {
+        Ok(()) => Ok(format!("{notes}; {tv}")),
+        Err(e) => Err(Fail::new(format!("{}; {notes}; {tv}", e.msg))),
+    }
+}
+
+/// Send `voice_start` for `session`. On an error, send the end message.
+async fn voice_start(ctx: &mut Ctx, session: u32) -> Result<(), Fail> {
+    let voice = ctx.voice();
+    // A stop of the checks ends this session, see [`after_stop`].
+    ctx.voice_session = Some(session);
+    let started = ctx
+        .client
+        .command_ok(
+            "voice_assistant",
+            &voice,
+            "voice_start",
+            json!({
+                "session_id": session,
+                "audio_cfg": { "channels": 1, "sample_rate": 16000, "sample_format": "I16" },
+            }),
+        )
+        .await;
+    if started.is_err() {
+        let _ = voice_end(ctx, session).await;
+    }
+    started
+}
+
+/// Send the end message of `session`.
+async fn voice_end(ctx: &mut Ctx, session: u32) -> Result<(), Fail> {
+    ctx.client
+        .send_binary(voice_message(&Voice::End, session))
+        .await?;
+    if ctx.voice_session == Some(session) {
+        ctx.voice_session = None;
+    }
+    Ok(())
+}
+
+/// [`voice_start`] and the wait of up to 15 s for the ready event. Returns the ms until ready.
+async fn voice_ready(ctx: &mut Ctx, session: u32) -> Result<u128, Fail> {
+    let start = Instant::now();
+    voice_start(ctx, session).await?;
+    match next_voice_event(ctx, session, 15).await? {
+        Some(Ok(true)) => Ok(start.elapsed().as_millis()),
+        found => {
+            voice_end(ctx, session).await?;
+            Err(Fail::new(format!(
+                "session {session}: {} before ready",
+                event_text(found.as_ref())
+            )))
+        }
+    }
+}
+
+/// The begin message and the audio of `session` at the speed of speech, without the end message.
+/// Stops when an end event of the session comes. Returns the bytes sent and that event.
+async fn voice_audio(
+    ctx: &mut Ctx,
+    session: u32,
+    pcm: &[u8],
+) -> Result<(usize, Option<Result<bool, String>>), Fail> {
+    ctx.client
+        .send_binary(voice_message(&Voice::Begin, session))
+        .await?;
+    let ms = (VOICE_CHUNK / BYTES_PER_MS) as u64;
+    let mut sent = 0;
+    let mut early = None;
+    for chunk in pcm.chunks(VOICE_CHUNK) {
+        ctx.client
+            .send_binary(voice_message(&Voice::Data(chunk), session))
+            .await?;
+        sent += chunk.len();
+        ctx.client.listen_ms(ms).await?;
+        while let Some(event) = ctx.client.pop_assistant() {
+            if let Some(found) = voice_event(&event, session) {
+                early = Some(found);
+            }
+        }
+        if early.is_some() {
+            break;
+        }
+    }
+    Ok((sent, early))
+}
+
+/// Text of an assistant event of [`voice_event`].
+fn event_text(event: Option<&Result<bool, String>>) -> String {
+    match event {
+        Some(Ok(true)) => "ready".to_owned(),
+        Some(Ok(false)) => "finished".to_owned(),
+        Some(Err(message)) => format!("error {message:?}"),
+        None => "no event".to_owned(),
+    }
+}
+
+/// Wait up to `secs` for the finished or error event of `session`. Returns its text.
+async fn voice_end_event(ctx: &mut Ctx, session: u32, secs: u64) -> Result<String, Fail> {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now()).as_secs();
+        match next_voice_event(ctx, session, left.max(1)).await? {
+            Some(Ok(true)) if Instant::now() < deadline => {}
+            Some(end @ (Ok(false) | Err(_))) => return Ok(event_text(Some(&end))),
+            _ => {
+                return Err(Fail::new(format!(
+                    "session {session}: no finished or error event in {secs} s"
+                )));
+            }
+        }
+    }
+}
+
+/// Wait until Siri can have answered, then close the answer with Back. Returns the note of
+/// [`close_siri`].
+async fn siri_close_after(ctx: &mut Ctx, audio_end: Instant) -> Result<String, Fail> {
+    siri_late_answer(ctx, audio_end).await?;
+    Ok(close_siri(ctx).await)
+}
+
+/// Case 1 of [`siri_cases`]: a long phrase gets the same automatic checks as `siri_wake`.
+async fn siri_long(ctx: &mut Ctx, pcm: &[u8]) -> Result<String, Fail> {
+    let session = 4721;
+    let mark = ctx.driver.log_len();
+    let ready = voice_ready(ctx, session).await?;
+    let (sent, early) = voice_audio(ctx, session, pcm).await?;
+    voice_end(ctx, session).await?;
+    let audio_end = Instant::now();
+    let result = siri_result(ctx, session, mark, ready, sent, early).await;
+    let closed = siri_close_after(ctx, audio_end).await?;
+    Ok(format!(
+        "long phrase, {} ms of audio: {}{closed}",
+        pcm.len() / BYTES_PER_MS,
+        result?
+    ))
+}
+
+/// Case 2 of [`siri_cases`]: the end message right after `voice_start`, before the ready event.
+/// The session must end with finished or error.
+async fn siri_end_before_ready(ctx: &mut Ctx) -> Result<String, Fail> {
+    let session = 4722;
+    voice_start(ctx, session).await?;
+    voice_end(ctx, session).await?;
+    let end = voice_end_event(ctx, session, 30).await?;
+    let closed = siri_close_after(ctx, Instant::now()).await?;
+    Ok(format!("end before ready: {end}{closed}"))
+}
+
+/// Case 3 of [`siri_cases`]: right after the audio of a session, a second `voice_start` comes,
+/// then the end message of the first session. The first session must end. If the driver takes
+/// the second session, it gets the audio and must end too.
+async fn siri_second_start(ctx: &mut Ctx, pcm: &[u8]) -> Result<String, Fail> {
+    let (first, second) = (4723, 4724);
+    voice_ready(ctx, first).await?;
+    let (_, early) = voice_audio(ctx, first, pcm).await?;
+    let voice = ctx.voice();
+    ctx.voice_session = Some(second);
+    let mark = ctx.driver.log_len();
+    let code = command_code(
+        ctx,
+        "voice_assistant",
+        &voice,
+        "voice_start",
+        json!({
+            "session_id": second,
+            "audio_cfg": { "channels": 1, "sample_rate": 16000, "sample_format": "I16" },
+        }),
+    )
+    .await?;
+    ctx.client
+        .send_binary(voice_message(&Voice::End, first))
+        .await?;
+    if code != 200 {
+        let first_end = match early {
+            Some(end) => event_text(Some(&end)),
+            None => voice_end_event(ctx, first, 30).await?,
+        };
+        voice_end(ctx, second).await?;
+        let closed = siri_close_after(ctx, Instant::now()).await?;
+        return Ok(format!(
+            "second voice_start refused with code {code}, first session: {first_end}{closed}"
+        ));
+    }
+    // The library ends a replaced session without events, as with a disconnect. The driver
+    // ends Siri of that session.
+    let first_end = match early {
+        Some(end) => event_text(Some(&end)),
+        None => {
+            let aborted = format!("Siri session {first} aborted");
+            wait_log(ctx, mark, &aborted, 5)
+                .await
+                .map_err(|e| Fail::new(format!("first session: {}", e.msg)))?;
+            "aborted without events".to_owned()
+        }
+    };
+    let ready = next_voice_event(ctx, second, 15).await?;
+    if ready != Some(Ok(true)) {
+        voice_end(ctx, second).await?;
+        return Err(Fail::new(format!(
+            "second session: {} before ready, first session: {first_end}",
+            event_text(ready.as_ref())
+        )));
+    }
+    let (_, early) = voice_audio(ctx, second, pcm).await?;
+    voice_end(ctx, second).await?;
+    let audio_end = Instant::now();
+    let second_end = match early {
+        Some(end) => event_text(Some(&end)),
+        None => voice_end_event(ctx, second, 30).await?,
+    };
+    let closed = siri_close_after(ctx, audio_end).await?;
+    Ok(format!(
+        "second voice_start taken, first session: {first_end}, second session: \
+         {second_end}{closed}"
+    ))
+}
+
+/// Case 4 of [`siri_cases`]: `enter_standby` right after the audio, then the end message. The
+/// session must end. The Remote wakes again at the end.
+async fn siri_standby(ctx: &mut Ctx, pcm: &[u8]) -> Result<String, Fail> {
+    let session = 4725;
+    voice_ready(ctx, session).await?;
+    let (_, early) = voice_audio(ctx, session, pcm).await?;
+    ctx.client.send_event("enter_standby").await?;
+    voice_end(ctx, session).await?;
+    let end = match early {
+        Some(end) => Ok(event_text(Some(&end))),
+        None => voice_end_event(ctx, session, 30).await,
+    };
+    // Wake the Remote also after an error, else the next steps run in standby.
+    ctx.client.listen(3).await?;
+    ctx.client.send_event("exit_standby").await?;
+    ctx.client.refresh_states().await?;
+    wait_available(ctx, 15).await?;
+    ctx.client.listen(2).await?;
+    let closed = close_siri(ctx).await;
+    Ok(format!(
+        "enter_standby during the session: {}{closed}",
+        end?
+    ))
+}
+
+/// Case 5 of [`siri_cases`]: the Remote connection closes right after the audio, without the end
+/// message. A new Remote connects. The driver must log the end of the session.
+async fn siri_dropped(ctx: &mut Ctx, pcm: &[u8]) -> Result<String, Fail> {
+    let session = 4726;
+    voice_ready(ctx, session).await?;
+    voice_audio(ctx, session, pcm).await?;
+    let audio_end = Instant::now();
+    let mark = ctx.driver.log_len();
+    // The old client is dropped: its connection closes.
+    ctx.reconnect().await?;
+    ctx.voice_session = None;
+    subscribe_all(ctx).await?;
+    wait_available(ctx, 15).await?;
+    let line = format!("{SIRI_SESSION}{session}");
+    let found = wait_log(ctx, mark, &line, 10).await;
+    let lines = driver_log(&ctx.driver, mark)
+        .lines_with(&[line.as_str()])
+        .join(" | ");
+    let closed = siri_close_after(ctx, audio_end).await?;
+    found.map_err(|e| Fail::new(format!("connection closed during the session: {}", e.msg)))?;
+    Ok(format!(
+        "connection closed during the session, driver: {lines}{closed}"
+    ))
 }
 
 /// Text before the session id in the driver log lines of a Siri session. The line with the
@@ -4940,6 +5524,137 @@ pub async fn abort_setup(ctx: &mut Ctx) -> Check {
     press(ctx, "HOME").await?;
     Ok(format!(
         "state {state}, commands work during the setup and after the abort"
+    ))
+}
+
+/// Time in s after which the library ends a setup that waits for input.
+const SETUP_TIMEOUT_SECS: u64 = 300;
+
+/// A setup that waits for input ends after [`SETUP_TIMEOUT_SECS`] with one end event that is not
+/// OK. A command works after it. Waits 305 s, so it runs only with `--only setup_timeout`.
+pub async fn setup_timeout(ctx: &mut Ctx) -> Check {
+    start_setup(ctx, true).await?;
+    let start = Instant::now();
+    crate::out(format_args!(
+        "      setup_timeout: waiting up to {} s for the end of the setup",
+        SETUP_TIMEOUT_SECS + 5
+    ));
+    let mut other = 0;
+    let end = loop {
+        let left = (SETUP_TIMEOUT_SECS + 5).saturating_sub(start.elapsed().as_secs());
+        let event = ctx.client.next_setup(left.max(1)).await?;
+        if is_stop(&event) {
+            break event;
+        }
+        other += 1;
+    };
+    let took = start.elapsed().as_secs();
+    ensure!(
+        took + 10 >= SETUP_TIMEOUT_SECS,
+        "the setup ended after {took} s: {end}"
+    );
+    ensure!(end["state"] != "OK", "the setup ended with OK: {end}");
+    ensure!(other == 0, "{other} setup events before the end");
+    // No second end event.
+    ctx.client.listen(2).await?;
+    let late = ctx.client.clear_setup();
+    ensure!(late == 0, "{late} setup events after the end");
+    press(ctx, "HOME").await?;
+    Ok(format!(
+        "the setup ended after {took} s with {end}, HOME works after it"
+    ))
+}
+
+/// Longest time for a browse answer.
+const BROWSE_LIMIT: Duration = Duration::from_secs(10);
+
+/// A `browse_media` request of the media player for `media_id`, with `(page, limit)` if given.
+/// Returns `msg_data`. Fails after [`BROWSE_LIMIT`].
+async fn browse_media(
+    ctx: &mut Ctx,
+    media_id: &str,
+    paging: Option<(u32, u32)>,
+) -> Result<Value, Fail> {
+    let mut data = json!({ "entity_id": ctx.mp(), "media_id": media_id });
+    if let Some((page, limit)) = paging {
+        data["paging"] = json!({ "page": page, "limit": limit });
+    }
+    let start = Instant::now();
+    let answer = ctx.client.request_ok("browse_media", data).await?;
+    let took = start.elapsed();
+    ensure!(
+        took < BROWSE_LIMIT,
+        "browse {media_id}: answer after {} ms",
+        took.as_millis()
+    );
+    Ok(answer)
+}
+
+/// The ids of the items in a browse answer.
+fn media_ids(answer: &Value) -> Vec<String> {
+    answer["media"]["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|i| i["media_id"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// Browse the top level, the apps with a second page, and Up Next. Each answer comes within 10 s
+/// and has the items and the `pagination` count of its level.
+pub async fn browse(ctx: &mut Ctx) -> Check {
+    let root = browse_media(ctx, "root", None).await?;
+    ensure!(
+        media_ids(&root) == ["apps", "up_next"],
+        "root items: {}",
+        root["media"]
+    );
+    ensure!(
+        root["pagination"]["count"] == 2,
+        "root pagination: {}",
+        root["pagination"]
+    );
+    let all = browse_media(ctx, "apps", Some((1, 100))).await?;
+    let apps = media_ids(&all);
+    ensure!(
+        !apps.is_empty() && all["pagination"]["count"] == apps.len(),
+        "apps: {} items, pagination {}",
+        apps.len(),
+        all["pagination"]
+    );
+    ensure!(
+        apps.iter().all(|id| id.starts_with("app:")),
+        "app ids: {apps:?}"
+    );
+    let page = browse_media(ctx, "apps", Some((2, 3))).await?;
+    let expected: Vec<String> = apps.iter().skip(3).take(3).cloned().collect();
+    ensure!(
+        media_ids(&page) == expected,
+        "apps page 2 of 3: {:?}, expected {expected:?}",
+        media_ids(&page)
+    );
+    let paging = &page["pagination"];
+    ensure!(
+        paging["page"] == 2 && paging["limit"] == expected.len() && paging["count"] == apps.len(),
+        "apps page 2 of 3: pagination {paging}"
+    );
+    let up_next = browse_media(ctx, "up_next", None).await?;
+    let queue = media_ids(&up_next);
+    ensure!(
+        queue.iter().all(|id| id.starts_with("queue:")),
+        "Up Next ids: {queue:?}"
+    );
+    let count = up_next["pagination"]["count"].as_u64();
+    ensure!(
+        count.is_some_and(|c| c >= queue.len() as u64),
+        "Up Next: {} items, pagination {}",
+        queue.len(),
+        up_next["pagination"]
+    );
+    Ok(format!(
+        "root with 2 items, {} apps, page 2 of 3 apps right, {} Up Next items",
+        apps.len(),
+        count.unwrap_or_default()
     ))
 }
 
@@ -5141,7 +5856,7 @@ const KEEPALIVE_PINGS: u8 = 5;
 
 /// The driver answers each ping with a pong with the same data in less than 1 s.
 pub async fn ws_keepalive(ctx: &mut Ctx) -> Check {
-    let mut raw = Raw::connect(ctx.driver.port).await?;
+    let mut raw = Raw::connect(ctx.driver.addr()).await?;
     let mut slowest = Duration::ZERO;
     let mut took = Duration::ZERO;
     for i in 0..KEEPALIVE_PINGS {
@@ -5170,7 +5885,7 @@ pub async fn ws_idle(ctx: &mut Ctx) -> Check {
         .ping_enabled(false)
         .max_reconnect_attempts(0u32)
         .build()?;
-    let mut client = Client::connect_with(ctx.driver.port, config).await?;
+    let mut client = Client::connect_with(ctx.driver.addr(), config).await?;
     client.listen(IDLE_SECS).await?;
     ensure!(
         client.is_connected().await,
@@ -5190,7 +5905,7 @@ const CLOSE_REASON: &str = "bye";
 /// not close the socket first. The client of older Remote firmware closes the socket right after
 /// its close frame; this check does not cover that case.
 pub async fn ws_close(ctx: &mut Ctx) -> Check {
-    let mut raw = Raw::connect(ctx.driver.port).await?;
+    let mut raw = Raw::connect(ctx.driver.addr()).await?;
     let answer = raw
         .close(CLOSE_CODE, CLOSE_REASON, Duration::from_secs(3))
         .await?;
@@ -5215,7 +5930,7 @@ pub async fn ws_driver_restart(ctx: &mut Ctx) -> Check {
     let config = WebSocketConfig::builder()
         .initial_backoff(Duration::from_millis(500))
         .build()?;
-    let mut client = Client::connect_with(ctx.driver.port, config).await?;
+    let mut client = Client::connect_with(ctx.driver.addr(), config).await?;
     let stopped = Instant::now();
     let mark = ctx.driver.log_len();
     let exit = ctx.driver.stop().await;
@@ -5278,6 +5993,70 @@ pub async fn ws_driver_restart(ctx: &mut Ctx) -> Check {
     ))
 }
 
+/// Driver log text when a second stop signal ends the wait for the Remote connections.
+const STOP_AT_ONCE: &str = "received again, stopping at once";
+
+/// Longest time from the first of two SIGTERMs to the end of the driver. With one SIGTERM the
+/// driver waits about 2 s for a connection that does not answer its close.
+const STOP_TWICE_LIMIT: Duration = Duration::from_secs(1);
+
+/// Two SIGTERMs, 100 ms apart, while a Remote connection does not read: the driver must end at
+/// once, without the wait for the close of that connection.
+pub async fn ws_stop_twice(ctx: &mut Ctx) -> Check {
+    // This connection never reads, so it does not answer the close of the driver.
+    let raw = Raw::connect(ctx.driver.addr()).await?;
+    let mark = ctx.driver.log_len();
+    let start = Instant::now();
+    let exit = ctx.driver.stop_with(2).await;
+    let took = start.elapsed();
+    // Read before the restart: the new driver writes to the same log.
+    let at_once = driver_log(&ctx.driver, mark).contains(STOP_AT_ONCE);
+    drop(raw);
+    // Start the driver also when the check fails, so the next steps have a driver.
+    restart(ctx).await?;
+    subscribe_all(ctx).await?;
+    let ready = wait_available(ctx, 30).await;
+    ensure!(
+        exit.is_some(),
+        "the driver did not end by itself after two SIGTERMs"
+    );
+    ensure!(
+        took < STOP_TWICE_LIMIT,
+        "the driver ended {} ms after the first of two SIGTERMs",
+        took.as_millis()
+    );
+    ensure!(at_once, "no {STOP_AT_ONCE:?} line in the driver log");
+    ready?;
+    Ok(format!(
+        "ended {} ms after the first of two SIGTERMs, {exit:?}",
+        took.as_millis()
+    ))
+}
+
+/// `unsubscribe_events` with no entity ids ends all subscriptions: no awake Remote uses the
+/// device, so the driver disconnects. A new subscription connects it again.
+pub async fn unsubscribe_all(ctx: &mut Ctx) -> Check {
+    let mark = ctx.driver.log_len();
+    ctx.client
+        .request_ok("unsubscribe_events", json!({ "entity_ids": [] }))
+        .await?;
+    let disconnected = wait_log(ctx, mark, LINK_DISCONNECT, 5).await;
+    // Time for the close.
+    ctx.client.listen(1).await?;
+    // Subscribe again also after a failure, so the next steps get the events.
+    let mark = ctx.driver.log_len();
+    let start = Instant::now();
+    subscribe_all(ctx).await?;
+    let joined = wait_joined(ctx, mark, start, 15).await;
+    disconnected?;
+    let took = joined?;
+    let state = wait_available(ctx, 10).await?;
+    Ok(format!(
+        "the driver disconnected after the unsubscribe, full connect {took} ms after the new \
+         subscription, state {state}"
+    ))
+}
+
 pub async fn driver_restart(ctx: &mut Ctx) -> Check {
     let ids = entity_ids(ctx).await?;
     // Wait for the app list, then for the driver to save it to the cache file before the stop.
@@ -5307,6 +6086,10 @@ pub async fn driver_restart(ctx: &mut Ctx) -> Check {
             cached = cached_apps(ctx);
         }
     }
+    let mp = ctx.mp();
+    // An image of the driver while a video plays: it must come again on a new port.
+    let image_before = Some(ctx.client.text(&mp, "media_image_url"))
+        .filter(|url| mp_state(ctx) == "PLAYING" && driver_artwork_base(ctx, url).is_some());
     ctx.driver.stop().await;
     let start = Instant::now();
     restart(ctx).await?;
@@ -5314,7 +6097,6 @@ pub async fn driver_restart(ctx: &mut Ctx) -> Check {
     ensure!(after == ids, "entities differ after the restart");
     subscribe_all(ctx).await?;
     // The first states come from the cache, before the Apple TV answers.
-    let mp = ctx.mp();
     if ctx.client.attr(&mp, "state").is_none() {
         ctx.client.wait_attr(&mp, "state", 10, |_| true).await?;
     }
@@ -5360,7 +6142,37 @@ pub async fn driver_restart(ctx: &mut Ctx) -> Check {
             .note_only();
         fresh = ", second connection opened again: it had an old item";
     }
-    Ok(format!("state {state} after {took} ms, {apps}{fresh}"))
+    let artwork = match image_before {
+        Some(before) => artwork_after_restart(ctx, &before).await?,
+        None => "artwork not checked: no image of the driver while a video played".to_owned(),
+    };
+    Ok(format!(
+        "state {state} after {took} ms, {apps}{fresh}, {artwork}"
+    ))
+}
+
+/// Wait up to 15 s for an image URL of the driver on another port than `before`, the URL before
+/// the driver restart, and read it. The first states after a restart can have the old URL from
+/// the cache.
+async fn artwork_after_restart(ctx: &mut Ctx, before: &str) -> Result<String, Fail> {
+    let mp = ctx.mp();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let url = ctx.client.text(&mp, "media_image_url");
+        if !url.is_empty() && url_port(&url) != url_port(before) {
+            let note = fetch_artwork(ctx, &url).await?;
+            return Ok(format!(
+                "artwork port {} before and {} after the restart, {note}",
+                url_port(before).unwrap_or_default(),
+                url_port(&url).unwrap_or_default()
+            ));
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "no image on a new port 15 s after the restart: before {before:?}, now {url:?}"
+        );
+        ctx.client.listen_ms(200).await?;
+    }
 }
 
 /// Start the driver again, with or without `RUST_LOG`, and connect a new Remote. Waits until the
@@ -5693,6 +6505,22 @@ pub async fn atv_restart(ctx: &mut Ctx) -> Check {
         ctx.client.listen_ms(200).await?;
     }
     let closed_ms = start.elapsed().as_millis();
+    // A command while the connection is down is answered OK. The driver logs why it did
+    // nothing, or that it connects for the command.
+    let down = ctx.driver.log_len();
+    let remote = ctx.remote();
+    let code = command_code(
+        ctx,
+        "remote",
+        &remote,
+        "send_cmd",
+        json!({ "command": "HOME" }),
+    )
+    .await?;
+    ensure!(code == 200, "HOME after the close: code {code}");
+    wait_log_any(ctx, down, &[NOT_CONNECTED, CONNECT_FOR_COMMAND], 3)
+        .await
+        .map_err(|e| Fail::new(format!("HOME after the close: {}", e.msg)))?;
     let mut full = FullConnect::default();
     let joined_ms = loop {
         // Only a connect after the closed line counts.
@@ -5725,8 +6553,8 @@ pub async fn atv_restart(ctx: &mut Ctx) -> Check {
         }
     };
     Ok(format!(
-        "closed after {closed_ms} ms, connected after {joined_ms} ms, {state} after \
-         {available} ms{oracle}"
+        "closed after {closed_ms} ms, HOME after the close answered 200 and logged not \
+         connected, connected after {joined_ms} ms, {state} after {available} ms{oracle}"
     ))
 }
 
@@ -5890,6 +6718,9 @@ fn secret_part(credentials: &str) -> Option<&str> {
     credentials.split(':').nth(1)?.get(..SECRET_PART_LEN)
 }
 
+/// Log text of the library when it refuses Remote connections because too many are open.
+const TOO_MANY_CONNECTIONS: &str = "refusing connections: too many are open";
+
 pub async fn log(ctx: &mut Ctx) -> Check {
     let text = RawLog::whole(&ctx.driver);
     // After a failed setup the driver may have no config, so also use the source file.
@@ -5918,6 +6749,11 @@ pub async fn log(ctx: &mut Ctx) -> Check {
     ensure!(
         !secrets.iter().any(|s| text.contains_anywhere(s)),
         "the log contains the secret key of the credentials"
+    );
+    // A line of the library, not of the driver itself.
+    ensure!(
+        !text.contains_anywhere(TOO_MANY_CONNECTIONS),
+        "the driver refused Remote connections: {TOO_MANY_CONNECTIONS:?} in the log"
     );
     // The broken file check causes one ERROR line.
     let errors: Vec<&str> = text

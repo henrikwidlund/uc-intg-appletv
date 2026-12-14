@@ -1,8 +1,8 @@
 // Copyright (c) 2026 Henrik Widlund
 // SPDX-License-Identifier: MPL-2.0
 
-//! The driver as a child process. It listens on 127.0.0.1 only and does not publish itself with
-//! mDNS.
+//! The driver as a child process. It listens on one address, 127.0.0.1 unless
+//! [`Driver::with_interface`] sets another, and does not publish itself with mDNS.
 //!
 //! On unix the child has its own process group, so Ctrl-C, Ctrl-\ and a closed terminal go only
 //! to this tool. The tool must stop the child on every path: [`Driver::stop`] before a process
@@ -13,6 +13,7 @@
 pub mod log;
 
 use crate::Fail;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -48,6 +49,8 @@ pub struct Driver {
     bin: PathBuf,
     pub dir: PathBuf,
     pub port: u16,
+    /// The address that the driver listens on.
+    pub interface: IpAddr,
     /// Only the [`log`] module reads this file.
     log: PathBuf,
     child: Option<Child>,
@@ -61,10 +64,22 @@ impl Driver {
             bin: bin.to_owned(),
             dir: dir.to_owned(),
             port,
+            interface: IpAddr::V4(Ipv4Addr::LOCALHOST),
             log: dir.join("driver.log"),
             child: None,
             log_start: LogMark::START,
         }
+    }
+
+    /// The driver listens on `interface` instead of 127.0.0.1.
+    pub const fn with_interface(mut self, interface: IpAddr) -> Self {
+        self.interface = interface;
+        self
+    }
+
+    /// The address and port of the driver.
+    pub const fn addr(&self) -> SocketAddr {
+        SocketAddr::new(self.interface, self.port)
     }
 
     /// Start the driver with [`log_filter`] as `RUST_LOG`.
@@ -76,7 +91,7 @@ impl Driver {
     pub async fn launch(&mut self, rust_log: RustLog) -> Result<(), Fail> {
         self.stop().await;
         // Another process on the port would look like a started driver.
-        check_port_free(self.port).await?;
+        check_port_free(self.addr()).await?;
         // The child process needs a file of the standard library.
         let log = tokio::fs::OpenOptions::new()
             .create(true)
@@ -103,7 +118,7 @@ impl Driver {
             {
                 return Err(Fail::new(format!("the driver ended at start: {status}")));
             }
-            if listens(self.port).await {
+            if listens(self.addr()).await {
                 return Ok(());
             }
             if Instant::now() > deadline {
@@ -119,7 +134,7 @@ impl Driver {
         let mut command = Command::new(&self.bin);
         command
             .env("UC_CONFIG_HOME", &self.dir)
-            .env("UC_INTEGRATION_INTERFACE", "127.0.0.1")
+            .env("UC_INTEGRATION_INTERFACE", self.interface.to_string())
             .env("UC_INTEGRATION_HTTP_PORT", self.port.to_string())
             .env("UC_DISABLE_MDNS_PUBLISH", "true");
         match rust_log {
@@ -139,10 +154,16 @@ impl Driver {
     /// driver gets SIGTERM and [`SOFT_STOP`] to end by itself. A driver that still runs is
     /// killed. Returns the exit status of a driver that ended by itself after SIGTERM.
     pub async fn stop(&mut self) -> Option<ExitStatus> {
+        self.stop_with(1).await
+    }
+
+    /// [`Self::stop`] with `signals` SIGTERMs, [`SIGNAL_GAP`] apart. A second SIGTERM makes the
+    /// driver end at once, without its wait for the Remote connections.
+    pub async fn stop_with(&mut self, signals: u8) -> Option<ExitStatus> {
         // The child stays in `self.child` until the stop is done: if this future is dropped
         // while it waits, the next `stop` waits for the end of the same process.
         let child = self.child.as_mut()?;
-        let soft = soft_stop(child).await;
+        let soft = soft_stop(child, signals).await;
         if soft.is_none() {
             let _ = child.kill().await;
         }
@@ -192,19 +213,30 @@ impl Driver {
 #[cfg(unix)]
 const SOFT_STOP: Duration = Duration::from_secs(6);
 
-/// Send SIGTERM to `child` with the `kill` command and wait up to [`SOFT_STOP`] for its end.
-/// Returns its exit status, or `None` if it still runs or the signal was not sent.
+/// Time between two SIGTERMs of [`Driver::stop_with`]. Signals that come closer together can
+/// count as one.
 #[cfg(unix)]
-async fn soft_stop(child: &mut Child) -> Option<ExitStatus> {
+const SIGNAL_GAP: Duration = Duration::from_millis(100);
+
+/// Send `signals` SIGTERMs to `child` with the `kill` command, [`SIGNAL_GAP`] apart, and wait up
+/// to [`SOFT_STOP`] for its end. Returns its exit status, or `None` if it still runs or a signal
+/// was not sent.
+#[cfg(unix)]
+async fn soft_stop(child: &mut Child, signals: u8) -> Option<ExitStatus> {
     // No id: the end of the process was read before.
-    let pid = child.id()?;
-    let sent = Command::new("kill")
-        .args(["-TERM", &pid.to_string()])
-        .status()
-        .await
-        .is_ok_and(|s| s.success());
-    if !sent {
-        return None;
+    let pid = child.id()?.to_string();
+    for i in 0..signals {
+        if i > 0 {
+            sleep(SIGNAL_GAP).await;
+        }
+        let sent = Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .await
+            .is_ok_and(|s| s.success());
+        if !sent {
+            return None;
+        }
     }
     tokio::time::timeout(SOFT_STOP, child.wait())
         .await
@@ -214,7 +246,7 @@ async fn soft_stop(child: &mut Child) -> Option<ExitStatus> {
 
 /// No SIGTERM on this system.
 #[cfg(not(unix))]
-async fn soft_stop(_child: &mut Child) -> Option<ExitStatus> {
+async fn soft_stop(_child: &mut Child, _signals: u8) -> Option<ExitStatus> {
     None
 }
 
@@ -229,22 +261,23 @@ fn log_filter(caller: Option<&str>) -> String {
     }
 }
 
-/// True if a process listens on `port` on 127.0.0.1. A connect that the system gives `port` as
+/// True if a process listens on `addr`. A connect that the system gives the port of `addr` as
 /// its own port connects to itself without a listener: that does not count.
-async fn listens(port: u16) -> bool {
-    match TcpStream::connect(("127.0.0.1", port)).await {
+async fn listens(addr: SocketAddr) -> bool {
+    match TcpStream::connect(addr).await {
         Ok(stream) => stream
             .local_addr()
-            .map_or(true, |local| local.port() != port),
+            .map_or(true, |local| local.port() != addr.port()),
         Err(_) => false,
     }
 }
 
-/// Fails if a process listens on `port` on 127.0.0.1.
-pub async fn check_port_free(port: u16) -> Result<(), Fail> {
-    if listens(port).await {
+/// Fails if a process listens on `addr`.
+pub async fn check_port_free(addr: SocketAddr) -> Result<(), Fail> {
+    if listens(addr).await {
         return Err(Fail::new(format!(
-            "port {port} is used by another process. Stop it or use --port"
+            "port {} is used by another process. Stop it or use --port",
+            addr.port()
         )));
     }
     Ok(())
@@ -289,7 +322,11 @@ mod tests {
     async fn a_free_port_passes_and_a_missing_binary_fails() {
         let _serial = TEST_SERIAL.lock().await;
         let port = free_port().await;
-        assert!(check_port_free(port).await.is_ok());
+        assert!(
+            check_port_free(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+                .await
+                .is_ok()
+        );
         let dir = std::env::temp_dir().join(format!("remote-sim-bin-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("test folder");
         let bin = dir.join("missing-driver");

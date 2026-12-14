@@ -8,6 +8,7 @@ use crate::Fail;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -27,10 +28,9 @@ pub struct Raw {
 }
 
 impl Raw {
-    pub async fn connect(port: u16) -> Result<Self, Fail> {
-        let tcp = TcpStream::connect(("127.0.0.1", port)).await?;
-        let (ws, _) =
-            tokio_tungstenite::client_async(format!("ws://127.0.0.1:{port}/"), tcp).await?;
+    pub async fn connect(addr: SocketAddr) -> Result<Self, Fail> {
+        let tcp = TcpStream::connect(addr).await?;
+        let (ws, _) = tokio_tungstenite::client_async(format!("ws://{addr}/"), tcp).await?;
         Ok(Self { ws })
     }
 
@@ -192,15 +192,15 @@ pub fn no_reconnect() -> WebSocketConfig {
 }
 
 impl Client {
-    pub async fn connect(port: u16) -> Result<Self, Fail> {
-        Self::connect_with(port, no_reconnect()).await
+    pub async fn connect(addr: SocketAddr) -> Result<Self, Fail> {
+        Self::connect_with(addr, no_reconnect()).await
     }
 
     /// Connect with the WebSocket client settings in `config`.
-    pub async fn connect_with(port: u16, config: WebSocketConfig) -> Result<Self, Fail> {
+    pub async fn connect_with(addr: SocketAddr, config: WebSocketConfig) -> Result<Self, Fail> {
         let (tx, inbound) = mpsc::unbounded_channel();
-        let ws = WsClient::builder("remote-sim", format!("ws://127.0.0.1:{port}/"), config)?
-            .spawn(Bridge(tx));
+        let ws =
+            WsClient::builder("remote-sim", format!("ws://{addr}/"), config)?.spawn(Bridge(tx));
         // Dropping the last handle on an error stops the client.
         ws.connect().await?;
         let mut client = Self {
@@ -652,7 +652,8 @@ impl Client {
     }
 }
 
-fn is_stop(event: &Value) -> bool {
+/// True for the setup event that ends the setup.
+pub fn is_stop(event: &Value) -> bool {
     event["event_type"]
         .as_str()
         .is_some_and(|t| t.eq_ignore_ascii_case("stop"))

@@ -265,7 +265,7 @@ fn nothing_new(last: &PositionSend, new: &PositionSend) -> bool {
 }
 
 /// Microseconds since 1970 of a time like `2026-12-11T10:00:01.123456+00:00` (or with `Z`).
-fn time_of(text: &str) -> Option<i64> {
+pub(super) fn time_of(text: &str) -> Option<i64> {
     let b = text.as_bytes();
     let num = |from: usize, to: usize| -> Option<i64> { text.get(from..to)?.parse().ok() };
     if b.get(4) != Some(&b'-') || b.get(10) != Some(&b'T') {

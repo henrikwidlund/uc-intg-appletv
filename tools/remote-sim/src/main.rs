@@ -41,7 +41,7 @@ use std::time::{Duration, Instant};
 use ws::Client;
 
 /// All steps in the order of [`run`].
-const STEPS: [&str; 46] = [
+const STEPS: [&str; 51] = [
     "metadata",
     "setup_input",
     "setup",
@@ -73,14 +73,19 @@ const STEPS: [&str; 46] = [
     "third_party",
     "siri_wake",
     "siri_direct",
+    "siri_cases",
     "power",
+    "browse",
     "abort_setup",
+    "setup_timeout",
     "configure",
     "backup_restore",
     "ws_keepalive",
     "ws_idle",
     "ws_close",
     "ws_driver_restart",
+    "ws_stop_twice",
+    "unsubscribe_all",
     "driver_restart",
     "debug_log",
     "config_file",
@@ -96,7 +101,7 @@ const BASE_STEPS: [&str; 3] = ["setup", "entities", "states"];
 const END_STEPS: [&str; 2] = ["restore_power", "log"];
 
 /// Steps that run only when `--only` names them.
-const OPT_IN_STEPS: [&str; 2] = ["third_party", "atv_restart"];
+const OPT_IN_STEPS: [&str; 3] = ["third_party", "setup_timeout", "atv_restart"];
 
 /// A step runs if `--only` is empty or names it, or if it is in [`BASE_STEPS`] or
 /// [`END_STEPS`]. A step of [`OPT_IN_STEPS`] runs only if `--only` names it. `--skip` wins.
@@ -121,7 +126,8 @@ const USAGE: &str = "Usage:
   remote-sim pair-driver <address> [--config <path>] [--driver <path>] [--no-build]
              [--port <port>]
   remote-sim <address> [--config <path>] [--driver <path>] [--credentials <path>]
-             [--only a,b] [--skip a,b] [--no-power] [--no-build] [--port <port>] [--siri-hold]";
+             [--only a,b] [--skip a,b] [--no-power] [--no-build] [--port <port>] [--siri-hold]
+             [--interface <address>]";
 
 /// The repository folder of the driver.
 fn repo_root() -> &'static Path {
@@ -291,6 +297,8 @@ pub struct Options {
     /// twice are pressed. It is for testing that.
     pub siri_hold: bool,
     pub port: u16,
+    /// The address that the driver listens on and the tool connects to.
+    pub interface: IpAddr,
 }
 
 pub struct Ctx {
@@ -368,7 +376,7 @@ impl Ctx {
     /// Connect a new Remote, like a Remote that wakes up. The checks send the `connect` event
     /// after the subscription, as the Remote does.
     pub async fn reconnect(&mut self) -> Result<(), Fail> {
-        self.client = Client::connect(self.driver.port).await?;
+        self.client = Client::connect(self.driver.addr()).await?;
         Ok(())
     }
 
@@ -917,6 +925,7 @@ fn parse_from(args: impl Iterator<Item = String>) -> Result<Options, String> {
         no_power: false,
         siri_hold: false,
         port: 19190,
+        interface: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
     };
     match args.peek().map(String::as_str) {
         Some("pair") => opt.pair = true,
@@ -949,6 +958,12 @@ fn parse_from(args: impl Iterator<Item = String>) -> Result<Options, String> {
                     .next()
                     .and_then(|p| p.parse().ok())
                     .ok_or("--port needs a number")?;
+            }
+            "--interface" => {
+                opt.interface = args
+                    .next()
+                    .and_then(|a| a.parse().ok())
+                    .ok_or("--interface needs an IP address")?;
             }
             other if other.starts_with('-') => return Err(format!("unknown option {other}")),
             other => {
@@ -1036,7 +1051,8 @@ async fn main() {
         return;
     }
     // A busy port stops the run before the build.
-    if let Err(e) = driver::check_port_free(opt.port).await {
+    let driver_addr = std::net::SocketAddr::new(opt.interface, opt.port);
+    if let Err(e) = driver::check_port_free(driver_addr).await {
         exit(&e.msg);
     }
     // Before the Apple TV is contacted: a failed build stops the run.
@@ -1056,7 +1072,7 @@ async fn main() {
     start_log(&dir);
     // Before the first start of the driver, so each stop signal ends with a stopped driver.
     let mut stops = Stops::listen();
-    let mut driver = Driver::new(&bin, &dir, opt.port);
+    let mut driver = Driver::new(&bin, &dir, opt.port).with_interface(opt.interface);
     // `exit` skips drop, so the driver process is stopped first. Else it keeps the port.
     match until_stop(&mut stops, driver.start()).await {
         Ok(Ok(())) => {}
@@ -1066,7 +1082,7 @@ async fn main() {
         }
         Err(stop) => end_now(&mut driver, stop, EARLY_STOP_TEXT).await,
     }
-    let client = match until_stop(&mut stops, Client::connect(opt.port)).await {
+    let client = match until_stop(&mut stops, Client::connect(driver_addr)).await {
         Ok(Ok(client)) => client,
         Ok(Err(e)) => {
             driver.stop().await;
@@ -1349,9 +1365,14 @@ async fn middle_steps(ctx: &mut Ctx) {
     ctx.step("siri_wake", checks::siri_wake).await;
     // The same audio through the second connection, without the driver, to compare.
     ctx.step("siri_direct", checks::siri_direct).await;
+    // Siri sessions that end in unusual ways. Asks the owner once at the end.
+    ctx.step("siri_cases", checks::siri_cases).await;
     // After the checks that need playback: power stops the video.
     ctx.step("power", checks::power).await;
+    ctx.step("browse", checks::browse).await;
     ctx.step("abort_setup", checks::abort_setup).await;
+    // Waits 305 s, so only with `--only setup_timeout`.
+    ctx.step("setup_timeout", checks::setup_timeout).await;
     ctx.step("configure", checks::configure).await;
     ctx.step("backup_restore", checks::backup_restore).await;
     // WebSocket behavior of the driver toward the Remote.
@@ -1360,6 +1381,8 @@ async fn middle_steps(ctx: &mut Ctx) {
     ctx.step("ws_close", checks::ws_close).await;
     ctx.step("ws_driver_restart", checks::ws_driver_restart)
         .await;
+    ctx.step("ws_stop_twice", checks::ws_stop_twice).await;
+    ctx.step("unsubscribe_all", checks::unsubscribe_all).await;
     ctx.step("driver_restart", checks::driver_restart).await;
     // Starts the driver without RUST_LOG, then again with it.
     ctx.step("debug_log", checks::debug_log).await;

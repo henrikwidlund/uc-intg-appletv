@@ -34,6 +34,9 @@ Before each run and before `pair-driver`, remote-sim builds the driver with
   warns if the binary may be older than the source.
 - `--driver <path>` starts that binary and does not build. It also wins over `--no-build`.
 - If another process uses the port (19190, or `--port`), remote-sim stops before the build.
+- `--interface <address>` makes the driver listen on that address instead of 127.0.0.1, and the
+  tool connects to it there. For example, to test IPv6:
+  `tools/remote-sim/target/debug/remote-sim 192.168.1.20 --interface ::1`.
 
 Before the run, start a movie with chapters and more than one audio or subtitle language in the
 Apple TV app.
@@ -129,8 +132,29 @@ Some checks in detail:
   tested. It skips without a command if the driver shows no volume control or the volume is 0.
 - A full connect of the driver means that Companion and MRP are open. A connect with one
   protocol does not count.
-- `atv_restart` asks you to restart the Apple TV and measures the reconnect. It runs only with
-  `--only atv_restart`.
+- `atv_restart` asks you to restart the Apple TV and measures the reconnect. After the driver
+  logs the closed connection, it presses Home: the answer must be OK and the driver must log that
+  the Apple TV is not connected. It runs only with `--only atv_restart`.
+- `standby` also presses Home while the Remote sleeps: the driver must connect. Then it sends
+  standby again and reports whether the connection closes within 5 s. This part never fails.
+- `quick_wake` also needs the driver line that it disconnects after the last standby of the
+  burst.
+- `wake_flicker` compares the position of the driver (position plus the time since its update)
+  with the position of the second connection while the video plays, after the wake and after a
+  wake with no standby before it. A difference over 1 s fails.
+- `siri_cases` runs Siri sessions that end in unusual ways: a long phrase, the end before the
+  ready event, a second session start, a standby, and a closed Remote connection right after the
+  audio. The audio has 300 ms of silence after the speech, also with `--siri-hold`. Then it asks
+  once whether the TV is left in Siri.
+- `browse` browses the top level, the apps (also page 2 with 3 items) and Up Next.
+- `ws_stop_twice` sends two SIGTERMs 100 ms apart while a connection does not answer the close.
+  The driver must end in less than 1 s.
+- `unsubscribe_all` ends all subscriptions: the driver must disconnect, and connect again after a
+  new subscription.
+- `driver_restart` also checks, while a video plays, that the image comes again on a new artwork
+  port.
+- `setup_timeout` starts a setup and waits 305 s for its end by timeout. Then a command must work.
+  It runs only with `--only setup_timeout`.
 
 ## Questions on the terminal
 
@@ -144,6 +168,7 @@ Some checks ask on the terminal:
 - Whether Siri answered.
 - To open YouTube and start a video (`third_party`).
 - To restart the Apple TV (`atv_restart`).
+- Whether the TV is left in Siri (`siri_cases`).
 - To choose 1x on the TV when the speed is still not 1x at the end of the `speed`
   check.
 
