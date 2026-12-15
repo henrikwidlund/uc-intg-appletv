@@ -14,6 +14,7 @@ their notes only on GitHub.
 
 ### Changed
 
+- Clearer texts on the setup pages. The debug log is only in _Driver settings_.
 - The driver runs on the integration library of Unfolded Circle.
 - Images that the Apple TV sends without a URL come from a separate port. `UC_ARTWORK_PORT` sets
   a fixed port.
@@ -35,8 +36,8 @@ their notes only on GitHub.
   `UC_INTEGRATION_INTERFACE` must be an IP address.
 - The setup uses the common pages of the integration library. They are translated; the Apple TV
   pages are in English.
-- The driver settings have their own entry in the setup menu. The options of a new Apple TV and
-  the driver settings are on the page after the PIN.
+- The driver settings have their own entry in the setup menu. The options of a new Apple TV are
+  on the page after the PIN.
 - The _Siri protocol_ setting is set for each Apple TV, in its options. It starts at _Auto_. A
   choice of an earlier version is not kept.
 - When the search finds nothing, the search page is shown again.

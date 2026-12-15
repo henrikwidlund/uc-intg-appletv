@@ -15,13 +15,12 @@ pub fn pin(name: &str) -> Form {
         .field(Field::text("pin", format!("Enter the PIN shown on {name}")).pattern("^[0-9]{4}$"))
 }
 
-/// The options of a new Apple TV after the pairing, and the driver settings.
-pub fn device(cfg: &DeviceConfig, settings: DriverSettings) -> Form {
+/// The options of a new Apple TV after the pairing.
+pub fn device(cfg: &DeviceConfig) -> Form {
     Form::new("Apple TV settings")
         .field(address(cfg))
         .field(global_volume(cfg.global_volume))
         .field(siri_mode(cfg.siri_mode))
-        .field(debug_log(settings.debug_log))
 }
 
 /// The driver settings.
@@ -30,18 +29,25 @@ pub fn settings(settings: DriverSettings) -> Form {
 }
 
 /// The options of a configured device, and the Apple TVs on the network it can be linked to.
+/// The list has an item that keeps the identifiers only when the device itself is not found.
+/// Without an Apple TV that can be linked, the page has no list.
 pub fn configure(cfg: &DeviceConfig, found: &[Found]) -> Form {
-    let current = found
-        .iter()
-        .find(|f| cfg.matches_any(f.ids()))
-        .map_or("", |f| f.id.as_str());
-    let items = found
-        .iter()
-        .map(|f| (f.id.as_str(), format!("{} ({})", device_label(f), f.id)))
-        .chain([("", "Not found: keep the current identifiers".to_owned())]);
-    Form::new("Configure your Apple TV")
-        .field(Field::dropdown("device", "Apple TV on the network", items).selected(current))
-        .field(address(cfg))
+    let form = Form::new(format!("Configure {}", cfg.name));
+    let form = if found.is_empty() {
+        form
+    } else {
+        let current = found.iter().find(|f| cfg.matches_any(f.ids()));
+        let keep = current
+            .is_none()
+            .then(|| ("", "Not in the list: no change".to_owned()));
+        let items = found
+            .iter()
+            .map(|f| (f.id.as_str(), format!("{} ({})", device_label(f), f.id)))
+            .chain(keep);
+        let selected = current.map_or("", |f| f.id.as_str());
+        form.field(Field::dropdown("device", "Apple TV on the network", items).selected(selected))
+    };
+    form.field(address(cfg))
         .field(global_volume(cfg.global_volume))
         .field(siri_mode(cfg.siri_mode))
 }
@@ -52,7 +58,7 @@ fn address(cfg: &DeviceConfig) -> Field {
         Some(a) if cfg.manual_address => a.to_string(),
         _ => String::new(),
     };
-    Field::text("address", "IP address (optional)")
+    Field::text("address", "IP address (leave empty to search the network)")
         .value(address)
         .into()
 }

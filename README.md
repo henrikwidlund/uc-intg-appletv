@@ -98,14 +98,15 @@ from one integration to the other.
    `uc-intg-appletv-rs-v1.2.3-aarch64.tar.gz`, from the
    [releases](https://github.com/henrikwidlund/uc-intg-appletv/releases).
 2. Web configurator: Integrations > Add new > Install custom. Choose the file.
-3. Start the setup of _Apple TV (Rust)_. On the first page, keep _Setup_.
-4. Leave the address empty to search the network. When nothing is found, the page is shown
-   again.
+3. Start the setup of _Apple TV (Rust)_. On the first page, keep _Setup_ in
+   _What do you want to do?_.
+4. On _Search for Apple TV_, leave the IP address empty to search the network. When nothing is
+   found, the page is shown again.
 5. Choose the Apple TV and enter the PIN that the TV shows.
-6. Set the options of the Apple TV and the driver settings. See [Setup options](#setup-options).
+6. Set the options of the Apple TV. See [Setup options](#setup-options).
 
 Start the setup again to add, remove or configure a device, to pair it again, to change the
-driver settings, or to reset the configuration. _Reset the configuration and set up again_ starts
+driver settings, or to reset the configuration. _Remove all devices and set up again_ starts
 a new setup. When an Apple TV is paired in it, all other devices are removed.
 
 A first setup replaces the configured devices when it pairs an Apple TV or restores a backup. A
@@ -122,22 +123,25 @@ simple commands. The Remote keeps the lists that it got when the entity was adde
 
 ## Setup options
 
-For each Apple TV, on the page after the PIN and in _Configure_:
+For each Apple TV, on the page after the PIN and in _Configure a device_:
 
 - _Change volume on all connected devices_ is on by default. The volume slider then changes all
   AirPlay outputs that play with the Apple TV, and the volume shows their average. Turn it off to
   change only the Apple TV.
-- _IP address (optional)_: leave it empty to find the Apple TV by search.
+- _IP address (leave empty to search the network)_: leave it empty to find the Apple TV by
+  search.
 - _Siri protocol_: keep it at _Auto_. Siri then uses Companion, the protocol of the iPhone remote,
   and MRP only when Companion is not connected. _MRP only_ is only for finding errors. See
   [Network and wake-up](#network-and-wake-up) for the protocols.
 
-_Configure_ has one more field:
+_Configure a device_ has one more field:
 
 - _Apple TV on the network_ links the configured device to an Apple TV that the search found.
+  _Not in the list: no change_ keeps the link. It is shown when the Apple TV of the device is
+  not in the list. After a tvOS update, choose the Apple TV in the list.
+  When the search finds no Apple TV that can be linked, the field is not shown.
 
-For the driver, on the page after the PIN in a new setup, or with _Driver settings_ when you run
-the setup again:
+For the driver, with _Driver settings_ when you run the setup again:
 
 - _Debug log_ writes more lines to the log. See [Debug log](#debug-log).
 
@@ -268,10 +272,10 @@ docker run -d --name uc-intg-appletv --network host \
   TV that is already configured is not shown.
 - **The pairing does not work**: in the AirPlay settings of the Apple TV, set _Allow Access_ to
   _Anyone on the Same Network_.
-- **The Apple TV is not found after a tvOS update**: run the setup again, use _Configure_ and
-  choose it in _Apple TV on the network_. The entity ids stay the same.
+- **The Apple TV is not found after a tvOS update**: run the setup again, use
+  _Configure a device_ and choose it in _Apple TV on the network_. The entity ids stay the same.
 - **Siri does nothing**: Siri must be on in Settings > General > Siri on the Apple TV. Keep
-  _Siri protocol_ of the Apple TV at _Auto_ (_Configure_ in the setup).
+  _Siri protocol_ of the Apple TV at _Auto_ (_Configure a device_ in the setup).
 - **Volume does nothing**: the Apple TV must control the TV or receiver with HDMI CEC. See
   [Known limits](#known-limits).
 - **Other errors**: turn on the [debug log](#debug-log) and add the log to a
@@ -279,10 +283,8 @@ docker run -d --name uc-intg-appletv --network host \
 
 ## Debug log
 
-For an error report, turn on the debug log. Either:
-
-- Turn on _Debug log_ on the page after the PIN in a new setup.
-- Or run the setup again, choose _Driver settings_ and turn on _Debug log_.
+For an error report, turn on the debug log: run the setup again, choose _Driver settings_ and
+turn on _Debug log_.
 
 The driver, ratv and ucr-integration then write more lines to the log. It takes effect at once and
 stays on after a restart. Turn it off the same way when you are done. `RUST_LOG` overrides this
@@ -292,8 +294,8 @@ setting.
 
 ## Backup and restore
 
-Run the setup again on the Remote and choose _Back up or restore the configuration_. The driver
-shows the configured devices in a text field. Copy the text and keep it in a safe place.
+Run the setup again on the Remote and choose _Back up or restore (copy or paste the text)_. The
+driver shows the configured devices in a text field. Copy the text and keep it in a safe place.
 
 To restore, paste the text on the same page, or choose _Restore a backup_ on the first page of a
 new setup. It replaces all configured devices. An empty list removes all devices. The options

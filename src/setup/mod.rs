@@ -8,10 +8,9 @@
 //! The library flow ([`DeviceSetupFlow`]) shows the menu, the search page, the choice of the
 //! found Apple TVs, the choice of a configured device and the backup page, and stores the
 //! devices in the [`DeviceStore`]. [`AppleTvSetup`] finds and pairs Apple TVs through a
-//! [`Network`], shows the options of a new Apple TV with the driver settings after the pairing,
-//! and runs the own actions of the menu. It changes the driver settings through a
-//! [`ManagerHost`]. The library runs one setup at a time and ends a setup that takes longer than
-//! `UC_SETUP_TIMEOUT`, if it is set.
+//! [`Network`], shows the options of a new Apple TV after the pairing, and runs the own actions
+//! of the menu. It changes the driver settings through a [`ManagerHost`]. The library runs one
+//! setup at a time and ends a setup that takes longer than `UC_SETUP_TIMEOUT`, if it is set.
 
 mod pages;
 
@@ -23,7 +22,6 @@ use log::{info, warn};
 use ratv::discovery::{Address, Device};
 use ratv::{Credentials, Endpoints, PairOptions, PinPrompt};
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex, PoisonError};
 use tracing::Instrument;
 use ucr_integration::config::DeviceStore;
 use ucr_integration::i18n::{Catalog, CatalogError};
@@ -181,7 +179,8 @@ fn again_address(
 /// The values of the options page of a configured device.
 #[derive(Debug)]
 pub struct DeviceOptions {
-    /// Id of the chosen Apple TV on the network. Empty or unknown: keep the identifiers.
+    /// Id of the chosen Apple TV on the network. The device's own Apple TV, empty, missing (the
+    /// page had no list) or unknown: keep the identifiers.
     pub(crate) device: String,
     /// The typed IP address. `None` ends a manual address.
     pub(crate) address: Option<IpAddr>,
@@ -204,7 +203,9 @@ impl DeviceOptions {
 }
 
 /// Apply the options page to the configuration of a device, and log a new link. An empty or
-/// missing address ends a manual address: the page always has the field.
+/// missing address ends a manual address: the page always has the field. The Apple TV of the
+/// device itself keeps the stored identifiers and address; only another Apple TV gives its
+/// identifiers, and its address when there is no manual address.
 fn configure(cfg: &mut DeviceConfig, found: &[Found], options: &DeviceOptions) {
     if let Some(on) = options.global_volume {
         cfg.global_volume = on;
@@ -216,12 +217,14 @@ fn configure(cfg: &mut DeviceConfig, found: &[Found], options: &DeviceOptions) {
     if options.address.is_some() {
         cfg.address = options.address;
     }
-    // The identifiers can all change, for example after a tvOS update. Link to the chosen device.
-    if let Some(f) = found.iter().find(|f| f.id == options.device) {
-        if !cfg.matches_any(f.ids()) {
-            info!("[{}] linked to {} ({:?})", cfg.name, f.name, f.known_ids);
-            cfg.known_ids.clone_from(&f.known_ids);
-        }
+    // The identifiers can all change, for example after a tvOS update. Link to another chosen
+    // Apple TV.
+    if let Some(f) = found
+        .iter()
+        .find(|f| f.id == options.device && !cfg.matches_any(f.ids()))
+    {
+        info!("[{}] linked to {} ({:?})", cfg.name, f.name, f.known_ids);
+        cfg.known_ids.clone_from(&f.known_ids);
         // Without a manual address, use the address of the found device.
         if !cfg.manual_address && f.address.is_some() {
             cfg.address = f.address;
@@ -292,13 +295,9 @@ fn checked(cfg: DeviceConfig) -> Result<DeviceConfig, SetupError> {
     }
 }
 
-/// The setup flow of the driver: the library flow with [`AppleTvSetup`]. The driver settings of
-/// the device page take effect only when the setup ends without an error, after the device
-/// was stored.
+/// The setup flow of the driver: the library flow with [`AppleTvSetup`].
 pub struct AppleTvFlow<N: Network = Ratv> {
     flow: DeviceSetupFlow<AppleTvSetup<N>>,
-    host: ManagerHost,
-    pending: Arc<Mutex<Option<DriverSettings>>>,
 }
 
 impl<N: Network> AppleTvFlow<N> {
@@ -313,38 +312,20 @@ impl<N: Network> AppleTvFlow<N> {
         store: DeviceStore<DeviceConfig>,
     ) -> Result<Self, CatalogError> {
         let texts = Catalog::builder().language("en_US", TEXTS).build()?;
-        let pending = Arc::<Mutex<Option<DriverSettings>>>::default();
         let setup = AppleTvSetup {
-            host: host.clone(),
+            host,
             network,
             store: store.clone(),
-            pending: pending.clone(),
         };
         Ok(Self {
             flow: DeviceSetupFlow::new(setup, store).with_texts(&texts),
-            host,
-            pending,
         })
-    }
-
-    fn take_pending(&self) -> Option<DriverSettings> {
-        self.pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
     }
 }
 
 impl<N: Network> SetupFlow for AppleTvFlow<N> {
     async fn run(&self, ctx: SetupContext) -> Result<(), SetupError> {
-        self.take_pending();
-        let result = self.flow.run(ctx).await;
-        if let Some(settings) = self.take_pending()
-            && result.is_ok()
-        {
-            self.host.change_settings(settings).await;
-        }
-        result
+        self.flow.run(ctx).await
     }
 
     fn first_page_fields(&self) -> Vec<Field> {
@@ -352,7 +333,7 @@ impl<N: Network> SetupFlow for AppleTvFlow<N> {
     }
 }
 
-/// The settings of a page with the debug log field. A missing value keeps the setting.
+/// The settings of the driver settings page. A missing value keeps the setting.
 fn page_settings(values: &InputValues, current: DriverSettings) -> DriverSettings {
     DriverSettings {
         debug_log: parse_bool(values.get("debug_log"), current.debug_log),
@@ -442,8 +423,6 @@ pub struct AppleTvSetup<N = Ratv> {
     host: ManagerHost,
     network: N,
     store: DeviceStore<DeviceConfig>,
-    /// The driver settings of the device page, for [`AppleTvFlow`].
-    pending: Arc<Mutex<Option<DriverSettings>>>,
 }
 
 impl<N: Network> AppleTvSetup<N> {
@@ -471,9 +450,6 @@ impl<N: Network> AppleTvSetup<N> {
         {
             cfg.name = stored.name;
         }
-        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-        let current = pending.unwrap_or_else(|| self.host.settings());
-        *pending = Some(page_settings(input, current));
         Ok(cfg)
     }
 
@@ -636,14 +612,13 @@ impl<N: Network> DeviceSetup for AppleTvSetup<N> {
         ))
     }
 
-    /// The options of a new Apple TV and the driver settings, after the pairing. A configured
-    /// device has none: the own action [`CONFIGURE_DEVICE`] scans the network first.
+    /// The options of a new Apple TV, after the pairing. A configured device has none: the own
+    /// action [`CONFIGURE_DEVICE`] scans the network first.
     fn settings_form(&self, page: &str, cfg: &DeviceConfig, ctx: &SettingsContext) -> Option<Form> {
-        (page == DEVICE_PAGE && ctx.is_new()).then(|| pages::device(cfg, self.host.settings()))
+        (page == DEVICE_PAGE && ctx.is_new()).then(|| pages::device(cfg))
     }
 
-    /// A missing field keeps its value. The driver settings take effect when the setup ends,
-    /// see [`AppleTvFlow`].
+    /// A missing field keeps its value.
     fn apply_settings(
         &self,
         page: &str,
@@ -659,7 +634,7 @@ impl<N: Network> DeviceSetup for AppleTvSetup<N> {
 
     fn menu_actions(&self) -> Vec<MenuAction> {
         vec![
-            MenuAction::for_device(CONFIGURE_DEVICE, "Configure"),
+            MenuAction::for_device(CONFIGURE_DEVICE, "Configure a device"),
             MenuAction::for_device(PAIR, "Pair a device again"),
             MenuAction::new(DRIVER_SETTINGS, "Driver settings"),
         ]

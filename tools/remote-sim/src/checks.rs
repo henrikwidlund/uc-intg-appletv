@@ -4878,8 +4878,8 @@ fn voice_message(msg: &Voice<'_>, session_id: u32) -> Vec<u8> {
     out
 }
 
-/// Set the Siri mode of the device in _Configure_ of the setup. Returns the mode before and the
-/// result of the change. A failed change aborts the setup.
+/// Set the Siri mode of the device in _Configure a device_ of the setup. Returns the mode before
+/// and the result of the change. A failed change aborts the setup.
 async fn set_siri_mode(ctx: &mut Ctx, mode: &str) -> Result<(String, Result<(), Fail>), Fail> {
     let address = manual_address(ctx)?;
     // The page comes after a scan.

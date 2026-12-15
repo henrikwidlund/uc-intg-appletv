@@ -104,8 +104,8 @@ the connections. A second signal ends the driver at once.
 ## Setup pages
 
 The setup runs on `DeviceSetupFlow` of the library. `AppleTvSetup` in `src/setup/mod.rs` gives it
-the Apple TV steps: the search, the pairing with the PIN page, the page with the device options
-and the driver settings, and the own actions of the menu. The library shows the common pages:
+the Apple TV steps: the search, the pairing with the PIN page, the page with the device options,
+and the own actions of the menu. The library shows the common pages:
 the search page, the choice of the found Apple TV, the menu, the choice of a configured device
 for an action when there is more than one, and the backup page. It removes
 a device, and it stores the devices in the `DeviceStore`. The Remote shows the first page, from
@@ -143,17 +143,22 @@ stateDiagram-v2
 
 - The first page is in `resources/driver.json`. Its `setup_mode` choice starts a restore
   instead of a search.
+- `locales/en_US.json` gives own English texts for some library pages, with the keys of the
+  library. Other languages keep the library texts.
 - The PIN page is shown only when pairing could start. A pairing error ends the setup with an
   error. The driver refuses an empty PIN or one with a non-digit and shows the page again.
 - The own action `pair` first searches for the configured device (`Network::find`). If it is
   not found, the setup ends with an error.
 - The device page (`device`) follows the PIN of a new device. It has the address, the
-  `global_volume` option, the Siri mode and the debug log. The debug log takes effect and is
-  saved in `settings.json` when the setup ends without an error (`AppleTvFlow`).
+  `global_volume` option and the Siri mode. The debug log is only on the `driver_settings` page.
 - `configure_device` searches the network and shows the options page: an Apple TV on the
   network to link the device to (its ids), an optional IP address, the `global_volume` option
   and the Siri mode.
-  The list hides the Apple TVs of other configured devices.
+  The list hides the Apple TVs of other configured devices. When the device itself is not
+  found, the list ends with a selected item that keeps the ids. When the search finds no Apple TV
+  that can be linked, the page has no list; the other options are saved in each case. The Apple
+  TV of the device itself keeps the stored ids and address; another Apple TV gives its ids, and
+  its address when there is no manual address.
 - The own actions `pair` and `configure_device` read the device from the store again right
   before they store it, and change only what the user changed. The device page keeps a name
   that the device found while it was shown. Values that an actor found during the setup stay.

@@ -2,7 +2,31 @@
   "setup": {
     "devices": {
       "address": {
-        "note": "Leave the address empty to search the network.\n\nThe search finds Apple TV devices on the same network as this integration (the Remote, or the computer it runs on), or through an mDNS reflector. Enter the IP address of an Apple TV on another network."
+        "label": "IP address (optional)",
+        "note": "Leave the address empty to search the network.\n\nThe search finds Apple TV devices on the same network as this integration (the Remote, or the computer it runs on), or through an mDNS reflector. Enter the IP address of an Apple TV on another network.",
+        "title": "Search for Apple TV"
+      },
+      "backup": {
+        "config": "Backup",
+        "note": "To back up, copy the text in the field below and keep it safe: it holds the pairing keys. To restore, paste a backup into the field below in place of the text and continue. This replaces all configured Apple TVs.",
+        "title": "Back up or restore"
+      },
+      "choice": {
+        "label": "Apple TV",
+        "title": "Choose your Apple TV"
+      },
+      "error": {
+        "configured_as": "{name} is already set up.",
+        "not_a_backup": "This is not a backup of this integration (line {line}, column {column})."
+      },
+      "menu": {
+        "backup_restore": "Back up or restore (copy or paste the text)",
+        "devices": "Choose an Apple TV",
+        "reset": "Remove all devices and set up again",
+        "title": "What do you want to do?"
+      },
+      "restore": {
+        "note": "Paste the text of a backup of this integration into the field below and continue. It replaces all configured Apple TVs."
       }
     }
   }
