@@ -98,7 +98,7 @@ from one integration to the other.
    `uc-intg-appletv-rs-v1.2.3-aarch64.tar.gz`, from the
    [releases](https://github.com/henrikwidlund/uc-intg-appletv/releases).
 2. Web configurator: Integrations > Add new > Install custom. Choose the file.
-3. Start the setup of _Apple TV (Rust)_. On the first page, keep _Set up a new device_.
+3. Start the setup of _Apple TV (Rust)_. On the first page, keep _Setup_.
 4. Leave the address empty to search the network. When nothing is found, the page is shown
    again.
 5. Choose the Apple TV and enter the PIN that the TV shows.
