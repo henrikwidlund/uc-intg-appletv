@@ -13,8 +13,6 @@ use std::io;
 use std::path::PathBuf;
 use ucr_integration::DriverMetadata;
 
-/// Environment variable for the configuration directory. The Remote sets it.
-const ENV_CONFIG_HOME: &str = "UC_CONFIG_HOME";
 /// Environment variable for the port of the artwork listener. Without it, the system picks a free
 /// port.
 pub const ENV_ARTWORK_PORT: &str = "UC_ARTWORK_PORT";
@@ -29,7 +27,8 @@ const DRIVER_METADATA: &str = include_str!("../resources/driver.json");
 /// Driver settings.
 #[derive(Debug, Clone)]
 pub struct Settings {
-    /// Directory for the configuration files.
+    /// Directory for the configuration files: `UC_CONFIG_HOME` when set and not empty, or else the
+    /// working directory. The Remote sets the variable.
     pub config_home: PathBuf,
     /// Name shown on the Apple TV for pairing and connections.
     pub client_name: String,
@@ -54,8 +53,7 @@ impl Settings {
             .unwrap_or_else(|| "Remote".into());
 
         Self {
-            config_home: env::var_os(ENV_CONFIG_HOME)
-                .map_or_else(|| PathBuf::from("."), PathBuf::from),
+            config_home: ucr_integration::config::config_dir(),
             client_name,
             client_name_changed,
             mdns_disabled: mdns_disabled(env::var(ENV_DISABLE_MDNS).ok().as_deref()),
