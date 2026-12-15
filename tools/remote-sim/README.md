@@ -38,8 +38,9 @@ Before each run and before `pair-driver`, remote-sim builds the driver with
   tool connects to it there. For example, to test IPv6:
   `tools/remote-sim/target/debug/remote-sim 192.168.1.20 --interface ::1`.
 
-Before the run, start a movie with chapters and more than one audio or subtitle language in the
-Apple TV app.
+Before the run, start music with more than one song, for example an album in the Music app. The
+checks up to `item_position` use it. Then the run asks once for a movie with chapters and more
+than one audio or subtitle language in the Apple TV app.
 
 ## Checks
 
@@ -167,8 +168,8 @@ Some checks in detail:
 
 Some checks ask on the terminal:
 
+- To start music with a next item when nothing plays, before the first video check.
 - To start the right video when it is missing.
-- To start music with a next item (`item_position`).
 - To choose a speed on the TV when tvOS does not take it from the second connection.
 - To start a video in the Apple TV app when the playing app lists shuffle and repeat, or no
   commands.

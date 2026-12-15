@@ -27,7 +27,9 @@ pub const NO_ORACLE_MRP: &str = "the second connection has no MRP";
 /// decline: a check skips when the owner declined its content or an earlier variant.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Content {
-    /// Something that plays and has a title.
+    /// Something that plays and has a title. Before the first video check, the owner is asked for
+    /// music with a next item, so that the checks up to `item_position` need no other content.
+    /// After it, the owner is asked for a video.
     Playing,
     /// A video with artwork.
     Video,
@@ -41,7 +43,15 @@ impl Content {
         match self {
             Self::Movie => "a movie with chapters and more than one audio or subtitle language",
             Self::Video => "a video with artwork",
-            Self::Playing => "a video",
+            Self::Playing => "music with more than one song, for example an album in the Music app",
+        }
+    }
+
+    /// End of the request to open the content.
+    pub const fn start(self) -> &'static str {
+        match self {
+            Self::Playing => "and wait until it plays.",
+            Self::Video | Self::Movie => "in the Apple TV app, start it and wait until it plays.",
         }
     }
 
@@ -50,7 +60,7 @@ impl Content {
         match self {
             Self::Movie => "Open such a movie",
             Self::Video => "Open such a video",
-            Self::Playing => "Open a video",
+            Self::Playing => "Start such music",
         }
     }
 }

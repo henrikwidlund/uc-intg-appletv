@@ -330,6 +330,8 @@ pub struct Ctx {
     /// the second connection started or when a check found its content. A check opens it again
     /// when nothing plays or the item has no title.
     pub played_app: Option<String>,
+    /// A check found a video or a movie. Later prompts for any playback ask for a video.
+    pub video_seen: bool,
     /// The device key and the configuration file after the base steps, for
     /// [`checks::after_stop`]. `None` before that.
     pub good: Option<checks::Good>,
@@ -1107,6 +1109,7 @@ async fn main() {
         no_mrp_compare: std::cell::Cell::new(false),
         declined: None,
         played_app: None,
+        video_seen: false,
         good: None,
         voice_session: None,
         results: repo_root()

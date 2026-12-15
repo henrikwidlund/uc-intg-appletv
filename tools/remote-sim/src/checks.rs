@@ -280,7 +280,10 @@ pub async fn reopen_mrp(ctx: &mut Ctx) {
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
-    crate::out("      MRP of the second connection is open again");
+    crate::out(
+        "      MRP of the second connection is open again (tvOS closes it when the playing app \
+         changes)",
+    );
 }
 
 // ---------------------------------------------------------------- setup
@@ -762,10 +765,16 @@ async fn need_content(ctx: &mut Ctx, need: Content, seen: PlaybackSeen) -> Resul
 
 /// Prompt for missing content: what plays now, what is missing, and what to open.
 fn content_prompt(ctx: &Ctx, need: Content, missing: &str) -> String {
-    let start = "in the Apple TV app, start it and wait until it plays.";
+    // After the video checks, the later checks that need any playback ask for a video again.
+    let need = if need == Content::Playing && ctx.video_seen {
+        Content::Video
+    } else {
+        need
+    };
+    let start = need.start();
     match compare_oracle(ctx).map(MrpView::now_text) {
         Some(Some(now)) => format!(
-            "Now playing: {now}. It is not {}: {missing}. {} {start}",
+            "Now playing: {now}. The next checks need {}. Missing: {missing}. {} {start}",
             need.text(),
             need.open()
         ),
@@ -788,6 +797,9 @@ async fn content_found(ctx: &mut Ctx, need: Content, seen: PlaybackSeen) -> Resu
     });
     if let Some(app) = app {
         ctx.played_app = Some(app.to_owned());
+    }
+    if need != Content::Playing {
+        ctx.video_seen = true;
     }
     // Only the skip of `need_playback` gets this text: another error, for example a closed
     // WebSocket, stays as it is.
@@ -2248,6 +2260,13 @@ const NEXT_ITEM_SECS: u64 = 15;
 /// `next` two times. Each `entity_change` with a new title must have `media_position` and a new
 /// `media_position_updated_at`, also when the position is the same as before, for example 0.
 pub async fn item_position(ctx: &mut Ctx) -> Check {
+    // A power toggle right before pauses the item, and the driver clears it at the wake. Start it
+    // again, as a person would.
+    if !playing(ctx)
+        && compare_oracle(ctx).is_some_and(|o| o.playback_state() == Some(PlaybackState::Paused))
+    {
+        mp_command(ctx, "play_pause", json!({})).await?;
+    }
     need_content(ctx, Content::Playing, PlaybackSeen::Driver).await?;
     need_next(ctx).await?;
     let mp = ctx.mp();
@@ -2277,13 +2296,29 @@ async fn need_next(ctx: &mut Ctx) -> Result<(), Fail> {
     if listed(ctx) != Some(false) {
         return Ok(());
     }
+    ask_next_content(ctx).await?;
+    if listed(ctx) == Some(false) {
+        return Err(Fail::skip("the app that plays has no next item"));
+    }
+    driver_plays(ctx, PlaybackSeen::Driver).await
+}
+
+/// Ask the owner for music with a next item. The text says what plays now and why the check
+/// needs it.
+async fn ask_next_content(ctx: &mut Ctx) -> Result<(), Fail> {
+    let now = match compare_oracle(ctx).and_then(MrpView::now_text) {
+        Some(now) => format!("Now playing: {now}. It has no next item."),
+        None => "Nothing plays.".to_owned(),
+    };
+    let text = format!(
+        "{now} This check sends `next` and needs a next item. Start music with more than one \
+         song, for example an album in the Music app, and wait until it plays."
+    );
     let keys = Ask::Action {
         done: "it plays",
         skip: SKIP_CHECK,
     };
-    let text = "The app that plays has no next item. Start music with more than one song, for \
-                example an album in the Music app, and wait until it plays.";
-    let answer = ask(ctx, keys, text).await?;
+    let answer = ask(ctx, keys, &text).await?;
     if answer != Answer::Done {
         return Err(Fail::skip(format!(
             "{}: no content with a next item",
@@ -2293,10 +2328,7 @@ async fn need_next(ctx: &mut Ctx) -> Result<(), Fail> {
     // Time for now playing of the new item.
     ctx.client.listen(3).await?;
     reopen_mrp(ctx).await;
-    if listed(ctx) == Some(false) {
-        return Err(Fail::skip("the app that plays has no next item"));
-    }
-    driver_plays(ctx, PlaybackSeen::Driver).await
+    Ok(())
 }
 
 /// Send `next` and check the `entity_change` with the new title. Needs [`Client::watch`] of
