@@ -37,6 +37,8 @@ their notes only on GitHub.
   pages are in English.
 - The driver settings have their own entry in the setup menu. The options of a new Apple TV and
   the driver settings are on the page after the PIN.
+- The _Siri protocol_ setting is set for each Apple TV, in its options. It starts at _Auto_. A
+  choice of an earlier version is not kept.
 - When the search finds nothing, the search page is shown again.
 - Backup and restore are on one page, in a new format. A backup of an earlier version cannot be
   restored: make a new backup after the update. A restored empty list removes all devices.

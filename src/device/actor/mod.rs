@@ -399,9 +399,14 @@ impl AppleTvActor {
         }
     }
 
-    /// Use a new configuration. A new name is shown in the output names.
+    /// Use a new configuration. A new name is shown in the output names. A new Siri mode is
+    /// logged and sets whether Siri can start.
     fn set_config(&mut self, cfg: DeviceConfig) {
         let mut dirty = Dirty::NONE;
+        let siri_mode = cfg.siri_mode != self.cfg.siri_mode;
+        if siri_mode {
+            info!("[{}] Siri mode: {}", cfg.name, cfg.siri_mode.label());
+        }
         if cfg.name != self.cfg.name {
             dirty |= self.s.set_name(&cfg.name);
         }
@@ -413,6 +418,9 @@ impl AppleTvActor {
             self.artwork_base = None;
         }
         self.cfg = cfg;
+        if siri_mode {
+            dirty |= self.siri_mode_changed();
+        }
         self.emit(dirty);
     }
 
@@ -685,7 +693,6 @@ impl AppleTvActor {
         match msg {
             DeviceMsg::Connect => self.connect_asked(ctx),
             DeviceMsg::Disconnect => self.disconnect_asked(ctx),
-            DeviceMsg::SiriModeChanged => self.siri_mode_changed(),
             DeviceMsg::Stop { remove_cache } => {
                 self.want = false;
                 self.remove_cache = remove_cache;
@@ -844,15 +851,19 @@ impl AppleTvActor {
         }
     }
 
-    /// See [`DeviceMsg::SiriModeChanged`].
-    fn siri_mode_changed(&mut self) {
-        let Some(tv) = &self.tv else { return };
+    /// Set whether Siri can start with the Siri mode of [`Self::cfg`], and return
+    /// `Dirty::CONNECTION` if it changed. Without a connection, nothing changes.
+    fn siri_mode_changed(&mut self) -> Dirty {
+        let Some(tv) = &self.tv else {
+            return Dirty::NONE;
+        };
         // Like at connect: in MRP mode also true while MRP joins.
-        let siri = siri_available(tv, self.ctx.siri_mode()) || self.joining();
-        if self.s.siri != siri {
-            self.s.siri = siri;
-            self.emit(Dirty::CONNECTION);
+        let siri = siri_available(tv, self.cfg.siri_mode) || self.joining();
+        if self.s.siri == siri {
+            return Dirty::NONE;
         }
+        self.s.siri = siri;
+        Dirty::CONNECTION
     }
 
     /// See [`DeviceMsg::UpdateConfig`].

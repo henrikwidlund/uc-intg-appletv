@@ -255,7 +255,7 @@ impl AppleTvActor {
 
         self.s.connected = true;
         // Companion is open, so only the MRP mode can need the join.
-        self.s.siri = siri_available(&tv, self.ctx.siri_mode()) || join_mrp;
+        self.s.siri = siri_available(&tv, self.cfg.siri_mode) || join_mrp;
         if !join_mrp {
             let own_uid = tv.mrp().and_then(ratv::mrp::Client::own_output_uid);
             dirty |= self.s.set_own_output_uid(own_uid);
@@ -442,7 +442,7 @@ impl AppleTvActor {
     fn protocol_lost(&mut self, protocol: Protocol, ctx: &mut Ctx<Self>) {
         let Some(tv) = &self.tv else { return };
         let mut dirty = Dirty::NONE;
-        let siri = siri_available(tv, self.ctx.siri_mode());
+        let siri = siri_available(tv, self.cfg.siri_mode);
         if self.s.siri != siri {
             self.s.siri = siri;
             dirty |= Dirty::CONNECTION;
@@ -755,7 +755,7 @@ impl AppleTvActor {
             lost_features(Protocol::Mrp)
         );
         let mut dirty = Dirty::NONE;
-        let siri = siri_available(tv, self.ctx.siri_mode());
+        let siri = siri_available(tv, self.cfg.siri_mode);
         if self.s.siri != siri {
             self.s.siri = siri;
             dirty |= Dirty::CONNECTION;

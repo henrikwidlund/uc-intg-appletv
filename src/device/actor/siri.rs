@@ -228,7 +228,7 @@ impl AppleTvActor {
         // the session does not start Siri.
         let disconnects = self.disconnect_count();
         let counter = self.disconnects.clone();
-        let mode = self.ctx.siri_mode();
+        let mode = self.cfg.siri_mode;
         // The voice button can wake the Remote. Siri then starts when the connect has ended.
         let connecting = self.running_connect();
         if connecting.is_none() {
@@ -356,9 +356,14 @@ async fn relay_audio(
 
 /// The protocol that `mode` needs for Siri is connected.
 pub(super) fn siri_available(tv: &AppleTv, mode: SiriMode) -> bool {
+    siri_open(mode, |p| tv.is_open(p))
+}
+
+/// [`siri_available`] with `is_open` for the open protocols.
+fn siri_open(mode: SiriMode, is_open: impl Fn(Protocol) -> bool) -> bool {
     match mode {
-        SiriMode::Auto => tv.is_open(Protocol::Companion) || tv.is_open(Protocol::Mrp),
-        SiriMode::Mrp => tv.is_open(Protocol::Mrp),
+        SiriMode::Auto => is_open(Protocol::Companion) || is_open(Protocol::Mrp),
+        SiriMode::Mrp => is_open(Protocol::Mrp),
     }
 }
 
@@ -502,6 +507,19 @@ mod tests {
         assert_eq!("Siri needs Companion or MRP", siri_needs(SiriMode::Auto));
         assert!(!siri_needs(SiriMode::Mrp).contains("Companion"));
         assert!(siri_needs(SiriMode::Mrp).contains(SiriMode::Mrp.label()));
+    }
+
+    /// With Companion only, Siri can start in the Auto mode and not in the MRP mode. With MRP,
+    /// both modes can start it.
+    #[test]
+    fn siri_mode_picks_the_protocol() {
+        let companion = |p| p == Protocol::Companion;
+        assert!(siri_open(SiriMode::Auto, companion));
+        assert!(!siri_open(SiriMode::Mrp, companion));
+        for mode in [SiriMode::Auto, SiriMode::Mrp] {
+            assert!(siri_open(mode, |p| p == Protocol::Mrp), "{mode:?}");
+            assert!(!siri_open(mode, |_| false), "{mode:?}");
+        }
     }
 
     /// Audio of another session with the same session id, for example of another Remote, is

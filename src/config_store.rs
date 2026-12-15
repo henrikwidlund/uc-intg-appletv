@@ -10,7 +10,7 @@
 
 use crate::device::DeviceCache;
 use crate::logging::is_one_line;
-use log::error;
+use log::{error, warn};
 use ratv::{Credentials, ExposeSecret};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fs;
@@ -53,6 +53,8 @@ pub struct DeviceConfig {
     pub credentials: Credentials,
     /// Change the volume of all AirPlay outputs together.
     pub global_volume: bool,
+    /// Protocol for the Siri audio of this device.
+    pub siri_mode: SiriMode,
 }
 
 impl DeviceConfig {
@@ -110,6 +112,20 @@ struct StoredDevice {
     credentials: Credentials,
     #[serde(default = "default_true")]
     global_volume: bool,
+    #[serde(default)]
+    siri_mode: StoredSiriMode,
+}
+
+/// A [`SiriMode`] as it is read. An unknown name, for example of a newer version, is `Unknown`,
+/// so that the device still loads.
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StoredSiriMode {
+    #[default]
+    Auto,
+    Mrp,
+    #[serde(other)]
+    Unknown,
 }
 
 impl TryFrom<StoredDevice> for DeviceConfig {
@@ -125,8 +141,17 @@ impl TryFrom<StoredDevice> for DeviceConfig {
             manual_address: d.manual_address,
             credentials: d.credentials,
             global_volume: d.global_volume,
+            siri_mode: match d.siri_mode {
+                StoredSiriMode::Auto | StoredSiriMode::Unknown => SiriMode::Auto,
+                StoredSiriMode::Mrp => SiriMode::Mrp,
+            },
         };
-        cfg.check().map(|()| cfg)
+        cfg.check()?;
+        // After the check: the name is one line.
+        if matches!(d.siri_mode, StoredSiriMode::Unknown) {
+            warn!("[{}] unknown Siri mode, Auto is used", cfg.name);
+        }
+        Ok(cfg)
     }
 }
 
@@ -202,8 +227,6 @@ pub struct DriverSettings {
     /// Log debug messages of the driver and ratv.
     #[serde(default)]
     pub debug_log: bool,
-    #[serde(default)]
-    pub siri_mode: SiriMode,
 }
 
 /// Protocol for the Siri audio. The id in the setup page is the name in snake case.
@@ -215,19 +238,15 @@ pub struct DriverSettings {
     PartialEq,
     Eq,
     Serialize,
-    Deserialize,
     strum::IntoStaticStr,
     strum::EnumString,
     strum::VariantArray,
 )]
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
-#[repr(u8)]
 pub enum SiriMode {
     /// Companion, as the iPhone remote sends it. MRP if Companion is not connected.
-    /// The names `mrp_paced` and `mrp_paced_delay` in a settings file also load as this mode.
     #[default]
-    #[serde(alias = "mrp_paced", alias = "mrp_paced_delay")]
     Auto,
     /// MRP only. Some devices with tvOS 27 record but do not hear this audio.
     Mrp,
@@ -238,14 +257,6 @@ impl SiriMode {
         match self {
             Self::Auto => "Auto (Companion, else MRP)",
             Self::Mrp => "MRP only",
-        }
-    }
-
-    /// Value of `self as u8`. Unknown values give `Auto`.
-    pub const fn from_u8(v: u8) -> Self {
-        match v {
-            1 => Self::Mrp,
-            _ => Self::Auto,
         }
     }
 }
@@ -380,6 +391,7 @@ pub(crate) mod tests {
             manual_address: false,
             credentials: CREDS.parse().expect("credentials"),
             global_volume: true,
+            siri_mode: SiriMode::Auto,
         }
     }
 
@@ -430,21 +442,37 @@ pub(crate) mod tests {
         use strum::VariantArray;
         let ids: Vec<&str> = SiriMode::VARIANTS.iter().map(|&t| t.into()).collect();
         assert_eq!(["auto", "mrp"], ids.as_slice());
+        let read = |v: serde_json::Value| serde_json::from_value::<DeviceConfig>(v);
+        // Each mode is saved with its id and loads again.
         for &t in SiriMode::VARIANTS {
             assert_eq!(Ok(t), <&str>::from(t).parse());
-            assert_eq!(t, SiriMode::from_u8(t as u8));
+            let d = DeviceConfig {
+                siri_mode: t,
+                ..device()
+            };
+            let v = serde_json::to_value(&d).expect("json");
+            assert_eq!(<&str>::from(t), v["siri_mode"]);
+            assert_eq!(d, read(v).expect("device"), "{t:?}");
         }
         assert!("fast".parse::<SiriMode>().is_err());
-        // A settings file without `siri_mode`, or with `siri_timing`, loads as `Auto`.
-        let old: DriverSettings =
-            serde_json::from_str(r#"{"debug_log":true,"siri_timing":"paced_delay"}"#)
-                .expect("json");
-        assert_eq!(SiriMode::Auto, old.siri_mode);
-        let test: DriverSettings =
-            serde_json::from_str(r#"{"debug_log":true,"siri_mode":"mrp_paced_delay"}"#)
-                .expect("json");
-        assert!(test.debug_log);
-        assert_eq!(SiriMode::Auto, test.siri_mode);
+        // An unknown name, for example of a newer version, loads as `Auto`.
+        let mut v = serde_json::to_value(device()).expect("json");
+        v["siri_mode"] = "fast".into();
+        assert_eq!(device(), read(v).expect("unknown"));
+    }
+
+    /// A settings file of an older version, with `siri_mode` or `siri_timing`, loads. The value
+    /// is not used.
+    #[test]
+    fn old_settings_load() {
+        for text in [
+            r#"{"debug_log":true,"siri_timing":"paced_delay"}"#,
+            r#"{"debug_log":true,"siri_mode":"mrp"}"#,
+            r#"{"debug_log":true,"siri_mode":"mrp_paced_delay"}"#,
+        ] {
+            let old: DriverSettings = serde_json::from_str(text).expect(text);
+            assert!(old.debug_log, "{text}");
+        }
     }
 
     #[tokio::test]
@@ -456,10 +484,7 @@ pub(crate) mod tests {
         );
 
         let store = FileStore::new(&dir);
-        let settings = DriverSettings {
-            debug_log: true,
-            siri_mode: SiriMode::Mrp,
-        };
+        let settings = DriverSettings { debug_log: true };
         store.save_settings(settings);
         store.flush().await;
         assert_eq!(settings, load_settings(&dir).await.expect("settings"));
@@ -470,8 +495,8 @@ pub(crate) mod tests {
         assert!(matches!(e, ConfigError::Format { .. }), "{e}");
         assert!(e.to_string().contains(SETTINGS_FILE));
         // The error does not quote the file.
-        fs::write(dir.join(SETTINGS_FILE), br#"{"siri_mode":"quoted-value"}"#).expect("write");
-        let e = load_settings(&dir).await.expect_err("unknown mode");
+        fs::write(dir.join(SETTINGS_FILE), br#"{"debug_log":"quoted-value"}"#).expect("write");
+        let e = load_settings(&dir).await.expect_err("wrong type");
         assert!(!e.to_string().contains("quoted-value"), "{e}");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -507,14 +532,19 @@ pub(crate) mod tests {
         let dir = test_dir("config");
         let store = open_devices(&dir).await.expect("open");
         assert!(store.is_empty());
-        store.add_or_update(device()).await.expect("add");
+        let d = DeviceConfig {
+            siri_mode: SiriMode::Mrp,
+            ..device()
+        };
+        store.add_or_update(d.clone()).await.expect("add");
         let text = fs::read_to_string(dir.join(CONFIG_FILE)).expect("read");
         let file: serde_json::Value = serde_json::from_str(&text).expect("json");
         assert_eq!("AA:BB:CC:DD:EE:FF", file[0]["id"]);
         assert!(file[0].get("pairing_id").is_none());
         assert_eq!(CREDS, file[0]["credentials"]);
+        assert_eq!("mrp", file[0]["siri_mode"]);
         let again = open_devices(&dir).await.expect("open");
-        assert_eq!(vec![device()], again.all());
+        assert_eq!(vec![d], again.all());
 
         #[cfg(unix)]
         {
@@ -525,6 +555,20 @@ pub(crate) mod tests {
                 .mode();
             assert_eq!(0o600, mode & 0o777);
         }
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// A `config.json` with an unknown Siri mode loads the device with `Auto`, and the file is not
+    /// moved.
+    #[tokio::test]
+    async fn config_with_an_unknown_siri_mode_loads() {
+        let dir = test_dir("unknown-siri-mode");
+        let mut v = serde_json::to_value(device()).expect("json");
+        v["siri_mode"] = "fast".into();
+        fs::write(dir.join(CONFIG_FILE), serde_json::json!([v]).to_string()).expect("write");
+        let store = open_devices(&dir).await.expect("open");
+        assert_eq!(vec![device()], store.all());
+        assert_eq!(Vec::<PathBuf>::new(), bad_files(&dir));
         fs::remove_dir_all(&dir).expect("cleanup");
     }
 
@@ -542,6 +586,8 @@ pub(crate) mod tests {
         let expected = DeviceConfig {
             known_ids: Vec::new(),
             address: None,
+            global_volume: true,
+            siri_mode: SiriMode::Auto,
             ..d
         };
         assert_eq!(expected, read);
@@ -610,6 +656,12 @@ pub(crate) mod tests {
                 "bad-type",
                 r#"[{"id":"x","key":"x","name":"x","global_volume":"secret-marker"}]"#.into(),
             ),
+            // A Siri mode that is not a text.
+            ("bad-siri-mode", {
+                let mut v = serde_json::to_value(device()).expect("json");
+                v["siri_mode"] = 1.into();
+                serde_json::json!([v]).to_string()
+            }),
         ] {
             let dir = test_dir(name);
             let path = dir.join(CONFIG_FILE);

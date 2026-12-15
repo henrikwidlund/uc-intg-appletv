@@ -15,7 +15,7 @@
 
 mod pages;
 
-use crate::config_store::{DeviceConfig, DriverSettings, device_key};
+use crate::config_store::{DeviceConfig, DriverSettings, SiriMode, device_key};
 use crate::device::{discovery, pairing_not_valid};
 use crate::driver::manager::ManagerHost;
 use crate::errors::NOT_SENT;
@@ -187,6 +187,8 @@ pub struct DeviceOptions {
     pub(crate) address: Option<IpAddr>,
     /// `None`: keep the volume option.
     pub(crate) global_volume: Option<bool>,
+    /// `None`: keep the Siri mode.
+    pub(crate) siri_mode: Option<SiriMode>,
 }
 
 impl DeviceOptions {
@@ -196,6 +198,7 @@ impl DeviceOptions {
             device: values.get("device").unwrap_or_default().to_owned(),
             address,
             global_volume: values.get("global_volume").map(|v| v == "true"),
+            siri_mode: read_siri_mode(values),
         }
     }
 }
@@ -205,6 +208,9 @@ impl DeviceOptions {
 fn configure(cfg: &mut DeviceConfig, found: &[Found], options: &DeviceOptions) {
     if let Some(on) = options.global_volume {
         cfg.global_volume = on;
+    }
+    if let Some(mode) = options.siri_mode {
+        cfg.siri_mode = mode;
     }
     cfg.manual_address = options.address.is_some();
     if options.address.is_some() {
@@ -241,8 +247,10 @@ fn matching_config<'a>(
     first
 }
 
-/// The configuration of a new pairing. `existing`: the configuration of the same device, which
-/// keeps its key, id and name.
+/// The configuration of a new pairing, with the identifiers, address and credentials of `found`.
+/// `existing`, the configuration of the same device, keeps its key, pairing id, name and Siri
+/// mode. The callers keep its volume option (`pair` and `pair_again`) and its manual address
+/// (`pair_again`; `pair` sets it only for a typed address).
 fn paired_config(
     existing: Option<DeviceConfig>,
     credentials: Credentials,
@@ -268,6 +276,7 @@ fn paired_config(
             manual_address,
             credentials,
             global_volume,
+            siri_mode: SiriMode::default(),
         },
     }
 }
@@ -343,16 +352,16 @@ impl<N: Network> SetupFlow for AppleTvFlow<N> {
     }
 }
 
-/// The settings of a page with the debug log and Siri mode fields. A missing value, or an
-/// unknown Siri mode, keeps the setting.
+/// The settings of a page with the debug log field. A missing value keeps the setting.
 fn page_settings(values: &InputValues, current: DriverSettings) -> DriverSettings {
     DriverSettings {
         debug_log: parse_bool(values.get("debug_log"), current.debug_log),
-        siri_mode: values
-            .get("siri_mode")
-            .and_then(|id| id.parse().ok())
-            .unwrap_or(current.siri_mode),
     }
+}
+
+/// The Siri mode of a page. `None` for a missing or unknown value.
+fn read_siri_mode(values: &InputValues) -> Option<SiriMode> {
+    values.get("siri_mode").and_then(|id| id.parse().ok())
 }
 
 /// Read the optional IP address of a setup page. The error text does not contain the input.
@@ -453,6 +462,9 @@ impl<N: Network> AppleTvSetup<N> {
             }
         }
         cfg.global_volume = parse_bool(input.get("global_volume"), cfg.global_volume);
+        if let Some(mode) = read_siri_mode(input) {
+            cfg.siri_mode = mode;
+        }
         // A name that the device found while the page was shown stays.
         if let Some(stored) = self.store.get(&cfg.key)
             && stored.pairing_id == cfg.pairing_id
@@ -498,7 +510,7 @@ impl<N: Network> AppleTvSetup<N> {
         Ok(credentials)
     }
 
-    /// Find a configured device and pair it again. It keeps its key and name.
+    /// Find a configured device and pair it again. It keeps its options, see `paired_config`.
     async fn pair_again(
         &self,
         ui: &mut SetupUi,
@@ -607,8 +619,8 @@ impl<N: Network> DeviceSetup for AppleTvSetup<N> {
         Ok(found.into_iter().map(candidate).collect())
     }
 
-    /// Pair the chosen Apple TV. A configured device of the same Apple TV keeps its key, id,
-    /// name and volume option.
+    /// Pair the chosen Apple TV. A configured device of the same Apple TV keeps its options, see
+    /// `paired_config`.
     async fn pair(&self, ui: &mut SetupUi, choice: Choice) -> Result<DeviceConfig, SetupError> {
         let Choice { found, key, typed } = choice;
         let credentials = self.pair_with(ui, &found).await?;

@@ -227,8 +227,7 @@ impl ManagerHost {
     }
 
     /// Use the new settings and save them. Only a changed value has an effect: a new debug log
-    /// setting changes the log filter, a new Siri mode goes to the devices. A failed save is only
-    /// logged.
+    /// setting changes the log filter. A failed save is only logged.
     pub async fn change_settings(&self, settings: DriverSettings) {
         let _ = self
             .ask(|reply| HostRequest::ChangeSettings(settings, reply))
@@ -364,13 +363,6 @@ impl Manager {
             } else {
                 info!("debug log {}", if on { "on" } else { "off" });
             }
-        }
-        if old.siri_mode != settings.siri_mode {
-            self.ctx.set_siri_mode(settings.siri_mode);
-            for device in self.devices.values() {
-                device.send(DeviceMsg::SiriModeChanged);
-            }
-            info!("Siri mode: {}", settings.siri_mode.label());
         }
         self.ctx.store.save_settings(settings);
     }
@@ -674,7 +666,6 @@ pub(crate) mod tests {
     use std::cell::RefCell;
     use std::path::PathBuf;
     use std::rc::Rc;
-    use std::sync::atomic::AtomicU8;
     use ucr_integration_testing::RemoteSimulator;
 
     /// A fake actor that the manager started.
@@ -694,7 +685,6 @@ pub(crate) mod tests {
                 .map(|msg| match msg {
                     DeviceMsg::Connect => "Connect".into(),
                     DeviceMsg::Disconnect => "Disconnect".into(),
-                    DeviceMsg::SiriModeChanged => "SiriModeChanged".into(),
                     DeviceMsg::Stop { remove_cache } => format!("Stop({remove_cache})"),
                     DeviceMsg::UpdateConfig(cfg) => {
                         format!("UpdateConfig({})", cfg.name)
@@ -779,7 +769,6 @@ pub(crate) mod tests {
         pub(crate) devices: DeviceStore<DeviceConfig>,
         /// The settings and cache files.
         pub(crate) files: FileStore,
-        ctx: Arc<DeviceContext>,
     }
 
     impl Running {
@@ -846,12 +835,11 @@ pub(crate) mod tests {
                 artwork_listen: ([0, 0, 0, 0], 0).into(),
                 store: files.clone(),
                 artwork: ArtworkStore::new(dir.join("artwork")),
-                siri_mode: AtomicU8::new(0),
             });
             let (host, requests) = host(DriverSettings::default());
             let flow = AppleTvFlow::new(host.clone(), network, store.clone()).expect("texts");
             let driver = TestDriver::start_with(|builder| builder.setup(flow)).await;
-            let manager = Manager::new(driver.handle().clone(), ctx.clone(), store.clone(), start)
+            let manager = Manager::new(driver.handle().clone(), ctx, store.clone(), start)
                 .await
                 .expect("load the devices");
             hook(&store).await;
@@ -862,7 +850,6 @@ pub(crate) mod tests {
                 dir,
                 devices: store,
                 files,
-                ctx,
             }
         }
 
@@ -1453,38 +1440,58 @@ pub(crate) mod tests {
         .await;
     }
 
-    /// A new Siri mode goes to each actor and is saved. Unchanged settings change nothing. A new
-    /// debug log setting is saved and goes to no actor.
+    /// A new debug log setting is saved and goes to no actor. Unchanged settings change nothing.
     #[tokio::test]
-    async fn settings_go_to_the_actors_and_are_saved() {
+    async fn settings_are_saved() {
         local(async {
             let (actors, start) = fake_actors();
             let running = Running::start("settings", &[&device(), &other()], &[], start).await;
-            let settings = DriverSettings {
-                siri_mode: SiriMode::Mrp,
-                ..DriverSettings::default()
-            };
-            running.host.change_settings(settings).await;
-            running.host.change_settings(settings).await;
-            for actor in actors.borrow_mut().iter_mut() {
-                assert_eq!(vec!["SiriModeChanged"], actor.messages());
-            }
-            assert_eq!(SiriMode::Mrp, running.ctx.siri_mode());
-            assert_eq!(settings, running.host.settings());
-            running.files.flush().await;
-            assert_eq!(settings, load_settings(&running.dir).await.expect("saved"));
-
             // The tests do not set up the log filter: the change is only saved.
-            let debug = DriverSettings {
-                debug_log: true,
-                ..settings
-            };
+            let debug = DriverSettings { debug_log: true };
+            running.host.change_settings(debug).await;
             running.host.change_settings(debug).await;
             for actor in actors.borrow_mut().iter_mut() {
                 assert_eq!(Vec::<String>::new(), actor.messages());
             }
+            assert_eq!(debug, running.host.settings());
             running.files.flush().await;
             assert_eq!(debug, load_settings(&running.dir).await.expect("saved"));
+            running.stop([]).await;
+        })
+        .await;
+    }
+
+    /// A new Siri mode of one device goes only to the actor of that device.
+    #[tokio::test]
+    async fn siri_mode_goes_to_its_actor() {
+        local(async {
+            let (actors, start) = fake_actors();
+            let running = Running::start("siri-mode", &[&device(), &other()], &[], start).await;
+            let cfg = DeviceConfig {
+                siri_mode: SiriMode::Mrp,
+                ..device()
+            };
+            running.devices.add_or_update(cfg).await.expect("stored");
+            let index = actors
+                .borrow()
+                .iter()
+                .position(|a| *a.key == *device().key)
+                .expect("actor");
+            let mut modes = Vec::new();
+            until("the new configuration", || {
+                while let Ok(msg) = actors.borrow_mut()[index].rx.try_recv() {
+                    if let DeviceMsg::UpdateConfig(cfg) = msg {
+                        modes.push(cfg.siri_mode);
+                    }
+                }
+                !modes.is_empty()
+            })
+            .await;
+            assert_eq!(vec![SiriMode::Mrp], modes);
+            assert_eq!(
+                Vec::<String>::new(),
+                actors.borrow_mut()[1 - index].messages()
+            );
             running.stop([]).await;
         })
         .await;

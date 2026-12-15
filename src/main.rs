@@ -36,7 +36,6 @@ use startup::{APP_VERSION, built_info};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU8;
 use tokio::sync::oneshot;
 use ucr_integration::Integration;
 
@@ -116,7 +115,6 @@ async fn run() -> io::Result<()> {
         artwork_listen: artwork_address,
         store: store.clone(),
         artwork,
-        siri_mode: AtomicU8::new(driver_settings.siri_mode as u8),
     });
     let manager = Manager::new(
         integration.handle(),

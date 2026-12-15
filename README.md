@@ -66,7 +66,7 @@ One pairing with one PIN covers all features.
 - Entities keep their state while the Remote sleeps. They do not show as unavailable when it wakes
   up.
 - _Pair a device again_ in the setup.
-- _Debug log_ and _Siri protocol_ settings in the setup.
+- _Siri protocol_ setting for each Apple TV and _Debug log_ setting in the setup.
 
 The built-in integration has some things that this driver does not have:
 
@@ -128,6 +128,9 @@ For each Apple TV, on the page after the PIN and in _Configure_:
   AirPlay outputs that play with the Apple TV, and the volume shows their average. Turn it off to
   change only the Apple TV.
 - _IP address (optional)_: leave it empty to find the Apple TV by search.
+- _Siri protocol_: keep it at _Auto_. Siri then uses Companion, the protocol of the iPhone remote,
+  and MRP only when Companion is not connected. _MRP only_ is only for finding errors. See
+  [Network and wake-up](#network-and-wake-up) for the protocols.
 
 _Configure_ has one more field:
 
@@ -137,9 +140,6 @@ For the driver, on the page after the PIN in a new setup, or with _Driver settin
 the setup again:
 
 - _Debug log_ writes more lines to the log. See [Debug log](#debug-log).
-- _Siri protocol_: keep it at _Auto_. Siri then uses Companion, the protocol of the iPhone remote,
-  and MRP only when Companion is not connected. _MRP only_ is only for finding errors. See
-  [Network and wake-up](#network-and-wake-up) for the protocols.
 
 ## Run on a computer
 
@@ -192,11 +192,12 @@ must be able to reach that address and port.
 `ucr_integration::msg=debug` to it.
 
 `config.json` contains the pairing keys. On Linux and macOS, only the owner can read it.
-The folder also holds `settings.json` (debug log and Siri protocol) and the cache files. Artwork
-is kept in memory only. A `config.json` that cannot be read, or that has a device that is not
-valid (for example a key that does not belong to its identifier), is moved to
-`config.json.bad-<time>` with an error in the log. The driver then starts without devices. A
-device whose key an earlier device has is skipped.
+The folder also holds `settings.json` (debug log) and the cache files. Artwork is kept in memory
+only. A `config.json` that cannot be read, or that has a device that is not valid (for example a
+key that does not belong to its identifier), is moved to `config.json.bad-<time>` with an error in
+the log. The driver then starts without devices. A device whose key an earlier device has is
+skipped. An unknown _Siri protocol_ value of a device, for example from a newer version, loads as
+_Auto_ with a warning in the log.
 A `settings.json` that cannot be read gives the default settings; the next save writes a new file
 over it, if it can. On Linux and macOS, only the owner can read `settings.json`.
 
@@ -270,7 +271,7 @@ docker run -d --name uc-intg-appletv --network host \
 - **The Apple TV is not found after a tvOS update**: run the setup again, use _Configure_ and
   choose it in _Apple TV on the network_. The entity ids stay the same.
 - **Siri does nothing**: Siri must be on in Settings > General > Siri on the Apple TV. Keep
-  _Siri protocol_ at _Auto_.
+  _Siri protocol_ of the Apple TV at _Auto_ (_Configure_ in the setup).
 - **Volume does nothing**: the Apple TV must control the TV or receiver with HDMI CEC. See
   [Known limits](#known-limits).
 - **Other errors**: turn on the [debug log](#debug-log) and add the log to a
@@ -295,8 +296,8 @@ Run the setup again on the Remote and choose _Back up or restore the configurati
 shows the configured devices in a text field. Copy the text and keep it in a safe place.
 
 To restore, paste the text on the same page, or choose _Restore a backup_ on the first page of a
-new setup. It replaces all configured devices. An empty list removes all devices. The driver
-settings are not in the backup. A backup of an earlier version cannot be restored: make a new
+new setup. It replaces all configured devices. An empty list removes all devices. The options
+of each Apple TV are in the backup, the driver settings are not. A backup of an earlier version cannot be restored: make a new
 backup after the update.
 
 The backup contains the pairing keys of the Apple TV devices. Do not share it. The driver never

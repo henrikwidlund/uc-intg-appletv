@@ -200,7 +200,7 @@ fn configure_sets_the_address() {
 }
 
 #[test]
-fn configure_links_the_chosen_device_and_sets_the_volume_option() {
+fn configure_links_the_chosen_device_and_sets_the_options() {
     let base = device();
     let list = [
         found("same", None, &["UUID-1", "UUID-9"]),
@@ -234,6 +234,21 @@ fn configure_links_the_chosen_device_and_sets_the_volume_option() {
         let values = value.map_or_default(|v| vec![("global_volume", v)]);
         configure(&mut cfg, &list, &options(None, &values));
         assert_eq!(expected, cfg.global_volume, "{start} {value:?}");
+    }
+
+    // A missing or unknown value keeps the Siri mode.
+    for (value, expected) in [
+        (None, SiriMode::Mrp),
+        (Some("x"), SiriMode::Mrp),
+        (Some("auto"), SiriMode::Auto),
+    ] {
+        let mut cfg = DeviceConfig {
+            siri_mode: SiriMode::Mrp,
+            ..base.clone()
+        };
+        let values = value.map_or_default(|v| vec![("siri_mode", v)]);
+        configure(&mut cfg, &list, &options(None, &values));
+        assert_eq!(expected, cfg.siri_mode, "{value:?}");
     }
 }
 
@@ -269,23 +284,11 @@ fn matching_config_prefers_the_pairing_id() {
 }
 
 #[test]
-fn page_settings_keep_missing_and_unknown_values() {
-    let current = DriverSettings {
-        debug_log: true,
-        siri_mode: SiriMode::Mrp,
-    };
+fn page_settings_keep_missing_values() {
+    let current = DriverSettings { debug_log: true };
     assert_eq!(current, page_settings(&input(&[]), current));
-    assert_eq!(
-        current,
-        page_settings(
-            &input(&[("siri_mode", "x"), ("debug_log", "true")]),
-            current
-        )
-    );
-    let changed = DriverSettings {
-        debug_log: false,
-        siri_mode: SiriMode::Auto,
-    };
+    let changed = DriverSettings { debug_log: false };
+    // A field that is not a driver setting is ignored.
     let page = input(&[("siri_mode", "auto"), ("debug_log", "false")]);
     assert_eq!(changed, page_settings(&page, current));
 }
@@ -615,11 +618,12 @@ async fn a_first_setup_pairs_and_replaces_the_devices() {
         to_pin_page(&mut session, &key).await;
         let options = answer(&mut session, json!({ "pin": "0123" }), DEVICE).await;
         assert_eq!(
-            ["address", "global_volume", "debug_log", "siri_mode"],
+            ["address", "global_volume", "siri_mode", "debug_log"],
             options.field_ids().as_slice()
         );
         assert_eq!("", field_value(&options, "address"));
         assert_eq!(true, *field_value(&options, "global_volume"));
+        assert_eq!("auto", field_value(&options, "siri_mode"));
         assert_eq!(false, *field_value(&options, "debug_log"));
         let values = json!({
             "address": "",
@@ -637,12 +641,10 @@ async fn a_first_setup_pairs_and_replaces_the_devices() {
             manual_address: false,
             credentials: new_credentials(),
             global_volume: false,
-        };
-        assert_eq!(vec![expected], setup.stored());
-        let settings = DriverSettings {
-            debug_log: true,
             siri_mode: SiriMode::Mrp,
         };
+        assert_eq!(vec![expected], setup.stored());
+        let settings = DriverSettings { debug_log: true };
         assert_eq!(settings, setup.settings());
         assert_eq!(
             ["0123"],
@@ -680,6 +682,7 @@ async fn a_typed_address_is_entered_for_the_device() {
         assert_eq!(SetupResult::Completed, last(&mut session, json!({})).await);
         let stored = setup.stored();
         assert!(stored[0].manual_address && stored[0].global_volume);
+        assert_eq!(SiriMode::Auto, stored[0].siri_mode);
         assert_eq!(new_found().address, stored[0].address);
         assert_eq!(DriverSettings::default(), setup.settings());
         // The settings file is written before the directory is removed.
@@ -728,12 +731,13 @@ async fn first_setup_and_reset_keep_the_devices_until_a_device_is_paired() {
     .await;
 }
 
-/// A first setup of a configured Apple TV keeps its key, name and volume option.
+/// A first setup of a configured Apple TV keeps its key, name, volume option and Siri mode.
 #[tokio::test]
 async fn a_first_setup_of_a_configured_apple_tv_keeps_its_key() {
     local(async {
         let cfg = DeviceConfig {
             global_volume: false,
+            siri_mode: SiriMode::Mrp,
             ..device()
         };
         let setup = Setup::start("first-again", &[&cfg], vec![found_again()]).await;
@@ -742,6 +746,7 @@ async fn a_first_setup_of_a_configured_apple_tv_keeps_its_key() {
         to_pin_page(&mut session, &cfg.key).await;
         let options = answer(&mut session, json!({ "pin": "1234" }), DEVICE).await;
         assert_eq!(false, *field_value(&options, "global_volume"));
+        assert_eq!("mrp", field_value(&options, "siri_mode"));
         assert_eq!(SetupResult::Completed, last(&mut session, json!({})).await);
         let expected = DeviceConfig {
             known_ids: found_again().known_ids,
@@ -814,6 +819,7 @@ async fn pairing_again_keeps_the_key_and_name() {
     local(async {
         let cfg = DeviceConfig {
             manual_address: true,
+            siri_mode: SiriMode::Mrp,
             ..device()
         };
         let setup = Setup::start("pair-again", &[&cfg], Vec::new()).await;
@@ -878,12 +884,19 @@ async fn configure_keeps_device_changes_from_during_the_page() {
             .expect("stored");
         let again = answer(&mut session, json!({ "address": "bad" }), OPTIONS).await;
         assert_eq!(Some("Invalid IP address"), again.error_message());
-        let values = json!({ "device": "", "address": "", "global_volume": "false" });
+        assert_eq!("auto", field_value(&again, "siri_mode"));
+        let values = json!({
+            "device": "",
+            "address": "",
+            "global_volume": "false",
+            "siri_mode": "mrp",
+        });
         assert_eq!(SetupResult::Completed, last(&mut session, values).await);
         let expected = DeviceConfig {
             name: "Renamed".into(),
             address: moved,
             global_volume: false,
+            siri_mode: SiriMode::Mrp,
             ..cfg
         };
         assert_eq!(vec![expected], setup.stored());
@@ -892,7 +905,7 @@ async fn configure_keeps_device_changes_from_during_the_page() {
 }
 
 /// The options page offers the device itself and the Apple TVs that are not configured. A
-/// chosen Apple TV links the device to its ids.
+/// chosen Apple TV links the device to its ids. The options change only that device.
 #[tokio::test]
 async fn options_page_hides_apple_tvs_of_other_devices() {
     local(async {
@@ -922,11 +935,13 @@ async fn options_page_hides_apple_tvs_of_other_devices() {
             vec!["UUID-1", "02:00:00:00:00:02", ""],
             options.items("device")
         );
-        let values = json!({ "device": "02:00:00:00:00:02", "address": "" });
+        let values = json!({ "device": "02:00:00:00:00:02", "address": "", "siri_mode": "mrp" });
         assert_eq!(SetupResult::Completed, last(&mut session, values).await);
         let stored = setup.running.devices.get(&cfg.key).expect("stored");
         assert_eq!(new_found().known_ids, stored.known_ids);
         assert_eq!(new_found().address, stored.address);
+        assert_eq!(SiriMode::Mrp, stored.siri_mode);
+        assert_eq!(Some(den.clone()), setup.running.devices.get(&den.key));
     })
     .await;
 }
@@ -1022,14 +1037,10 @@ async fn settings_action_changes_the_settings() {
             "Driver settings",
         )
         .await;
-        assert_eq!(["debug_log", "siri_mode"], page.field_ids().as_slice());
-        assert_eq!("auto", field_value(&page, "siri_mode"));
+        assert_eq!(["debug_log"], page.field_ids().as_slice());
         let result = last(&mut session, json!({ "debug_log": "true" })).await;
         assert_eq!(SetupResult::Completed, result);
-        let expected = DriverSettings {
-            debug_log: true,
-            siri_mode: SiriMode::Auto,
-        };
+        let expected = DriverSettings { debug_log: true };
         assert_eq!(expected, setup.settings());
         // The settings file is written before the directory is removed.
         setup.running.files.flush().await;
@@ -1096,12 +1107,16 @@ async fn failed_steps_end_the_setup_with_their_error() {
     .await;
 }
 
-/// The backup page has the stored devices. A changed list replaces them, a list that fails the
-/// check of a device is refused on the same page.
+/// The backup page has the stored devices with their Siri mode. A changed list replaces them, a
+/// list that fails the check of a device is refused on the same page. An unknown Siri mode is
+/// restored as Auto.
 #[tokio::test]
 async fn backup_page_has_the_devices_and_restores_them() {
     local(async {
-        let cfg = device();
+        let cfg = DeviceConfig {
+            siri_mode: SiriMode::Mrp,
+            ..device()
+        };
         let setup = Setup::start("backup", &[&cfg], Vec::new()).await;
         let mut remote = setup.remote().await;
         let mut session = start(&mut remote, true).await;
@@ -1115,17 +1130,21 @@ async fn backup_page_has_the_devices_and_restores_them() {
         let list: Value = serde_json::from_str(&text).expect("json");
         assert_eq!(cfg.key, list[0]["key"]);
         assert_eq!(cfg.pairing_id, list[0]["id"]);
+        assert_eq!("mrp", list[0]["siri_mode"]);
 
         let mut bad = list.clone();
         bad[0]["key"] = "000000000000".into();
         let again = answer(&mut session, json!({ "config": bad.to_string() }), title).await;
         assert!(again.error_message().is_some(), "{again:?}");
+        // An unknown Siri mode is restored as Auto.
         let mut renamed = list;
         renamed[0]["name"] = "Bedroom".into();
+        renamed[0]["siri_mode"] = "fast".into();
         let result = last(&mut session, json!({ "config": renamed.to_string() })).await;
         assert_eq!(SetupResult::Completed, result);
         let expected = DeviceConfig {
             name: "Bedroom".into(),
+            siri_mode: SiriMode::Auto,
             ..cfg.clone()
         };
         assert_eq!(vec![expected], setup.stored());

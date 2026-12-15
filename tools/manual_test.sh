@@ -321,14 +321,15 @@ step "Find the driver on the Remote" \
 
 step "Setup: discovery and pairing" \
 "The Apple TV is on (not sleeping). You can see the TV." \
-"Select 'Apple TV (Rust)' and start the setup. Press Next on the info page.
-On the page 'Restore': leave 'Restore from backup' unticked, keep 'Siri protocol' at Auto. Press Next.
+"Select 'Apple TV (Rust)' and start the setup. On the page 'Setup', keep 'Setup'. Press Next.
 On the page 'Setup mode': leave the IP address empty. Press Next.
-Select the Apple TV. Keep 'Change volume on all connected devices' on. Press Next.
-Enter the PIN shown on the TV. Press Next." \
-"A page 'Please choose your Apple TV' with the Apple TV in a dropdown: name and IP address.
+Select the Apple TV. Press Next.
+Enter the PIN shown on the TV. Press Next.
+On the page 'Apple TV settings': keep 'Change volume on all connected devices' on and
+'Siri protocol' at Auto. Press Next." \
+"A page 'Select your device' with the Apple TV in a dropdown: name and IP address.
 A PIN shows on the TV after Next.
-After the PIN, the setup ends with success.
+After the page 'Apple TV settings', the setup ends with success.
 The log shows 'paired with' and then 'connected'." \
 "recent_log 'discovering|not found|pairing|paired|connected|WARN|ERROR' 20"
 
@@ -541,9 +542,9 @@ The log shows 'Siri is off' when you turn it off, and 'Siri failed: Siri is off 
 "recent_log 'Siri|voice|WARN|ERROR'"
 
 step "Siri with MRP only" \
-"Run the setup again. Set 'Siri protocol' to 'MRP only' and choose 'Save settings'." \
+"Run the setup again, choose 'Configure' for the Apple TV and set 'Siri protocol' to 'MRP only'." \
 "Hold the voice button on the Remote and say 'What is the weather today'. Release.
-Then set 'Siri protocol' back to Auto." \
+Then run the setup again, choose 'Configure' for the Apple TV and set 'Siri protocol' back to Auto." \
 "The log shows 'mode MRP only'. Note in the answer if Siri answered on the TV.
 On tvOS 27 this can fail: Siri records but does not answer." \
 "recent_log 'Siri|voice|WARN|ERROR'"

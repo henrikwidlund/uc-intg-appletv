@@ -4878,17 +4878,20 @@ fn voice_message(msg: &Voice<'_>, session_id: u32) -> Vec<u8> {
     out
 }
 
-/// Set the Siri mode in the setup. Returns the mode before and the result of the change. A
-/// failed change aborts the setup.
+/// Set the Siri mode of the device in _Configure_ of the setup. Returns the mode before and the
+/// result of the change. A failed change aborts the setup.
 async fn set_siri_mode(ctx: &mut Ctx, mode: &str) -> Result<(String, Result<(), Fail>), Fail> {
-    let page = menu_action(ctx, "driver_settings", 10).await?;
+    let address = manual_address(ctx)?;
+    // The page comes after a scan.
+    let page = menu_action(ctx, "configure_device", 15).await?;
     let Some(old) = field_value(&page, "siri_mode") else {
         abort(ctx).await?;
         return Err(Fail::new(format!(
-            "no siri_mode on the driver settings page: {page}"
+            "no siri_mode on the configure page: {page}"
         )));
     };
-    let mut done = ctx.client.answer(json!({ "siri_mode": mode })).await;
+    let answer = json!({ "address": address, "device": "", "siri_mode": mode });
+    let mut done = ctx.client.answer(answer).await;
     if done.is_ok() {
         done = ctx.client.setup_done(10).await;
     }
@@ -5052,15 +5055,14 @@ pub async fn siri_direct(ctx: &mut Ctx) -> Check {
     siri_answer(ctx, &note, audio_end).await
 }
 
-/// Settings file of the driver. It has the debug log option and the Siri mode.
+/// Settings file of the driver. It has the debug log option.
 const SETTINGS_FILE: &str = "settings.json";
 
-/// Siri mode id in [`SETTINGS_FILE`] of the driver. The driver loads a missing or unknown value
-/// as `auto`.
+/// Siri mode id of the device in `config.json`. The driver loads a missing or unknown value as
+/// `auto`.
 fn siri_mode(ctx: &Ctx) -> String {
-    let text = std::fs::read_to_string(ctx.driver.dir.join(SETTINGS_FILE)).unwrap_or_default();
-    let settings: Value = serde_json::from_str(&text).unwrap_or_default();
-    match settings["siri_mode"].as_str() {
+    let device = device_config(ctx).unwrap_or_default();
+    match device["siri_mode"].as_str() {
         Some("mrp") => "mrp".into(),
         _ => "auto".into(),
     }
@@ -5872,12 +5874,19 @@ fn device_config(ctx: &Ctx) -> Result<Value, Fail> {
         .ok_or_else(|| Fail::new("the device is not in config.json"))
 }
 
+/// The address that the user entered for the device, as the configure page shows it. Empty
+/// without one: sending a found address would make it an entered address.
+fn manual_address(ctx: &Ctx) -> Result<String, Fail> {
+    let device = device_config(ctx)?;
+    if device["manual_address"] != true {
+        return Ok(String::new());
+    }
+    Ok(device["address"].as_str().unwrap_or_default().to_owned())
+}
+
 /// Change the options of the device in the setup.
 async fn set_options(ctx: &mut Ctx, global_volume: bool) -> Result<(), Fail> {
-    let address = device_config(ctx)?["address"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned();
+    let address = manual_address(ctx)?;
     // The page comes after a scan.
     let page = menu_action(ctx, "configure_device", 15).await?;
     ensure!(
@@ -7342,7 +7351,7 @@ mod tests {
         let dir = test_dir("settings");
         let path = dir.join(SETTINGS_FILE);
         std::fs::write(&path, r#"{"debug_log":false}"#).expect("write");
-        let before = br#"{"debug_log":true,"siri_mode":"auto"}"#;
+        let before = br#"{"debug_log":true,"other":1}"#;
         assert!(restore_settings(&path, Some(before)).await.is_ok());
         assert_eq!(before.as_slice(), std::fs::read(&path).expect("read"));
         assert!(restore_settings(&path, None).await.is_ok());
@@ -7359,9 +7368,9 @@ mod tests {
 
     #[test]
     fn settings_keep_other_values() {
-        let before = br#"{"debug_log":true,"siri_mode":"mrp"}"#;
+        let before = br#"{"debug_log":true,"other":1}"#;
         assert_eq!(
-            json!({ "debug_log": false, "siri_mode": "mrp" }),
+            json!({ "debug_log": false, "other": 1 }),
             settings_with_debug_log(Some(before), DebugLog::Off)
         );
         assert_eq!(

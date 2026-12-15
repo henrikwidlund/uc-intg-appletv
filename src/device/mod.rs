@@ -14,14 +14,14 @@ pub(crate) use actor::tests::{TestFn, connecting_actor, local, save_cache_now, w
 pub use actor::{AppleTvActor, DeviceCache};
 
 use crate::artwork::ArtworkStore;
-use crate::config_store::{DeviceConfig, FileStore, SiriMode};
+use crate::config_store::{DeviceConfig, FileStore};
 use crate::entities::remote::RemoteRun;
 use crate::entities::{Change, EntityKind};
 use crate::errors::ServiceError;
 use bytes::Bytes;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::{mpsc, oneshot};
 use ucr_integration::media::{BrowseResult, Paging};
 use ucr_integration::voice::VoiceError;
@@ -37,18 +37,6 @@ pub struct DeviceContext {
     /// The settings and cache files.
     pub store: FileStore,
     pub artwork: ArtworkStore,
-    /// [`SiriMode`] as `u8`. The setup can change it.
-    pub siri_mode: AtomicU8,
-}
-
-impl DeviceContext {
-    pub fn siri_mode(&self) -> SiriMode {
-        SiriMode::from_u8(self.siri_mode.load(Ordering::Relaxed))
-    }
-
-    pub fn set_siri_mode(&self, mode: SiriMode) {
-        self.siri_mode.store(mode as u8, Ordering::Relaxed);
-    }
 }
 
 /// The pairing does not work with the device at this address: the device rejected the
@@ -205,8 +193,6 @@ pub enum DeviceMsg {
     /// Disconnect, and stay disconnected until the next `Connect` or command. When connected,
     /// waits up to 2 s for a command that is running.
     Disconnect,
-    /// The Siri mode in [`DeviceContext`] changed.
-    SiriModeChanged,
     /// Disconnect and stop the actor.
     Stop {
         /// Delete the cache file when the actor stops, after its last save.

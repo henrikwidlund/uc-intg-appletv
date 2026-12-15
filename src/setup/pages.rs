@@ -20,15 +20,13 @@ pub fn device(cfg: &DeviceConfig, settings: DriverSettings) -> Form {
     Form::new("Apple TV settings")
         .field(address(cfg))
         .field(global_volume(cfg.global_volume))
+        .field(siri_mode(cfg.siri_mode))
         .field(debug_log(settings.debug_log))
-        .field(siri_mode(settings.siri_mode))
 }
 
 /// The driver settings.
 pub fn settings(settings: DriverSettings) -> Form {
-    Form::new("Driver settings")
-        .field(debug_log(settings.debug_log))
-        .field(siri_mode(settings.siri_mode))
+    Form::new("Driver settings").field(debug_log(settings.debug_log))
 }
 
 /// The options of a configured device, and the Apple TVs on the network it can be linked to.
@@ -45,6 +43,7 @@ pub fn configure(cfg: &DeviceConfig, found: &[Found]) -> Form {
         .field(Field::dropdown("device", "Apple TV on the network", items).selected(current))
         .field(address(cfg))
         .field(global_volume(cfg.global_volume))
+        .field(siri_mode(cfg.siri_mode))
 }
 
 /// The address field with the address that the user entered for the device.

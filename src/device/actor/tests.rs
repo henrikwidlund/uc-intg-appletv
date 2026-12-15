@@ -6,14 +6,14 @@
 use super::ctx::tests::ready_rx;
 use super::*;
 use crate::artwork::ArtworkStore;
-use crate::config_store::FileStore;
+use crate::config_store::{FileStore, SiriMode};
 use crate::device::{Command, Request, SiriEvent};
 use crate::test_support::{WAIT_LIMIT, until, until_async_within};
 use ratv::mrp::PlaybackState;
 use serde_json::Value;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use tokio::sync::oneshot;
 use ucr_integration::voice::VoiceErrorKind;
 
@@ -312,7 +312,6 @@ fn new_actor(
         ),
         store: FileStore::new(&dir),
         artwork: ArtworkStore::new(dir.join("artwork")),
-        siri_mode: AtomicU8::new(0),
     });
     let cfg = crate::config_store::tests::device();
     AppleTvActor::new(ActorStart {
@@ -815,7 +814,12 @@ async fn siri_mode_change_without_connection_changes_nothing() {
         // Without a connection, a new computation would give false.
         let set = actor.send(Run(|act: &mut AppleTvActor| act.s.siri = true));
         set.await.expect("send");
-        actor.send(DeviceMsg::SiriModeChanged).await.expect("send");
+        let mut cfg = crate::config_store::tests::device();
+        cfg.siri_mode = SiriMode::Mrp;
+        let update = actor.send(DeviceMsg::UpdateConfig(cfg));
+        update.await.expect("send");
+        let mode = actor.send(Run(|act: &mut AppleTvActor| act.cfg.siri_mode));
+        assert_eq!(SiriMode::Mrp, mode.await.expect("send"));
         let siri = actor.send(Run(|act: &mut AppleTvActor| act.s.siri));
         assert!(siri.await.expect("send"), "not changed");
     })

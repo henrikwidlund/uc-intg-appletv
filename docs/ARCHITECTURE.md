@@ -36,7 +36,7 @@ flowchart LR
     mgr -- "found values" --> store
     mgr -- "add devices and entities" --> lib
     mgr -- "start" --> lnk
-    mgr -- "start, Stop, UpdateConfig,<br/>SiriModeChanged" --> dev
+    mgr -- "start, Stop, UpdateConfig" --> dev
     dev -- "ConfigChanged" --> mgr
     cmd -- "Command, Browse" --> dev
     vh -- "VoiceStart, AudioChunk,<br/>VoiceAbort" --> dev
@@ -148,11 +148,11 @@ stateDiagram-v2
 - The own action `pair` first searches for the configured device (`Network::find`). If it is
   not found, the setup ends with an error.
 - The device page (`device`) follows the PIN of a new device. It has the address, the
-  `global_volume` option, the debug log and the Siri mode. The settings take effect and are
-  saved in `settings.json` when the setup ends without an error (`AppleTvFlow`). A new Siri
-  mode goes to each actor (`SiriModeChanged`).
+  `global_volume` option, the Siri mode and the debug log. The debug log takes effect and is
+  saved in `settings.json` when the setup ends without an error (`AppleTvFlow`).
 - `configure_device` searches the network and shows the options page: an Apple TV on the
-  network to link the device to (its ids), an optional IP address and the `global_volume` option.
+  network to link the device to (its ids), an optional IP address, the `global_volume` option
+  and the Siri mode.
   The list hides the Apple TVs of other configured devices.
 - The own actions `pair` and `configure_device` read the device from the store again right
   before they store it, and change only what the user changed. The device page keeps a name
@@ -168,8 +168,8 @@ stateDiagram-v2
   with that address. Adding a device lists only the Apple TVs that are not configured. A first
   setup and `reset` list all.
 - A first setup and `reset` replace all devices, but only when an Apple TV is paired. They keep
-  the key, name and volume option of the configured device that matches the paired Apple TV
-  (`matching_config`). The entity ids then stay the same.
+  the key, name and options of the configured device that matches the paired Apple TV
+  (`matching_config`, `paired_config`). The entity ids then stay the same.
 - The backup is the device list of `config.json`. It holds the pairing keys. The library checks
   the pasted list; each device is checked like a device of `config.json` (`DeviceConfig::check`).
   Invalid text shows the page again. The text is not logged.
@@ -437,8 +437,9 @@ sequenceDiagram
   Siri with `finish` before the next audio chunk. Each session sends one end event. `VoiceStart`
   starts a connect if needed. When no connect runs, it needs a connection with the protocol of the
   Siri mode (`siri_available`), else it fails at once.
-- The Siri mode is a driver setting (`SiriMode`): `Auto` uses ratv `start_siri`, `Mrp` uses MRP
-  only. The session waits for the connect and the MRP join as described in Device connection.
+- The Siri mode is a setting of each device (`SiriMode`): `Auto` uses ratv `start_siri`, `Mrp`
+  uses MRP only. A new mode reaches the actor with `UpdateConfig`. The session waits for the
+  connect and the MRP join as described in Device connection.
 - ratv allows one Siri session. A session waits up to 15 s (`SIRI_WAIT`) for the one before to
   end (`siri_lock`). Up to 256 chunks (`SIRI_QUEUE`) wait to be sent to Siri. More are dropped.
 - Siri ends at the end marker, when no audio comes for 10 s (`SIRI_AUDIO_TIMEOUT`), when the
