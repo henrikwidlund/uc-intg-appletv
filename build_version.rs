@@ -1,11 +1,11 @@
 // Copyright (c) 2026 Henrik Widlund
 // SPDX-License-Identifier: MPL-2.0
 
-//! Driver version from git. The Remote accepts a version of at most 20 characters, and the
-//! library refuses to start a driver with a longer one. `build.rs` uses this file, and the tests
-//! of the driver include it.
+//! Driver version from git. The `driver.json` of an install archive allows a version of at most
+//! 20 characters, and all builds use the same rule. `build.rs` uses this file, and the tests of
+//! the driver include it.
 
-/// Longest version the Remote accepts.
+/// Longest version that the `driver.json` of an install archive allows.
 pub const MAX_VERSION_LEN: usize = 20;
 
 /// Mark of a build with changes that are not committed.

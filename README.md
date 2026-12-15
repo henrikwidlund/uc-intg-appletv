@@ -398,8 +398,8 @@ yes pushes `main` and the tag. `--dry-run` shows the change to `CHANGELOG.md` an
 It stops when the version is longer than 15 characters (pre-release) or 14 characters (stable), so
 that dev builds after the tag fit in 20 characters.
 
-The Remote accepts a version of at most 20 characters, and the driver does not start with a longer
-one. A commit after a tag gets `<tag>g<hash>` after a pre-release tag (for example
+The `driver.json` of an install archive allows a version of at most 20 characters, and all builds
+use this rule. A commit after a tag gets `<tag>g<hash>` after a pre-release tag (for example
 `0.0.4-pre02g515633c`), or `<tag>-g<hash>` after a stable tag (for example `0.0.4-g515633c`).
 The hash is cut to fit. The build fails when fewer than 4 hash characters fit.
 A tagged commit gets the tag. When `git describe` finds no version tag, the version is the commit
