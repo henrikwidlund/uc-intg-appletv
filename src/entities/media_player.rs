@@ -11,7 +11,6 @@ use crate::logging::RemoteText;
 use ratv::Key;
 use ratv::mrp::{MediaSubType, MediaType, PlaybackState, RepeatMode, ShuffleMode};
 use std::borrow::Cow;
-use std::fmt::Write as _;
 use std::str::FromStr;
 use std::time::Duration;
 use uc_api::{MediaContentType, MediaPlayerCommand as Cmd};
@@ -132,8 +131,8 @@ pub fn state(s: &Snapshot) -> lib::MediaPlayerState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Position {
     pub seconds: u32,
-    /// In whole microseconds, as in [`position_text`]. `None` without a time: the position
-    /// pre-filter of the link then uses the time of now.
+    /// In whole microseconds. `None` without a time: the position pre-filter of the link then
+    /// uses the time of now.
     pub at: Option<jiff::Timestamp>,
 }
 
@@ -175,10 +174,10 @@ impl PlayerChange {
             update = update.duration(duration);
         }
         if let Some(Position { seconds, at }) = self.position {
-            update = update.position(seconds);
-            if let Some(at) = at {
-                update = update.position_updated_at(position_text(at));
-            }
+            update = match at {
+                Some(at) => with_position(update, seconds, at),
+                None => update.position(seconds),
+            };
         }
         update
     }
@@ -311,12 +310,18 @@ fn cocoa_timestamp(at: f64) -> Option<jiff::Timestamp> {
     jiff::Timestamp::from_microsecond(time.as_microsecond()).ok()
 }
 
-/// Time for `media_position_updated_at`, like `2026-11-04T15:37:27.106292+00:00`.
-pub fn position_text(time: jiff::Timestamp) -> String {
-    let mut text = String::with_capacity(32);
-    // Writing to a `String` does not fail.
-    let _ = write!(text, "{}", time.strftime("%Y-%m-%dT%H:%M:%S%.6f+00:00"));
-    text
+/// `update` with the position `seconds` at the time `at`. A time that the system clock cannot
+/// hold is left out; the library then adds the time of now only if the position or the state
+/// changed. This does not happen on Unix.
+pub fn with_position(
+    update: lib::MediaPlayerUpdate,
+    seconds: u32,
+    at: jiff::Timestamp,
+) -> lib::MediaPlayerUpdate {
+    match std::time::SystemTime::try_from(at) {
+        Ok(at) => update.position_at(seconds, at),
+        Err(_) => update.position(seconds),
+    }
 }
 
 fn shuffle_repeat(s: &Snapshot, update: lib::MediaPlayerUpdate) -> lib::MediaPlayerUpdate {
@@ -722,9 +727,9 @@ mod tests {
     }
 
     #[test]
-    fn position_time_is_utc_text() {
+    fn position_time_is_mrp_time() {
         let at = cocoa_timestamp(0.5).expect("time");
-        assert_eq!("2001-01-01T00:00:00.500000+00:00", position_text(at));
+        assert_eq!(Some(at), "2001-01-01T00:00:00.5Z".parse().ok());
         assert_eq!(None, cocoa_timestamp(f64::NAN));
         assert_eq!(None, cocoa_timestamp(1e300));
     }
@@ -1133,16 +1138,6 @@ mod tests {
         use super::super::*;
         use proptest::prelude::*;
         use test_strategy::proptest;
-
-        /// Each time in range has whole microseconds and keeps its value as text, so the
-        /// position pre-filter can compare times for equality.
-        #[proptest]
-        fn position_time_keeps_its_value_as_text(#[strategy(-9.0e8..4.0e9)] at: f64) {
-            let time = cocoa_timestamp(at).expect("a time in range");
-            prop_assert_eq!(0, time.subsec_nanosecond() % 1000);
-            let text = position_text(time);
-            prop_assert_eq!(Some(time), text.parse::<jiff::Timestamp>().ok());
-        }
 
         /// Any position values give the position of the snapshot rounded down to whole seconds,
         /// or 0 without a time when there is no position. A time comes only from a timestamp

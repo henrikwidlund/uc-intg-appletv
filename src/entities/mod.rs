@@ -420,7 +420,7 @@ pub(crate) mod tests {
             "media_type": "music",
             "media_duration": 200,
             "media_position": 15,
-            "media_position_updated_at": "2001-01-01T00:01:45.000000+00:00",
+            "media_position_updated_at": "2001-01-01T00:01:45.000Z",
             "media_image_url": "http://192.0.2.1:10001/artwork/KEY/1.jpg",
             "source_list": ["Music", "TV"],
             "source": "Music",

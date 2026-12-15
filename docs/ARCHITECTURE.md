@@ -474,6 +474,8 @@ sequenceDiagram
     with or without a time. While playing, also a pair with the same start.
 - A pair that the pre-filter sends gets the time of now if it has no time: the start check needs
   a time, and the library adds a time only when the position or the state changed.
+- The pre-filter gives the pair to the library with `MediaPlayerUpdate::position_at`. The library
+  sends the time in UTC with milliseconds, cut off, such as `2026-12-11T10:00:00.250Z`.
 - The library keeps the pair as it was sent and does not count it on. It sends that pair each time
   it sends the kept state (the answer of `get_entity_states`, a new subscription, the missed
   changes). After its wake the Remote can show that old pair as the current position. So the link

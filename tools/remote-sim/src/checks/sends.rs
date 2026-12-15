@@ -229,7 +229,9 @@ fn check_sends(
 }
 
 /// Largest difference of two starts (time minus position) in microseconds that counts as the
-/// same start. The driver uses the same limit.
+/// same start. The driver uses 1 ms on its exact times. The sent times are cut to milliseconds:
+/// a start within 1 ms stays within 1 ms, but a start that moved by less than 2 ms can look the
+/// same.
 const SAME_START_MICROS: i64 = 1000;
 
 /// True if `new` shows the Remote nothing new after `last`, by the rule of the driver:
@@ -264,7 +266,8 @@ fn nothing_new(last: &PositionSend, new: &PositionSend) -> bool {
     }
 }
 
-/// Microseconds since 1970 of a time like `2026-12-11T10:00:01.123456+00:00` (or with `Z`).
+/// Microseconds since 1970 of a time like `2026-12-11T10:00:01.123Z` (or with an offset such as
+/// `+00:00`).
 pub(super) fn time_of(text: &str) -> Option<i64> {
     let b = text.as_bytes();
     let num = |from: usize, to: usize| -> Option<i64> { text.get(from..to)?.parse().ok() };
@@ -314,7 +317,7 @@ mod tests {
             entity: "mp".to_owned(),
             at: Instant::now(),
             position: Some(position),
-            updated_at: format!("2026-12-11T10:00:{time}+00:00"),
+            updated_at: format!("2026-12-11T10:00:{time}Z"),
             state: state.to_owned(),
             duration,
         }
@@ -322,11 +325,11 @@ mod tests {
 
     #[test]
     fn time_of_reads_the_driver_format() {
-        assert_eq!(Some(0), time_of("1970-01-01T00:00:00.000000+00:00"));
+        assert_eq!(Some(0), time_of("1970-01-01T00:00:00.000Z"));
         assert_eq!(Some(0), time_of("1970-01-01T00:00:00Z"));
         assert_eq!(
-            Some(1_796_983_201_123_456),
-            time_of("2026-12-11T10:00:01.123456+00:00")
+            Some(1_796_983_201_123_000),
+            time_of("2026-12-11T10:00:01.123Z")
         );
         assert_eq!(
             time_of("2026-12-11T10:00:01.5Z"),
@@ -341,61 +344,61 @@ mod tests {
         let len = Some(200.0);
         // Counting: the same start is nothing new, also with a time that differs by 1 ms.
         assert!(nothing_new(
-            &send(10.0, "00.000000", "PLAYING", len),
-            &send(11.0, "01.001000", "PLAYING", len)
+            &send(10.0, "00.000", "PLAYING", len),
+            &send(11.0, "01.001", "PLAYING", len)
         ));
         assert!(!nothing_new(
-            &send(10.0, "00.000000", "PLAYING", len),
-            &send(11.0, "01.002000", "PLAYING", len)
+            &send(10.0, "00.000", "PLAYING", len),
+            &send(11.0, "01.002", "PLAYING", len)
         ));
         // Counting: the same position with a new time is new.
         assert!(!nothing_new(
-            &send(10.0, "00.000000", "PLAYING", len),
-            &send(10.0, "05.000000", "PLAYING", len)
+            &send(10.0, "00.000", "PLAYING", len),
+            &send(10.0, "05.000", "PLAYING", len)
         ));
         // A new state or length is new.
         assert!(!nothing_new(
-            &send(10.0, "00.000000", "PLAYING", len),
-            &send(10.0, "00.500000", "PAUSED", len)
+            &send(10.0, "00.000", "PLAYING", len),
+            &send(10.0, "00.500", "PAUSED", len)
         ));
         assert!(!nothing_new(
-            &send(10.0, "00.000000", "PLAYING", len),
-            &send(11.0, "01.000000", "PLAYING", Some(201.0))
+            &send(10.0, "00.000", "PLAYING", len),
+            &send(11.0, "01.000", "PLAYING", Some(201.0))
         ));
         // The same pair is nothing new, also with a new state.
         assert!(nothing_new(
-            &send(10.0, "00.000000", "PLAYING", len),
-            &send(10.0, "00.000000", "PAUSED", len)
+            &send(10.0, "00.000", "PLAYING", len),
+            &send(10.0, "00.000", "PAUSED", len)
         ));
         // Not counting: a new time with the same position is nothing new.
         assert!(nothing_new(
-            &send(30.0, "00.000000", "PAUSED", len),
-            &send(30.0, "05.000000", "PAUSED", len)
+            &send(30.0, "00.000", "PAUSED", len),
+            &send(30.0, "05.000", "PAUSED", len)
         ));
         assert!(!nothing_new(
-            &send(30.0, "00.000000", "PAUSED", len),
-            &send(33.0, "05.000000", "PAUSED", len)
+            &send(30.0, "00.000", "PAUSED", len),
+            &send(33.0, "05.000", "PAUSED", len)
         ));
         // Playing with a length of 0 or none: the same position or the same start.
         assert!(nothing_new(
-            &send(0.0, "00.000000", "PLAYING", Some(0.0)),
-            &send(0.0, "04.000000", "PLAYING", Some(0.0))
+            &send(0.0, "00.000", "PLAYING", Some(0.0)),
+            &send(0.0, "04.000", "PLAYING", Some(0.0))
         ));
         assert!(nothing_new(
-            &send(5.0, "00.000000", "PLAYING", None),
-            &send(9.0, "04.000000", "PLAYING", None)
+            &send(5.0, "00.000", "PLAYING", None),
+            &send(9.0, "04.000", "PLAYING", None)
         ));
         assert!(!nothing_new(
-            &send(5.0, "00.000000", "PLAYING", None),
-            &send(6.0, "04.000000", "PLAYING", None)
+            &send(5.0, "00.000", "PLAYING", None),
+            &send(6.0, "04.000", "PLAYING", None)
         ));
     }
 
     #[test]
     fn check_sends_counts_and_lists() {
-        let a = send(0.0, "00.000000", "PAUSED", None);
-        let b = send(0.0, "01.000000", "PAUSED", None);
-        let c = send(0.0, "02.000000", "PAUSED", None);
+        let a = send(0.0, "00.000", "PAUSED", None);
+        let b = send(0.0, "01.000", "PAUSED", None);
+        let c = send(0.0, "02.000", "PAUSED", None);
         // The first send is new without a send before it.
         assert!(check_sends(None, &[&a], None, 1, 0).is_ok());
         // The first send is compared with the one before the window.

@@ -9,7 +9,7 @@
 //! pair. Each pair that the actor builds from one MRP value has the same start (time minus
 //! position), so it is not sent again.
 
-use crate::entities::media_player::{PlayerChange, Position, position_text};
+use crate::entities::media_player::{PlayerChange, Position, with_position};
 use jiff::{SignedDuration, Timestamp};
 use ucr_integration::entity::{MediaPlayerState, MediaPlayerUpdate};
 
@@ -139,9 +139,7 @@ impl PositionFilter {
             update = update.duration(duration);
         }
         if let Some(Pair { position, time }) = pair {
-            update = update
-                .position(position)
-                .position_updated_at(position_text(time));
+            update = with_position(update, position, time);
         }
         Some(update)
     }
@@ -221,9 +219,10 @@ mod tests {
         Timestamp::from_microsecond(time.as_microsecond()).expect("time")
     }
 
-    /// [`at`] as text.
+    /// [`at`] as the library sends it: in UTC with milliseconds, cut off, not rounded.
     fn time_after(secs: f64) -> String {
-        position_text(at(secs))
+        let time = Timestamp::from_millisecond(at(secs).as_millisecond()).expect("time");
+        time.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
     }
 
     #[test]
@@ -530,7 +529,7 @@ mod tests {
     }
 
     /// A new pair, as after a seek: the update of the library allocates the 2 names, the time text
-    /// and the map node.
+    /// (3 blocks, as the text grows while the library writes it) and the map node.
     #[test]
     fn alloc_filter_of_a_sent_pair() {
         let mut filter = filter_after(full(S::Playing, Some(300), 85, Some(0.0)));
@@ -543,7 +542,7 @@ mod tests {
         assert!(left.is_some());
         // The bytes limit is about 5 % above the measured value: other targets and Rust versions
         // can allocate a little more.
-        assert!(allocs.blocks == 4 && allocs.bytes <= 740, "{allocs:?}");
+        assert!(allocs.blocks == 6 && allocs.bytes <= 763, "{allocs:?}");
     }
 
     /// A position change only, with the same start: nothing goes to the library, and nothing is
