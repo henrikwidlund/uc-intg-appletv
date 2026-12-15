@@ -538,11 +538,12 @@ impl Client {
         self.attrs.get(entity)?.get(attr)
     }
 
+    /// The attribute as text. Empty without a value or with `null`.
     pub fn text(&self, entity: &str, attr: &str) -> String {
         match self.attr(entity, attr) {
             Some(Value::String(s)) => s.clone(),
+            None | Some(Value::Null) => String::new(),
             Some(v) => v.to_string(),
-            None => String::new(),
         }
     }
 

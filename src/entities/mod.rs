@@ -431,25 +431,25 @@ pub(crate) mod tests {
         });
         assert_eq!(expected, Value::Object(attrs));
 
-        // Off: the media attributes are empty, the length and the position are 0.
+        // Off: the media attributes are cleared.
         let off = Snapshot {
             power: Power::Off,
             ..full_snapshot()
         };
         let attrs = build(&off, EntityKind::MediaPlayer, Dirty::ALL, 105.0);
-        for (key, value) in [
-            ("state", json!("OFF")),
-            ("media_title", json!("")),
-            ("media_artist", json!("")),
-            ("media_album", json!("")),
-            ("media_type", json!("")),
-            ("media_image_url", json!("")),
-            ("media_duration", json!(0)),
-            ("media_position", json!(0)),
+        assert_eq!(Some(&json!("OFF")), attrs.get("state"));
+        for key in [
+            "media_title",
+            "media_artist",
+            "media_album",
+            "media_type",
+            "media_image_url",
+            "media_duration",
+            "media_position",
+            "media_position_updated_at",
         ] {
-            assert_eq!(Some(&value), attrs.get(key), "{key}");
+            assert_eq!(Some(&Value::Null), attrs.get(key), "{key}");
         }
-        assert!(!attrs.contains_key("media_position_updated_at"));
     }
 
     /// No dirty group gives no change.

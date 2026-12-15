@@ -28,6 +28,7 @@ their notes only on GitHub.
 - An unknown button name in `send_cmd` or `send_cmd_sequence` is answered as not
   supported.
 - The power button of the Remote sends the toggle command of the remote entity.
+- While the Apple TV is off, the Remote shows no title, artist, album, image, length or position.
 - `UC_SETUP_TIMEOUT` sets a time limit for the setup. There is none by default.
 - The driver does not start when `UC_INTEGRATION_INTERFACE`, `UC_INTEGRATION_HTTP_PORT`,
   `UC_ARTWORK_PORT` or `UC_SETUP_TIMEOUT` has a value that cannot be used.

@@ -702,6 +702,52 @@ mod tests {
         stop(driver, [remote]).await;
     }
 
+    /// A clear of the media reaches the Remote as `null` values with the state. The next pair
+    /// goes out, also with the same start as the pair before the clear.
+    #[tokio::test]
+    async fn the_link_clears_the_media() {
+        let cfg = device();
+        let (driver, link) = linked(&cfg).await;
+        let mut remote = driver.remote().await;
+        let player = EntityKind::MediaPlayer.entity_id(&cfg.key);
+        subscribe(&mut remote, &[&player]).await;
+        let at: jiff::Timestamp = "2026-12-11T10:00:00Z".parse().expect("time");
+        let playing = || PlayerChange {
+            update: Some(MediaPlayerUpdate::new().title("Song")),
+            state: Some(S::Playing),
+            duration: Some(300),
+            position: Some(Position {
+                seconds: 10,
+                at: Some(at),
+            }),
+            ..PlayerChange::default()
+        };
+        link.player(playing());
+        assert_eq!(
+            json!(10),
+            change(&mut remote, &player).await["media_position"]
+        );
+        link.player(PlayerChange {
+            clear_media: true,
+            ..with_state(S::Off)
+        });
+        let cleared = change(&mut remote, &player).await;
+        assert_eq!(json!("OFF"), cleared["state"], "{cleared}");
+        for key in [
+            "media_title",
+            "media_duration",
+            "media_position",
+            "media_position_updated_at",
+        ] {
+            assert_eq!(Value::Null, cleared[key], "{key}");
+        }
+        link.player(playing());
+        let again = change(&mut remote, &player).await;
+        assert_eq!(json!(10), again["media_position"], "{again}");
+        assert_eq!(json!("Song"), again["media_title"], "{again}");
+        stop(driver, [remote]).await;
+    }
+
     /// A wake and a new connection make the link send the next pair, also with the same start.
     #[tokio::test]
     async fn a_wake_and_a_connection_send_the_next_pair() {

@@ -275,7 +275,9 @@ Each kind module has `entity`, which builds the entity for the library.
   position pre-filter.
 - `media_player.rs`: entity with features, simple commands and stable media ids, `state`,
   `change`, and `parse`, which maps a command to an `Action`. `change` leaves out an unknown
-  volume or mute: the library has no `null` for them.
+  volume or mute: the library has no `null` for them. While the Apple TV is off, `change` clears
+  the media attributes (`PlayerChange::clear_media`): the Remote gets `null` for them. While it
+  is on, a missing text is sent empty.
 - `remote.rs`: entity with buttons and UI page, `state`, and `parse`, which gives a `RemoteRun`
   (actions, repeat, delay). The command names use the media player mapping: `named` parses a
   name with `MediaPlayerCommand::from_name` of the library and maps it with `parse`. The power
@@ -473,6 +475,9 @@ sequenceDiagram
     position, up to 1 ms apart) as the sent pair.
   - Not playing, or playing with a length of 0 or no length (live content): the same position,
     with or without a time. While playing, also a pair with the same start.
+- A clear of the media (`MediaPlayerUpdate::clear_media`) goes first in the update, so the state
+  of the same change is kept. The pre-filter then forgets the sent pair and the length: the next
+  pair is sent, also with the same start.
 - A pair that the pre-filter sends gets the time of now if it has no time: the start check needs
   a time, and the library adds a time only when the position or the state changed.
 - The pre-filter gives the pair to the library with `MediaPlayerUpdate::position_at`. The library

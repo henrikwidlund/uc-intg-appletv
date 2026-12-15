@@ -143,6 +143,10 @@ pub struct PlayerChange {
     /// The other attributes. `None` if none of them changed. It must not hold the state, the
     /// length or the position: the pre-filter would not see them.
     pub update: Option<lib::MediaPlayerUpdate>,
+    /// Clear the attributes that describe the media with [`lib::MediaPlayerUpdate::clear_media`]:
+    /// the Remote shows no value for them. Media attributes in [`Self::update`] are cleared as
+    /// well. The state, the length and the position of this change are set after the clear.
+    pub clear_media: bool,
     pub state: Option<lib::MediaPlayerState>,
     /// Length in whole seconds. 0 for no length.
     pub duration: Option<u32>,
@@ -157,6 +161,7 @@ impl PlayerChange {
 
     const fn is_empty(&self) -> bool {
         self.update.is_none()
+            && !self.clear_media
             && self.state.is_none()
             && self.duration.is_none()
             && self.position.is_none()
@@ -167,6 +172,9 @@ impl PlayerChange {
     #[cfg(test)]
     pub fn into_update(self) -> lib::MediaPlayerUpdate {
         let mut update = self.update.unwrap_or_default();
+        if self.clear_media {
+            update = update.clear_media();
+        }
         if let Some(state) = self.state {
             update = update.state(state);
         }
@@ -189,8 +197,9 @@ pub fn change(s: &Snapshot, dirty: Dirty, now: f64) -> Option<PlayerChange> {
     if dirty.any(Dirty::CONNECTION | Dirty::POWER | Dirty::PLAYBACK) {
         change.state = Some(state(s));
     }
-    // Media attributes are empty while off. They are kept while disconnected.
+    // Media attributes are cleared while off. They are kept while disconnected.
     let off = s.power == Power::Off;
+    change.clear_media = off && dirty.any(MEDIA_GROUPS);
 
     // Unknown volume and mute are left out, so the Remote keeps the last value: the library has
     // no `null` for them.
@@ -202,30 +211,23 @@ pub fn change(s: &Snapshot, dirty: Dirty, now: f64) -> Option<PlayerChange> {
             change.set(|u| u.muted(muted));
         }
     }
-    if dirty.any(Dirty::METADATA | Dirty::POWER | Dirty::CONNECTION) {
-        change.set(|u| metadata(s, off, u));
+    if !off && dirty.any(METADATA_GROUPS) {
+        change.set(|u| metadata(s, u));
     }
     // With PLAYBACK, so a resume sends a new timestamp.
-    if dirty
-        .any(Dirty::POSITION | Dirty::DURATION | Dirty::PLAYBACK | Dirty::POWER | Dirty::CONNECTION)
-    {
-        let (seconds, at) = if off {
-            (0, None)
-        } else {
-            position_pair(s, now)
-        };
+    if !off && dirty.any(POSITION_GROUPS) {
+        let (seconds, at) = position_pair(s, now);
         // Without a time, the position pre-filter of the link uses the time of now.
         let at = at.and_then(cocoa_timestamp);
         change.position = Some(Position { seconds, at });
         // Not for a position change only: the duration stays the same.
         if dirty.any(Dirty::DURATION | Dirty::PLAYBACK | Dirty::POWER | Dirty::CONNECTION) {
-            let duration = if off { None } else { s.duration };
             // `as` gives 0 for a negative length and `u32::MAX` for a longer one.
-            change.duration = Some(duration.map_or(0, |d| d.round() as u32));
+            change.duration = Some(s.duration.map_or(0, |d| d.round() as u32));
         }
     }
-    if dirty.any(Dirty::ARTWORK | Dirty::POWER | Dirty::CONNECTION) {
-        let url = if off || s.state.is_none() {
+    if !off && dirty.any(ARTWORK_GROUPS) {
+        let url = if s.state.is_none() {
             None
         } else {
             s.artwork_url.as_deref()
@@ -251,23 +253,35 @@ pub fn change(s: &Snapshot, dirty: Dirty, now: f64) -> Option<PlayerChange> {
     (!change.is_empty()).then_some(change)
 }
 
-fn metadata(s: &Snapshot, off: bool, update: lib::MediaPlayerUpdate) -> lib::MediaPlayerUpdate {
-    /// `text`, or empty while off.
-    fn shown(off: bool, text: Option<&str>) -> &str {
-        if off { "" } else { text.unwrap_or("") }
-    }
+/// The groups of the title, artist, album and media type.
+const METADATA_GROUPS: Dirty = Dirty::METADATA.or(Dirty::POWER).or(Dirty::CONNECTION);
+
+/// The groups of the position and the length.
+const POSITION_GROUPS: Dirty = Dirty::POSITION
+    .or(Dirty::DURATION)
+    .or(Dirty::PLAYBACK)
+    .or(Dirty::POWER)
+    .or(Dirty::CONNECTION);
+
+/// The groups of the image.
+const ARTWORK_GROUPS: Dirty = Dirty::ARTWORK.or(Dirty::POWER).or(Dirty::CONNECTION);
+
+/// The groups of the attributes that describe the media.
+const MEDIA_GROUPS: Dirty = METADATA_GROUPS.or(POSITION_GROUPS).or(ARTWORK_GROUPS);
+
+/// A missing text is sent empty: the library cannot clear a single text attribute.
+fn metadata(s: &Snapshot, update: lib::MediaPlayerUpdate) -> lib::MediaPlayerUpdate {
     // TV shows have the series name as artist.
     let artist = if s.artist.is_some() {
         &s.artist
     } else {
         &s.series_name
     };
-    let media_type = if off { None } else { media_type(s) };
     update
-        .title(shown(off, title(s)))
-        .artist(shown(off, artist.as_deref()))
-        .album(shown(off, s.album.as_deref()))
-        .media_type(media_type.as_ref().map_or("", MediaContentType::as_str))
+        .title(title(s).unwrap_or(""))
+        .artist(artist.as_deref().unwrap_or(""))
+        .album(s.album.as_deref().unwrap_or(""))
+        .media_type(media_type(s).as_ref().map_or("", MediaContentType::as_str))
 }
 
 /// Unix time of the MRP epoch (2001-01-01), see [`ratv::mrp::cocoa_time`].
@@ -1005,13 +1019,49 @@ mod tests {
         }
     }
 
-    /// Empty texts clear the attribute in the Remote, so they are kept.
+    /// While off, each group that describes the media clears the media, without values for
+    /// them. Other groups do not clear it.
     #[test]
-    fn empty_texts_are_kept() {
+    fn off_clears_the_media() {
         let s = Snapshot {
             connected: true,
             power: Power::Off,
             title: Some("Song".into()),
+            volume_level: Some(0.5),
+            ..at_10(1.0)
+        };
+        for dirty in [
+            Dirty::METADATA,
+            Dirty::POSITION,
+            Dirty::DURATION,
+            Dirty::PLAYBACK,
+            Dirty::ARTWORK,
+            Dirty::POWER,
+            Dirty::CONNECTION,
+        ] {
+            let change = change(&s, dirty, 1000.5).expect("a change");
+            assert!(change.clear_media, "{dirty:?}");
+            assert_eq!(
+                (None, None),
+                (change.duration, change.position),
+                "{dirty:?}"
+            );
+            let attrs = lib::MediaPlayer::attributes(change.update.unwrap_or_default());
+            assert!(!attrs.keys().any(|k| k.starts_with("media_")), "{attrs:?}");
+        }
+        let volume = change(&s, Dirty::VOLUME, 1000.5).expect("a change");
+        assert!(!volume.clear_media);
+        let attrs = wire(&s, Dirty::ALL, 1000.5);
+        assert_eq!(Some(&json!("OFF")), attrs.get("state"));
+        assert_eq!(Some(&json!(50)), attrs.get("volume"));
+        assert_eq!(Some(&Value::Null), attrs.get("media_title"));
+    }
+
+    /// While on, a missing text is sent empty.
+    #[test]
+    fn missing_texts_are_empty_while_on() {
+        let s = Snapshot {
+            connected: true,
             ..Snapshot::default()
         };
         let expected = lib::MediaPlayerUpdate::new()
@@ -1020,8 +1070,9 @@ mod tests {
             .album("")
             .media_type("")
             .image_url("");
-        let change = change(&s, Dirty::METADATA | Dirty::ARTWORK, 0.0);
-        assert_eq!(Some(Some(expected)), change.map(|c| c.update));
+        let change = change(&s, Dirty::METADATA | Dirty::ARTWORK, 0.0).expect("a change");
+        assert!(!change.clear_media);
+        assert_eq!(Some(expected), change.update);
     }
 
     /// The position pair and the length in whole seconds. A length or a position out of the

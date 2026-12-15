@@ -62,7 +62,7 @@ impl PositionFilter {
     /// A new state or length always sends the pair: the Remote counts on from the time of the
     /// pair, so the time must be fresh with the new state or length. Without a known state, only
     /// the same position and time are not new.
-    /// After [`Self::forget_pair`], each position is new.
+    /// After [`Self::forget_pair`] or a clear of the media, each position is new.
     fn same_position(
         &self,
         state: Option<MediaPlayerState>,
@@ -105,14 +105,20 @@ impl PositionFilter {
     /// The update of a media player for the library. A position pair that gives the Remotes
     /// nothing new (see [`Self::same_position`]) is left out. A pair without a time gets the time
     /// of now: the start check needs a time, and the library adds a time only when the position or
-    /// the state changed. `None` if nothing is left.
+    /// the state changed. A clear of the media forgets the pair and the length, as the Remotes
+    /// then have none. `None` if nothing is left.
     pub fn apply(&mut self, change: PlayerChange) -> Option<MediaPlayerUpdate> {
         let PlayerChange {
             update,
+            clear_media,
             state,
             duration,
             position,
         } = change;
+        if clear_media {
+            self.pair = None;
+            self.duration = None;
+        }
         let pair = position
             .filter(|&position| !self.same_position(state, duration, position))
             .map(|Position { seconds, at }| Pair {
@@ -128,10 +134,19 @@ impl PositionFilter {
         if duration.is_some() {
             self.duration = duration;
         }
-        if update.is_none() && state.is_none() && duration.is_none() && pair.is_none() {
+        if update.is_none()
+            && !clear_media
+            && state.is_none()
+            && duration.is_none()
+            && pair.is_none()
+        {
             return None;
         }
         let mut update = update.unwrap_or_default();
+        // First, so that the state, the length and the position below are kept.
+        if clear_media {
+            update = update.clear_media();
+        }
         if let Some(state) = state {
             update = update.state(state);
         }
@@ -421,6 +436,45 @@ mod tests {
         paused.forget_pair();
         assert!(sends_pair(&mut paused, pair(40, None)));
         assert!(!sends_pair(&mut paused, pair(40, None)));
+    }
+
+    /// A clear of the media sends `null` for the media attributes, with the state of the change
+    /// kept. It forgets the pair and the length: the next pair is sent, also with the same start.
+    #[test]
+    fn a_media_clear_forgets_the_pair_and_the_length() {
+        let playing = |position, secs| full(S::Playing, Some(300), position, Some(secs));
+        let mut filter = filter_after(playing(85, 0.0));
+        let clear = PlayerChange {
+            update: Some(MediaPlayerUpdate::new().title("Song").volume(20)),
+            clear_media: true,
+            ..state(S::Off)
+        };
+        let left = apply(&mut filter, clear);
+        assert_eq!(json!("OFF"), left["state"]);
+        assert_eq!(json!(20), left["volume"]);
+        for key in [
+            "media_title",
+            "media_duration",
+            MEDIA_POSITION,
+            POSITION_UPDATED_AT,
+        ] {
+            assert_eq!(Value::Null, left[key], "{key}");
+        }
+        assert_eq!(
+            (None, Some(S::Off), None),
+            (filter.pair, filter.state, filter.duration)
+        );
+        // The same start and length as before the clear go out.
+        let left = apply(&mut filter, playing(90, 5.0));
+        assert_eq!(json!(90), left[MEDIA_POSITION]);
+        assert_eq!(json!(300), left["media_duration"]);
+        assert!(!sends_pair(&mut filter, playing(91, 6.0)));
+        // A clear alone is not empty.
+        let clear = PlayerChange {
+            clear_media: true,
+            ..PlayerChange::default()
+        };
+        assert!(filter.apply(clear).is_some());
     }
 
     /// The pair that the actor sends while playing has the same start for each second of the
