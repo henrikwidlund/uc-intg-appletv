@@ -2,121 +2,45 @@
 // Copyright (c) 2023 Unfolded Circle ApS, Markus Zehnder <markus.z@unfoldedcircle.com>
 // SPDX-License-Identifier: MPL-2.0
 
-//! The setup flow of the driver on `ucr-integration`: discovery, pairing, backup, restore and the
-//! settings.
+//! The setup of the driver on the standard setup flow of `ucr-integration`: discovery, pairing,
+//! the options of the Apple TVs and the driver settings.
 //!
-//! [`AppleTvSetup`] runs the pages one after the other on a [`SetupContext`]. It reads and
-//! changes the devices and settings of the driver through a [`ManagerHost`], and finds and pairs
-//! Apple TVs through a [`Network`]. The library runs one flow at a time and ends a flow that
-//! takes longer than `UC_SETUP_TIMEOUT`, if it is set.
+//! The library flow ([`DeviceSetupFlow`]) shows the menu, the search page, the choice of the
+//! found Apple TVs, the choice of a configured device and the backup page, and stores the
+//! devices in the [`DeviceStore`]. [`AppleTvSetup`] finds and pairs Apple TVs through a
+//! [`Network`], shows the options of a new Apple TV with the driver settings after the pairing,
+//! and runs the own actions of the menu. It changes the driver settings through a
+//! [`ManagerHost`]. The library runs one setup at a time and ends a setup that takes longer than
+//! `UC_SETUP_TIMEOUT`, if it is set.
 
 mod pages;
 
-use crate::config_store::{DeviceConfig, DriverSettings, backup_json, device_key, parse_backup};
+use crate::config_store::{DeviceConfig, DriverSettings, device_key};
 use crate::device::{discovery, pairing_not_valid};
 use crate::driver::manager::ManagerHost;
 use crate::errors::NOT_SENT;
-use log::{error, info, warn};
+use log::{info, warn};
 use ratv::discovery::{Address, Device};
 use ratv::{Credentials, Endpoints, PairOptions, PinPrompt};
-use std::io;
 use std::net::IpAddr;
+use std::sync::{Arc, Mutex, PoisonError};
 use tracing::Instrument;
+use ucr_integration::config::DeviceStore;
+use ucr_integration::i18n::{Catalog, CatalogError};
 use ucr_integration::setup::{
-    Form, InputValues, SetupContext, SetupError, SetupErrorKind, SetupFlow,
+    Candidate, Confirmation, DeviceSetup, DeviceSetupFlow, Field, Form, InputValues, MenuAction,
+    Search, SettingsContext, SetupContext, SetupError, SetupErrorKind, SetupFlow, SetupUi,
 };
 
-/// The configured devices and the settings of the driver, as the setup flow reads them.
-#[derive(Debug, Clone, Default)]
-pub struct HostState {
-    /// The configured devices in [`DeviceConfig::cmp_list_order`].
-    pub devices: Vec<DeviceConfig>,
-    pub settings: DriverSettings,
-}
+/// The texts of the driver for the library pages, in English.
+const TEXTS: &str = include_str!("../../locales/en_US.json");
 
-/// Why [`ManagerHost::save_then_apply`] changed nothing.
-#[derive(Debug)]
-pub enum SaveError {
-    /// The device of a [`DeviceChange::Remove`] or [`DeviceChange::Configure`] is not
-    /// configured.
-    UnknownDevice,
-    /// The write of the configuration failed, or the driver stops.
-    Write(io::Error),
-}
-
-/// A change of the configured devices.
-#[derive(Debug)]
-pub enum DeviceChange {
-    /// Remove the device with this key.
-    Remove { key: String },
-    /// Replace all devices with the devices of a backup. They start with empty caches.
-    Restore(Vec<DeviceConfig>),
-    /// A new pairing: update the device with the key of `cfg`, or add it. A new device starts
-    /// with an empty cache. With `replace_all`, remove all other devices.
-    Paired {
-        cfg: DeviceConfig,
-        replace_all: bool,
-    },
-    /// The options page of a configured device. `cfg` has the options of the page. After the
-    /// write, apply them again with [`DeviceChange::configure_again`]: the device can have
-    /// changed its address or ids meanwhile.
-    Configure {
-        cfg: DeviceConfig,
-        found: Vec<Found>,
-        options: DeviceOptions,
-    },
-}
-
-impl DeviceChange {
-    /// The device list to write, from the configured `devices`. `None` for a
-    /// [`DeviceChange::Remove`] or [`DeviceChange::Configure`] of a device that is not in
-    /// `devices`.
-    pub fn saved_list<'a>(
-        &'a self,
-        devices: impl IntoIterator<Item = &'a DeviceConfig, IntoIter: ExactSizeIterator>,
-    ) -> Option<Vec<&'a DeviceConfig>> {
-        let devices = devices.into_iter();
-        match self {
-            Self::Remove { key } => {
-                let len = devices.len();
-                let list: Vec<_> = devices.filter(|c| c.key != *key).collect();
-                (list.len() < len).then_some(list)
-            }
-            Self::Restore(list) => Some(list.iter().collect()),
-            Self::Paired { cfg, replace_all } => {
-                let mut list: Vec<&DeviceConfig> = if *replace_all {
-                    Vec::with_capacity(1)
-                } else {
-                    devices.filter(|c| c.key != cfg.key).collect()
-                };
-                list.push(cfg);
-                Some(list)
-            }
-            Self::Configure { cfg, .. } => {
-                let mut known = false;
-                let list = devices
-                    .map(|c| {
-                        if c.key == cfg.key {
-                            known = true;
-                            cfg
-                        } else {
-                            c
-                        }
-                    })
-                    .collect();
-                known.then_some(list)
-            }
-        }
-    }
-
-    /// Apply the options page of a [`DeviceChange::Configure`] to `cfg`, the device in memory
-    /// after the write, and log a new link. Other changes do nothing.
-    pub fn configure_again(&self, cfg: &mut DeviceConfig) {
-        if let Self::Configure { found, options, .. } = self {
-            configure(cfg, found, options, true);
-        }
-    }
-}
+/// The settings page of a new Apple TV, after the pairing.
+const DEVICE_PAGE: &str = "device";
+/// The own actions of the menu.
+const CONFIGURE_DEVICE: &str = "configure_device";
+const PAIR: &str = "pair";
+const DRIVER_SETTINGS: &str = "driver_settings";
 
 /// Finds and pairs Apple TVs. [`Ratv`] does it on the network. Only this module and its tests
 /// can build a [`Found`].
@@ -221,6 +145,16 @@ impl Found {
     }
 }
 
+/// An Apple TV that the user can choose, for [`DeviceSetup::pair`].
+#[derive(Debug)]
+pub struct Choice {
+    found: Found,
+    /// The key of the configured device of the Apple TV, or the key of a new device.
+    key: String,
+    /// The user entered the address on the search page.
+    typed: bool,
+}
+
 /// The address to store for a found device: `typed` if it is IPv4 and the device has it, else
 /// the address from [`discovery::pick_address`]. A stored IPv6 address makes each connect
 /// slower, because the scan cannot send to IPv6. So a typed IPv6 address is stored only when it
@@ -244,58 +178,6 @@ fn again_address(
     }
 }
 
-/// Action of the configuration page. The id in the setup page is the name in snake case.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, strum::IntoStaticStr, strum::EnumString, strum::VariantArray,
-)]
-#[strum(serialize_all = "snake_case")]
-enum ConfigAction {
-    Settings,
-    Add,
-    Remove,
-    Configure,
-    Pair,
-    Backup,
-    Restore,
-    Reset,
-}
-
-impl ConfigAction {
-    const fn label(self) -> &'static str {
-        match self {
-            Self::Settings => "Save settings",
-            Self::Add => "Add a new device",
-            Self::Remove => "Delete selected device",
-            Self::Configure => "Configure selected device",
-            Self::Pair => "Pair selected device again",
-            Self::Backup => "Backup configuration",
-            Self::Restore => "Restore configuration from backup",
-            Self::Reset => "Reset configuration and reconfigure",
-        }
-    }
-}
-
-/// Read the action of the configuration page, and check that it has a device if it needs one.
-/// `has_device`: the chosen device is configured. `any_device`: a device is configured.
-/// The error text does not contain the input.
-fn check_config_action(
-    action: &str,
-    has_device: bool,
-    any_device: bool,
-) -> Result<ConfigAction, &'static str> {
-    let action: ConfigAction = action.parse().map_err(|_| "Unknown action")?;
-    match action {
-        ConfigAction::Remove | ConfigAction::Configure | ConfigAction::Pair if !has_device => {
-            Err("Unknown device")
-        }
-        ConfigAction::Backup if !any_device => Err("Nothing to back up"),
-        _ => Ok(action),
-    }
-}
-
-/// Shown for invalid restore data. It must not contain the data.
-const RESTORE_FAILED: &str = "Restore failed or invalid backup data. Please try again.";
-
 /// The values of the options page of a configured device.
 #[derive(Debug)]
 pub struct DeviceOptions {
@@ -318,8 +200,9 @@ impl DeviceOptions {
     }
 }
 
-/// Apply the options page to the configuration of a device. `log` logs a new link.
-fn configure(cfg: &mut DeviceConfig, found: &[Found], options: &DeviceOptions, log: bool) {
+/// Apply the options page to the configuration of a device, and log a new link. An empty or
+/// missing address ends a manual address: the page always has the field.
+fn configure(cfg: &mut DeviceConfig, found: &[Found], options: &DeviceOptions) {
     if let Some(on) = options.global_volume {
         cfg.global_volume = on;
     }
@@ -329,10 +212,8 @@ fn configure(cfg: &mut DeviceConfig, found: &[Found], options: &DeviceOptions, l
     }
     // The identifiers can all change, for example after a tvOS update. Link to the chosen device.
     if let Some(f) = found.iter().find(|f| f.id == options.device) {
-        if !cfg.matches(f.ids()) {
-            if log {
-                info!("[{}] linked to {} ({:?})", cfg.name, f.name, f.known_ids);
-            }
+        if !cfg.matches_any(f.ids()) {
+            info!("[{}] linked to {} ({:?})", cfg.name, f.name, f.known_ids);
             cfg.known_ids.clone_from(&f.known_ids);
         }
         // Without a manual address, use the address of the found device.
@@ -350,10 +231,10 @@ fn matching_config<'a>(
 ) -> Option<&'a DeviceConfig> {
     let mut first = None;
     for cfg in configs {
-        if cfg.id == found.id {
+        if cfg.pairing_id == found.id {
             return Some(cfg);
         }
-        if first.is_none_or(|f: &DeviceConfig| cfg.key < f.key) && cfg.matches(found.ids()) {
+        if first.is_none_or(|f: &DeviceConfig| cfg.key < f.key) && cfg.matches_any(found.ids()) {
             first = Some(cfg);
         }
     }
@@ -380,7 +261,7 @@ fn paired_config(
         }
         None => DeviceConfig {
             key: device_key(&found.id),
-            id: found.id,
+            pairing_id: found.id,
             name: found.name,
             known_ids: found.known_ids,
             address: found.address,
@@ -388,6 +269,77 @@ fn paired_config(
             credentials,
             global_volume,
         },
+    }
+}
+
+/// `cfg` if it passes [`DeviceConfig::check`]: a device that fails it cannot be read again.
+fn checked(cfg: DeviceConfig) -> Result<DeviceConfig, SetupError> {
+    match cfg.check() {
+        Ok(()) => Ok(cfg),
+        Err(e) => {
+            warn!("[{:?}] cannot be stored: {e}", cfg.name);
+            Err(SetupErrorKind::Other.into())
+        }
+    }
+}
+
+/// The setup flow of the driver: the library flow with [`AppleTvSetup`]. The driver settings of
+/// the device page take effect only when the setup ends without an error, after the device
+/// was stored.
+pub struct AppleTvFlow<N: Network = Ratv> {
+    flow: DeviceSetupFlow<AppleTvSetup<N>>,
+    host: ManagerHost,
+    pending: Arc<Mutex<Option<DriverSettings>>>,
+}
+
+impl<N: Network> AppleTvFlow<N> {
+    /// The setup flow of the driver, with its texts.
+    ///
+    /// # Errors
+    ///
+    /// The texts of the driver cannot be read.
+    pub fn new(
+        host: ManagerHost,
+        network: N,
+        store: DeviceStore<DeviceConfig>,
+    ) -> Result<Self, CatalogError> {
+        let texts = Catalog::builder().language("en_US", TEXTS).build()?;
+        let pending = Arc::<Mutex<Option<DriverSettings>>>::default();
+        let setup = AppleTvSetup {
+            host: host.clone(),
+            network,
+            store: store.clone(),
+            pending: pending.clone(),
+        };
+        Ok(Self {
+            flow: DeviceSetupFlow::new(setup, store).with_texts(&texts),
+            host,
+            pending,
+        })
+    }
+
+    fn take_pending(&self) -> Option<DriverSettings> {
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+}
+
+impl<N: Network> SetupFlow for AppleTvFlow<N> {
+    async fn run(&self, ctx: SetupContext) -> Result<(), SetupError> {
+        self.take_pending();
+        let result = self.flow.run(ctx).await;
+        if let Some(settings) = self.take_pending()
+            && result.is_ok()
+        {
+            self.host.change_settings(settings).await;
+        }
+        result
+    }
+
+    fn first_page_fields(&self) -> Vec<Field> {
+        self.flow.first_page_fields()
     }
 }
 
@@ -409,6 +361,14 @@ fn parse_address(value: Option<&str>) -> Result<Option<IpAddr>, &'static str> {
         None | Some("") => Ok(None),
         Some(v) => v.parse().map(Some).map_err(|_| "Invalid IP address"),
     }
+}
+
+/// [`parse_address`] with the error of the library, which shows the page again.
+fn read_address(value: Option<&str>) -> Result<Option<IpAddr>, SetupError> {
+    parse_address(value).map_err(|message| {
+        info!("invalid setup input: {message}");
+        SetupError::invalid_input(message)
+    })
 }
 
 /// Error text for a PIN that ratv refuses without a send. The error text does not contain the
@@ -461,349 +421,250 @@ fn discovery_failed(e: &ratv::Error) -> SetupError {
     SetupErrorKind::Other.into()
 }
 
-/// Runs `work` until it ends or the setup is aborted. The abort drops `work`.
-async fn or_abort<F: Future>(ctx: &SetupContext, work: F) -> Result<F::Output, SetupError> {
-    tokio::select! {
-        biased;
-        () = ctx.aborted() => Err(SetupError::aborted()),
-        out = work => Ok(out),
-    }
-}
-
-/// What a pairing changes in the configured devices.
-enum PairTarget {
-    /// A new device. With `replace_all` (a first setup or a reset), the other devices are
-    /// removed.
-    New { replace_all: bool },
-    /// The configured device with `key`, paired again.
-    Again { key: String },
-}
-
-/// The setup flow of the driver. See the module documentation.
+/// The Apple TV part of the setup flow. See the module documentation.
+///
+/// The library stores what [`DeviceSetup::pair`] and [`DeviceSetup::action`] return after they
+/// returned. The running driver can store values that it found on the network meanwhile: so
+/// they read the device from the store again right before they return, and change only what the
+/// user chose. [`DeviceSetup::apply_settings`] keeps a name that was found while the device page
+/// was shown. A value that is stored between that read and the store of the library is undone
+/// until the device finds it again.
 pub struct AppleTvSetup<N = Ratv> {
     host: ManagerHost,
     network: N,
+    store: DeviceStore<DeviceConfig>,
+    /// The driver settings of the device page, for [`AppleTvFlow`].
+    pending: Arc<Mutex<Option<DriverSettings>>>,
 }
 
 impl<N: Network> AppleTvSetup<N> {
-    pub const fn new(host: ManagerHost, network: N) -> Self {
-        Self { host, network }
-    }
-}
-
-impl<N: Network> SetupFlow for AppleTvSetup<N> {
-    fn run(&self, ctx: SetupContext) -> impl Future<Output = Result<(), SetupError>> + Send {
-        Flow {
-            ctx,
-            host: &self.host,
-            network: &self.network,
-        }
-        .run()
-    }
-}
-
-/// One run of the setup flow.
-struct Flow<'a, N> {
-    ctx: SetupContext,
-    host: &'a ManagerHost,
-    network: &'a N,
-}
-
-impl<N: Network> Flow<'_, N> {
-    async fn run(mut self) -> Result<(), SetupError> {
-        if self.ctx.reconfigure() {
-            self.config_mode().await
-        } else {
-            self.first_setup().await
-        }
-    }
-
-    /// Show `form` until `read` accepts the values. `read` gives the message for the user.
-    async fn ask_valid<T>(
-        &mut self,
-        form: Form,
-        mut read: impl FnMut(InputValues) -> Result<T, &'static str>,
-    ) -> Result<T, SetupError> {
-        let mut values = self.ctx.ask(form.clone()).await?;
-        loop {
-            match read(values) {
-                Ok(value) => return Ok(value),
-                Err(message) => {
-                    info!("invalid setup input: {message}");
-                    values = self.ctx.ask_again(form.clone(), message).await?;
-                }
+    /// The values of the device page.
+    fn device_page(
+        &self,
+        mut cfg: DeviceConfig,
+        input: &InputValues,
+    ) -> Result<DeviceConfig, SetupError> {
+        let typed = input.get("address");
+        let address = read_address(typed)?;
+        if typed.is_some() {
+            cfg.manual_address = address.is_some();
+            if address.is_some() {
+                cfg.address = address;
             }
         }
-    }
-
-    /// Runs network `work` in the [`setup_span`] until it ends or the setup is aborted.
-    async fn net<F: Future>(&self, work: F) -> Result<F::Output, SetupError> {
-        or_abort(&self.ctx, work.instrument(setup_span())).await
-    }
-
-    /// The configured device with `key`, as it is now. [`SetupErrorKind::NotFound`] if it is
-    /// not configured.
-    async fn device(&self, key: &str) -> Result<DeviceConfig, SetupError> {
-        let devices = self.host.state().await.devices;
-        devices
-            .into_iter()
-            .find(|c| c.key == key)
-            .ok_or_else(|| SetupErrorKind::NotFound.into())
-    }
-
-    /// First setup: restore a backup or continue with the discovery. Both replace the
-    /// configured devices, but only when they end with a write.
-    async fn first_setup(&mut self) -> Result<(), SetupError> {
-        let state = self.host.state().await;
-        let form = pages::restore_choice(state.settings, state.devices.len());
-        let values = self.ctx.ask(form).await?;
-        self.host
-            .change_settings(page_settings(&values, state.settings))
-            .await;
-        if values.checked("restore_from_backup") {
-            self.restore().await
-        } else {
-            self.discover(true).await
+        cfg.global_volume = parse_bool(input.get("global_volume"), cfg.global_volume);
+        // A name that the device found while the page was shown stays.
+        if let Some(stored) = self.store.get(&cfg.key)
+            && stored.pairing_id == cfg.pairing_id
+        {
+            cfg.name = stored.name;
         }
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        let current = pending.unwrap_or_else(|| self.host.settings());
+        *pending = Some(page_settings(input, current));
+        Ok(cfg)
     }
 
-    /// Reconfigure: a configured device and the action for it.
-    async fn config_mode(&mut self) -> Result<(), SetupError> {
-        let state = self.host.state().await;
-        let devices = &state.devices;
-        let form = pages::config_mode(devices, state.settings);
-        // The input is checked first: a page that is shown again changes no settings.
-        let (action, backup, values) = self
-            .ask_valid(form, |values| {
-                let key = values.get("choice").unwrap_or_default();
-                let action = check_config_action(
-                    values.get("action").unwrap_or_default(),
-                    devices.iter().any(|c| c.key == key),
-                    !devices.is_empty(),
-                )?;
-                let backup = if action == ConfigAction::Backup {
-                    let mut refs: Vec<&DeviceConfig> = devices.iter().collect();
-                    Some(backup_json(&mut refs).ok_or("Backup failed")?)
-                } else {
-                    None
-                };
-                Ok((action, backup, values))
-            })
-            .await?;
-        self.host
-            .change_settings(page_settings(&values, state.settings))
-            .await;
-        let key = values.get("choice").unwrap_or_default();
-        // `check_config_action` has checked that the device of these actions was configured when
-        // the page was shown. Configure and Pair read it again, Remove fails at save time.
-        match action {
-            ConfigAction::Settings => Ok(()),
-            ConfigAction::Add => self.discover(false).await,
-            ConfigAction::Remove => {
-                let name = devices
-                    .iter()
-                    .find(|c| c.key == key)
-                    .map(|c| c.name.clone());
-                let key = key.to_owned();
-                self.save(DeviceChange::Remove { key }).await?;
-                info!("removed {}", name.unwrap_or_default());
-                Ok(())
-            }
-            ConfigAction::Configure => {
-                let cfg = self.device(key).await?;
-                self.configure(cfg).await
-            }
-            ConfigAction::Pair => {
-                let cfg = self.device(key).await?;
-                self.pair_again(cfg).await
-            }
-            ConfigAction::Backup => {
-                let text = backup.unwrap_or_default();
-                self.ctx.ask(pages::backup(&text)).await.map(drop)
-            }
-            ConfigAction::Restore => self.restore().await,
-            ConfigAction::Reset => {
-                info!("devices are replaced when an Apple TV is paired");
-                self.discover(true).await
-            }
-        }
-    }
-
-    /// Replace the devices with the devices of the pasted backup. Nothing of the pasted data is
-    /// logged.
-    async fn restore(&mut self) -> Result<(), SetupError> {
-        let devices = self
-            .ask_valid(pages::restore(), |values| {
-                values
-                    .get("restore_data")
-                    .and_then(parse_backup)
-                    .ok_or_else(|| {
-                        warn!("invalid restore data");
-                        RESTORE_FAILED
-                    })
-            })
-            .await?;
-        info!("restoring {} device(s)", devices.len());
-        self.save(DeviceChange::Restore(devices)).await
-    }
-
-    /// Ask for an optional IP address, scan, and pair the chosen Apple TV. Only Apple TVs that
-    /// are not configured are shown, except with `replace_all` (a first setup or a reset).
-    async fn discover(&mut self, replace_all: bool) -> Result<(), SetupError> {
-        let address = self
-            .ask_valid(pages::discover(), |values| {
-                parse_address(values.get("address"))
-            })
-            .await?;
-        info!("discovering Apple TV devices, address: {address:?}");
-        let mut found = self
-            .net(self.network.scan(address))
-            .await?
-            .map_err(|e| discovery_failed(&e))?;
-        if !replace_all {
-            let devices = self.host.state().await.devices;
-            found.retain(|f| !devices.iter().any(|c| c.matches(f.ids())));
-        }
-        if found.is_empty() {
-            info!("no Apple TV found to add");
-            return Err(SetupErrorKind::NotFound.into());
-        }
-        let (i, global_volume) = self
-            .ask_valid(pages::choose_device(&found), |values| {
-                let choice = values.get("choice").unwrap_or_default();
-                let i = found
-                    .iter()
-                    .position(|f| f.id == choice)
-                    .ok_or("Unknown device")?;
-                Ok((i, parse_bool(values.get("global_volume"), true)))
-            })
-            .await?;
-        let found = found.swap_remove(i);
-        let target = PairTarget::New { replace_all };
-        self.pair(found, global_volume, address.is_some(), target)
-            .await
-    }
-
-    /// Find a configured device and pair it again.
-    async fn pair_again(&mut self, cfg: DeviceConfig) -> Result<(), SetupError> {
-        let mut found = self
-            .net(self.network.find(&cfg))
-            .await?
-            .map_err(|e| discovery_failed(&e))?
-            .ok_or(SetupErrorKind::NotFound)?;
-        // Keep the id from the first pairing.
-        found.id.clone_from(&cfg.id);
-        found.name.clone_from(&cfg.name);
-        let (global_volume, manual_address) = (cfg.global_volume, cfg.manual_address);
-        let target = PairTarget::Again { key: cfg.key };
-        self.pair(found, global_volume, manual_address, target)
-            .await
-    }
-
-    /// Pair, ask for the PIN, then save the pairing for `target`. An aborted pairing is never
-    /// saved.
-    async fn pair(
-        &mut self,
-        found: Found,
-        global_volume: bool,
-        manual_address: bool,
-        target: PairTarget,
-    ) -> Result<(), SetupError> {
-        let endpoints = found.endpoints;
+    /// Start the pairing, ask for the PIN and end the pairing. The pairing ends when the
+    /// returned future is dropped, for example when the setup is aborted.
+    async fn pair_with(&self, ui: &mut SetupUi, found: &Found) -> Result<Credentials, SetupError> {
+        let endpoints = &found.endpoints;
         let at = endpoints.companion.or(endpoints.airplay);
         info!("pairing with {} ({}) at {at:?}", found.name, found.model);
         let prompt = self
-            .net(self.network.pair(&found))
-            .await?
+            .network
+            .pair(found)
+            .instrument(setup_span())
+            .await
             .map_err(|e| pairing_failed(&e))?;
-        let pin = self
-            .ask_valid(pages::pin(&found.name), |values| {
-                let pin = values.get("pin").map_or("", str::trim);
-                pin_error(pin).map_or_else(|| Ok(pin.to_owned()), Err)
-            })
-            .await?;
+        let mut values = ui.ask(pages::pin(&found.name)).await?;
+        let pin = loop {
+            let pin = values.get("pin").map_or("", str::trim);
+            match pin_error(pin) {
+                None => break pin.to_owned(),
+                Some(message) => {
+                    info!("invalid setup input: {message}");
+                    values = ui.ask_again(message).await?;
+                }
+            }
+        };
         let credentials = self
-            .net(self.network.finish(prompt, &pin))
-            .await?
+            .network
+            .finish(prompt, &pin)
+            .instrument(setup_span())
+            .await
             .map_err(|e| pairing_failed(&e))?;
         info!("paired with {}", found.name);
-        let devices = self.host.state().await.devices;
-        let (existing, replace_all) = match target {
-            // A device that is gone is added again, with its old key and name.
-            PairTarget::Again { key } => (devices.iter().find(|c| c.key == key), false),
-            // A first setup or a reset keeps the key, id and name of a matching configured
-            // device.
-            PairTarget::New { replace_all: true } => {
-                (matching_config(devices.iter(), &found), true)
-            }
-            PairTarget::New { replace_all: false } => (None, false),
-        };
-        let cfg = paired_config(
-            existing.cloned(),
+        Ok(credentials)
+    }
+
+    /// Find a configured device and pair it again. It keeps its key and name.
+    async fn pair_again(
+        &self,
+        ui: &mut SetupUi,
+        cfg: DeviceConfig,
+    ) -> Result<DeviceConfig, SetupError> {
+        let mut found = self
+            .network
+            .find(&cfg)
+            .instrument(setup_span())
+            .await
+            .map_err(|e| discovery_failed(&e))?
+            .ok_or(SetupErrorKind::NotFound)?;
+        // Keep the id from the first pairing.
+        found.id.clone_from(&cfg.pairing_id);
+        found.name.clone_from(&cfg.name);
+        let credentials = self.pair_with(ui, &found).await?;
+        // A device that is gone meanwhile is added again, with its old key and name: the new
+        // pairing is kept. `configure_device` has nothing to keep and fails instead.
+        let cfg = self.store.get(&cfg.key).unwrap_or(cfg);
+        let (global_volume, manual_address) = (cfg.global_volume, cfg.manual_address);
+        checked(paired_config(
+            Some(cfg),
             credentials,
             found,
             global_volume,
             manual_address,
-        );
-        self.save(DeviceChange::Paired { cfg, replace_all }).await
+        ))
     }
 
-    /// Scan the network, then show the options of a configured device and save them.
-    async fn configure(&mut self, cfg: DeviceConfig) -> Result<(), SetupError> {
+    /// Scan the network, then show the options of a configured device.
+    async fn configure_device(
+        &self,
+        ui: &mut SetupUi,
+        cfg: DeviceConfig,
+    ) -> Result<DeviceConfig, SetupError> {
+        let page = Confirmation::new("Searching for Apple TV devices").id("scan");
+        let scan = self.network.scan(None).instrument(setup_span());
         // After a failed scan, the page shows no found device.
-        let mut found = self
-            .net(self.network.scan(None))
+        let mut found = ui
+            .wait_for(page, scan)
             .await?
             .map_err(|e| discovery_failed(&e))
             .unwrap_or_default();
-        let devices = self.host.state().await.devices;
+        let devices = self.store.all();
         // The device itself, and devices that are not configured.
-        found.retain(|f| cfg.matches(f.ids()) || !devices.iter().any(|c| c.matches(f.ids())));
-        let (address, values) = self
-            .ask_valid(pages::configure(&cfg, &found), |values| {
-                Ok((parse_address(values.get("address"))?, values))
-            })
-            .await?;
-        let options = DeviceOptions::read(&values, address);
-        // The device can have changed while the page was shown.
-        let mut cfg = self.device(&cfg.key).await?;
-        configure(&mut cfg, &found, &options, false);
-        self.save(DeviceChange::Configure {
-            cfg,
-            found,
-            options,
-        })
-        .await
-    }
-
-    /// Write the change and use it, on a task of its own, see [`ManagerHost::save_then_apply`].
-    async fn save(&self, change: DeviceChange) -> Result<(), SetupError> {
-        // An abort that came at an earlier await saves nothing. No await comes between this
-        // check and the spawn.
-        or_abort(&self.ctx, async {}).await?;
-        let host = self.host.clone();
-        // The task logs the result: it also ends after an abort.
-        let write = tokio::spawn(async move {
-            match host.save_then_apply(change).await {
-                Ok(()) => {
-                    info!("configuration saved");
-                    Ok(())
-                }
-                Err(SaveError::Write(e)) => {
-                    error!("error writing config.json, nothing changed: {e}");
-                    Err(SetupErrorKind::Other)
-                }
-                Err(SaveError::UnknownDevice) => {
-                    info!("device to save is not configured");
-                    Err(SetupErrorKind::NotFound)
+        found.retain(|f| {
+            cfg.matches_any(f.ids()) || !devices.iter().any(|c| c.matches_any(f.ids()))
+        });
+        let mut values = ui.ask(pages::configure(&cfg, &found)).await?;
+        let address = loop {
+            match parse_address(values.get("address")) {
+                Ok(address) => break address,
+                Err(message) => {
+                    info!("invalid setup input: {message}");
+                    values = ui.ask_again(message).await?;
                 }
             }
-        });
-        or_abort(&self.ctx, write).await?.unwrap_or_else(|e| {
-            error!("saving the configuration failed: {e}");
-            Err(SetupErrorKind::Other)
-        })?;
+        };
+        let options = DeviceOptions::read(&values, address);
+        // The device can have changed while the page was shown.
+        let mut cfg = self.store.get(&cfg.key).ok_or(SetupErrorKind::NotFound)?;
+        configure(&mut cfg, &found, &options);
+        checked(cfg)
+    }
+
+    /// Show the driver settings and use the new values.
+    async fn driver_settings(&self, ui: &mut SetupUi) -> Result<(), SetupError> {
+        let current = self.host.settings();
+        let values = ui.ask(pages::settings(current)).await?;
+        self.host
+            .change_settings(page_settings(&values, current))
+            .await;
         Ok(())
+    }
+}
+
+impl<N: Network> DeviceSetup for AppleTvSetup<N> {
+    type Device = DeviceConfig;
+    type Found = Choice;
+    const SETTINGS_PAGES: &'static [&'static str] = &[DEVICE_PAGE];
+
+    /// Scan the network, or the typed address first. A found Apple TV that is configured has
+    /// the key of its configured device, so that the library leaves it out when the user adds
+    /// a device.
+    async fn discover(&self, search: &Search) -> Result<Vec<Candidate<Choice>>, SetupError> {
+        let address = read_address(search.address())?;
+        info!("discovering Apple TV devices, address: {address:?}");
+        let found = self
+            .network
+            .scan(address)
+            .instrument(setup_span())
+            .await
+            .map_err(|e| discovery_failed(&e))?;
+        let devices = self.store.all();
+        let candidate = |found: Found| {
+            let key = matching_config(devices.iter(), &found)
+                .map_or_else(|| device_key(&found.id), |c| c.key.clone());
+            let label = pages::device_label(&found);
+            let choice = Choice {
+                found,
+                key: key.clone(),
+                typed: address.is_some(),
+            };
+            Candidate::new(key, label, choice)
+        };
+        Ok(found.into_iter().map(candidate).collect())
+    }
+
+    /// Pair the chosen Apple TV. A configured device of the same Apple TV keeps its key, id,
+    /// name and volume option.
+    async fn pair(&self, ui: &mut SetupUi, choice: Choice) -> Result<DeviceConfig, SetupError> {
+        let Choice { found, key, typed } = choice;
+        let credentials = self.pair_with(ui, &found).await?;
+        // The device can have changed while the PIN page was shown.
+        let existing = self.store.get(&key);
+        let global_volume = existing.as_ref().is_none_or(|c| c.global_volume);
+        checked(paired_config(
+            existing,
+            credentials,
+            found,
+            global_volume,
+            typed,
+        ))
+    }
+
+    /// The options of a new Apple TV and the driver settings, after the pairing. A configured
+    /// device has none: the own action [`CONFIGURE_DEVICE`] scans the network first.
+    fn settings_form(&self, page: &str, cfg: &DeviceConfig, ctx: &SettingsContext) -> Option<Form> {
+        (page == DEVICE_PAGE && ctx.is_new()).then(|| pages::device(cfg, self.host.settings()))
+    }
+
+    /// A missing field keeps its value. The driver settings take effect when the setup ends,
+    /// see [`AppleTvFlow`].
+    fn apply_settings(
+        &self,
+        page: &str,
+        cfg: DeviceConfig,
+        input: &InputValues,
+    ) -> impl Future<Output = Result<DeviceConfig, SetupError>> + Send {
+        std::future::ready(if page == DEVICE_PAGE {
+            self.device_page(cfg, input)
+        } else {
+            Ok(cfg)
+        })
+    }
+
+    fn menu_actions(&self) -> Vec<MenuAction> {
+        vec![
+            MenuAction::for_device(CONFIGURE_DEVICE, "Configure"),
+            MenuAction::for_device(PAIR, "Pair a device again"),
+            MenuAction::new(DRIVER_SETTINGS, "Driver settings"),
+        ]
+    }
+
+    async fn action(
+        &self,
+        ui: &mut SetupUi,
+        action: &str,
+        device: Option<DeviceConfig>,
+    ) -> Result<Option<DeviceConfig>, SetupError> {
+        match (action, device) {
+            (CONFIGURE_DEVICE, Some(cfg)) => self.configure_device(ui, cfg).await.map(Some),
+            (PAIR, Some(cfg)) => self.pair_again(ui, cfg).await.map(Some),
+            (DRIVER_SETTINGS, _) => self.driver_settings(ui).await.map(|()| None),
+            _ => Err(SetupError::not_supported()),
+        }
     }
 }
 

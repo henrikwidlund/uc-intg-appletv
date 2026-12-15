@@ -28,10 +28,12 @@ flowchart LR
     lib -- "entity commands, browse" --> cmd
     lib -- "voice sessions" --> vh
     lib -- "setup pages" --> flow
-    flow <--> mgr
+    flow <--> store
+    flow -- "settings" --> mgr
     flow -- "scan" --> disc
     flow -- "pairing" --> ratv
-    mgr <--> store
+    store -- "device changes" --> mgr
+    mgr -- "found values" --> store
     mgr -- "add devices and entities" --> lib
     mgr -- "start" --> lnk
     mgr -- "start, Stop, UpdateConfig,<br/>SiriModeChanged" --> dev
@@ -51,19 +53,25 @@ flowchart LR
 - `ucr-integration` serves the Integration API: the WebSocket connections, the mDNS announcement,
   the Remote sessions with standby and subscriptions, the last attributes of each entity, the setup
   runs and the voice sessions.
-- The device manager (`driver/manager.rs`) is a local task. It loads `config.json`, adds each
-  device with its 26 entities to the library, and starts the device actor and the link of each
-  device. The setup flow reads and changes the devices and settings through it (`ManagerHost`).
-  It saves the configuration that an actor finds on the network (`ConfigChanged`), and gives the
-  entities the new name when the device gets a new name.
+- The device manager (`driver/manager.rs`) is a local task. It adds each device of the
+  `DeviceStore` (`config.json`) with its 26 entities to the library, and starts the device actor
+  and the link of each device. It follows the changes of the store: the setup flow writes the
+  devices to the store, and the manager adds, changes or removes them. The setup flow changes the
+  driver settings through the manager (`ManagerHost`). The manager saves the values that an actor
+  finds on the network (`ConfigChanged`): name, ids and address. It waits for the write, so the
+  store has them before it reads the next change. It stores a value only where the stored device
+  still has the value from before, so a setup change stays. A setup write that has the stored
+  values from before keeps the found values in memory, for example after a failed write. A
+  found value that is stored between the read of a setup and its write is undone until the
+  device finds it again. It gives the entities the new name when the device gets a new name.
 - The link (`driver/link.rs`) connects one actor to its device in the library. It turns the
   `Wanted` value of the library into `Connect` and `Disconnect`, the status of the actor into the
   connection of the device, and the changes of the actor into entity updates. See
   [Connection in the library](#connection-in-the-library) and [State changes](#state-changes).
 - The command handlers (`driver/handlers.rs`) parse each command of the library and send it to
   the actor. The voice handler (`driver/voice.rs`) relays a voice session to Siri in the actor.
-  Both find the current actor of a device through an `ActorAddr`: a restore gives a device a new
-  actor.
+  Both find the current actor of a device through an `ActorAddr`: another pairing id, for
+  example from a restore, gives a device a new actor.
 - The tasks of the driver run on one thread (Tokio `current_thread` and a `LocalSet`). Each device
   actor is a Tokio task on that thread (`device/actor/ctx.rs`). It handles one message, or the
   callback of one ended future or timer or of one stream item, at a time. It schedules them as
@@ -73,10 +81,12 @@ flowchart LR
   to the actor with `DeviceAddr`.
 - Each actor sends its `DeviceEvent`s on the channel of its link, and its `ConfigChanged` on the
   channel of the manager.
-- `config.json` holds the devices and pairing keys, `settings.json` the setup options. A
-  `cache_<device>.json` file per device holds the app list and the audio outputs.
-- `config_store` writes the files on one background thread, so the actors do not wait for the
-  disk. `logging` turns the debug log on and off from the setup. `RUST_LOG` overrides it.
+- `config.json` holds the devices and pairing keys, `settings.json` the driver settings. A
+  `cache_<device>.json` file per device holds the app list and the audio outputs. The library
+  writes each file (`ConfigStore`).
+- `FileStore` in `config_store` writes the settings and the cache files on one task, so the
+  actors do not wait for the disk. `logging` turns the debug log on and off from the setup.
+  `RUST_LOG` overrides it.
 - The artwork listener (`artwork/http.rs`) serves the images that have no URL, on its own port:
   `UC_ARTWORK_PORT`, or else a free port that the system picks at each start. It listens on the
   address of the library: `UC_INTEGRATION_INTERFACE`, or else all IPv4 addresses. It answers only
@@ -93,75 +103,82 @@ the connections. A second signal ends the driver at once.
 
 ## Setup pages
 
-`AppleTvSetup` in `src/setup/mod.rs` shows the pages of `src/setup/pages.rs` one after the other
-on the `SetupContext` of the library. Input that is not valid shows the same page again with an
-error (`ask_valid`).
+The setup runs on `DeviceSetupFlow` of the library. `AppleTvSetup` in `src/setup/mod.rs` gives it
+the Apple TV steps: the search, the pairing with the PIN page, the page with the device options
+and the driver settings, and the own actions of the menu. The library shows the common pages:
+the search page, the choice of the found Apple TV, the menu, the choice of a configured device
+for an action when there is more than one, and the backup page. It removes
+a device, and it stores the devices in the `DeviceStore`. The Remote shows the first page, from
+`resources/driver.json`.
 
 ```mermaid
 stateDiagram-v2
     state "Setup ends: Ok or error" as Done
 
-    [*] --> RestoreChoice: first setup
-    [*] --> ConfigMode: reconfigure
+    [*] --> Search: first setup, new
+    [*] --> Restore: first setup, restore
+    [*] --> Menu: reconfigure
 
-    RestoreChoice --> Restore: restore from backup
-    RestoreChoice --> Discover: continue
+    Menu --> Search: add, reset
+    Menu --> Options: configure_device
+    Menu --> Pin: pair
+    Menu --> Settings: driver_settings
+    Menu --> Backup: backup_restore
+    Menu --> Done: remove
 
-    ConfigMode --> Discover: add, reset
-    ConfigMode --> Configure: configure device
-    ConfigMode --> Pin: pair again
-    ConfigMode --> Backup: backup
-    ConfigMode --> Restore: restore
-    ConfigMode --> Done: settings, remove
-
-    Discover --> ChooseDevice: Apple TVs found
-    Discover --> Done: none found, scan failed
-    ChooseDevice --> Pin: pairing started
-    Pin --> Done: PIN checked, config saved
-    Configure --> Done: config saved
-    Restore --> Done: config saved
+    Search --> Search: invalid address, none found
+    Search --> Choice: Apple TVs found
+    Search --> Pin: one Apple TV at the typed address
+    Search --> Done: scan failed
+    Choice --> Pin: pairing started
+    Pin --> Device: PIN checked
+    Device --> Done: stored
+    Pin --> Done: pair, stored
+    Options --> Done: stored
+    Settings --> Done: saved
+    Restore --> Done: stored
     Backup --> Done
     Done --> [*]
 ```
 
-- The PIN page is shown only when pairing could start. A pairing error ends the setup with an error.
-- "Pair again" first scans for the configured device. If it is not found, the setup ends with
-  an error.
-- Every page that changes devices writes `config.json` first. If the write fails, nothing
-  changes and the setup ends with an error.
-- A first setup through discovery and `reset` replace all devices, but only when an Apple TV
-  is paired. Restore always replaces the configured devices with the ones of the backup.
-- The library runs one setup at a time. Another Remote gets an error while a setup runs. The
-  library aborts the setup when its Remote sends `abort_driver_setup` or disconnects, and when the
-  setup takes longer than `UC_SETUP_TIMEOUT` (no limit by default, `0` turns it off). An abort
-  drops a running scan or pairing (`or_abort`).
-- The first page of a first setup and the `ConfigMode` page (`config_mode`) also set the debug log
-  and the Siri mode. They are saved in `settings.json` at once. A new Siri mode goes to each actor
-  (`SiriModeChanged`).
+- The first page is in `resources/driver.json`. Its `setup_mode` choice starts a restore
+  instead of a search.
+- The PIN page is shown only when pairing could start. A pairing error ends the setup with an
+  error. The driver refuses an empty PIN or one with a non-digit and shows the page again.
+- The own action `pair` first searches for the configured device (`Network::find`). If it is
+  not found, the setup ends with an error.
+- The device page (`device`) follows the PIN of a new device. It has the address, the
+  `global_volume` option, the debug log and the Siri mode. The settings take effect and are
+  saved in `settings.json` when the setup ends without an error (`AppleTvFlow`). A new Siri
+  mode goes to each actor (`SiriModeChanged`).
+- `configure_device` searches the network and shows the options page: an Apple TV on the
+  network to link the device to (its ids), an optional IP address and the `global_volume` option.
+  The list hides the Apple TVs of other configured devices.
+- The own actions `pair` and `configure_device` read the device from the store again right
+  before they store it, and change only what the user changed. The device page keeps a name
+  that the device found while it was shown. Values that an actor found during the setup stay.
+  A value that an actor stores in the short time between that read and the store is undone
+  until the actor finds it again.
+- The library runs one setup at a time, and aborts the setup when its Remote sends
+  `abort_driver_setup` or disconnects, and when the setup takes longer than `UC_SETUP_TIMEOUT`
+  (no limit by default, `0` turns it off). An abort drops a running scan or pairing. Nothing is
+  stored before the last page.
 - Discovery (`discovery::scan_apple_tvs`) is a multicast mDNS scan of 3 s. With an IP address,
   that host is asked first. If it does not answer, the multicast scan keeps only the devices
-  with that address. The list shows the Apple TVs that are not configured. A first setup
-  and `reset` show all.
-- Pairing (`pair`) calls ratv `pair` with the endpoints of the found Apple TV. The Apple TV then
-  shows a PIN with 4 digits. The driver refuses an empty PIN or one with a non-digit and shows
-  the page again. `PinPrompt::finish` sends the PIN to the Apple TV, which checks it. The
-  result of a setup that is aborted before the write is not saved.
-- The `Configure` page links the device to an Apple TV on the network (its ids), and sets an
-  optional IP address and the `global_volume` option.
-- Backup shows the devices as JSON with `version` 1 (`backup_json`). It holds the pairing keys.
-  Restore checks the pasted text strictly (`parse_backup`). Invalid text shows the page again.
-  The text is not logged and not shown in the error.
-- After the write, the device manager changes the devices (`ManagerHost::save_then_apply`). This
-  runs on a task of its own, so the devices in memory match the file, also after an abort during
-  the write. A new device gets a new actor with empty lists. A device that is paired again or
-  configured keeps its actor and gets the changed configuration (`UpdateConfig`). A removed
-  device's actor stops and deletes its cache file, and the device and its entities are removed
-  from the library. Restore removes the devices that are not in the backup and adds the devices
-  that are not configured. A device that stays gets a new actor with empty lists. Its entities
-  keep their state and their subscriptions.
-- Pairing again keeps the key, id and name of the device. A first setup and `reset` keep them
-  for the configured device that matches the paired Apple TV (`matching_config`). The entity ids
-  then stay the same.
+  with that address. Adding a device lists only the Apple TVs that are not configured. A first
+  setup and `reset` list all.
+- A first setup and `reset` replace all devices, but only when an Apple TV is paired. They keep
+  the key, name and volume option of the configured device that matches the paired Apple TV
+  (`matching_config`). The entity ids then stay the same.
+- The backup is the device list of `config.json`. It holds the pairing keys. The library checks
+  the pasted list; each device is checked like a device of `config.json` (`DeviceConfig::check`).
+  Invalid text shows the page again. The text is not logged.
+- After a store change, the manager changes the devices. A new device gets a new actor with
+  empty lists. A device with the same pairing id keeps its actor and its lists and gets the new
+  configuration (`UpdateConfig`). A device with another pairing id gets a new actor with empty
+  lists. A removed device's actor stops and deletes its cache file, and the device and its
+  entities are removed from the library. Entities that stay keep their state and their
+  subscriptions.
 
 ## Device connection
 

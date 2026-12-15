@@ -26,11 +26,11 @@ mod util;
 mod wait_limit_tests;
 
 use crate::artwork::ArtworkStore;
-use crate::config_store::ConfigStore;
+use crate::config_store::FileStore;
 use crate::configuration::Settings;
 use crate::device::DeviceContext;
 use crate::driver::manager::{self, Manager};
-use crate::setup::{AppleTvSetup, Ratv};
+use crate::setup::{AppleTvFlow, Ratv};
 use log::{error, info, warn};
 use startup::{APP_VERSION, built_info};
 use std::io;
@@ -50,7 +50,7 @@ async fn main() -> io::Result<()> {
 #[allow(clippy::future_not_send)]
 async fn run() -> io::Result<()> {
     let settings = Settings::from_env();
-    let loaded = config_store::load_settings(&settings.config_home);
+    let loaded = config_store::load_settings(&settings.config_home).await;
     let driver_settings = loaded.as_ref().copied().unwrap_or_default();
     logging::init(driver_settings.debug_log);
     info!("Starting {} {APP_VERSION}", built_info::PKG_NAME);
@@ -77,14 +77,20 @@ async fn run() -> io::Result<()> {
     let mut signals =
         StopSignals::new().inspect_err(|e| error!("Cannot listen for stop signals: {e}"))?;
 
-    let store = ConfigStore::new(settings.config_home.clone());
+    let devices = config_store::open_devices(&settings.config_home)
+        .await
+        .inspect_err(|e| error!("Cannot read the configured devices: {e}"))
+        .map_err(io::Error::other)?;
+    let store = FileStore::new(settings.config_home.clone());
     let artwork = ArtworkStore::new(settings.config_home.join("artwork"));
 
-    let (host, requests) = manager::host();
+    let (host, requests) = manager::host(driver_settings);
     let network = Ratv {
         client_name: settings.client_name.clone(),
     };
-    let flow = AppleTvSetup::new(host, network);
+    let flow = AppleTvFlow::new(host, network, devices.clone())
+        .inspect_err(|e| error!("Cannot read the setup texts: {e}"))
+        .map_err(io::Error::other)?;
     let integration = Integration::builder(metadata)
         .setup(flow)
         .bind()
@@ -108,14 +114,14 @@ async fn run() -> io::Result<()> {
     let ctx = Arc::new(DeviceContext {
         client_name: settings.client_name,
         artwork_listen: artwork_address,
-        store,
+        store: store.clone(),
         artwork,
         siri_mode: AtomicU8::new(driver_settings.siri_mode as u8),
     });
     let manager = Manager::new(
         integration.handle(),
         ctx,
-        driver_settings,
+        devices,
         Box::new(manager::start_apple_tv),
     )
     .await
@@ -145,6 +151,8 @@ async fn run() -> io::Result<()> {
             Ok(())
         }
     };
+    // The settings and caches that are queued.
+    store.flush().await;
     info!("Stopped");
     result
 }

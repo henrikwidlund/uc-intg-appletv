@@ -5,7 +5,7 @@
 //! between threads. The library needs `Send + Sync + 'static` for handler state. Values that the
 //! handlers and the setup flow already hold, and their futures, are checked by the compiler.
 
-use crate::config_store::ConfigStore;
+use crate::config_store::FileStore;
 use crate::device::DeviceContext;
 use ratv::discovery::Device;
 use std::sync::Arc;
@@ -14,7 +14,7 @@ const fn handler_state<T: Send + Sync + 'static>() {}
 
 const _: () = {
     handler_state::<Arc<DeviceContext>>();
-    handler_state::<ConfigStore>();
+    handler_state::<FileStore>();
     // A found device of a scan.
     handler_state::<Device>();
 };

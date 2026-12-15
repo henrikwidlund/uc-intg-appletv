@@ -65,7 +65,7 @@ pub async fn find(cfg: &DeviceConfig) -> Result<Option<Device>, ratv::Error> {
         if let Some(device) = scan_address(&options, ip)
             .await?
             .into_iter()
-            .find(|d| cfg.matches(d.identifiers()))
+            .find(|d| cfg.matches_any(d.identifiers()))
         {
             debug!("[{}] found at {ip}", cfg.name);
             return Ok(Some(device));
@@ -75,7 +75,7 @@ pub async fn find(cfg: &DeviceConfig) -> Result<Option<Device>, ratv::Error> {
 
     let mut options = ScanOptions::default();
     options.timeout = SCAN_TIMEOUT;
-    let found = |d: &Device| cfg.matches(d.identifiers());
+    let found = |d: &Device| cfg.matches_any(d.identifiers());
     Ok(scan_until(&options, |d| found(d) && has_endpoints(d))
         .await?
         .into_iter()

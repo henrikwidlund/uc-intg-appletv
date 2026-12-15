@@ -4,14 +4,13 @@
 //! Device state: power, now playing, Home Screen, volume, chapters, polls, the AirPlay scan and
 //! the list cache.
 
-use super::{AppleTvActor, Ctx, IntoSpan};
+use super::{AppleTvActor, Ctx, DeviceCache, IntoSpan};
 use crate::device::state::{AccountInfo, AppInfo, Dirty};
 use crate::device::{DeviceStatus, discovery, now};
 use log::{Level, debug, log_enabled, warn};
 use ratv::companion::AttentionState;
 use ratv::mrp::{LanguageOption, NowPlaying, PlaybackState, next_chapter_start, same_rate};
 use ratv::{AppleTv, Protocol};
-use serde::Serialize;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -641,18 +640,11 @@ impl AppleTvActor {
     }
 
     fn save_cache(&self) {
-        #[derive(Serialize)]
-        struct CacheRef<'a> {
-            apps: &'a [AppInfo],
-            airplay_devices: &'a [(String, String)],
-        }
-        let cache = CacheRef {
-            apps: &self.s.apps,
-            airplay_devices: &self.s.airplay_devices,
+        let cache = DeviceCache {
+            apps: self.s.apps.clone(),
+            airplay_devices: self.s.airplay_devices.clone(),
         };
-        if let Err(e) = self.ctx.store.save_cache(&self.key, &cache) {
-            warn!("[{}] cache save failed: {e}", self.cfg.name);
-        }
+        self.ctx.store.save_cache(self.key.clone(), cache);
     }
 }
 

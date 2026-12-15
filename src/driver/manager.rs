@@ -4,15 +4,25 @@
 //! The device manager: the configured Apple TVs, their device actors and their devices in
 //! `ucr-integration`.
 //!
-//! The manager runs as a local task, see [`Manager::run`]. The setup flow reads and changes the
-//! devices and settings through [`ManagerHost`]. The manager also saves the configuration that a
-//! device actor finds on the network ([`ConfigChanged`]).
+//! The manager runs as a local task, see [`Manager::run`]. It follows the [`DeviceStore`]: the
+//! setup flow changes the stored devices, and the manager adds, changes and removes the devices
+//! of the driver to match. It stores the values that a device actor finds on the network
+//! ([`ConfigChanged`]) and waits for the write, so the store has them before the manager reads
+//! the next change. The setup flow reads and changes the driver settings through
+//! [`ManagerHost`].
 //!
-//! Each device has one actor at a time. A restore gives a device a new actor with an empty
-//! cache; its library device, entities and subscriptions stay. The command and voice handlers
-//! find the current actor through an [`ActorAddr`]. Each actor has its own [`DeviceLink`].
+//! Each device has one actor at a time. A device that gets another pairing id gets a new actor
+//! with an empty cache; its library device, entities and subscriptions stay. The command and
+//! voice handlers find the current actor through an [`ActorAddr`]. Each actor has its own
+//! [`DeviceLink`].
+//!
+//! A setup write that has the stored values from before keeps the found values in memory, for
+//! example after a failed write: the manager stores them again. A found value that is stored
+//! between the read of a setup and its write is undone until the device finds it again. After a
+//! failed write, a found value is stored again only with the next setup write or at the next
+//! start.
 
-use crate::config_store::{DeviceConfig, DriverSettings, SaveWait};
+use crate::config_store::{DeviceConfig, DriverSettings};
 use crate::device::{
     ActorStart, AppleTvActor, ConfigChanged, DeviceAddr, DeviceCache, DeviceContext, DeviceEvent,
     DeviceMsg,
@@ -24,14 +34,15 @@ use crate::entities::{
     EntityKind, SelectKind, SensorKind, media_player, remote, select, sensor, voice,
 };
 use crate::logging;
-use crate::setup::{DeviceChange, HostState, SaveError};
+use futures::FutureExt;
 use log::{info, warn};
 use std::collections::HashMap;
-use std::io;
+use std::net::IpAddr;
 use std::sync::Arc;
 use strum::VariantArray;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::AbortHandle;
+use ucr_integration::config::{DeviceChange, DeviceChanges, DeviceStore};
 use ucr_integration::entity::NoCommands;
 use ucr_integration::{DeviceConnection, DeviceHandle, Error, IntegrationHandle, Wanted};
 
@@ -41,6 +52,97 @@ pub type StartActor = Box<dyn Fn(ActorStart) -> DeviceAddr>;
 /// Starts an [`AppleTvActor`].
 pub fn start_apple_tv(start: ActorStart) -> DeviceAddr {
     AppleTvActor::new(start).start()
+}
+
+/// The values of a device that its actor finds on the network.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Learned {
+    name: String,
+    known_ids: Vec<String>,
+    address: Option<IpAddr>,
+}
+
+impl Learned {
+    fn of_owned(cfg: DeviceConfig) -> Self {
+        Self {
+            name: cfg.name,
+            known_ids: cfg.known_ids,
+            address: cfg.address,
+        }
+    }
+
+    fn of(cfg: &DeviceConfig) -> Self {
+        Self {
+            name: cfg.name.clone(),
+            known_ids: cfg.known_ids.clone(),
+            address: cfg.address,
+        }
+    }
+
+    /// Put the values into `cfg`.
+    fn apply(self, cfg: &mut DeviceConfig) {
+        cfg.name = self.name;
+        cfg.known_ids = self.known_ids;
+        cfg.address = self.address;
+    }
+
+    /// Put each value into `cfg` that still has its value of `before`: a change that another
+    /// writer stored meanwhile stays. An address that the user entered stays.
+    fn apply_over(self, before: &Self, cfg: &mut DeviceConfig) {
+        if cfg.name == before.name {
+            cfg.name = self.name;
+        }
+        if cfg.known_ids == before.known_ids {
+            cfg.known_ids = self.known_ids;
+        }
+        if !cfg.manual_address && cfg.address == before.address {
+            cfg.address = self.address;
+        }
+    }
+}
+
+/// Keep the learned values of `memory` in `new` that a setup did not change: those that are
+/// the same in `new` and in `old`, the stored device before the setup. The address only when
+/// it is not entered by the user. Returns `true` if a value was kept.
+fn keep_learned(new: &mut DeviceConfig, old: &DeviceConfig, memory: &DeviceConfig) -> bool {
+    let name = new.name == old.name && new.name != memory.name;
+    if name {
+        new.name.clone_from(&memory.name);
+    }
+    let ids = new.known_ids == old.known_ids && new.known_ids != memory.known_ids;
+    if ids {
+        new.known_ids.clone_from(&memory.known_ids);
+    }
+    let address =
+        !new.manual_address && new.address == old.address && new.address != memory.address;
+    if address {
+        new.address = memory.address;
+    }
+    name || ids || address
+}
+
+/// Returns `true` if `a` and `b` have the same learned values.
+fn same_learned(a: &DeviceConfig, b: &DeviceConfig) -> bool {
+    a.name == b.name && a.known_ids == b.known_ids && a.address == b.address
+}
+
+/// Store the learned values in the device with `key`, if it has the pairing id. A value is
+/// stored only where the device still has its value of `before`. Errors are logged.
+async fn store_learned(
+    store: &DeviceStore<DeviceConfig>,
+    key: &str,
+    pairing_id: &str,
+    before: &Learned,
+    values: Learned,
+) {
+    let update = |cfg: &mut DeviceConfig| {
+        if cfg.pairing_id == pairing_id {
+            values.apply_over(before, cfg);
+        }
+    };
+    if let Err(e) = store.update(key, update).await {
+        warn!("Saving the configuration failed: {e}");
+    }
 }
 
 /// One configured Apple TV.
@@ -81,32 +183,34 @@ impl Device {
 
 /// A request of the setup flow, see [`ManagerHost`].
 enum HostRequest {
-    State(oneshot::Sender<HostState>),
     ChangeSettings(DriverSettings, oneshot::Sender<()>),
-    /// Start the write of the list of the change. Answers the change and the wait for the write.
-    Save(
-        DeviceChange,
-        oneshot::Sender<Result<(DeviceChange, SaveWait), SaveError>>,
-    ),
-    /// Change the devices in memory after the write. Answers `false` when the library stopped
-    /// before the change was done.
-    Apply(DeviceChange, oneshot::Sender<bool>),
+    /// The devices in memory, by key.
+    #[cfg(test)]
+    Devices(oneshot::Sender<Vec<DeviceConfig>>),
 }
 
-/// The handle of the setup flow to the [`Manager`], which keeps the devices and the settings. The
-/// setup flow reads and changes them only through it.
+/// The handle of the setup flow to the [`Manager`], which keeps the settings.
 #[derive(Clone)]
 pub struct ManagerHost {
     requests: mpsc::UnboundedSender<HostRequest>,
+    settings: watch::Receiver<DriverSettings>,
 }
 
 /// The requests of a [`ManagerHost`], for [`Manager::run`].
-pub struct HostRequests(mpsc::UnboundedReceiver<HostRequest>);
+pub struct HostRequests {
+    rx: mpsc::UnboundedReceiver<HostRequest>,
+    settings: watch::Sender<DriverSettings>,
+}
 
-/// A [`ManagerHost`] and the receiver of its requests.
-pub fn host() -> (ManagerHost, HostRequests) {
+/// A [`ManagerHost`] with the loaded `settings`, and the receiver of its requests.
+pub fn host(settings: DriverSettings) -> (ManagerHost, HostRequests) {
     let (requests, rx) = mpsc::unbounded_channel();
-    (ManagerHost { requests }, HostRequests(rx))
+    let (settings, settings_rx) = watch::channel(settings);
+    let host = ManagerHost {
+        requests,
+        settings: settings_rx,
+    };
+    (host, HostRequests { rx, settings })
 }
 
 impl ManagerHost {
@@ -117,10 +221,9 @@ impl ManagerHost {
         answer.await.ok()
     }
 
-    /// The configured devices and the settings. No devices and the default settings when the
-    /// manager has stopped.
-    pub async fn state(&self) -> HostState {
-        self.ask(HostRequest::State).await.unwrap_or_default()
+    /// The settings as they are now.
+    pub fn settings(&self) -> DriverSettings {
+        *self.settings.borrow()
     }
 
     /// Use the new settings and save them. Only a changed value has an effect: a new debug log
@@ -132,36 +235,10 @@ impl ManagerHost {
             .await;
     }
 
-    /// Write the list that [`DeviceChange::saved_list`] gives for the devices in memory, then
-    /// change the devices in memory to match it, and queue one more save of them: a device can
-    /// have queued an older list during the write. On an error nothing changes. A library
-    /// error after the write is only logged, and the devices in memory are then saved as they
-    /// are. When the driver stops, the written list stays for the next start, unless a device
-    /// queued an older list during the write.
-    ///
-    /// The setup flow calls it on a task of its own: it runs to its end also when the setup is
-    /// aborted or the flow is dropped during the write, so that memory and disk stay the same.
-    /// So two calls can run at the same time: the task of an aborted setup can still run when
-    /// the next setup saves. The devices in memory change here, not in the flow: the flow can
-    /// end with the abort before the write ends.
-    ///
-    /// # Errors
-    ///
-    /// [`SaveError::UnknownDevice`] for a change of a device that is not configured, and
-    /// [`SaveError::Write`] for a failed write, or when the driver stopped before the write
-    /// started.
-    pub async fn save_then_apply(&self, change: DeviceChange) -> Result<(), SaveError> {
-        let (change, wait) = self
-            .ask(|reply| HostRequest::Save(change, reply))
-            .await
-            .ok_or_else(|| SaveError::Write(io::Error::other("the driver is stopping")))??;
-        wait.wait().await.map_err(SaveError::Write)?;
-        // The file is written: the change is not lost when the driver stops now.
-        let applied = self.ask(|reply| HostRequest::Apply(change, reply)).await;
-        if applied != Some(true) {
-            info!("the configuration is saved, it applies at the next start");
-        }
-        Ok(())
+    /// The devices in memory, by key. Empty when the manager has stopped.
+    #[cfg(test)]
+    pub(crate) async fn devices(&self) -> Vec<DeviceConfig> {
+        self.ask(HostRequest::Devices).await.unwrap_or_default()
     }
 }
 
@@ -169,18 +246,19 @@ impl ManagerHost {
 pub struct Manager {
     integration: IntegrationHandle,
     ctx: Arc<DeviceContext>,
-    settings: DriverSettings,
     devices: HashMap<Arc<str>, Device>,
+    changes: DeviceChanges<DeviceConfig>,
     start_actor: StartActor,
     configs: mpsc::UnboundedSender<ConfigChanged>,
     configs_rx: mpsc::UnboundedReceiver<ConfigChanged>,
+    store: DeviceStore<DeviceConfig>,
 }
 
 // The manager runs as a local task: `StartActor` is not `Send`.
 #[allow(clippy::future_not_send)]
 impl Manager {
-    /// A manager with the devices of `config.json`, each with its saved cache. `start_actor`
-    /// starts each device actor, see [`start_apple_tv`].
+    /// A manager with the devices of `store`, each with its saved cache. `start_actor` starts
+    /// each device actor, see [`start_apple_tv`].
     ///
     /// # Errors
     ///
@@ -188,38 +266,58 @@ impl Manager {
     pub async fn new(
         integration: IntegrationHandle,
         ctx: Arc<DeviceContext>,
-        settings: DriverSettings,
+        store: DeviceStore<DeviceConfig>,
         start_actor: StartActor,
     ) -> Result<Self, Error> {
         let (configs, configs_rx) = mpsc::unbounded_channel();
-        let devices = ctx.store.load_devices();
+        // The first changes are the stored devices. Later changes, also those while the
+        // devices are added below, come as changes of this list.
+        let mut changes = store.changes();
+        let mut devices = Vec::new();
+        while let Some(Some(DeviceChange::Added(cfg))) = changes.next().now_or_never() {
+            devices.push(cfg);
+        }
         info!("{} configured Apple TV devices", devices.len());
         let mut manager = Self {
             integration,
             ctx,
-            settings,
             devices: HashMap::with_capacity(devices.len()),
+            changes,
             start_actor,
             configs,
             configs_rx,
+            store,
         };
         for cfg in devices {
-            let cache = manager.ctx.store.load_cache(&cfg.key).unwrap_or_default();
+            let cache = manager
+                .ctx
+                .store
+                .load_cache(&cfg.key)
+                .await
+                .unwrap_or_default();
             manager.add(cfg, cache).await?;
         }
         Ok(manager)
     }
 
-    /// Handle the requests of the setup flow and the configurations of the actors. Ends when
-    /// the driver stops.
-    pub async fn run(mut self, mut requests: HostRequests) {
+    /// Follow the stored devices, and handle the requests of the setup flow and the
+    /// configurations of the actors. Ends when the driver stops.
+    pub async fn run(mut self, requests: HostRequests) {
+        let HostRequests {
+            rx: mut requests,
+            settings,
+        } = requests;
         loop {
             let result = tokio::select! {
-                // The configurations that the actors found come before a later request.
+                // The configurations that the actors found come before a later change.
                 biased;
                 Some(changed) = self.configs_rx.recv() => self.config_changed(changed).await,
-                request = requests.0.recv() => match request {
-                    Some(request) => self.request(request).await,
+                Some(change) = self.changes.next() => self.store_changed(change).await,
+                request = requests.recv() => match request {
+                    Some(request) => {
+                        self.request(request, &settings);
+                        Ok(())
+                    }
                     // The setup flow is gone: the driver stops.
                     None => break,
                 },
@@ -230,49 +328,33 @@ impl Manager {
                     info!("device manager stopped: the driver stops");
                     break;
                 }
-                // The devices in memory are saved as they are, see `apply`.
                 Err(e) => warn!("changing the devices failed: {e}"),
             }
         }
     }
 
-    async fn request(&mut self, request: HostRequest) -> Result<(), Error> {
+    fn request(&self, request: HostRequest, settings: &watch::Sender<DriverSettings>) {
         match request {
-            HostRequest::State(reply) => {
-                let _ = reply.send(self.state());
-            }
-            HostRequest::ChangeSettings(settings, reply) => {
-                self.change_settings(settings);
+            HostRequest::ChangeSettings(new, reply) => {
+                self.change_settings(settings, new);
                 let _ = reply.send(());
             }
-            HostRequest::Save(change, reply) => {
-                let _ = reply.send(self.save(change));
+            #[cfg(test)]
+            HostRequest::Devices(reply) => {
+                let mut devices: Vec<DeviceConfig> =
+                    self.devices.values().map(|d| d.cfg.clone()).collect();
+                devices.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+                let _ = reply.send(devices);
             }
-            HostRequest::Apply(change, reply) => {
-                let result = self.apply(change).await;
-                // The setup flow gets the answer also when the library stopped.
-                let _ = reply.send(!matches!(result, Err(Error::Stopped)));
-                result?;
-            }
-        }
-        Ok(())
-    }
-
-    fn state(&self) -> HostState {
-        let mut devices: Vec<DeviceConfig> = self.devices.values().map(|d| d.cfg.clone()).collect();
-        devices.sort_unstable_by(DeviceConfig::cmp_list_order);
-        HostState {
-            devices,
-            settings: self.settings,
         }
     }
 
     /// Use the new settings and save them, see [`ManagerHost::change_settings`].
-    fn change_settings(&mut self, settings: DriverSettings) {
-        if settings == self.settings {
+    fn change_settings(&self, current: &watch::Sender<DriverSettings>, settings: DriverSettings) {
+        let old = current.send_replace(settings);
+        if settings == old {
             return;
         }
-        let old = std::mem::replace(&mut self.settings, settings);
         if old.debug_log != settings.debug_log {
             let on = settings.debug_log;
             logging::set_debug(on);
@@ -290,76 +372,63 @@ impl Manager {
             }
             info!("Siri mode: {}", settings.siri_mode.label());
         }
-        if let Err(e) = self.ctx.store.save_settings(settings) {
-            warn!("Saving the settings failed: {e}");
-        }
+        self.ctx.store.save_settings(settings);
     }
 
-    /// Start the write of the list of `change`, see [`DeviceChange::saved_list`].
-    fn save(&self, change: DeviceChange) -> Result<(DeviceChange, SaveWait), SaveError> {
-        let Some(mut list) = change.saved_list(self.devices.values().map(|d| &d.cfg)) else {
-            return Err(SaveError::UnknownDevice);
-        };
-        let wait = self
-            .ctx
-            .store
-            .save_devices(&mut list)
-            .map_err(SaveError::Write)?;
-        Ok((change, wait))
-    }
-
-    /// Change the devices in memory to match the written list of `change`, then queue one more
-    /// save, unless the driver stops. See [`ManagerHost::save_then_apply`] for why.
-    async fn apply(&mut self, change: DeviceChange) -> Result<(), Error> {
-        let result = self.change_devices(change).await;
-        if !matches!(result, Err(Error::Stopped)) {
-            self.queue_devices();
-        }
-        result
-    }
-
-    /// Change the devices in memory to match the written list of `change`.
-    async fn change_devices(&mut self, change: DeviceChange) -> Result<(), Error> {
+    /// Change the devices of the driver to match a change of the store.
+    async fn store_changed(&mut self, change: DeviceChange<DeviceConfig>) -> Result<(), Error> {
         match change {
-            // The setup flow logs the removal.
-            DeviceChange::Remove { key } => {
-                self.remove(&key).await?;
-            }
-            DeviceChange::Restore(list) => {
-                self.remove_where(|key| !list.iter().any(|c| c.key == key))
-                    .await?;
-                // Removed devices delete their cache files. A kept device gets a new actor with
-                // an empty cache.
-                for cfg in list {
-                    match self.devices.remove(cfg.key.as_str()) {
-                        Some(device) => self.replace(device, cfg).await?,
-                        None => self.add(cfg, DeviceCache::default()).await?,
-                    }
-                }
-            }
-            DeviceChange::Paired { cfg, replace_all } => {
-                if replace_all {
-                    self.remove_where(|key| key != cfg.key).await?;
-                }
-                if let Some(device) = self.devices.get_mut(cfg.key.as_str()) {
-                    let renamed = device.cfg.name != cfg.name;
-                    device.update_config(cfg);
-                    if renamed {
-                        redefine(&device.entities, &device.cfg).await?;
-                    }
+            // A device that the manager has comes again after it was removed meanwhile.
+            DeviceChange::Added(cfg) => {
+                if let Some(device) = self.devices.get(cfg.key.as_str()) {
+                    let old = device.cfg.clone();
+                    self.updated(&old, cfg).await
                 } else {
-                    // A new device starts with empty lists.
-                    self.add(cfg, DeviceCache::default()).await?;
+                    info!("[{}] added", cfg.name);
+                    self.add(cfg, DeviceCache::default()).await
                 }
             }
-            DeviceChange::Configure { ref cfg, .. } => {
-                // The options page never changes the name: no redefine.
-                if let Some(device) = self.devices.get_mut(cfg.key.as_str()) {
-                    let mut new = device.cfg.clone();
-                    change.configure_again(&mut new);
-                    device.update_config(new);
-                }
+            DeviceChange::Updated { old, new } => self.updated(&old, new).await,
+            DeviceChange::Removed(cfg) => {
+                info!("[{}] removed", cfg.name);
+                self.remove(&cfg.key).await
             }
+            // The library may add other kinds of change.
+            _ => Ok(()),
+        }
+    }
+
+    /// A stored device changed from `old` to `new`: by the manager itself, a setup or a
+    /// restore. A new pairing id gives the device a new actor with an empty cache. Else the
+    /// actor gets the new configuration, with the learned values that the change did not
+    /// change, see the module docs.
+    async fn updated(&mut self, old: &DeviceConfig, new: DeviceConfig) -> Result<(), Error> {
+        let key = new.key.clone();
+        let Some(device) = self.devices.get_mut(key.as_str()) else {
+            // An earlier add failed.
+            return self.add(new, DeviceCache::default()).await;
+        };
+        if new == device.cfg {
+            return Ok(());
+        }
+        if new.pairing_id != device.cfg.pairing_id {
+            info!("[{}] paired with another identifier", new.name);
+            let Some(device) = self.devices.remove(key.as_str()) else {
+                return Ok(());
+            };
+            return self.replace(device, new).await;
+        }
+        info!("[{}] configuration changed", new.name);
+        let stored = Learned::of(&new);
+        let mut cfg = new;
+        let kept = keep_learned(&mut cfg, old, &device.cfg);
+        let renamed = device.cfg.name != cfg.name;
+        device.update_config(cfg);
+        if kept {
+            self.store_learned(&key, &stored).await;
+        }
+        if renamed && let Some(device) = self.devices.get(key.as_str()) {
+            redefine(&device.entities, &device.cfg).await?;
         }
         Ok(())
     }
@@ -440,15 +509,6 @@ impl Manager {
         device.handle.remove().await
     }
 
-    /// [`Self::remove`] each device with a key that `remove` gives `true` for.
-    async fn remove_where(&mut self, mut remove: impl FnMut(&str) -> bool) -> Result<(), Error> {
-        let keys: Vec<Arc<str>> = self.devices.keys().filter(|k| remove(k)).cloned().collect();
-        for key in keys {
-            self.remove(&key).await?;
-        }
-        Ok(())
-    }
-
     /// Start an actor that starts with `cache`. Returns its address and the receiver of its
     /// events, for [`spawn_link`].
     fn start(
@@ -469,7 +529,7 @@ impl Manager {
         (addr, events_rx)
     }
 
-    /// Take the values that the device found on the network, and save them.
+    /// Take the values that the device found on the network, and store them.
     async fn config_changed(&mut self, changed: ConfigChanged) -> Result<(), Error> {
         let ConfigChanged { key, cfg, version } = changed;
         // From a removed or replaced actor, or from an actor that did not handle the last
@@ -481,32 +541,37 @@ impl Manager {
         else {
             return Ok(());
         };
-        let own = &mut device.cfg;
-        let address = own.address != cfg.address;
-        let renamed = own.name != cfg.name;
-        if !renamed && own.known_ids == cfg.known_ids && !address {
+        if same_learned(&device.cfg, &cfg) {
             return Ok(());
         }
-        info!("[{}] saving changed configuration", cfg.name);
-        own.name = cfg.name;
-        own.known_ids = cfg.known_ids;
-        own.address = cfg.address;
+        let renamed = device.cfg.name != cfg.name;
+        let before = Learned::of(&device.cfg);
+        let mut learned = device.cfg.clone();
+        Learned::of_owned(cfg).apply(&mut learned);
+        // A device that cannot be read again is not stored.
+        if let Err(e) = learned.check() {
+            warn!("[{}] found values not saved: {e}", device.cfg.name);
+            return Ok(());
+        }
+        info!("[{}] saving changed configuration", learned.name);
+        device.cfg = learned;
         let result = if renamed {
             redefine(&device.entities, &device.cfg).await
         } else {
             Ok(())
         };
-        self.queue_devices();
+        self.store_learned(&key, &before).await;
         result
     }
 
-    /// Queue the save of the configuration of all devices. The device actors share this thread:
-    /// the manager does not wait for the disk. A write error is only logged.
-    fn queue_devices(&self) {
-        let mut devices: Vec<&DeviceConfig> = self.devices.values().map(|d| &d.cfg).collect();
-        if let Err(e) = self.ctx.store.queue_devices(&mut devices) {
-            warn!("Saving the configuration failed: {e}");
-        }
+    /// Store the learned values in memory of the device with `key`, where the stored device
+    /// still has the values of `before`, and wait for the write.
+    async fn store_learned(&self, key: &str, before: &Learned) {
+        let Some(device) = self.devices.get(key) else {
+            return;
+        };
+        let values = Learned::of(&device.cfg);
+        store_learned(&self.store, key, &device.cfg.pairing_id, before, values).await;
     }
 }
 
@@ -596,21 +661,20 @@ async fn redefine(entities: &Entities, cfg: &DeviceConfig) -> Result<(), Error> 
 pub(crate) mod tests {
     use super::*;
     use crate::artwork::ArtworkStore;
-    use crate::config_store::device_key;
-    use crate::config_store::tests::device;
-    use crate::config_store::{ConfigStore, SiriMode, load_settings};
+    use crate::config_store::tests::{device, test_dir};
+    use crate::config_store::{FileStore, SiriMode, device_key, load_settings, open_devices};
     use crate::device::{DeviceStatus, SiriEvent, local, save_cache_now};
     use crate::entities::media_player::PlayerChange;
     use crate::entities::voice::VOICE_SAMPLE_RATE;
     use crate::entities::{Change, entity_name};
     use crate::errors::ServiceError;
-    use crate::setup::{AppleTvSetup, Network, Ratv};
+    use crate::setup::{AppleTvFlow, Network, Ratv};
     use crate::test_support::{TestDriver, WAIT_LIMIT, until, until_async, until_with};
     use serde_json::{Value, json};
     use std::cell::RefCell;
     use std::path::PathBuf;
     use std::rc::Rc;
-    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicU8;
     use ucr_integration_testing::RemoteSimulator;
 
     /// A fake actor that the manager started.
@@ -675,58 +739,46 @@ pub(crate) mod tests {
     }
 
     /// A second device.
-    fn other() -> DeviceConfig {
+    pub(crate) fn other() -> DeviceConfig {
         let id = "11:22:33:44:55:66";
         DeviceConfig {
-            id: id.into(),
+            pairing_id: id.into(),
             key: device_key(id),
             name: "Den".into(),
             ..device()
         }
     }
 
-    /// Counts the requests of the setup flow before the manager gets them, and can hold them, see
-    /// [`forward`].
-    #[derive(Default)]
-    pub(crate) struct Probe {
-        /// The number of [`HostRequest::Save`] requests.
-        pub(crate) saves: AtomicUsize,
-        /// While `true`, a [`HostRequest::State`] request waits, and each request after it waits
-        /// too.
-        pub(crate) hold_state: watch::Sender<bool>,
-        /// The number of [`HostRequest::State`] requests that waited.
-        pub(crate) state_waits: AtomicUsize,
+    /// A third device.
+    fn attic() -> DeviceConfig {
+        let id = "22:33:44:55:66:77";
+        DeviceConfig {
+            pairing_id: id.into(),
+            key: device_key(id),
+            name: "Attic".into(),
+            ..device()
+        }
     }
 
-    /// Sends each request of `from` to the manager behind `to`, and updates `probe`. Ends when
-    /// all senders of `from` are gone, so the manager ends too, or when the manager has stopped.
-    async fn forward(mut from: HostRequests, to: ManagerHost, probe: Arc<Probe>) {
-        while let Some(request) = from.0.recv().await {
-            match request {
-                HostRequest::State(_) if *probe.hold_state.borrow() => {
-                    probe.state_waits.fetch_add(1, Ordering::Relaxed);
-                    let mut hold = probe.hold_state.subscribe();
-                    let _ = hold.wait_for(|on| !on).await;
-                }
-                HostRequest::Save(..) => {
-                    probe.saves.fetch_add(1, Ordering::Relaxed);
-                }
-                _ => {}
-            }
-            if to.requests.send(request).is_err() {
-                break;
-            }
-        }
+    /// [`device`] paired again under another pairing id with the same key.
+    fn repaired() -> DeviceConfig {
+        let cfg = DeviceConfig {
+            pairing_id: "aa:bb:cc:dd:ee:ff".into(),
+            ..device()
+        };
+        assert_eq!(device().key, cfg.key);
+        cfg
     }
 
     /// A driver with a running manager and the setup flow.
     pub(crate) struct Running {
         pub(crate) driver: TestDriver,
-        /// Sends to the manager through [`forward`].
         pub(crate) host: ManagerHost,
-        pub(crate) probe: Arc<Probe>,
         pub(crate) dir: PathBuf,
-        pub(crate) store: ConfigStore,
+        /// The stored devices.
+        pub(crate) devices: DeviceStore<DeviceConfig>,
+        /// The settings and cache files.
+        pub(crate) files: FileStore,
         ctx: Arc<DeviceContext>,
     }
 
@@ -758,45 +810,58 @@ pub(crate) mod tests {
             start: StartActor,
             network: impl Network,
         ) -> Self {
-            let dir =
-                std::env::temp_dir().join(format!("uc-intg-appletv-{name}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).expect("dir");
+            // Boxed: the future is large.
+            Box::pin(Self::start_hooked(
+                name,
+                devices,
+                files,
+                start,
+                network,
+                async |_| {},
+            ))
+            .await
+        }
+
+        /// [`Self::start_with`] that runs `hook` after the manager loaded the devices and
+        /// before it runs.
+        #[allow(clippy::future_not_send)]
+        async fn start_hooked(
+            name: &str,
+            devices: &[&DeviceConfig],
+            files: &[(&str, &str)],
+            start: StartActor,
+            network: impl Network,
+            hook: impl AsyncFnOnce(&DeviceStore<DeviceConfig>),
+        ) -> Self {
+            let dir = test_dir(name);
             for (file, text) in files {
                 std::fs::write(dir.join(file), text).expect("file");
             }
-            let store = ConfigStore::new(&dir);
-            let mut list = devices.to_vec();
-            store
-                .save_devices(&mut list)
-                .expect("save")
-                .wait()
-                .await
-                .expect("write");
+            let list = serde_json::to_vec(devices).expect("json");
+            std::fs::write(dir.join("config.json"), list).expect("config");
+            let store = open_devices(&dir).await.expect("open");
+            let files = FileStore::new(&dir);
             let ctx = Arc::new(DeviceContext {
                 client_name: "test".into(),
                 artwork_listen: ([0, 0, 0, 0], 0).into(),
-                store: store.clone(),
+                store: files.clone(),
                 artwork: ArtworkStore::new(dir.join("artwork")),
                 siri_mode: AtomicU8::new(0),
             });
-            let (host, requests) = host();
-            let (to_manager, manager_requests) = super::host();
-            let flow = AppleTvSetup::new(host.clone(), network);
+            let (host, requests) = host(DriverSettings::default());
+            let flow = AppleTvFlow::new(host.clone(), network, store.clone()).expect("texts");
             let driver = TestDriver::start_with(|builder| builder.setup(flow)).await;
-            let settings = DriverSettings::default();
-            let manager = Manager::new(driver.handle().clone(), ctx.clone(), settings, start)
+            let manager = Manager::new(driver.handle().clone(), ctx.clone(), store.clone(), start)
                 .await
                 .expect("load the devices");
-            tokio::task::spawn_local(manager.run(manager_requests));
-            let probe = Arc::<Probe>::default();
-            tokio::task::spawn_local(forward(requests, to_manager, probe.clone()));
+            hook(&store).await;
+            tokio::task::spawn_local(manager.run(requests));
             Self {
                 driver,
                 host,
-                probe,
                 dir,
-                store,
+                devices: store,
+                files,
                 ctx,
             }
         }
@@ -806,16 +871,14 @@ pub(crate) mod tests {
                 remote.close().await;
             }
             self.driver.stop().await.expect("a clean stop");
+            self.files.flush().await;
             let _ = std::fs::remove_dir_all(&self.dir);
         }
 
-        async fn name(&self, key: &str) -> Option<String> {
-            let state = self.host.state().await;
-            state
-                .devices
-                .into_iter()
-                .find(|d| d.key == key)
-                .map(|d| d.name)
+        /// The device with `key` in memory.
+        pub(crate) async fn device(&self, key: &str) -> Option<DeviceConfig> {
+            let devices = self.host.devices().await;
+            devices.into_iter().find(|d| d.key == key)
         }
     }
 
@@ -849,6 +912,12 @@ pub(crate) mod tests {
             .collect()
     }
 
+    /// The English name of the entity `id`.
+    async fn entity_name_of(remote: &mut RemoteSimulator, id: &str) -> Option<String> {
+        let entities = available(remote).await;
+        entities.into_iter().find(|(e, _)| e == id).map(|e| e.1)
+    }
+
     /// The state of an entity, as `get_entity_states` gives it.
     async fn state(remote: &mut RemoteSimulator, entity_id: &str) -> Value {
         let states = request(remote, "get_entity_states", None).await;
@@ -860,8 +929,8 @@ pub(crate) mod tests {
             .map_or(Value::Null, |s| s["attributes"]["state"].clone())
     }
 
-    /// Each device has its 26 entities. A subscription connects only the device of the
-    /// subscribed entity.
+    /// Each device has its 26 entities, and one actor: the first changes of the store do not
+    /// add the devices again. A subscription connects only the device of the subscribed entity.
     #[tokio::test]
     async fn each_device_has_its_entities() {
         local(async {
@@ -878,24 +947,24 @@ pub(crate) mod tests {
                 }
             }
             subscribe(&mut remote, &[&EntityKind::MediaPlayer.entity_id(&a.key)]).await;
-            // Only the device of the subscribed entity is connected. The list is in name order.
-            assert_eq!(*b.key, *actors.borrow()[0].key);
+            // The list is in the order of the file.
+            assert_eq!(*a.key, *actors.borrow()[0].key);
             until("the connect of the subscribed device", || {
-                actors.borrow_mut()[1].messages() == ["Connect"]
+                actors.borrow_mut()[0].messages() == ["Connect"]
             })
             .await;
-            assert_eq!(Vec::<String>::new(), actors.borrow_mut()[0].messages());
+            assert_eq!(Vec::<String>::new(), actors.borrow_mut()[1].messages());
+            assert_eq!(2, actors.borrow().len());
             running.stop([remote]).await;
         })
         .await;
     }
 
-    /// The cache of each device is loaded at the start. A restore gives a device a new actor
-    /// with an empty cache: the old actor stops and keeps the cache file. The subscriptions stay,
-    /// so the new actor is connected, and its changes reach the Remote. A new name in the backup
-    /// changes the entity names.
+    /// The cache of each device is loaded at the start. A restore with the same pairing id
+    /// keeps the actor and its cache: the actor gets the new configuration. A new name in the
+    /// backup changes the entity names.
     #[tokio::test]
-    async fn startup_loads_the_cache_and_restore_starts_empty() {
+    async fn startup_loads_the_cache_and_a_restore_keeps_the_actor() {
         local(async {
             let (actors, start) = fake_actors();
             let cfg = device();
@@ -915,48 +984,43 @@ pub(crate) mod tests {
                 name: "Bedroom".into(),
                 ..cfg.clone()
             };
-            let restore = DeviceChange::Restore(vec![renamed]);
             running
-                .host
-                .save_then_apply(restore)
+                .devices
+                .replace(vec![renamed])
                 .await
                 .expect("restored");
-            assert_eq!(2, actors.borrow().len());
-            assert_eq!(json!([]), actors.borrow()[1].cache["apps"]);
-            let entities = available(&mut remote).await;
-            let name = entities.iter().find(|(id, _)| *id == player).map(|e| &e.1);
-            assert_eq!(Some(&"Bedroom".to_owned()), name);
-            assert_eq!(vec!["Stop(false)"], actors.borrow_mut()[0].messages());
-            // The link of the old actor has ended.
-            until("the end of the old link", || {
-                actors.borrow()[0].events.is_closed()
-            })
+            until_async(
+                "the new name",
+                async || entity_name_of(&mut remote, &player).await,
+                |name| name.as_deref() == Some("Bedroom"),
+            )
             .await;
-            until("the connect of the new actor", || {
-                actors.borrow_mut()[1].messages() == ["Connect"]
-            })
-            .await;
+            assert_eq!(1, actors.borrow().len());
+            assert_eq!(
+                vec!["UpdateConfig(Bedroom)"],
+                actors.borrow_mut()[0].messages()
+            );
             let changes = vec![Change::MediaPlayer(PlayerChange {
                 update: Some(ucr_integration::entity::MediaPlayerUpdate::new().title("Song")),
                 ..PlayerChange::default()
             })];
-            let events = actors.borrow()[1].events.clone();
+            let events = actors.borrow()[0].events.clone();
             events
                 .send(DeviceEvent::Changes { changes })
                 .expect("the link runs");
             let event = remote.expect_event("entity_change").await.expect("event");
             assert_eq!(player, event["msg_data"]["entity_id"]);
             assert_eq!("Song", event["msg_data"]["attributes"]["media_title"]);
-            assert_eq!(1, running.store.load_devices().len());
             running.stop([remote]).await;
         })
         .await;
     }
 
-    /// A device with a pairing error is shown as unavailable. A restore gives it a new actor:
-    /// it is not unavailable any more, and its commands and voice sessions go to the new actor.
+    /// A device with a pairing error is shown as unavailable. Another pairing id gives it a new
+    /// actor with an empty cache: it is not unavailable any more, and its commands and voice
+    /// sessions go to the new actor.
     #[tokio::test]
-    async fn restored_device_ends_the_error_and_gets_the_commands() {
+    async fn another_pairing_ends_the_error_and_gets_the_commands() {
         local(async {
             let (actors, start) = fake_actors();
             let cfg = device();
@@ -979,13 +1043,19 @@ pub(crate) mod tests {
             )
             .await;
 
-            let restore = DeviceChange::Restore(vec![cfg.clone()]);
             running
-                .host
-                .save_then_apply(restore)
+                .devices
+                .replace(vec![repaired()])
                 .await
                 .expect("restored");
-            assert_ne!("UNAVAILABLE", state(&mut remote, &player).await);
+            until("the new actor", || actors.borrow().len() == 2).await;
+            assert_eq!(json!([]), actors.borrow()[1].cache["apps"]);
+            until_async(
+                "the end of the error",
+                async || state(&mut remote, &player).await,
+                |s| *s != "UNAVAILABLE",
+            )
+            .await;
             let data = json!({ "entity_id": player, "cmd_id": "play_pause" });
             let (_, mut rx) = mpsc::unbounded_channel();
             std::mem::swap(&mut rx, &mut actors.borrow_mut()[1].rx);
@@ -1034,10 +1104,7 @@ pub(crate) mod tests {
             let running = Running::start("remove", &[&cfg], &[], start).await;
             let actor = started.borrow()[0].clone();
             actor.do_send(save_cache_now());
-            let remove = DeviceChange::Remove {
-                key: cfg.key.clone(),
-            };
-            running.host.save_then_apply(remove).await.expect("removed");
+            running.devices.remove(&cfg.key).await.expect("removed");
             let cache = running.dir.join(format!("cache_{}.json", cfg.key));
             until_with(
                 "the stop of the actor",
@@ -1045,34 +1112,37 @@ pub(crate) mod tests {
                 || format!("cache file there: {}", cache.exists()),
             )
             .await;
-            running.store.flush();
+            running.files.flush().await;
             assert!(!cache.exists());
-            assert_eq!(0, running.store.load_devices().len());
             let mut client = running.driver.remote().await;
-            assert_eq!(Vec::<(String, String)>::new(), available(&mut client).await);
+            until_async(
+                "the removal",
+                async || available(&mut client).await.len(),
+                |n| *n == 0,
+            )
+            .await;
             running.stop([client]).await;
         })
         .await;
     }
 
-    /// A restored device keeps its cache file after a save that its old actor had queued: the
-    /// new actor writes the same file.
+    /// A device with another pairing id keeps its cache file after a save that its old actor
+    /// had queued: the new actor writes the same file.
     #[tokio::test]
-    async fn restored_device_keeps_the_cache_after_a_late_save() {
+    async fn another_pairing_keeps_the_cache_after_a_late_save() {
         local(async {
             let (started, start) = real_actors();
             let cfg = device();
             let running = Running::start("restore-cache", &[&cfg], &[], start).await;
             let actor = started.borrow()[0].clone();
             actor.do_send(save_cache_now());
-            let restore = DeviceChange::Restore(vec![cfg.clone()]);
             running
-                .host
-                .save_then_apply(restore)
+                .devices
+                .replace(vec![repaired()])
                 .await
                 .expect("restored");
             until("the stop of the old actor", || !actor.connected()).await;
-            running.store.flush();
+            running.files.flush().await;
             let cache = running.dir.join(format!("cache_{}.json", cfg.key));
             assert!(cache.exists());
             running.stop([]).await;
@@ -1081,7 +1151,8 @@ pub(crate) mod tests {
     }
 
     /// A configuration that the actor found before it handled the last `UpdateConfig`, or that
-    /// an old actor of the device found, is dropped. A new name changes the entity names.
+    /// an old actor of the device found, is dropped. A new name changes the entity names. The
+    /// found values are stored, and their own change of the store changes nothing.
     #[tokio::test]
     async fn config_of_an_old_version_is_dropped() {
         local(async {
@@ -1091,24 +1162,19 @@ pub(crate) mod tests {
             let key = actors.borrow()[0].key.clone();
             let mut paired = cfg.clone();
             paired.name = "Kitchen".into();
-            let change = DeviceChange::Paired {
-                cfg: paired.clone(),
-                replace_all: false,
-            };
-            running.host.save_then_apply(change).await.expect("paired");
-            assert_eq!(
-                vec!["UpdateConfig(Kitchen)"],
-                actors.borrow_mut()[0].messages()
-            );
+            running
+                .devices
+                .add_or_update(paired.clone())
+                .await
+                .expect("paired");
+            until("the new configuration", || {
+                actors.borrow_mut()[0].messages() == ["UpdateConfig(Kitchen)"]
+            })
+            .await;
             let mut remote = running.driver.remote().await;
             let player = EntityKind::MediaPlayer.entity_id(&cfg.key);
-            let name = |entities: &[(String, String)]| {
-                entities
-                    .iter()
-                    .find(|(id, _)| *id == player)
-                    .map(|(_, name)| name.clone())
-            };
-            assert_eq!(Some("Kitchen".into()), name(&available(&mut remote).await));
+            let name = entity_name_of(&mut remote, &player).await;
+            assert_eq!(Some("Kitchen".into()), name);
 
             let found = |name: &str, ids: &[&str]| {
                 let mut found = paired.clone();
@@ -1125,26 +1191,19 @@ pub(crate) mod tests {
                 };
                 configs.send(changed).expect("the manager runs");
             };
-            // The values of the current actor are taken, before the next request.
+            // The values of the current actor are taken.
             send(&key, found("Kitchen", &["marker"]), 1);
-            let state = running.host.state().await;
-            assert_eq!(["marker"], state.devices[0].known_ids.as_slice());
+            let stored = || running.devices.get(&cfg.key).expect("stored");
+            until("the stored ids", || stored().known_ids == ["marker"]).await;
             // Before the actor handled `UpdateConfig`, and from another actor.
             send(&key, found("Old", &["stale"]), 0);
             send(&cfg.key.as_str().into(), found("Other", &["stale"]), 1);
-            // The manager runs on this thread: it reads the queued configurations now.
-            tokio::task::yield_now().await;
-            let state = running.host.state().await;
-            assert_eq!(["marker"], state.devices[0].known_ids.as_slice());
-            assert_eq!("Kitchen", state.devices[0].name);
+            let memory = running.device(&cfg.key).await.expect("device");
+            assert_eq!(["marker"], memory.known_ids.as_slice());
+            assert_eq!("Kitchen", memory.name);
 
             send(&key, found("New", &["marker"]), 1);
-            until_async(
-                "the found name",
-                async || running.name(&cfg.key).await,
-                |name| name.as_deref() == Some("New"),
-            )
-            .await;
+            until("the stored name", || stored().name == "New").await;
             let entities = available(&mut remote).await;
             assert_eq!(EntityKind::all().count(), entities.len());
             for kind in EntityKind::all() {
@@ -1160,22 +1219,44 @@ pub(crate) mod tests {
                 ..found("New", &["marker"])
             };
             send(&key, moved, 1);
-            until_async(
-                "the found address",
-                async || running.host.state().await.devices[0].address,
-                |found| *found == address,
-            )
-            .await;
-            running.store.flush();
-            let saved = &running.store.load_devices()[0];
-            assert_eq!(("New", address), (saved.name.as_str(), saved.address));
+            until("the stored address", || stored().address == address).await;
+            // The own writes of the found values are no new configuration for the actor.
+            let memory = running.device(&cfg.key).await.expect("device");
+            assert_eq!(stored(), memory);
+            assert_eq!(Vec::<String>::new(), actors.borrow_mut()[0].messages());
             running.stop([remote]).await;
         })
         .await;
     }
 
-    /// A first pairing of a new device while a Remote uses all entities adds the device, which
-    /// is connected at once. With `replace_all`, the other devices are removed.
+    /// A found name that cannot be read again is not used.
+    #[tokio::test]
+    async fn found_values_that_fail_the_check_are_dropped() {
+        local(async {
+            let (actors, start) = fake_actors();
+            let cfg = device();
+            let running = Running::start("bad-found", &[&cfg], &[], start).await;
+            let bad = DeviceConfig {
+                name: "a\nb".into(),
+                ..cfg.clone()
+            };
+            let changed = ConfigChanged {
+                key: actors.borrow()[0].key.clone(),
+                cfg: bad,
+                version: 0,
+            };
+            let configs = actors.borrow()[0].configs.clone();
+            configs.send(changed).expect("the manager runs");
+            assert_eq!(Some(cfg.clone()), running.device(&cfg.key).await);
+            running.files.flush().await;
+            assert_eq!(vec![cfg], running.devices.all());
+            running.stop([]).await;
+        })
+        .await;
+    }
+
+    /// A new device of the store while a Remote uses all entities is added and connected at
+    /// once. A restore without a device removes it.
     #[tokio::test]
     async fn a_paired_device_is_added_and_connected() {
         local(async {
@@ -1188,12 +1269,12 @@ pub(crate) mod tests {
                 actors.borrow_mut()[0].messages() == ["Connect"]
             })
             .await;
-            let change = DeviceChange::Paired {
-                cfg: other(),
-                replace_all: true,
-            };
-            running.host.save_then_apply(change).await.expect("paired");
-            assert_eq!(2, actors.borrow().len());
+            running
+                .devices
+                .replace(vec![other()])
+                .await
+                .expect("paired");
+            until("the new actor", || actors.borrow().len() == 2).await;
             until("the connect of the new device", || {
                 actors.borrow_mut()[1].messages() == ["Connect"]
             })
@@ -1201,69 +1282,52 @@ pub(crate) mod tests {
             assert_eq!(vec!["Stop(true)"], actors.borrow_mut()[0].messages());
             let keys: Vec<String> = running
                 .host
-                .state()
+                .devices()
                 .await
-                .devices
                 .into_iter()
                 .map(|d| d.key)
                 .collect();
             assert_eq!(vec![other().key], keys);
 
-            // `replace_all` keeps the paired device.
+            // The same device again: a new configuration of its actor.
             let study = DeviceConfig {
                 name: "Study".into(),
                 ..other()
             };
-            let change = DeviceChange::Paired {
-                cfg: study,
-                replace_all: true,
-            };
-            running.host.save_then_apply(change).await.expect("paired");
+            running.devices.replace(vec![study]).await.expect("paired");
+            until("the new configuration", || {
+                actors.borrow_mut()[1].messages() == ["UpdateConfig(Study)"]
+            })
+            .await;
             assert_eq!(2, actors.borrow().len());
-            assert_eq!(
-                vec!["UpdateConfig(Study)"],
-                actors.borrow_mut()[1].messages()
-            );
-            assert_eq!(Some("Study".into()), running.name(&other().key).await);
             running.stop([remote]).await;
         })
         .await;
     }
 
-    /// A restore without a device removes it: its actor stops and deletes its cache file. A new
-    /// device of the backup is added with an empty cache, also when a cache file of it is there.
-    /// A removal of a device that is not configured changes nothing, and so does a configuration
-    /// from the actor of a removed device.
+    /// A restore without a device removes it: its actor stops and deletes its cache file. A
+    /// kept device keeps its actor. A new device of the backup is added with an empty cache,
+    /// also when a cache file of it is there. A configuration from the actor of a removed device
+    /// changes nothing.
     #[tokio::test]
     async fn restore_removes_the_devices_that_it_does_not_have() {
         local(async {
             let (actors, start) = fake_actors();
-            let (a, b) = (device(), other());
-            let id = "22:33:44:55:66:77";
-            let c = DeviceConfig {
-                id: id.into(),
-                key: device_key(id),
-                name: "Attic".into(),
-                ..device()
-            };
+            let (a, b, c) = (device(), other(), attic());
             let cache = format!("cache_{}.json", c.key);
             let text = r#"{"apps":[{"bundle_id":"com.example.app","name":"Old App"}],"airplay_devices":[]}"#;
             let files = [(cache.as_str(), text)];
             let running = Running::start("restore-less", &[&a, &b], &files, start).await;
-            // The list is in name order.
-            assert_eq!(*a.key, *actors.borrow()[1].key);
-            let restore = DeviceChange::Restore(vec![b.clone(), c.clone()]);
             running
-                .host
-                .save_then_apply(restore)
+                .devices
+                .replace(vec![b.clone(), c.clone()])
                 .await
                 .expect("restored");
-            assert_eq!(vec!["Stop(true)"], actors.borrow_mut()[1].messages());
-            assert_eq!(vec!["Stop(false)"], actors.borrow_mut()[0].messages());
-            // The new actor of the kept device, then the new device.
-            assert_eq!(*b.key, *actors.borrow()[2].key);
-            assert_eq!(*c.key, *actors.borrow()[3].key);
-            assert_eq!(json!([]), actors.borrow()[3].cache["apps"]);
+            until("the new device", || actors.borrow().len() == 3).await;
+            assert_eq!(vec!["Stop(true)"], actors.borrow_mut()[0].messages());
+            assert_eq!(Vec::<String>::new(), actors.borrow_mut()[1].messages());
+            assert_eq!(*c.key, *actors.borrow()[2].key);
+            assert_eq!(json!([]), actors.borrow()[2].cache["apps"]);
             let mut remote = running.driver.remote().await;
             let entities = available(&mut remote).await;
             assert_eq!(2 * EntityKind::all().count(), entities.len());
@@ -1274,37 +1338,30 @@ pub(crate) mod tests {
                 "{entities:?}"
             );
 
-            let gone = DeviceChange::Remove { key: a.key.clone() };
-            let result = running.host.save_then_apply(gone).await;
-            assert!(
-                matches!(result, Err(SaveError::UnknownDevice)),
-                "{result:?}"
-            );
             let changed = ConfigChanged {
-                key: actors.borrow()[1].key.clone(),
+                key: actors.borrow()[0].key.clone(),
                 cfg: a.clone(),
                 version: 0,
             };
-            actors.borrow()[1]
+            actors.borrow()[0]
                 .configs
                 .send(changed)
                 .expect("the manager runs");
             let names: Vec<String> = running
                 .host
-                .state()
+                .devices()
                 .await
-                .devices
                 .into_iter()
                 .map(|d| d.name)
                 .collect();
-            assert_eq!(vec!["Attic", "Den"], names);
+            assert_eq!(vec!["Den", "Attic"], names);
             running.stop([remote]).await;
         })
         .await;
     }
 
-    /// A voice session that runs during a restore stays on the actor that it started on: its
-    /// audio goes to the old actor, not to the new one.
+    /// A voice session that runs while the device gets another pairing stays on the actor that
+    /// it started on: its audio goes to the old actor, not to the new one.
     #[tokio::test]
     async fn a_voice_session_stays_on_its_actor_during_a_restore() {
         local(async {
@@ -1336,12 +1393,12 @@ pub(crate) mod tests {
             let event = remote.expect_event("assistant_event").await.expect("ready");
             assert_eq!("ready", event["msg_data"]["type"], "{event}");
 
-            let restore = DeviceChange::Restore(vec![cfg.clone()]);
             running
-                .host
-                .save_then_apply(restore)
+                .devices
+                .replace(vec![repaired()])
                 .await
                 .expect("restored");
+            until("the new actor", || actors.borrow().len() == 2).await;
             remote
                 .voice_begin(3, 1, VOICE_SAMPLE_RATE, "I16")
                 .await
@@ -1362,77 +1419,36 @@ pub(crate) mod tests {
         .await;
     }
 
-    /// A library call after the stop of the driver ends the manager. A write that was done is
-    /// answered OK and stays: the devices in memory are not saved over it. Then the setup gets an
-    /// empty state, and a save fails.
+    /// A library call after the stop of the driver ends the manager. The store keeps the
+    /// written devices for the next start.
     #[tokio::test]
     async fn the_manager_ends_when_the_driver_stops() {
         local(async {
             let (_actors, start) = fake_actors();
-            let (a, b) = (device(), other());
+            let (a, b, c) = (device(), other(), attic());
             let Running {
                 driver,
                 host,
                 dir,
-                store,
+                devices,
                 ..
             } = Running::start("stopped", &[&a, &b], &[], start).await;
             driver.stop().await.expect("a clean stop");
-            // The removal of `b` from the library fails: the manager ends before it adds `c`.
-            let id = "22:33:44:55:66:77";
-            let c = DeviceConfig {
-                id: id.into(),
-                key: device_key(id),
-                name: "Attic".into(),
-                ..device()
-            };
-            let restore = DeviceChange::Restore(vec![a.clone(), c.clone()]);
-            host.save_then_apply(restore).await.expect("written");
-            let state = host.state().await;
-            assert_eq!(0, state.devices.len());
-            assert_eq!(DriverSettings::default(), state.settings);
-            let paired = DeviceChange::Paired {
-                cfg: b.clone(),
-                replace_all: false,
-            };
-            let result = host.save_then_apply(paired).await;
-            assert!(matches!(result, Err(SaveError::Write(_))), "{result:?}");
-            store.flush();
-            let keys: Vec<String> = store.load_devices().into_iter().map(|d| d.key).collect();
-            assert_eq!(vec![c.key, a.key], keys);
-            let _ = std::fs::remove_dir_all(&dir);
-        })
-        .await;
-    }
-
-    /// A failed write changes no device.
-    #[tokio::test]
-    async fn a_failed_write_changes_nothing() {
-        local(async {
-            let (actors, start) = fake_actors();
-            let cfg = device();
-            let running = Running::start("write-error", &[&cfg], &[], start).await;
-            let file = running.dir.join("config.json");
-            std::fs::remove_file(&file).expect("remove");
-            std::fs::create_dir(&file).expect("dir");
-            let change = DeviceChange::Paired {
-                cfg: other(),
-                replace_all: true,
-            };
-            let result = running.host.save_then_apply(change).await;
-            assert!(matches!(result, Err(SaveError::Write(_))), "{result:?}");
-            assert_eq!(1, actors.borrow().len());
-            assert_eq!(Vec::<String>::new(), actors.borrow_mut()[0].messages());
-            let keys: Vec<String> = running
-                .host
-                .state()
+            // The removal of `b` from the library fails: the manager ends.
+            devices
+                .replace(vec![a.clone(), c.clone()])
                 .await
-                .devices
-                .into_iter()
-                .map(|d| d.key)
-                .collect();
-            assert_eq!(vec![cfg.key], keys);
-            running.stop([]).await;
+                .expect("written");
+            until_async(
+                "the end of the manager",
+                async || host.devices().await.len(),
+                |n| *n == 0,
+            )
+            .await;
+            let reopened = open_devices(&dir).await.expect("open");
+            let keys: Vec<String> = reopened.all().into_iter().map(|d| d.key).collect();
+            assert_eq!(vec![a.key, c.key], keys);
+            let _ = std::fs::remove_dir_all(&dir);
         })
         .await;
     }
@@ -1454,9 +1470,9 @@ pub(crate) mod tests {
                 assert_eq!(vec!["SiriModeChanged"], actor.messages());
             }
             assert_eq!(SiriMode::Mrp, running.ctx.siri_mode());
-            assert_eq!(settings, running.host.state().await.settings);
-            running.store.flush();
-            assert_eq!(settings, load_settings(&running.dir).expect("saved"));
+            assert_eq!(settings, running.host.settings());
+            running.files.flush().await;
+            assert_eq!(settings, load_settings(&running.dir).await.expect("saved"));
 
             // The tests do not set up the log filter: the change is only saved.
             let debug = DriverSettings {
@@ -1467,10 +1483,273 @@ pub(crate) mod tests {
             for actor in actors.borrow_mut().iter_mut() {
                 assert_eq!(Vec::<String>::new(), actor.messages());
             }
-            running.store.flush();
-            assert_eq!(debug, load_settings(&running.dir).expect("saved"));
+            running.files.flush().await;
+            assert_eq!(debug, load_settings(&running.dir).await.expect("saved"));
             running.stop([]).await;
         })
         .await;
+    }
+
+    /// The values that `actor` found, as the actor of version 0 sends them.
+    fn found(actors: &Actors, actor: usize, cfg: DeviceConfig) {
+        let started = &actors.borrow()[actor];
+        let changed = ConfigChanged {
+            key: started.key.clone(),
+            cfg,
+            version: 0,
+        };
+        started.configs.send(changed).expect("the manager runs");
+    }
+
+    /// A setup that writes the device before the found values are stored keeps them. The
+    /// actor gets the setup change with the found name.
+    #[tokio::test]
+    async fn a_setup_write_keeps_the_found_values() {
+        local(async {
+            let (actors, start) = fake_actors();
+            let cfg = device();
+            let running = Running::start("setup-write", &[&cfg], &[], start).await;
+            found(
+                &actors,
+                0,
+                DeviceConfig {
+                    name: "Found".into(),
+                    ..cfg.clone()
+                },
+            );
+            // The write of the setup comes first: it has the values from before.
+            let setup = DeviceConfig {
+                global_volume: false,
+                ..cfg.clone()
+            };
+            running.devices.add_or_update(setup).await.expect("stored");
+            let expected = DeviceConfig {
+                name: "Found".into(),
+                global_volume: false,
+                ..cfg.clone()
+            };
+            let stored = || running.devices.get(&cfg.key).expect("stored");
+            until("the stored values", || stored() == expected).await;
+            assert_eq!(Some(expected), running.device(&cfg.key).await);
+            assert_eq!(
+                vec!["UpdateConfig(Found)"],
+                actors.borrow_mut()[0].messages()
+            );
+            running.stop([]).await;
+        })
+        .await;
+    }
+
+    /// An address that the user enters while the actor finds other values stays, in the store
+    /// and in memory.
+    #[tokio::test]
+    async fn an_entered_address_stays_when_values_are_found() {
+        local(async {
+            let (actors, start) = fake_actors();
+            let cfg = device();
+            let running = Running::start("entered-address", &[&cfg], &[], start).await;
+            let moved = Some(IpAddr::from([192, 0, 2, 50]));
+            let renamed = DeviceConfig {
+                name: "Found".into(),
+                address: moved,
+                ..cfg.clone()
+            };
+            found(&actors, 0, renamed);
+            let typed = Some(IpAddr::from([192, 0, 2, 1]));
+            let enter = |c: &mut DeviceConfig| {
+                c.address = typed;
+                c.manual_address = true;
+            };
+            running
+                .devices
+                .update(&cfg.key, enter)
+                .await
+                .expect("stored");
+            let expected = DeviceConfig {
+                name: "Found".into(),
+                address: typed,
+                manual_address: true,
+                ..cfg.clone()
+            };
+            let stored = || running.devices.get(&cfg.key).expect("stored");
+            until("the stored values", || stored() == expected).await;
+            until_async(
+                "the values in memory",
+                async || running.device(&cfg.key).await,
+                |d| d.as_ref() == Some(&expected),
+            )
+            .await;
+            running.stop([]).await;
+        })
+        .await;
+    }
+
+    /// A device that is removed after the manager loaded the devices and before it runs is
+    /// removed.
+    #[tokio::test]
+    async fn a_device_removed_at_the_start_is_removed() {
+        local(async {
+            let (actors, start) = fake_actors();
+            let (a, b) = (device(), other());
+            let network = Ratv {
+                client_name: "test".into(),
+            };
+            let remove = async |store: &DeviceStore<DeviceConfig>| {
+                store.remove(&b.key).await.expect("removed");
+            };
+            let name = "manager-removed-early";
+            let running = Running::start_hooked(name, &[&a, &b], &[], start, network, remove).await;
+            until_async(
+                "the removal",
+                async || running.host.devices().await.len(),
+                |n| *n == 1,
+            )
+            .await;
+            assert_eq!(Some(a.clone()), running.device(&a.key).await);
+            assert_eq!(vec!["Stop(true)"], actors.borrow_mut()[1].messages());
+            running.stop([]).await;
+        })
+        .await;
+    }
+
+    /// Found values that come one after the other are stored, the last ones stay.
+    #[tokio::test]
+    async fn the_last_found_values_are_stored() {
+        local(async {
+            let (actors, start) = fake_actors();
+            let cfg = device();
+            let running = Running::start("found-twice", &[&cfg], &[], start).await;
+            let renamed = |name: &str| DeviceConfig {
+                name: name.into(),
+                ..cfg.clone()
+            };
+            found(&actors, 0, renamed("First"));
+            found(&actors, 0, renamed("Second"));
+            tokio::task::yield_now().await;
+            found(&actors, 0, renamed("Third"));
+            let stored = || running.devices.get(&cfg.key).expect("stored");
+            until("the last name", || stored().name == "Third").await;
+            running.files.flush().await;
+            assert_eq!(renamed("Third"), stored());
+            assert_eq!(Some(renamed("Third")), running.device(&cfg.key).await);
+            assert_eq!(Vec::<String>::new(), actors.borrow_mut()[0].messages());
+            running.stop([]).await;
+        })
+        .await;
+    }
+
+    /// Values that an actor finds before the manager handled the first changes of the store
+    /// stay.
+    #[tokio::test]
+    async fn values_found_at_the_start_stay() {
+        local(async {
+            let (actors, start) = fake_actors();
+            let cfg = device();
+            let running = Running::start("found-early", &[&cfg], &[], start).await;
+            // The manager task has not run yet.
+            let early = DeviceConfig {
+                name: "Found".into(),
+                ..cfg.clone()
+            };
+            found(&actors, 0, early.clone());
+            let stored = || running.devices.get(&cfg.key).expect("stored");
+            until("the stored name", || stored() == early).await;
+            // Time for a write of the old values that must not come.
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            assert_eq!(early, stored());
+            assert_eq!(Some(early), running.device(&cfg.key).await);
+            running.stop([]).await;
+        })
+        .await;
+    }
+
+    /// A setup write that has the learned values of the stored device before it keeps the
+    /// newer values in memory. A value that the setup changed is taken. An address that the
+    /// user entered is always taken.
+    #[test]
+    fn a_setup_keeps_the_newer_learned_values() {
+        let old = device();
+        let memory = DeviceConfig {
+            name: "Found".into(),
+            known_ids: vec!["found".into()],
+            address: Some("192.0.2.9".parse().expect("ip")),
+            ..old.clone()
+        };
+        // The setup changed only the volume option.
+        let mut new = DeviceConfig {
+            global_volume: false,
+            ..old.clone()
+        };
+        assert!(keep_learned(&mut new, &old, &memory));
+        assert_eq!(
+            DeviceConfig {
+                global_volume: false,
+                ..memory.clone()
+            },
+            new
+        );
+        // The setup linked other ids and entered an address.
+        let entered = Some("192.0.2.1".parse().expect("ip"));
+        let mut new = DeviceConfig {
+            known_ids: vec!["linked".into()],
+            address: entered,
+            manual_address: true,
+            ..old.clone()
+        };
+        assert!(keep_learned(&mut new, &old, &memory));
+        assert_eq!("Found", new.name);
+        assert_eq!(["linked"], new.known_ids.as_slice());
+        assert_eq!(entered, new.address);
+        // The same address as before, but entered: taken.
+        let mut new = DeviceConfig {
+            manual_address: true,
+            ..old.clone()
+        };
+        keep_learned(&mut new, &old, &memory);
+        assert_eq!(old.address, new.address);
+        // Nothing learned: nothing kept.
+        let mut new = old.clone();
+        assert!(!keep_learned(&mut new, &old, &old));
+        assert_eq!(old, new);
+    }
+
+    /// Learned values go only to a device with the same pairing id, and only where the device
+    /// has the values from before.
+    #[tokio::test]
+    async fn learned_values_go_to_a_device_with_the_same_pairing_id() {
+        let dir = test_dir("learned");
+        let store = open_devices(&dir).await.expect("open");
+        store.replace(vec![device(), other()]).await.expect("add");
+        let named = |cfg: &DeviceConfig, name: &str| Learned {
+            name: name.into(),
+            ..Learned::of(cfg)
+        };
+        let (a, b) = (device(), other());
+        let before = Learned::of(&a);
+        store_learned(&store, &a.key, &a.pairing_id, &before, named(&a, "Found")).await;
+        let before = Learned::of(&b);
+        store_learned(&store, &b.key, "another id", &before, named(&b, "Wrong")).await;
+        let stored: Vec<String> = store.all().into_iter().map(|d| d.name).collect();
+        assert_eq!(vec!["Found", "Den"], stored);
+        // A value that changed since `before` stays.
+        let old = Learned::of(&store.get(&a.key).expect("stored"));
+        store
+            .update(&a.key, |c| c.name = "Setup".into())
+            .await
+            .expect("stored");
+        let found = Learned {
+            name: "Late".into(),
+            known_ids: vec!["late".into()],
+            ..Learned::of(&a)
+        };
+        store_learned(&store, &a.key, &a.pairing_id, &old, found).await;
+        let stored = store.get(&a.key).expect("stored");
+        assert_eq!("Setup", stored.name);
+        assert_eq!(["late"], stored.known_ids.as_slice());
+        fs_cleanup(&dir);
+    }
+
+    fn fs_cleanup(dir: &std::path::Path) {
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

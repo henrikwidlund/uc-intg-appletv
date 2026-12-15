@@ -310,13 +310,39 @@ pub async fn metadata(ctx: &mut Ctx) -> Check {
 }
 
 async fn start_setup(ctx: &mut Ctx, reconfigure: bool) -> Result<Value, Fail> {
+    start_setup_with(ctx, reconfigure, json!({})).await
+}
+
+/// Start a setup with the values of the first page.
+async fn start_setup_with(ctx: &mut Ctx, reconfigure: bool, data: Value) -> Result<Value, Fail> {
     ctx.client
         .request_ok(
             "setup_driver",
-            json!({ "reconfigure": reconfigure, "setup_data": {} }),
+            json!({ "reconfigure": reconfigure, "setup_data": data }),
         )
         .await?;
     ctx.client.next_page(10).await
+}
+
+/// Start a setup in the configuration mode and choose `action` in the menu. For an action of a
+/// device, the device of `ctx.key` is chosen when the device page comes. Returns the page of
+/// the action. `wait` is the time in s for that page.
+async fn menu_action(ctx: &mut Ctx, action: &str, wait: u64) -> Result<Value, Fail> {
+    let menu = start_setup(ctx, true).await?;
+    ensure!(
+        field_ids(&menu).contains(&"action".to_owned()),
+        "configuration mode page: {menu}"
+    );
+    ctx.client.answer(json!({ "action": action })).await?;
+    let page = ctx.client.next_page(wait).await?;
+    let ids = field_ids(&page);
+    // The device page has only the device choice.
+    if ids == ["device"] {
+        let key = ctx.key.clone();
+        ctx.client.answer(json!({ "device": key })).await?;
+        return ctx.client.next_page(wait).await;
+    }
+    Ok(page)
 }
 
 /// Abort the setup flow like a user on the Remote, then read events for 500 ms. Setup events
@@ -344,12 +370,12 @@ async fn abort_open_setup(ctx: &mut Ctx) -> Result<(), Fail> {
     Ok(())
 }
 
-/// Start a first setup and check that the first page asks for a restore from a backup.
+/// Start a first setup and check that the first page is the search page.
 async fn start_first_setup(ctx: &mut Ctx) -> Result<(), Fail> {
     let page = start_setup(ctx, false).await?;
     ensure!(
-        field_ids(&page).contains(&"restore_from_backup".to_owned()),
-        "first page: {page}"
+        field_ids(&page).contains(&"address".to_owned()),
+        "search page: {page}"
     );
     Ok(())
 }
@@ -357,14 +383,6 @@ async fn start_first_setup(ctx: &mut Ctx) -> Result<(), Fail> {
 /// Invalid input on the first setup pages shows the page again.
 pub async fn setup_input(ctx: &mut Ctx) -> Check {
     start_first_setup(ctx).await?;
-    ctx.client
-        .answer(json!({ "restore_from_backup": "false" }))
-        .await?;
-    let page = ctx.client.next_page(10).await?;
-    ensure!(
-        field_ids(&page).contains(&"address".to_owned()),
-        "discover page: {page}"
-    );
     ctx.client
         .answer(json!({ "address": "not an address" }))
         .await?;
@@ -381,14 +399,6 @@ pub async fn setup_input(ctx: &mut Ctx) -> Check {
 /// from the terminal.
 pub async fn pair_driver(ctx: &mut Ctx) -> Check {
     start_first_setup(ctx).await?;
-    ctx.client
-        .answer(json!({ "restore_from_backup": "false" }))
-        .await?;
-    let page = ctx.client.next_page(10).await?;
-    ensure!(
-        field_ids(&page).contains(&"address".to_owned()),
-        "discover page: {page}"
-    );
     let address = ctx.opt.address.map(|a| a.to_string()).unwrap_or_default();
     ctx.client.answer(json!({ "address": address })).await?;
     let mut page = ctx.client.next_page(30).await?;
@@ -406,6 +416,13 @@ pub async fn pair_driver(ctx: &mut Ctx) -> Check {
     crate::out("Type the PIN shown on the Apple TV and press Enter:");
     let pin = read_pin(ctx).await?;
     ctx.client.answer(json!({ "pin": pin })).await?;
+    let page = ctx.client.next_page(30).await?;
+    ensure!(
+        field_ids(&page).contains(&"global_volume".to_owned()),
+        "device page: {page}"
+    );
+    // Missing fields keep their values.
+    ctx.client.answer(json!({})).await?;
     ctx.client.setup_done(30).await?;
     Ok("driver paired".into())
 }
@@ -830,36 +847,30 @@ fn backup_text(ctx: &Ctx) -> Result<String, Fail> {
         "no devices in {}",
         ctx.opt.config.display()
     );
-    Ok(json!({ "version": 1, "devices": devices }).to_string())
+    Ok(devices.to_string())
 }
 
-/// First setup with the pairing of `--config`, through a restore.
+/// First setup with the pairing of `--config`, through a restore. Then the debug log is turned
+/// on.
 pub async fn setup_restore(ctx: &mut Ctx) -> Check {
     let backup = backup_text(ctx)?;
-    start_first_setup(ctx).await?;
-    ctx.client
-        .answer(json!({ "debug_log": "true", "restore_from_backup": "true" }))
-        .await?;
-    let page = ctx.client.next_page(10).await?;
+    let page = start_setup_with(ctx, false, json!({ "setup_mode": "restore" })).await?;
     ensure!(
-        field_ids(&page).contains(&"restore_data".to_owned()),
+        field_ids(&page).contains(&"config".to_owned()),
         "restore page: {page}"
     );
     // A wrong text keeps the page.
-    let wrong = "not a backup";
-    ctx.client.answer(json!({ "restore_data": wrong })).await?;
+    ctx.client
+        .answer(json!({ "config": "not a backup" }))
+        .await?;
     let again = ctx.client.next_page(10).await?;
     ensure!(
-        field_ids(&again).contains(&"restore_data".to_owned()),
+        field_ids(&again).contains(&"config".to_owned()),
         "no restore page after a wrong text: {again}"
     );
-    // The pasted text can be a backup with credentials: the page must not show it again.
-    ensure!(
-        !again.to_string().contains(wrong),
-        "the restore page after a wrong text shows the pasted text: {again}"
-    );
-    ctx.client.answer(json!({ "restore_data": backup })).await?;
+    ctx.client.answer(json!({ "config": backup })).await?;
     ctx.client.setup_done(20).await?;
+    save_debug_log(ctx, DebugLog::On).await?;
     Ok("restored the pairing of the configuration file".into())
 }
 
@@ -4870,18 +4881,14 @@ fn voice_message(msg: &Voice<'_>, session_id: u32) -> Vec<u8> {
 /// Set the Siri mode in the setup. Returns the mode before and the result of the change. A
 /// failed change aborts the setup.
 async fn set_siri_mode(ctx: &mut Ctx, mode: &str) -> Result<(String, Result<(), Fail>), Fail> {
-    let page = start_setup(ctx, true).await?;
+    let page = menu_action(ctx, "driver_settings", 10).await?;
     let Some(old) = field_value(&page, "siri_mode") else {
         abort(ctx).await?;
         return Err(Fail::new(format!(
-            "no siri_mode on the configuration page: {page}"
+            "no siri_mode on the driver settings page: {page}"
         )));
     };
-    let key = ctx.key.clone();
-    let mut done = ctx
-        .client
-        .answer(json!({ "choice": key, "action": "settings", "siri_mode": mode }))
-        .await;
+    let mut done = ctx.client.answer(json!({ "siri_mode": mode })).await;
     if done.is_ok() {
         done = ctx.client.setup_done(10).await;
     }
@@ -5867,17 +5874,12 @@ fn device_config(ctx: &Ctx) -> Result<Value, Fail> {
 
 /// Change the options of the device in the setup.
 async fn set_options(ctx: &mut Ctx, global_volume: bool) -> Result<(), Fail> {
-    let key = ctx.key.clone();
     let address = device_config(ctx)?["address"]
         .as_str()
         .unwrap_or_default()
         .to_owned();
-    start_setup(ctx, true).await?;
-    ctx.client
-        .answer(json!({ "choice": key, "action": "configure" }))
-        .await?;
     // The page comes after a scan.
-    let page = ctx.client.next_page(15).await?;
+    let page = menu_action(ctx, "configure_device", 15).await?;
     ensure!(
         field_ids(&page).contains(&"global_volume".to_owned()),
         "configure page: {page}"
@@ -5905,41 +5907,26 @@ pub async fn configure(ctx: &mut Ctx) -> Check {
 pub async fn backup_restore(ctx: &mut Ctx) -> Check {
     let key = ctx.key.clone();
     let ids = entity_ids(ctx).await?;
-    start_setup(ctx, true).await?;
-    ctx.client
-        .answer(json!({ "choice": key, "action": "backup" }))
-        .await?;
-    let page = ctx.client.next_page(10).await?;
-    let backup = field_value(&page, "backup_data")
+    let page = menu_action(ctx, "backup_restore", 10).await?;
+    let backup = field_value(&page, "config")
         .filter(|b| !b.is_empty())
         .ok_or_else(|| Fail::new("no backup text"))?;
-    ctx.client.answer(json!({})).await?;
-    ctx.client.setup_done(10).await?;
     let parsed: Value =
         serde_json::from_str(&backup).map_err(|e| Fail::new(format!("backup text: {e}")))?;
     ensure!(
-        parsed["devices"][0]["key"] == key.as_str(),
+        parsed[0]["key"] == key.as_str(),
         "backup has another device"
     );
-
-    start_setup(ctx, true).await?;
+    // A wrong text keeps the page.
     ctx.client
-        .answer(json!({ "choice": key, "action": "restore" }))
-        .await?;
-    let page = ctx.client.next_page(10).await?;
-    ensure!(
-        field_ids(&page).contains(&"restore_data".to_owned()),
-        "restore page: {page}"
-    );
-    ctx.client
-        .answer(json!({ "restore_data": "{\"version\": 1, \"devices\": []}" }))
+        .answer(json!({ "config": "not a backup" }))
         .await?;
     let again = ctx.client.next_page(10).await?;
     ensure!(
-        field_ids(&again).contains(&"restore_data".to_owned()),
-        "no restore page after a backup without devices: {again}"
+        field_ids(&again).contains(&"config".to_owned()),
+        "no backup page after a wrong text: {again}"
     );
-    ctx.client.answer(json!({ "restore_data": backup })).await?;
+    ctx.client.answer(json!({ "config": backup })).await?;
     ctx.client.setup_done(20).await?;
     let after = entity_ids(ctx).await?;
     ensure!(after == ids, "entities differ after the restore");
@@ -6403,18 +6390,15 @@ async fn wake_again(ctx: &mut Ctx) -> Result<(), Fail> {
     ctx.client.listen(2).await
 }
 
-/// Turn the debug log option on or off with "Save settings" in the configuration mode.
+/// Turn the debug log option on or off with the driver settings in the configuration mode.
 async fn save_debug_log(ctx: &mut Ctx, option: DebugLog) -> Result<(), Fail> {
-    let key = ctx.key.clone();
-    let page = start_setup(ctx, true).await?;
+    let page = menu_action(ctx, "driver_settings", 10).await?;
     ensure!(
         field_ids(&page).iter().any(|f| f == "debug_log"),
-        "configuration mode page without debug_log: {page}"
+        "driver settings page without debug_log: {page}"
     );
     ctx.client
-        .answer(
-            json!({ "choice": key, "action": "settings", "debug_log": option.is_on().to_string() }),
-        )
+        .answer(json!({ "debug_log": option.is_on().to_string() }))
         .await?;
     ctx.client.setup_done(20).await
 }

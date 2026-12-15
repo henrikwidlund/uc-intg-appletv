@@ -31,6 +31,31 @@
             }
           }
         }
+      },
+      {
+        "id": "setup_mode",
+        "label": {
+          "en": "Setup"
+        },
+        "field": {
+          "dropdown": {
+            "value": "new",
+            "items": [
+              {
+                "id": "new",
+                "label": {
+                  "en": "Set up a new device"
+                }
+              },
+              {
+                "id": "restore",
+                "label": {
+                  "en": "Restore a backup"
+                }
+              }
+            ]
+          }
+        }
       }
     ]
   },

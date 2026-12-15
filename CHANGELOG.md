@@ -33,6 +33,17 @@ their notes only on GitHub.
 - The driver does not start when `UC_INTEGRATION_INTERFACE`, `UC_INTEGRATION_HTTP_PORT`,
   `UC_ARTWORK_PORT` or `UC_SETUP_TIMEOUT` has a value that cannot be used.
   `UC_INTEGRATION_INTERFACE` must be an IP address.
+- The setup uses the common pages of the integration library. They are translated; the Apple TV
+  pages are in English.
+- The driver settings have their own entry in the setup menu. The options of a new Apple TV and
+  the driver settings are on the page after the PIN.
+- When the search finds nothing, the search page is shown again.
+- Backup and restore are on one page, in a new format. A backup of an earlier version cannot be
+  restored: make a new backup after the update. A restored empty list removes all devices.
+- A backup can be restored from the first page of a new setup.
+- The devices are listed in the order in which they were added.
+- A configuration file with a device that is not valid is moved aside, and the driver starts
+  without devices.
 
 ### Fixed
 

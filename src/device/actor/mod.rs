@@ -721,7 +721,7 @@ impl AppleTvActor {
         // Messages and spawned futures do not run after this, so no save can follow the delete in
         // the write queue.
         if self.remove_cache {
-            self.ctx.store.remove_cache(&self.key);
+            self.ctx.store.remove_cache(self.key.clone());
         }
     }
 }

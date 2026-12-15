@@ -113,7 +113,7 @@ Some checks in detail:
   show the media player as available and agree with the second connection if there is one. A
   failed or partial connect logs at WARN.
 - `debug_log` starts the driver without `RUST_LOG` and turns the _Debug log_ setup option on and
-  off with _Save settings_. It checks that driver and ratv debug lines start and stop. Then it
+  off with _Driver settings_. It checks that driver and ratv debug lines start and stop. Then it
   starts the driver with the option on. At the end it sets `settings.json` back, also after a
   failure, and starts the driver with `RUST_LOG` again.
 - `unlisted` needs an app that lists commands, but not shuffle or not repeat. The Apple TV app on

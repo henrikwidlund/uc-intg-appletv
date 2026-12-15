@@ -14,7 +14,7 @@ pub(crate) use actor::tests::{TestFn, connecting_actor, local, save_cache_now, w
 pub use actor::{AppleTvActor, DeviceCache};
 
 use crate::artwork::ArtworkStore;
-use crate::config_store::{ConfigStore, DeviceConfig, SiriMode};
+use crate::config_store::{DeviceConfig, FileStore, SiriMode};
 use crate::entities::remote::RemoteRun;
 use crate::entities::{Change, EntityKind};
 use crate::errors::ServiceError;
@@ -34,7 +34,8 @@ pub struct DeviceContext {
     /// The bound address of the artwork listener. `0.0.0.0` listens on all IPv4 addresses, `::`
     /// also on IPv6.
     pub artwork_listen: SocketAddr,
-    pub store: ConfigStore,
+    /// The settings and cache files.
+    pub store: FileStore,
     pub artwork: ArtworkStore,
     /// [`SiriMode`] as `u8`. The setup can change it.
     pub siri_mode: AtomicU8,
@@ -57,7 +58,7 @@ pub const fn pairing_not_valid(e: &ratv::Error) -> bool {
 }
 
 /// Text of the error for a request to a device actor that has stopped: the device was removed,
-/// or it got a new actor at a restore of a backup.
+/// or it got a new actor with another pairing id.
 pub const DEVICE_STOPPED: &str = "The Apple TV was removed or changed.";
 
 /// Current time in MRP time, for playback positions.

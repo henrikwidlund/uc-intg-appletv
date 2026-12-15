@@ -22,7 +22,8 @@ use ucr_integration::entity::{
 use ucr_integration::media::{BrowseRequest, BrowseResult, MediaBrowser};
 
 /// The address of the device actor of one Apple TV. The device manager gives the device a new
-/// actor at a restore of a backup, and the handlers then send to the new one.
+/// actor when it gets another pairing id, for example from a restore of a backup, and the
+/// handlers then send to the new one.
 #[derive(Clone)]
 pub struct ActorAddr(watch::Receiver<DeviceAddr>);
 

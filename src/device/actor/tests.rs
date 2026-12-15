@@ -6,7 +6,7 @@
 use super::ctx::tests::ready_rx;
 use super::*;
 use crate::artwork::ArtworkStore;
-use crate::config_store::ConfigStore;
+use crate::config_store::FileStore;
 use crate::device::{Command, Request, SiriEvent};
 use crate::test_support::{WAIT_LIMIT, until, until_async_within};
 use ratv::mrp::PlaybackState;
@@ -310,7 +310,7 @@ fn new_actor(
             artwork_address.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
             0,
         ),
-        store: ConfigStore::new(&dir),
+        store: FileStore::new(&dir),
         artwork: ArtworkStore::new(dir.join("artwork")),
         siri_mode: AtomicU8::new(0),
     });

@@ -1,0 +1,9 @@
+{
+  "setup": {
+    "devices": {
+      "address": {
+        "note": "Leave the address empty to search the network.\n\nThe search finds Apple TV devices on the same network as this integration (the Remote, or the computer it runs on), or through an mDNS reflector. Enter the IP address of an Apple TV on another network."
+      }
+    }
+  }
+}
