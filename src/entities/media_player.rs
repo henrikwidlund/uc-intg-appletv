@@ -481,14 +481,16 @@ impl Action {
 const MAX_COMMAND_LEN: usize = 32;
 
 /// Map the name of a media player command without parameters to an action: a simple command,
-/// or a command id of the Integration API in any case. A command that needs a parameter gives
-/// "Missing parameter: " with the name of the parameter, an unknown name is not supported (501).
-/// The remote entity sends its commands by name.
+/// or a command id of the Integration API in any case. The library parses the command id, then
+/// [`parse`] maps it, so both entities share one mapping. A command that needs a parameter is a
+/// bad request (400) with the text of the library, an unknown name is not supported (501). The
+/// remote entity sends its commands by name.
 pub fn named(name: &str) -> Result<Action, ServiceError> {
     if let Ok(simple) = SimpleCommand::from_str(name) {
         return Ok(simple_command(simple));
     }
-    // Lowercase on the stack. A longer name is not a known command.
+    // Lowercase on the stack: the library matches command ids case sensitive. A longer name is
+    // not a known command.
     let mut buf = [0u8; MAX_COMMAND_LEN];
     let cmd_id = buf.get_mut(..name.len()).map_or(name, |lower| {
         lower.copy_from_slice(name.as_bytes());
@@ -496,54 +498,12 @@ pub fn named(name: &str) -> Result<Action, ServiceError> {
         // Only ASCII letters changed, so the bytes are still UTF-8.
         std::str::from_utf8(lower).unwrap_or(name)
     });
-    let cmd = Cmd::from_str(cmd_id).map_err(|_| {
-        ServiceError::NotSupported(format!("Unknown command: {}", RemoteText(cmd_id)))
-    })?;
-    let missing = |param: &str| {
-        Err(ServiceError::BadRequest(format!(
-            "Missing parameter: {param}"
-        )))
-    };
-    let action = match cmd {
-        Cmd::On => Action::On,
-        Cmd::Off => Action::Off,
-        Cmd::Toggle => Action::Toggle,
-        Cmd::PlayPause => Action::PlayPause,
-        Cmd::Stop => Action::Stop,
-        Cmd::Previous => Action::Previous,
-        Cmd::Next => Action::Next,
-        Cmd::FastForward => Action::FastForwardBegin,
-        Cmd::Rewind => Action::RewindBegin,
-        Cmd::Seek => return missing("media_position"),
-        Cmd::Volume => return missing("volume"),
-        Cmd::VolumeUp => Action::VolumeUp,
-        Cmd::VolumeDown => Action::VolumeDown,
-        Cmd::MuteToggle => Action::MuteToggle,
-        Cmd::Mute => Action::Mute(true),
-        Cmd::Unmute => Action::Mute(false),
-        Cmd::Repeat => return missing("repeat"),
-        Cmd::Shuffle => return missing("shuffle"),
-        Cmd::ChannelUp => Action::Press(Key::ChannelUp),
-        Cmd::ChannelDown => Action::Press(Key::ChannelDown),
-        Cmd::CursorUp => Action::Press(Key::Up),
-        Cmd::CursorDown => Action::Press(Key::Down),
-        Cmd::CursorLeft => Action::Press(Key::Left),
-        Cmd::CursorRight => Action::Press(Key::Right),
-        Cmd::CursorEnter => Action::Press(Key::Select),
-        Cmd::Home => Action::Press(Key::Home),
-        // The Menu key opens Control Center.
-        Cmd::Menu => Action::ControlCenter,
-        Cmd::ContextMenu => Action::ContextMenu,
-        Cmd::Guide => Action::Press(Key::Guide),
-        Cmd::Back => Action::Press(Key::Menu),
-        Cmd::SelectSource => return missing("source"),
-        Cmd::SelectSoundMode => return missing("mode"),
-        Cmd::AudioTrack => Action::CycleAudioTrack,
-        Cmd::Subtitle => Action::CycleSubtitle,
-        Cmd::PlayMedia => return missing("media_id"),
-        _ => return Err(ServiceError::NotSupported(cmd_id.into())),
-    };
-    Ok(action)
+    match lib::MediaPlayerCommand::from_name(cmd_id, serde_json::Map::new()) {
+        Ok(cmd) => parse(cmd).1,
+        // A command without its parameter. The library gives no other error here.
+        Err(lib::CommandError::BadRequest(text)) => Err(ServiceError::BadRequest(text)),
+        Err(e) => Err(ServiceError::BadRequest(e.to_string())),
+    }
 }
 
 /// Map a media player command of the library to its name for the log and its action. The
@@ -928,7 +888,7 @@ mod tests {
         ] {
             assert_eq!(
                 Err(ServiceError::BadRequest(format!(
-                    "Missing parameter: {name}"
+                    "missing parameter: {name}"
                 ))),
                 named(cmd),
                 "{cmd}"

@@ -277,7 +277,8 @@ Each kind module has `entity`, which builds the entity for the library.
   `change`, and `parse`, which maps a command to an `Action`. `change` leaves out an unknown
   volume or mute: the library has no `null` for them.
 - `remote.rs`: entity with buttons and UI page, `state`, and `parse`, which gives a `RemoteRun`
-  (actions, repeat, delay). The command names use the media player mapping (`named`). The power
+  (actions, repeat, delay). The command names use the media player mapping: `named` parses a
+  name with `MediaPlayerCommand::from_name` of the library and maps it with `parse`. The power
   button sends the `toggle` command of the entity. Limits: repeat 20 (`MAX_REPEAT`), hold 10 s
   (`MAX_HOLD`), delay 5 s (`MAX_DELAY`), 200 presses in a sequence (`MAX_PRESSES`). A higher
   repeat, hold or delay is lowered to the limit. A repeat of 4 is used as 1: the Remote sends 4
