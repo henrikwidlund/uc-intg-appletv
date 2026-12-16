@@ -97,9 +97,9 @@ flowchart LR
   `device/actor/artwork.rs`).
 - `tools/remote-sim` runs the driver against a simulated Remote for tests.
 
-Stop: at SIGTERM, SIGINT or SIGQUIT (Ctrl-C on Windows), the library closes each Remote
-connection with the WebSocket close code 1001, ends the mDNS announcement and waits up to 5 s for
-the connections. A second signal ends the driver at once.
+Stop: at Ctrl-C (SIGINT) or, on Unix, SIGTERM (`Integration::run_until_shutdown`), the library
+closes each Remote connection with the WebSocket close code 1001, ends the mDNS announcement and
+waits up to 5 s for the connections. A second Ctrl-C or SIGTERM ends the driver at once.
 
 ## Setup pages
 

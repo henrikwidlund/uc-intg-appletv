@@ -6215,15 +6215,17 @@ pub async fn ws_driver_restart(ctx: &mut Ctx) -> Check {
     ))
 }
 
-/// Driver log text when a second stop signal ends the wait for the Remote connections.
-const STOP_AT_ONCE: &str = "received again, stopping at once";
+/// Log text of `ucr-integration` when a second stop signal ends the driver process at once.
+const STOP_AT_ONCE: &str = "asked again to end: ending at once";
 
 /// Longest time from the first of two SIGTERMs to the end of the driver. With one SIGTERM the
 /// driver waits about 2 s for a connection that does not answer its close.
 const STOP_TWICE_LIMIT: Duration = Duration::from_secs(1);
 
 /// Two SIGTERMs, 100 ms apart, while a Remote connection does not read: the driver must end at
-/// once, without the wait for the close of that connection.
+/// once, without the wait for the close of that connection. The library ends the process at the
+/// second SIGTERM with the exit code 143, after the [`STOP_AT_ONCE`] line. The driver does not
+/// write its [`DRIVER_STOPPED`] line then.
 pub async fn ws_stop_twice(ctx: &mut Ctx) -> Check {
     // This connection never reads, so it does not answer the close of the driver.
     let raw = Raw::connect(ctx.driver.addr()).await?;
@@ -6232,7 +6234,8 @@ pub async fn ws_stop_twice(ctx: &mut Ctx) -> Check {
     let exit = ctx.driver.stop_with(2).await;
     let took = start.elapsed();
     // Read before the restart: the new driver writes to the same log.
-    let at_once = driver_log(&ctx.driver, mark).contains(STOP_AT_ONCE);
+    // The line comes from the library, so it is not in the lines of the driver itself.
+    let at_once = RawLog::since(&ctx.driver, mark).contains_anywhere(STOP_AT_ONCE);
     drop(raw);
     // Start the driver also when the check fails, so the next steps have a driver.
     restart(ctx).await?;

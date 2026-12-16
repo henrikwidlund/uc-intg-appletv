@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! Reading the driver log. Only this module reads the log file. Checks read the lines of the
-//! driver itself with [`driver_log`]. [`RawLog`] has the lines of all crates, for the `log` step
-//! and for the debug lines of ratv.
+//! driver itself with [`driver_log`]. [`RawLog`] has the lines of all crates, for the `log` step,
+//! the debug lines of ratv and the log lines of `ucr-integration`.
 
 use super::{Driver, LogMark};
 use crate::Fail;
@@ -270,8 +270,8 @@ impl LogTail {
     }
 }
 
-/// A part of the driver log with the lines of all crates. Only for the `log` step and for the
-/// debug lines of ratv. Other checks use [`DriverLog`].
+/// A part of the driver log with the lines of all crates. For the `log` step, the debug lines of
+/// ratv and the log lines of `ucr-integration`. Other checks use [`DriverLog`].
 pub struct RawLog(String);
 
 impl RawLog {
@@ -286,7 +286,7 @@ impl RawLog {
     }
 
     /// True if `text` is anywhere in the log, also in a line of another crate or in a line
-    /// without a start. For secrets.
+    /// without a start. For secrets and for lines of other crates.
     pub fn contains_anywhere(&self, text: &str) -> bool {
         self.0.contains(text)
     }

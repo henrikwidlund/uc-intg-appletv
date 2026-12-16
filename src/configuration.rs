@@ -18,8 +18,6 @@ use ucr_integration::DriverMetadata;
 pub const ENV_ARTWORK_PORT: &str = "UC_ARTWORK_PORT";
 /// Environment variable for the client name shown on the Apple TV.
 pub const ENV_CLIENT_NAME: &str = "UC_CLIENT_NAME";
-/// Environment variable that turns off the mDNS advertisement. `ucr-integration` reads it.
-const ENV_DISABLE_MDNS: &str = "UC_DISABLE_MDNS_PUBLISH";
 
 /// Compiled-in driver metadata in JSON format.
 const DRIVER_METADATA: &str = include_str!("../resources/driver.json");
@@ -35,8 +33,6 @@ pub struct Settings {
     /// Control characters were removed from `UC_CLIENT_NAME`. White space at the ends does not
     /// count.
     pub client_name_changed: bool,
-    /// `UC_DISABLE_MDNS_PUBLISH` turns off the mDNS advertisement.
-    pub mdns_disabled: bool,
 }
 
 impl Settings {
@@ -56,14 +52,8 @@ impl Settings {
             config_home: ucr_integration::config::config_dir(),
             client_name,
             client_name_changed,
-            mdns_disabled: mdns_disabled(env::var(ENV_DISABLE_MDNS).ok().as_deref()),
         }
     }
-}
-
-/// `true` or `1` turns off the mDNS advertisement, with the rule of `ucr-integration`.
-fn mdns_disabled(value: Option<&str>) -> bool {
-    matches!(value, Some("true" | "1"))
 }
 
 /// The port of the artwork listener from `UC_ARTWORK_PORT`. Not set or empty gives `0`: the
@@ -205,22 +195,6 @@ mod tests {
         if let Some(date) = built_info::RELEASE_DATE {
             let driver = serde_json::to_value(&driver).expect("json");
             assert_eq!(date, driver["release_date"]);
-        }
-    }
-
-    #[test]
-    fn mdns_is_disabled_by_true_or_1() {
-        assert!(mdns_disabled(Some("true")));
-        assert!(mdns_disabled(Some("1")));
-        for value in [
-            None,
-            Some(""),
-            Some("false"),
-            Some("0"),
-            Some("TRUE"),
-            Some(" 1"),
-        ] {
-            assert!(!mdns_disabled(value), "{value:?}");
         }
     }
 }
