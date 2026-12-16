@@ -52,136 +52,134 @@ pub(crate) fn typed(
 #[allow(unused_qualifications)]
 mod props {
     use super::EntityCommand;
-    use crate::entities::SelectKind;
     use crate::entities::media_player::SimpleCommand;
+    use crate::entities::{EntityKind, SelectKind};
     use proptest::prelude::*;
-    use serde_json::{Map, Value};
+    use serde_json::json;
+    use std::time::Duration;
+    use strum::{VariantArray, VariantNames};
     use test_strategy::proptest;
-    use ucr_integration::entity::{self as lib, EntityKind as _};
+    use ucr_integration::entity as lib;
 
-    /// Command ids of the entities, with all ids that read parameters.
-    const CMD_IDS: &[&str] = &[
-        "on",
-        "off",
-        "toggle",
-        "play_pause",
-        "stop",
-        "next",
-        "previous",
-        "seek",
-        "volume",
-        "volume_up",
-        "volume_down",
-        "mute_toggle",
-        "mute",
-        "unmute",
-        "select_source",
-        "select_sound_mode",
-        "shuffle",
-        "repeat",
-        "play_media",
-        "audio_track",
-        "subtitle",
-        "menu",
-        "back",
-        "send_cmd",
-        "send_cmd_sequence",
-        "stop_send",
-        "select_option",
-        "select_first",
-        "select_last",
-        "select_next",
-        "select_previous",
-        "fast_forward",
-        "rewind",
-    ];
-
-    /// Parameter names of the commands.
-    const PARAMS: &[&str] = &[
-        "media_position",
-        "volume",
-        "source",
-        "mode",
-        "repeat",
-        "shuffle",
-        "command",
-        "sequence",
-        "hold",
-        "delay",
-        "option",
-        "cycle",
-        "media_id",
-        "media_type",
-        "session_id",
-    ];
-
-    /// Words that some parameters take.
-    const WORDS: &[&str] = &["OFF", "ALL", "ONE", "CURSOR_UP", "play_pause", "true"];
-
-    /// Mostly a known command id, a simple command or a digit, or any text.
-    fn cmd_id() -> impl Strategy<Value = String> {
-        use strum::VariantArray;
+    /// A command name: a simple command, a media player command id, a `remote.` name or any
+    /// text.
+    fn name() -> impl Strategy<Value = String> {
         prop_oneof![
-            4 => prop::sample::select(CMD_IDS).prop_map(str::to_owned),
-            1 => prop::sample::select(SimpleCommand::VARIANTS)
-                .prop_map(|c| AsRef::<str>::as_ref(&c).to_owned()),
-            1 => (0u8..12).prop_map(|n| format!("digit_{n}")),
-            1 => any::<String>(),
+            prop::sample::select(SimpleCommand::VARIANTS).prop_map(|c| c.as_ref().to_owned()),
+            prop::sample::select(uc_api::MediaPlayerCommand::VARIANTS).prop_map(str::to_owned),
+            "remote\\.[a-z_]{0,10}",
+            any::<String>(),
         ]
     }
 
-    /// Null, a bool, a number, text or a list of text. Mostly values in the valid ranges and
-    /// words that the parameters take.
-    fn value() -> impl Strategy<Value = Value> {
-        prop_oneof![
-            1 => Just(Value::Null),
-            3 => any::<bool>().prop_map(Value::from),
-            3 => (-10i64..120).prop_map(Value::from),
-            3 => (-10.0f64..120.0).prop_map(Value::from),
-            1 => any::<u64>().prop_map(Value::from),
-            1 => any::<f64>().prop_map(Value::from),
-            1 => (" ?", -10.0f64..120.0, " ?")
-                .prop_map(|(a, n, b)| Value::from(format!("{a}{n}{b}"))),
-            3 => prop::sample::select(WORDS).prop_map(Value::from),
-            1 => any::<String>().prop_map(Value::from),
-            1 => prop::collection::vec(any::<String>(), 0..4).prop_map(Value::from),
-        ]
+    /// A small number, a number near the limits of the library, or any number.
+    fn number() -> impl Strategy<Value = u32> {
+        prop_oneof![0u32..30, 0u32..20_000, any::<u32>()]
     }
 
-    /// Each known parameter with a chance of one half, and one unknown parameter.
-    fn params() -> impl Strategy<Value = Map<String, Value>> {
-        (
-            prop::collection::vec(prop::option::of(value()), PARAMS.len()),
-            "[a-z_]{1,12}",
-            value(),
+    /// Each command id of the Integration API with valid values, any digit and any simple
+    /// command. The commands with fields that only the library can set are made by
+    /// [`EntityCommand::of`].
+    fn media_player() -> impl Strategy<Value = EntityCommand> {
+        use lib::MediaPlayerCommand as C;
+        let api = (
+            prop::sample::select(uc_api::MediaPlayerCommand::VARIANTS),
+            any::<u32>(),
+            0u8..=100,
+            prop::sample::select(["OFF", "ALL", "ONE"].as_slice()),
+            any::<bool>(),
+            any::<String>(),
         )
-            .prop_map(|(values, other, other_value)| {
-                let mut map: Map<String, Value> = PARAMS
-                    .iter()
-                    .zip(values)
-                    .filter_map(|(name, v)| Some(((*name).to_owned(), v?)))
-                    .collect();
-                map.entry(other).or_insert(other_value);
-                map
-            })
+            .prop_map(|(cmd_id, position, volume, repeat, shuffle, text)| {
+                let params = json!({
+                    "media_position": position,
+                    "volume": volume,
+                    "repeat": repeat,
+                    "shuffle": shuffle,
+                    "source": text,
+                    "mode": text,
+                    "media_id": text,
+                });
+                EntityCommand::of(EntityKind::MediaPlayer, cmd_id, params)
+            });
+        prop_oneof![
+            4 => api,
+            1 => any::<u8>().prop_map(|digit| EntityCommand::MediaPlayer(C::Digit(digit))),
+            1 => name().prop_map(|name| EntityCommand::MediaPlayer(C::Simple(name))),
+        ]
     }
 
-    /// Known and unknown command ids with known and unknown parameters (null, bool, number,
-    /// text, list of text), for each entity kind with commands: no panic for the commands
-    /// that the library takes.
+    /// The power commands, and both send commands with any names, repeat, delay and hold. The
+    /// send commands have fields that only the library can set, so [`EntityCommand::of`] makes
+    /// them.
+    fn remote() -> impl Strategy<Value = EntityCommand> {
+        use lib::RemoteCommand as C;
+        let send = (
+            prop::collection::vec(name(), 1..16),
+            number(),
+            prop::option::of(number()),
+            number(),
+            any::<bool>(),
+        )
+            .prop_map(|(names, repeat, delay, hold, sequence)| {
+                let cmd_id = if sequence {
+                    "send_cmd_sequence"
+                } else {
+                    "send_cmd"
+                };
+                let params = json!({
+                    "command": names[0],
+                    "sequence": names,
+                    "repeat": repeat,
+                    "delay": delay,
+                    "hold": hold,
+                });
+                EntityCommand::of(EntityKind::Remote, cmd_id, params)
+            });
+        prop_oneof![
+            1 => prop::sample::select([C::On, C::Off, C::Toggle].as_slice())
+                .prop_map(EntityCommand::Remote),
+            4 => send,
+        ]
+    }
+
+    /// Each select command for any select kind. The commands with fields that only the library
+    /// can set are made by [`EntityCommand::of`].
+    fn select() -> impl Strategy<Value = EntityCommand> {
+        use lib::SelectCommand as C;
+        let kind = || prop::sample::select(SelectKind::VARIANTS);
+        let direct = prop_oneof![
+            any::<String>().prop_map(C::Option),
+            Just(C::First),
+            Just(C::Last),
+        ];
+        let step = (
+            kind(),
+            prop::sample::select(["select_next", "select_previous"].as_slice()),
+            any::<bool>(),
+        )
+            .prop_map(|(kind, cmd_id, cycle)| {
+                EntityCommand::of(EntityKind::Select(kind), cmd_id, json!({ "cycle": cycle }))
+            });
+        prop_oneof![
+            (kind(), direct).prop_map(|(kind, cmd)| EntityCommand::Select(kind, cmd)),
+            step,
+        ]
+    }
+
+    /// Any command of each entity kind with commands: no panic and a name for the log. A media
+    /// player or select command is a run of one action, once, without a delay.
     #[proptest]
     fn parse_never_panics(
-        #[strategy(cmd_id())] cmd_id: String,
-        #[strategy(params())] map: Map<String, Value>,
+        #[strategy(prop_oneof![media_player(), remote(), select()])] cmd: EntityCommand,
     ) {
-        if let Ok(cmd) = lib::MediaPlayer::parse_command(&cmd_id, map.clone()) {
-            let _ = EntityCommand::MediaPlayer(cmd).parse();
-        }
-        if let Ok(cmd) = lib::Remote::parse_command(&cmd_id, map.clone()) {
-            let _ = EntityCommand::Remote(cmd).parse();
-        }
-        if let Ok(cmd) = lib::Select::parse_command(&cmd_id, map) {
-            let _ = EntityCommand::Select(SelectKind::App, cmd).parse();
+        let remote = cmd.kind() == EntityKind::Remote;
+        let (name, run) = cmd.parse();
+        prop_assert!(!name.is_empty());
+        let Ok(run) = run else { return Ok(()) };
+        if !remote {
+            let shape = (run.actions.len(), run.repeat, run.delay);
+            prop_assert_eq!((1, 1, Duration::ZERO), shape);
         }
     }
 }

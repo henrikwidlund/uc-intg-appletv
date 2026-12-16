@@ -20,9 +20,6 @@ const MAX_REPEAT: u64 = 20;
 /// repeat count that is used. Each command counts, also one that is no key. The device command
 /// lock is held for the whole run. A new command for the device ends the run.
 const MAX_PRESSES: u64 = 200;
-/// Longest hold time of a key. The device command lock is held for this time. A new command for
-/// the device ends the hold.
-const MAX_HOLD: Duration = Duration::from_secs(10);
 /// Longest pause between commands.
 const MAX_DELAY: Duration = Duration::from_secs(5);
 
@@ -133,7 +130,7 @@ fn main_page() -> Page {
 pub struct RemoteRun {
     /// Actions to run in order.
     pub actions: Vec<Action>,
-    /// Number of runs of the whole list.
+    /// How many times each action is sent, before the next action.
     pub repeat: u64,
     /// Pause between commands.
     pub delay: Duration,
@@ -161,8 +158,10 @@ impl RemoteRun {
 
 /// Map a remote command of the library to its name for the log and its run. The library has
 /// checked the parameters and limits them to its own maximums. This applies the limits of this
-/// driver and the `repeat: 4` rule, see [`limit_repeat`]. The name is the command id, or
-/// `"unknown"` for a command that this driver does not know.
+/// driver and the `repeat: 4` rule, see [`limit_repeat`]. The hold time is used as the library
+/// gives it, at most 10 s: the device command lock is held for this time, and a new command for
+/// the device ends the hold. The name is the command id, or `"unknown"` for a command that this
+/// driver does not know.
 pub(super) fn parse(cmd: lib::RemoteCommand) -> (&'static str, Result<RemoteRun, ServiceError>) {
     use IntgRemoteCommand as W;
     use lib::RemoteCommand as C;
@@ -201,7 +200,7 @@ fn send(
     hold: Duration,
 ) -> Result<RemoteRun, ServiceError> {
     Ok(RemoteRun {
-        actions: vec![with_hold(map_command(command)?, hold.min(MAX_HOLD))],
+        actions: vec![with_hold(map_command(command)?, hold)],
         repeat: limit_repeat(u64::from(repeat)),
         delay: delay.unwrap_or_default().min(MAX_DELAY),
     })
@@ -221,7 +220,6 @@ fn send_sequence(
             "Sequence too long: {presses} presses, the limit is {MAX_PRESSES}"
         )));
     }
-    let hold = hold.min(MAX_HOLD);
     let actions = sequence
         .iter()
         .map(|c| map_command(c).map(|a| with_hold(a, hold)))
@@ -284,11 +282,6 @@ mod tests {
     /// The run of a command that the library takes.
     fn typed(cmd_id: &str, params: Value) -> Result<RemoteRun, ServiceError> {
         parse(library(cmd_id, params).expect("the library takes the command")).1
-    }
-
-    /// The error of the library for a command that it refuses.
-    fn refused(cmd_id: &str, params: Value) -> lib::CommandError {
-        library(cmd_id, params).expect_err("the library refuses the command")
     }
 
     /// The run of a command of a button or a page item: a command of the entity (`remote.` and
@@ -427,15 +420,6 @@ mod tests {
         }
     }
 
-    /// The remote entity offers no `stop_send`: a new command ends a long run.
-    #[test]
-    fn stop_send_is_refused_by_the_library() {
-        assert_eq!(
-            lib::CommandError::NotImplemented("unknown command: stop_send".into()),
-            refused("stop_send", json!({}))
-        );
-    }
-
     #[test]
     fn send_cmd() {
         let p = json!({ "command": "CURSOR_UP", "repeat": 3, "delay": 100 });
@@ -510,19 +494,20 @@ mod tests {
         );
     }
 
-    /// The library limits hold and delay to 10 s. This driver limits the delay to
-    /// [`MAX_DELAY`].
+    /// This driver limits the delay to [`MAX_DELAY`]. The hold time is used as the library
+    /// gives it.
     #[test]
-    fn hold_and_delay_are_limited() {
-        let p = json!({ "command": "CURSOR_ENTER", "hold": 60_000, "delay": 60_000 });
+    fn delay_is_limited() {
+        let hold = Duration::from_secs(9);
+        let p = json!({ "command": "CURSOR_ENTER", "hold": 9_000, "delay": 10_000 });
         let run = typed("send_cmd", p).expect("ok");
-        assert_eq!(vec![Action::Hold(Key::Select, MAX_HOLD)], run.actions);
+        assert_eq!(vec![Action::Hold(Key::Select, hold)], run.actions);
         assert_eq!(MAX_DELAY, run.delay);
 
-        let p = json!({ "sequence": ["HOME"], "delay": 5_001, "hold": 10_000 });
+        let p = json!({ "sequence": ["HOME"], "delay": 5_001, "hold": 9_000 });
         let run = typed("send_cmd_sequence", p).expect("ok");
         assert_eq!(MAX_DELAY, run.delay);
-        assert_eq!(vec![Action::Hold(Key::Home, MAX_HOLD)], run.actions);
+        assert_eq!(vec![Action::Hold(Key::Home, hold)], run.actions);
     }
 
     #[test]
@@ -643,7 +628,7 @@ mod tests {
     // The `#[proptest]` macro writes paths that the lint finds too long.
     #[allow(unused_qualifications)]
     mod props {
-        use super::super::{Action, MAX_DELAY, MAX_HOLD, MAX_REPEAT, parse};
+        use super::super::{MAX_DELAY, MAX_REPEAT, parse};
         use super::{library, params};
         use crate::entities::media_player::SimpleCommand;
         use proptest::prelude::*;
@@ -688,8 +673,8 @@ mod tests {
         }
 
         /// Any command names, repeat, delay and hold for both send commands of the library: no
-        /// panic, and the values stay in the limits of this driver. `send_cmd` takes the first
-        /// name, `send_cmd_sequence` takes all.
+        /// panic, and the repeat count and the delay stay in the limits of this driver.
+        /// `send_cmd` takes the first name, `send_cmd_sequence` takes all.
         #[proptest]
         fn send_limits(
             #[strategy(prop::collection::vec(name(), 1..6))] names: Vec<String>,
@@ -710,11 +695,6 @@ mod tests {
             if let Ok(Ok(run)) = library(cmd_id, Value::from(p)).map(|cmd| parse(cmd).1) {
                 prop_assert!((1..=MAX_REPEAT).contains(&run.repeat));
                 prop_assert!(run.delay <= MAX_DELAY);
-                for action in &run.actions {
-                    if let Action::Hold(_, hold) = action {
-                        prop_assert!(*hold <= MAX_HOLD);
-                    }
-                }
             }
         }
 

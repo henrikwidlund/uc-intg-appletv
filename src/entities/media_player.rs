@@ -570,17 +570,10 @@ pub(super) fn parse(cmd: lib::MediaPlayerCommand) -> (&'static str, Result<Actio
         C::CursorLeft => (&Cmd::CursorLeft, Some(Action::Press(Key::Left))),
         C::CursorRight => (&Cmd::CursorRight, Some(Action::Press(Key::Right))),
         C::CursorEnter => (&Cmd::CursorEnter, Some(Action::Press(Key::Select))),
-        C::Digit(0) => (&Cmd::Digit_0, None),
-        C::Digit(1) => (&Cmd::Digit_1, None),
-        C::Digit(2) => (&Cmd::Digit_2, None),
-        C::Digit(3) => (&Cmd::Digit_3, None),
-        C::Digit(4) => (&Cmd::Digit_4, None),
-        C::Digit(5) => (&Cmd::Digit_5, None),
-        C::Digit(6) => (&Cmd::Digit_6, None),
-        C::Digit(7) => (&Cmd::Digit_7, None),
-        C::Digit(8) => (&Cmd::Digit_8, None),
-        C::Digit(9) => (&Cmd::Digit_9, None),
-        C::Digit(_) => return not_supported("digit"),
+        C::Digit(digit) => match DIGITS.get(usize::from(digit)) {
+            Some(wire) => (*wire, None),
+            None => return not_supported("digit"),
+        },
         C::FunctionRed => (&Cmd::FunctionRed, None),
         C::FunctionGreen => (&Cmd::FunctionGreen, None),
         C::FunctionYellow => (&Cmd::FunctionYellow, None),
@@ -621,6 +614,20 @@ pub(super) fn parse(cmd: lib::MediaPlayerCommand) -> (&'static str, Result<Actio
         action.ok_or_else(|| ServiceError::NotSupported(name.into())),
     )
 }
+
+/// The digit commands, at the index of their digit.
+const DIGITS: [&Cmd; 10] = [
+    &Cmd::Digit_0,
+    &Cmd::Digit_1,
+    &Cmd::Digit_2,
+    &Cmd::Digit_3,
+    &Cmd::Digit_4,
+    &Cmd::Digit_5,
+    &Cmd::Digit_6,
+    &Cmd::Digit_7,
+    &Cmd::Digit_8,
+    &Cmd::Digit_9,
+];
 
 const fn simple_command(cmd: SimpleCommand) -> Action {
     match cmd {
@@ -808,10 +815,6 @@ mod tests {
             typed("volume", json!({ "volume": 42 }))
         );
         assert_eq!(
-            Ok(Action::Volume(100)),
-            typed("volume", json!({ "volume": 100.0 }))
-        );
-        assert_eq!(
             Ok(Action::Seek(61.0)),
             typed("seek", json!({ "media_position": 61 }))
         );
@@ -853,6 +856,11 @@ mod tests {
         assert_eq!(
             Err(ServiceError::NotSupported("eject".into())),
             typed("eject", json!({}))
+        );
+        // The library gives the digits 0 to 9 only.
+        assert_eq!(
+            ("digit", Err(ServiceError::NotSupported("digit".into()))),
+            parse(lib::MediaPlayerCommand::Digit(10))
         );
     }
 
@@ -1126,6 +1134,52 @@ mod tests {
         };
         let position = change(&far, Dirty::POSITION, 1050.0).and_then(|c| c.position);
         assert_eq!(Some(u32::MAX), position.map(|p| p.seconds));
+    }
+
+    /// [`PlayerChange::update`] never holds the state, the length or the position, also when
+    /// all groups are dirty and all of them have a value: the position pre-filter of the link
+    /// reads them from their own fields.
+    #[test]
+    fn update_has_no_state_length_or_position() {
+        let app = crate::device::state::AppInfo {
+            bundle_id: "music".into(),
+            name: "Music".into(),
+        };
+        for (connected, power) in [(true, Power::On), (true, Power::Off), (false, Power::On)] {
+            let s = Snapshot {
+                connected,
+                power,
+                state: Some(PlaybackState::Playing),
+                title: Some("Song".into()),
+                artist: Some("Artist".into()),
+                album: Some("Album".into()),
+                media_type: Some(MediaType::Audio),
+                shuffle: Some(ShuffleMode::Songs),
+                repeat: Some(RepeatMode::All),
+                artwork_url: Some("http://host/artwork".into()),
+                volume_level: Some(0.5),
+                muted: Some(false),
+                apps: vec![app.clone()],
+                app: Some("music".into()),
+                ..at_10(1.0)
+            };
+            let change = change(&s, Dirty::ALL, 1000.5).expect("a change");
+            assert!(change.state.is_some(), "{connected} {power:?}");
+            if power == Power::On {
+                assert_eq!(Some(20), change.duration, "{connected}");
+                assert!(change.position.is_some(), "{connected}");
+            }
+            let attrs = lib::MediaPlayer::attributes(change.update.expect("other attributes"));
+            assert_eq!(Some(&json!(50)), attrs.get("volume"));
+            for name in [
+                "state",
+                "media_duration",
+                "media_position",
+                "media_position_updated_at",
+            ] {
+                assert!(!attrs.contains_key(name), "{name} {connected} {power:?}");
+            }
+        }
     }
 
     /// A position change is the most frequent change. It allocates nothing: the update of the

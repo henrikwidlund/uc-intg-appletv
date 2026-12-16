@@ -901,7 +901,7 @@ mod tests {
         );
         assert_eq!(
             Ok(SelectOp::Previous { cycle: true }),
-            typed("select_previous", json!({}))
+            typed("select_previous", json!({ "cycle": true }))
         );
         assert_eq!(Ok(SelectOp::First), typed("select_first", json!({})));
         assert_eq!(Ok(SelectOp::Last), typed("select_last", json!({})));

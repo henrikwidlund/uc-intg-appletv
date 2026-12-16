@@ -17,7 +17,8 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 impl AppleTvActor {
-    /// Turn checked command parameters into calls, with the current device state.
+    /// Turn checked command parameters into calls, with the current device state. Each action
+    /// is planned `run.repeat` times before the next one, see [`remote::RemoteRun::repeat`].
     fn plan(&mut self, run: &remote::RemoteRun) -> Result<Vec<Call>, ServiceError> {
         // Kept only if the plan succeeds.
         let mut seek = self.seek;
@@ -29,8 +30,8 @@ impl AppleTvActor {
         };
         let capacity = plan_capacity(run.actions.len(), run.repeat as usize, !run.delay.is_zero());
         let mut calls = Vec::with_capacity(capacity);
-        for i in 0..run.repeat {
-            for (j, action) in run.actions.iter().enumerate() {
+        for (j, action) in run.actions.iter().enumerate() {
+            for i in 0..run.repeat {
                 if !run.delay.is_zero() && (i > 0 || j > 0) {
                     calls.push(Call::Sleep(run.delay));
                 }
@@ -667,6 +668,40 @@ mod tests {
             // The list of actions and the list of calls.
             assert!(counts.0.blocks <= 2 && counts.0.bytes <= 143, "{counts:?}");
             assert!(counts.1.blocks <= 2 && counts.1.bytes <= 143, "{counts:?}");
+        })
+        .await;
+    }
+
+    /// A sequence with a repeat count sends each command that many times, then the next one.
+    /// With a delay, a sleep comes before each press except the first.
+    #[tokio::test]
+    async fn a_sequence_repeats_each_command() {
+        local(async {
+            let actor = idle_actor("sequence-order", None);
+            let plan = |delay: u64| {
+                let params = serde_json::json!({
+                    "sequence": ["CURSOR_UP", "CURSOR_DOWN"],
+                    "repeat": 2,
+                    "delay": delay,
+                });
+                let run = command(EntityKind::Remote, "send_cmd_sequence", params).run;
+                actor.send(Run(move |act: &mut AppleTvActor| {
+                    act.s.power = Power::On;
+                    act.plan(&run).expect("plan")
+                }))
+            };
+            let (up, down) = (Call::Press(ratv::Key::Up), Call::Press(ratv::Key::Down));
+            let order = vec![up.clone(), up.clone(), down.clone(), down.clone()];
+            assert_eq!(order, plan(0).await.expect("send"));
+            let sleep = Call::Sleep(Duration::from_millis(100));
+            let mut with_delay = Vec::with_capacity(7);
+            for call in order {
+                if !with_delay.is_empty() {
+                    with_delay.push(sleep.clone());
+                }
+                with_delay.push(call);
+            }
+            assert_eq!(with_delay, plan(100).await.expect("send"));
         })
         .await;
     }
