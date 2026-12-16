@@ -130,7 +130,7 @@ fn main_page() -> Page {
 pub struct RemoteRun {
     /// Actions to run in order.
     pub actions: Vec<Action>,
-    /// How many times each action is sent, before the next action.
+    /// How many times the whole list of actions is sent.
     pub repeat: u64,
     /// Pause between commands.
     pub delay: Duration,

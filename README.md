@@ -262,9 +262,10 @@ docker run -d --name uc-intg-appletv --network host \
   4 for a held button.
 - Command parameters must have the right type and range. For example, a number as text or a
   volume above 100 gives an error. The remote limits above are lowered, not refused.
-- A button sequence (`send_cmd_sequence`) with a `repeat` value sends each button that many
-  times, then the next button. It can have at most 200 presses: the number of entries in
-  `sequence` times the repeat value that the driver uses. A sequence with more presses is refused.
+- A button sequence (`send_cmd_sequence`) with a `repeat` value sends the whole sequence that
+  many times: `A B` with a repeat of 2 is `A B A B`. It can have at most 200 presses: the number
+  of entries in `sequence` times the repeat value that the driver uses. A sequence with more
+  presses is refused.
 - A new command for the Apple TV ends a button sequence, a repeat or a hold that still runs. The
   new command then runs. `stop_send` is not supported. In a macro or an activity, add a delay
   after a sequence, so that the next command for the same Apple TV does not end it.

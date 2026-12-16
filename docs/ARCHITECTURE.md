@@ -355,8 +355,8 @@ Each kind module has `entity`, which builds the entity for the library.
   the media attributes (`PlayerChange::clear_media`): the Remote gets `null` for them. While it
   is on, a missing text is sent empty.
 - `remote.rs`: entity with buttons and UI page, `state`, and `parse`, which gives a `RemoteRun`
-  (actions, repeat, delay). The actor sends each action `repeat` times, then the next action (`plan`
-  in `device/actor/run.rs`). The command names use the media player mapping: `named` parses a name
+  (actions, repeat, delay). The actor sends the whole list of actions `repeat` times (`plan` in
+  `device/actor/run.rs`). The command names use the media player mapping: `named` parses a name
   with `MediaPlayerCommand::from_name` of the library and maps it with `parse`. The power button
   sends the `toggle` command of the entity. Limits of the driver: repeat 20 (`MAX_REPEAT`), delay 5
   s (`MAX_DELAY`), 200 presses in a sequence (`MAX_PRESSES`). The driver lowers a higher repeat or

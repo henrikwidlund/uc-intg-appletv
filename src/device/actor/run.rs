@@ -17,8 +17,8 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 impl AppleTvActor {
-    /// Turn checked command parameters into calls, with the current device state. Each action
-    /// is planned `run.repeat` times before the next one, see [`remote::RemoteRun::repeat`].
+    /// Turn checked command parameters into calls, with the current device state. The whole
+    /// list of actions is planned `run.repeat` times, see [`remote::RemoteRun::repeat`].
     fn plan(&mut self, run: &remote::RemoteRun) -> Result<Vec<Call>, ServiceError> {
         // Kept only if the plan succeeds.
         let mut seek = self.seek;
@@ -30,8 +30,8 @@ impl AppleTvActor {
         };
         let capacity = plan_capacity(run.actions.len(), run.repeat as usize, !run.delay.is_zero());
         let mut calls = Vec::with_capacity(capacity);
-        for (j, action) in run.actions.iter().enumerate() {
-            for i in 0..run.repeat {
+        for i in 0..run.repeat {
+            for (j, action) in run.actions.iter().enumerate() {
                 if !run.delay.is_zero() && (i > 0 || j > 0) {
                     calls.push(Call::Sleep(run.delay));
                 }
@@ -672,10 +672,10 @@ mod tests {
         .await;
     }
 
-    /// A sequence with a repeat count sends each command that many times, then the next one.
+    /// A sequence with a repeat count sends the whole sequence that many times.
     /// With a delay, a sleep comes before each press except the first.
     #[tokio::test]
-    async fn a_sequence_repeats_each_command() {
+    async fn a_repeat_sends_the_whole_sequence_again() {
         local(async {
             let actor = idle_actor("sequence-order", None);
             let plan = |delay: u64| {
@@ -691,7 +691,7 @@ mod tests {
                 }))
             };
             let (up, down) = (Call::Press(ratv::Key::Up), Call::Press(ratv::Key::Down));
-            let order = vec![up.clone(), up.clone(), down.clone(), down.clone()];
+            let order = vec![up.clone(), down.clone(), up, down];
             assert_eq!(order, plan(0).await.expect("send"));
             let sleep = Call::Sleep(Duration::from_millis(100));
             let mut with_delay = Vec::with_capacity(7);
