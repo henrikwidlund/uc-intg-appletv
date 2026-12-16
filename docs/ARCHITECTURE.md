@@ -15,7 +15,7 @@ flowchart LR
         mgr["Device manager<br/>driver/manager.rs"]
         lnk["DeviceLink<br/>one per actor<br/>driver/link.rs"]
         art["Artwork listener, own port<br/>artwork/"]
-        store[("config.json, settings.json,<br/>cache_*.json<br/>config_store.rs")]
+        store[("config.json, cache_*.json<br/>config_store.rs")]
         dev["AppleTvActor<br/>one per Apple TV<br/>device/actor/"]
         disc["Discovery<br/>device/discovery.rs"]
     end
@@ -29,7 +29,6 @@ flowchart LR
     lib -- "voice sessions" --> vh
     lib -- "setup pages" --> flow
     flow <--> store
-    flow -- "settings" --> mgr
     flow -- "scan" --> disc
     flow -- "pairing" --> ratv
     store -- "device changes" --> mgr
@@ -56,16 +55,15 @@ flowchart LR
 - The device manager (`driver/manager.rs`) is a local task. It adds each device of the `DeviceStore`
   (`config.json`) with one entity of each kind (`EntityKind`) to the library, and starts the device
   actor and the link of each device. It follows the changes of the store: the setup flow writes the
-  devices to the store, and the manager adds, changes or removes them. The setup flow changes the
-  driver settings through the manager (`ManagerHost`). The manager saves the values that an actor
-  finds on the network (`ConfigChanged`): name, ids and address. It waits for the write, so the
-  store has them before it reads the next change. It stores a value only where the stored device
-  still has the value from before, so a setup change stays. A setup write that has the stored values
-  from before keeps the found values in memory, for example after a failed write. A setup keeps
-  the values that an actor found and stored while the setup ran, where the setup did not change
-  them (`DeviceSetup::merge`, see below); a restore does not merge and undoes them until the
-  device finds them again. The manager gives the entities the new name when the device gets a
-  new name.
+  devices to the store, and the manager adds, changes or removes them. The manager saves the
+  values that an actor finds on the network (`ConfigChanged`): name, ids and address. It waits
+  for the write, so the store has them before it reads the next change. It stores a value only
+  where the stored device still has the value from before, so a setup change stays. A setup write
+  that has the stored values from before keeps the found values in memory, for example after a
+  failed write. A setup keeps the values that an actor found and stored while the setup ran, where
+  the setup did not change them (`DeviceSetup::merge`, see below); a restore does not merge and
+  undoes them until the device finds them again. The manager gives the entities the new name when
+  the device gets a new name.
 - The link (`driver/link.rs`) connects one actor to its device in the library. It turns the
   `Wanted` value of the library into `Connect` and `Disconnect`, the status of the actor into the
   connection of the device, and the changes of the actor into entity updates. See
@@ -83,12 +81,15 @@ flowchart LR
   to the actor with `DeviceAddr`.
 - Each actor sends its `DeviceEvent`s on the channel of its link, and its `ConfigChanged` on the
   channel of the manager.
-- `config.json` holds the devices and pairing keys, `settings.json` the driver settings. A
-  `cache_<device>.json` file per device holds the app list and the audio outputs. The library
-  writes each file (`ConfigStore`).
-- `FileStore` in `config_store` writes the settings and the cache files on one task, so the
-  actors do not wait for the disk. `logging` turns the debug log on and off from the setup.
-  `RUST_LOG` overrides it.
+- `config.json` holds the devices and pairing keys. A `cache_<device>.json` file per device
+  holds the app list and the audio outputs. The library writes each file (`ConfigStore`).
+- `FileStore` in `config_store` writes the cache files on one task, so the actors do not wait
+  for the disk.
+- The library writes the log (`ucr_integration::logging`). `main` starts it and names the log
+  targets of the driver: the driver itself, ratv and ucr-integration. The log level page of the
+  library setup flow sets the level, and the library keeps it in `log_level.json`.
+  `UC_LOG_LEVEL` and `RUST_LOG` set the level when the page has not set one. `logging` has
+  only helpers that keep texts from the Remote short and on one line.
 - The artwork listener (`artwork/http.rs`) serves the images that have no URL, on its own port:
   `UC_ARTWORK_PORT`, or else a free port that the system picks at each start. It listens on the
   address of the library: `UC_INTEGRATION_INTERFACE`, or else all IPv4 addresses. It answers only
@@ -109,15 +110,16 @@ The setup runs on `DeviceSetupFlow` of the library. `AppleTvSetup` in `src/setup
 the Apple TV steps: the search, the pairing with the PIN page, the page with the device options,
 and the own actions of the menu. The library shows the common pages: the advanced setup page,
 the address page, the "No device found" and "No new device found" pages, the choice of the found
-Apple TV, the menu, the choice of a configured device, and the backup and restore pages. It
-removes a device, and it stores the devices in the `DeviceStore`. The Remote shows the intro
-page, from `resources/driver.json`.
+Apple TV, the menu, the choice of a configured device, and the backup, restore and log level
+pages. It removes a device, and it stores the devices in the `DeviceStore`. The Remote shows the
+intro page, from `resources/driver.json`.
 
 The normal setup searches the network and has no address field. The checkbox _Advanced setup_
 (`uc.expert`) on the intro page chooses the advanced setup: in a first setup, a reset or an add, a
 page to search, to enter the IP address, or to restore a backup (restore not for add); in the
-menu, backup, restore and the own actions `pair` and `driver_settings`. The device page and the
-options page show the IP address and the Siri protocol only in the advanced setup.
+menu, backup, restore, the log level (`log_level`, a library page) and the own action `pair`.
+The device page and the options page show the IP address and the Siri protocol only in the
+advanced setup.
 
 ```mermaid
 stateDiagram-v2
@@ -134,7 +136,7 @@ stateDiagram-v2
     Menu --> Advanced: add, reset (advanced)
     Menu --> Options: configure_device
     Menu --> Pin: pair (advanced)
-    Menu --> Settings: driver_settings (advanced)
+    Menu --> LogLevel: log_level (advanced)
     Menu --> Backup: backup (advanced)
     Menu --> Restore: restore (advanced)
     Menu --> Remove: remove
@@ -152,7 +154,7 @@ stateDiagram-v2
     Device --> Done: stored
     Pin --> Done: pair, stored
     Options --> Done: stored
-    Settings --> Done: saved
+    LogLevel --> Done: saved
     Restore --> Done: stored
     Backup --> Done
     Remove --> Done: removed
@@ -162,7 +164,7 @@ stateDiagram-v2
 - The intro page is in `resources/driver.json`, with the checkbox `uc.expert`. Its label is in
   English, like the rest of the page. The ids of the library fields start with `uc.`; the ids of
   the own fields (`info` on the intro page, `pin`, `device`, `address`, `global_volume`,
-  `siri_mode`, `debug_log`) do not.
+  `siri_mode`) do not.
 - `locales/en_US.json` gives own English texts for some library pages, with the keys of the
   library. Other languages keep the library texts.
 - The PIN page is shown only when pairing could start. A pairing error ends the setup with an
@@ -171,8 +173,7 @@ stateDiagram-v2
   not found, the setup ends with an error.
 - The device page (`device`) follows the PIN of a new device. It has the `global_volume`
   option, and in the advanced setup the address and the Siri mode. A field that the page does
-  not show keeps its value; the address follows the address rule below. The debug log is only
-  on the `driver_settings` page.
+  not show keeps its value; the address follows the address rule below.
 - Address rule (`device_address`), for every setup path: an entered address in a shown field is
   the manual address. Otherwise the address stays while the own Apple TV of the device still has
   it, or while the search did not find its Apple TV; else the device takes the address of the

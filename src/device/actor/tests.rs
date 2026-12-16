@@ -44,9 +44,11 @@ impl Request for DeviceMsg {
 
 #[test]
 fn device_span_only_with_debug_logs() {
+    use tracing_subscriber::filter::Targets;
     use tracing_subscriber::layer::SubscriberExt;
+    // The filter type of the log output of `ucr-integration`.
     let with = |filter: &str| {
-        tracing_subscriber::registry().with(tracing_subscriber::EnvFilter::new(filter))
+        tracing_subscriber::registry().with(filter.parse::<Targets>().expect("filter"))
     };
     tracing::subscriber::with_default(with("info"), || {
         assert!(device_span("Apple TV").is_disabled());

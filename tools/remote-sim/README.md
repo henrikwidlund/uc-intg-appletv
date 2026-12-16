@@ -112,10 +112,10 @@ Some checks in detail:
   driver must connect once, log no driver line at level WARN or ERROR and no closed connection,
   show the media player as available and agree with the second connection if there is one. A
   failed or partial connect logs at WARN.
-- `debug_log` starts the driver without `RUST_LOG` and turns the _Debug log_ setup option on and
-  off with _Driver settings_. It checks that driver and ratv debug lines start and stop. Then it
-  starts the driver with the option on. At the end it sets `settings.json` back, also after a
-  failure, and starts the driver with `RUST_LOG` again.
+- `debug_log` starts the driver without `RUST_LOG`. With _Change the log level_ in the setup it
+  chooses _Debug for this driver only_ and then the default. It checks that driver and ratv debug
+  lines start and stop. Then it starts the driver with debug chosen. At the end it sets
+  `log_level.json` back, also after a failure, and starts the driver with `RUST_LOG` again.
 - `unlisted` needs an app that lists commands, but not shuffle or not repeat. The Apple TV app on
   tvOS 27.2.1 is such an app. If the playing app lists both or no commands, it asks you to start a
   video in the Apple TV app. It sends the shuffle and repeat commands that the app does not list.

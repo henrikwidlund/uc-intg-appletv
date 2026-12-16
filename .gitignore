@@ -4,6 +4,7 @@
 /.manual-test-setup
 /.config-backup-*/
 /settings.json
+/log_level.json
 /cache_*.json
 *.json.tmp
 /driver.log

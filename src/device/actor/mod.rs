@@ -202,7 +202,7 @@ trait IntoSpan: Future + Sized {
 impl<F: Future> IntoSpan for F {}
 
 /// Log span of one Apple TV. Debug level: it costs very little while debug logs are off. Make a
-/// new one for each piece of work, so that it follows the debug log setting.
+/// new one for each piece of work, so that it follows the log level.
 fn device_span(name: &str) -> tracing::Span {
     tracing::debug_span!("device", name)
 }

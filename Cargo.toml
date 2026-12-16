@@ -20,8 +20,8 @@ sensitive-logs = ["ratv/sensitive-logs"]
 [dependencies]
 uc_api = { git = "https://github.com/unfoldedcircle/api-model-rs", tag = "v0.24.0" }
 ratv = { git = "https://github.com/henrikwidlund/ratv", rev = "8312055aad3fc1aee6b1a941c0ca618c2f070ad9", features = ["opus"] }
-# The Integration API server. A commit of `main`: no release has the crate yet.
-ucr-integration = { git = "https://github.com/unfoldedcircle/integration-rust-sdk", rev = "162a6653ff228fd4746686933dfa58d2ce2c29f4", default-features = false }
+# The Integration API server and the log output. A commit of `main`: no release has the crate yet.
+ucr-integration = { git = "https://github.com/unfoldedcircle/integration-rust-sdk", rev = "162a6653ff228fd4746686933dfa58d2ce2c29f4", default-features = false, features = ["logging"] }
 
 bytes = "1.12"
 futures = { version = "0.3", default-features = false, features = ["std"] }
@@ -44,11 +44,9 @@ strum = { version = "0.28", features = ["derive"] }
 thiserror = "2.0"
 jiff = { version = "1.0", default-features = false, features = ["serde", "std"] }
 
-# Logging. ratv logs with tracing. The driver and other crates log with `log`: tracing-log
-# forwards these records to the tracing subscriber.
+# Logging. The driver logs with `log` and makes spans with tracing. `ucr-integration` writes the
+# records of both.
 tracing = { version = "0.1", default-features = false, features = ["std"] }
-tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "parking_lot", "smallvec", "tracing-log"] }
-tracing-log = { version = "0.2", default-features = false, features = ["log-tracer", "std"] }
 log = "0.4"
 
 [dev-dependencies]
@@ -64,6 +62,8 @@ allocation-counter = "0.8"
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 # `#[proptest]` test functions, which rustfmt formats.
 test-strategy = "0.4"
+# The level filter in the tests of the log spans.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
 
 [lints.rust]
 unsafe_code = "forbid"

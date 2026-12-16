@@ -14,7 +14,12 @@ their notes only on GitHub.
 
 ### Changed
 
-- Clearer texts on the setup pages. The debug log is only in _Driver settings_.
+- Clearer texts on the setup pages.
+- A log level choice in _Advanced setup_ replaces the _Debug log_ checkbox. A debug log that
+  was on must be chosen again.
+- The log lines have a new layout and go to the standard output. `UC_LOG_LEVEL` sets the log
+  level.
+- `UC_API_MSG_TRACING` shows the messages only with a debug log level.
 - The driver runs on the integration library of Unfolded Circle.
 - Images that the Apple TV sends without a URL come from a separate port. `UC_ARTWORK_PORT` sets
   a fixed port.
@@ -36,14 +41,13 @@ their notes only on GitHub.
   `UC_INTEGRATION_INTERFACE` must be an IP address.
 - The setup uses the common pages of the integration library. They are translated; the Apple TV
   pages are in English.
-- The driver settings have their own entry in the setup menu. The options of a new Apple TV are
-  on the page after the PIN.
+- The options of a new Apple TV are on the page after the PIN.
 - The _Siri protocol_ setting is set for each Apple TV, in its options. It starts at _Auto_. A
   choice of an earlier version is not kept.
 - The setup searches the network without asking for an IP address. When it finds nothing, a
   page says so, and _Next_ searches again.
 - _Advanced setup_ on the first page of the setup offers more: enter the IP address of the
-  Apple TV, back up, restore, _Pair a device again_, _Driver settings_, and the IP address and
+  Apple TV, back up, restore, _Pair a device again_, the log level, and the IP address and
   Siri protocol of each Apple TV.
 - Without _Advanced setup_, an IP address that you entered stays while the Apple TV has it, or
   while the search does not find the Apple TV. Otherwise the setup uses the address that it

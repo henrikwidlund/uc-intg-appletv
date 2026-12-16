@@ -174,7 +174,7 @@ recent_log() {
         echo "No log file. Look in the RustRover console for lines with: ${1:-any text}"
         return
     fi
-    tail -c "+$((LOG_START + 1))" "$LOG" | grep -vE '\] Remote (dis)?connected' | grep -E "${1:-.}" | tail -n "${2:-15}"
+    tail -c "+$((LOG_START + 1))" "$LOG" | grep -vE ': Remote (dis)?connected' | grep -E "${1:-.}" | tail -n "${2:-15}"
 }
 
 on_exit() {

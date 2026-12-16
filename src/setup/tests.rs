@@ -559,7 +559,6 @@ fn own_field_ids_have_no_library_prefix() {
         pages::pin("Living Room"),
         pages::device(&cfg, true),
         pages::configure(&cfg, &[new_found()], true),
-        pages::settings(DriverSettings::default()),
     ];
     let library = format!("id: \"{PREFIX}");
     for form in forms {
@@ -571,14 +570,9 @@ fn own_field_ids_have_no_library_prefix() {
 }
 
 #[test]
-fn page_settings_keep_missing_values() {
-    let current = DriverSettings { debug_log: true };
-    assert_eq!(current, page_settings(&input(&[]), current));
-    let changed = DriverSettings { debug_log: false };
-    // A field that is not a driver setting is ignored.
-    let page = input(&[("siri_mode", "auto"), ("debug_log", "false")]);
-    assert_eq!(changed, page_settings(&page, current));
-    // Only the exact text `true` is true.
+fn only_the_exact_text_true_is_true() {
+    assert!(parse_bool(Some("true"), false));
+    assert!(parse_bool(None, true), "a missing value keeps the setting");
     for text in ["True", " true", "1", ""] {
         assert!(!parse_bool(Some(text), true), "{text:?}");
     }
@@ -795,10 +789,6 @@ impl Setup {
         self.stored().into_iter().map(|c| c.key).collect()
     }
 
-    fn settings(&self) -> DriverSettings {
-        self.running.host.settings()
-    }
-
     fn set_pairing(&self, pairing: Pairing) {
         *self.network.pairing.lock().expect("lock") = pairing;
     }
@@ -1006,7 +996,7 @@ async fn invalid_input_shows_the_page_again() {
 }
 
 /// A first setup pairs the chosen Apple TV, shows its options, and replaces the configured
-/// devices. The page has no driver settings: a debug log value is ignored.
+/// devices.
 #[tokio::test]
 async fn a_first_setup_pairs_and_replaces_the_devices() {
     local(async {
@@ -1020,7 +1010,7 @@ async fn a_first_setup_pairs_and_replaces_the_devices() {
         // Without the advanced setup: no address and no Siri protocol.
         assert_eq!(["global_volume"], options.field_ids().as_slice());
         assert_eq!(true, *field_value(&options, "global_volume"));
-        let values = json!({ "global_volume": "false", "debug_log": "true" });
+        let values = json!({ "global_volume": "false" });
         assert_eq!(SetupResult::Completed, last(&mut session, values).await);
         let expected = DeviceConfig {
             pairing_id: new_found().id,
@@ -1034,7 +1024,6 @@ async fn a_first_setup_pairs_and_replaces_the_devices() {
             siri_mode: SiriMode::Auto,
         };
         assert_eq!(vec![expected], setup.stored());
-        assert_eq!(DriverSettings::default(), setup.settings());
         assert_eq!(
             ["0123"],
             setup.network.pins.lock().expect("lock").as_slice()
@@ -1081,7 +1070,6 @@ async fn a_typed_address_is_entered_for_the_device() {
         assert!(stored[0].manual_address && stored[0].global_volume);
         assert_eq!(SiriMode::Auto, stored[0].siri_mode);
         assert_eq!(new_found().address, stored[0].address);
-        assert_eq!(DriverSettings::default(), setup.settings());
     })
     .await;
 }
@@ -1123,8 +1111,7 @@ async fn first_setup_and_reset_keep_the_devices_until_a_device_is_paired() {
                 "backup",
                 "restore",
                 CONFIGURE_DEVICE,
-                PAIR,
-                DRIVER_SETTINGS
+                PAIR
             ],
             menu.items("uc.action").as_slice()
         );
@@ -1795,7 +1782,6 @@ async fn an_aborted_pairing_is_never_saved() {
         session.abort().await.expect("abort");
         no_setup_event(&mut remote, Duration::from_millis(200)).await;
         assert_eq!(vec![cfg], setup.stored());
-        assert_eq!(DriverSettings::default(), setup.settings());
     })
     .await;
 }
@@ -1819,35 +1805,6 @@ async fn pin_is_checked_and_keeps_a_leading_zero() {
             ["0123"],
             setup.network.pins.lock().expect("lock").as_slice()
         );
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn settings_action_changes_the_settings() {
-    local(async {
-        // The action needs no device.
-        let setup = Setup::start("settings", &[], Vec::new()).await;
-        let mut remote = setup.remote().await;
-        let mut session = start_expert(&mut remote, true).await;
-        let menu = page(&mut session, MENU).await;
-        assert_eq!(
-            ["add", "restore", DRIVER_SETTINGS],
-            menu.items("uc.action").as_slice()
-        );
-        let page = answer(
-            &mut session,
-            json!({ "uc.action": DRIVER_SETTINGS }),
-            "Driver settings",
-        )
-        .await;
-        assert_eq!(["debug_log"], page.field_ids().as_slice());
-        let result = last(&mut session, json!({ "debug_log": "true" })).await;
-        assert_eq!(SetupResult::Completed, result);
-        let expected = DriverSettings { debug_log: true };
-        assert_eq!(expected, setup.settings());
-        // The settings file is written before the directory is removed.
-        setup.running.files.flush().await;
     })
     .await;
 }

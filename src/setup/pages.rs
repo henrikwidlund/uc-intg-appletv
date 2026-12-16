@@ -5,7 +5,7 @@
 //! The own pages of the setup flow. The field ids are what the flow reads from the answers.
 
 use super::Found;
-use crate::config_store::{DeviceConfig, DriverSettings, SiriMode};
+use crate::config_store::{DeviceConfig, SiriMode};
 use strum::VariantArray;
 use ucr_integration::setup::{Field, Form};
 
@@ -19,11 +19,6 @@ pub fn pin(name: &str) -> Form {
 /// the advanced setup (`expert`).
 pub fn device(cfg: &DeviceConfig, expert: bool) -> Form {
     options(Form::new("Apple TV settings"), cfg, expert)
-}
-
-/// The driver settings.
-pub fn settings(settings: DriverSettings) -> Form {
-    Form::new("Driver settings").field(debug_log(settings.debug_log))
 }
 
 /// The options of a configured device, and the Apple TVs on the network it can be linked to.
@@ -71,14 +66,6 @@ fn address(cfg: &DeviceConfig) -> Field {
     Field::text("address", "IP address (leave empty to search the network)")
         .value(address)
         .into()
-}
-
-fn debug_log(value: bool) -> Field {
-    Field::checkbox(
-        "debug_log",
-        "Debug log (for error reports, more log lines)",
-        value,
-    )
 }
 
 fn siri_mode(value: SiriMode) -> Field {

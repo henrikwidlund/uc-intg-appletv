@@ -1,10 +1,10 @@
 // Copyright (c) 2026 Henrik Widlund
 // SPDX-License-Identifier: MPL-2.0
 
-//! Configured Apple TV devices, the driver settings and the cache files of the devices.
+//! Configured Apple TV devices and the cache files of the devices.
 //!
-//! The devices are in `config.json`, kept by a [`DeviceStore`] of the library. The settings and
-//! the caches are written by one task, in the order they were queued, so the actors do not
+//! The devices are in `config.json`, kept by a [`DeviceStore`] of the library. The caches are
+//! written by one task, in the order they were queued, so the actors do not
 //! wait for the disk. The library writes each file to a temporary file first and then
 //! renames it, so a crash never leaves a broken file. On Unix, only the owner can read the files.
 
@@ -22,7 +22,6 @@ use tokio::sync::{mpsc, oneshot};
 use ucr_integration::config::{ConfigError, ConfigStore, DeviceStore};
 
 const CONFIG_FILE: &str = "config.json";
-const SETTINGS_FILE: &str = "settings.json";
 /// Length of the device key used in entity ids.
 pub const KEY_LEN: usize = 12;
 /// Longest name or identifier of a stored device, in characters.
@@ -221,14 +220,6 @@ pub async fn open_devices(dir: &Path) -> Result<DeviceStore<DeviceConfig>, Confi
     DeviceStore::with(ConfigStore::at(path)).await
 }
 
-/// Driver settings that are not part of a device.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DriverSettings {
-    /// Log debug messages of the driver and ratv.
-    #[serde(default)]
-    pub debug_log: bool,
-}
-
 /// Protocol for the Siri audio. The id in the setup page is the name in snake case.
 #[derive(
     Debug,
@@ -261,19 +252,9 @@ impl SiriMode {
     }
 }
 
-/// Load the driver settings of `dir`. A missing file gives the defaults.
-///
-/// It is a free function, because the logger needs the settings before the store exists. So the
-/// caller logs the error of a file that cannot be read or parsed, and uses the defaults.
-pub async fn load_settings(dir: &Path) -> Result<DriverSettings, ConfigError> {
-    let store = ConfigStore::<DriverSettings>::at(dir.join(SETTINGS_FILE));
-    store.load().await.map(Option::unwrap_or_default)
-}
-
 /// A write for the task of a [`FileStore`].
 #[derive(Debug)]
 enum Job {
-    Settings(DriverSettings),
     Cache {
         key: Arc<str>,
         cache: DeviceCache,
@@ -283,7 +264,7 @@ enum Job {
     Flush(oneshot::Sender<()>),
 }
 
-/// Writes the driver settings and the cache files of the devices. One task does the writes in
+/// Writes the cache files of the devices. One task does the writes in
 /// the order they were queued, so the caller does not wait for the disk. Write errors are
 /// logged.
 ///
@@ -302,11 +283,6 @@ impl FileStore {
         let (jobs, rx) = mpsc::unbounded_channel();
         tokio::spawn(write_files(dir.clone(), rx));
         Self { dir, jobs }
-    }
-
-    /// Queue the save of the driver settings.
-    pub fn save_settings(&self, settings: DriverSettings) {
-        self.send(Job::Settings(settings));
     }
 
     /// Load the cache of a device. A missing or broken file gives `None`. It waits for the
@@ -355,10 +331,6 @@ fn cache_store(dir: &Path, key: &str) -> ConfigStore<DeviceCache> {
 async fn write_files(dir: Arc<Path>, mut jobs: mpsc::UnboundedReceiver<Job>) {
     while let Some(job) = jobs.recv().await {
         let result = match job {
-            Job::Settings(settings) => {
-                let store = ConfigStore::<DriverSettings>::at(dir.join(SETTINGS_FILE));
-                store.store(&settings).await
-            }
             Job::Cache { key, cache } => cache_store(&dir, &key).store(&cache).await,
             Job::RemoveCache(key) => cache_store(&dir, &key).remove().await,
             Job::Flush(done) => {
@@ -459,40 +431,6 @@ pub(crate) mod tests {
         let mut v = serde_json::to_value(device()).expect("json");
         v["siri_mode"] = "fast".into();
         assert_eq!(device(), read(v).expect("unknown"));
-    }
-
-    /// A settings file of an older version, with `siri_mode` or `siri_timing`, loads. The value
-    /// is not used.
-    #[test]
-    fn old_settings_load() {
-        for text in [
-            r#"{"debug_log":true,"siri_timing":"paced_delay"}"#,
-            r#"{"debug_log":true,"siri_mode":"mrp"}"#,
-            r#"{"debug_log":true,"siri_mode":"mrp_paced_delay"}"#,
-        ] {
-            let old: DriverSettings = serde_json::from_str(text).expect(text);
-            assert!(old.debug_log, "{text}");
-        }
-    }
-
-    #[tokio::test]
-    async fn settings_round_trip() {
-        let dir = test_dir("settings");
-        assert_eq!(
-            DriverSettings::default(),
-            load_settings(&dir).await.expect("defaults")
-        );
-
-        let store = FileStore::new(&dir);
-        let settings = DriverSettings { debug_log: true };
-        store.save_settings(settings);
-        store.flush().await;
-        assert_eq!(settings, load_settings(&dir).await.expect("settings"));
-
-        // A broken file is an error, not the defaults: the caller logs it.
-        fs::write(dir.join(SETTINGS_FILE), b"{").expect("write");
-        load_settings(&dir).await.expect_err("broken");
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The caches are written and deleted in the order they were queued.

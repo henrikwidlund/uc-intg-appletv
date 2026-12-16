@@ -41,7 +41,7 @@ impl LogMark {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RustLog {
     Set,
-    /// The debug log option of the setup sets the log filter.
+    /// The log level of the setup, or else info, is used.
     Unset,
 }
 

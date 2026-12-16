@@ -66,7 +66,7 @@ One pairing with one PIN covers all features.
 - Entities keep their state while the Remote sleeps. They do not show as unavailable when it wakes
   up.
 - _Pair a device again_ in the setup (_Advanced setup_).
-- _Siri protocol_ setting for each Apple TV and _Debug log_ setting in the setup (_Advanced setup_).
+- _Siri protocol_ setting for each Apple TV and a log level choice in the setup (_Advanced setup_).
 
 The built-in integration has some things that this driver does not have:
 
@@ -106,7 +106,7 @@ from one integration to the other.
 
 Start the setup again to add, remove or configure a device, or to reset the configuration.
 Tick _Advanced setup_ on the first page for more: enter the IP address of the Apple TV, back up,
-restore, pair a device again, or change the driver settings. _Remove all devices and set up
+restore, pair a device again, or change the log level. _Remove all devices and set up
 again_ starts a new setup. When an Apple TV is paired in it, all other devices are removed.
 
 A first setup replaces the configured devices when it pairs an Apple TV or restores a backup. A
@@ -149,9 +149,9 @@ _Configure a device_ has one more field:
   not in the list. After a tvOS update, choose the Apple TV in the list.
   When the search finds no Apple TV that can be linked, the field is not shown.
 
-For the driver, with _Driver settings_ when you run the setup again with _Advanced setup_:
+For the driver, with _Change the log level_ when you run the setup again with _Advanced setup_:
 
-- _Debug log_ writes more lines to the log. See [Debug log](#debug-log).
+- _Log level_ sets how much the driver writes to the log. See [Debug log](#debug-log).
 
 ## Run on a computer
 
@@ -184,8 +184,9 @@ The driver reads these environment variables:
 | `UC_MDNS_LOCAL_HOSTNAME`   | `appletv-rs.local.`  | Host name in the mDNS announcement.                                         |
 | `UC_SETUP_TIMEOUT`         | none                 | Setup timeout in seconds. `0` or not set: no limit.                         |
 | `UC_CLIENT_NAME`           | host name            | Name shown on the Apple TV for the pairing. Control characters are removed. |
-| `UC_API_MSG_TRACING`       | off                  | Log the WebSocket messages: `all`, `in` or `out`.                           |
-| `RUST_LOG`                 | `info`               | Log level, for example `info,uc_intg_appletv=debug`.                        |
+| `UC_API_MSG_TRACING`       | off                  | Log the WebSocket messages at debug level: `all`, `in` or `out`.            |
+| `UC_LOG_LEVEL`             | `info`               | Log level: `trace`, `debug`, `info`, `warn` or `error`.                     |
+| `RUST_LOG`                 | none                 | Log level and levels per target, for example `info,uc_intg_appletv=debug`.  |
 
 An empty variable counts as not set. Without `UC_CLIENT_NAME` and without a usable host name, the
 name is `Remote`.
@@ -200,18 +201,25 @@ URLs have the address of `UC_INTEGRATION_INTERFACE` when it is a specific addres
 `::`). Otherwise they have the address that this computer uses to reach the Apple TV. The Remote
 must be able to reach that address and port.
 
-`UC_API_MSG_TRACING` works at each log level. When `RUST_LOG` is set, add
-`ucr_integration::msg=debug` to it.
+The level in `RUST_LOG` is used before `UC_LOG_LEVEL`. A `RUST_LOG` with a part that is not
+valid is ignored with a warning in the log. A log level that was chosen in the setup overrides
+both variables, see [Debug log](#debug-log). mDNS lines below info level are logged only when
+`RUST_LOG` has a level for `mdns_sd`.
+
+The messages of `UC_API_MSG_TRACING` are debug lines with the target `ucr_integration::msg`. They
+are logged when the log level has them: with a debug level from the setup or from `UC_LOG_LEVEL`,
+or with `RUST_LOG=info,ucr_integration::msg=debug`.
 
 `config.json` contains the pairing keys. On Linux and macOS, only the owner can read it.
-The folder also holds `settings.json` (debug log) and the cache files. Artwork is kept in memory
+The folder also holds `log_level.json` (a log level that was chosen in the setup) and the cache
+files. Artwork is kept in memory
 only. A `config.json` that cannot be read, or that has a device that is not valid (for example a
 key that does not belong to its identifier), is moved to `config.json.bad-<time>` with an error in
 the log. The driver then starts without devices. A device whose key an earlier device has is
 skipped. An unknown _Siri protocol_ value of a device, for example from a newer version, loads as
 _Auto_ with a warning in the log.
-A `settings.json` that cannot be read gives the default settings; the next save writes a new file
-over it, if it can. On Linux and macOS, only the owner can read `settings.json`.
+A `log_level.json` that cannot be read is ignored with a warning in the log. A `settings.json`
+from an earlier version is not used and can be deleted.
 
 The driver does not check who connects. Each client that can reach the WebSocket port can send
 commands, run the setup and read the backup with the pairing keys. Run the driver only on a
@@ -297,11 +305,15 @@ docker run -d --name uc-intg-appletv --network host \
 ## Debug log
 
 For an error report, turn on the debug log: run the setup again, tick _Advanced setup_ on the
-first page, choose _Driver settings_ and turn on _Debug log_.
+first page, choose _Change the log level_ and then _Debug for this driver only_.
 
 The driver, ratv and ucr-integration then write more lines to the log. It takes effect at once and
-stays on after a restart. Turn it off the same way when you are done. `RUST_LOG` overrides this
-setting.
+stays on after a restart. When you are done, choose the _Default_ item the same way. Debug and
+trace levels make the driver slower.
+
+The list also has the levels _error_, _warn_, _info_, _debug_ and _trace_ for the whole log, and
+_Trace for this driver only_. A chosen level overrides `UC_LOG_LEVEL` and `RUST_LOG`. Levels that
+`RUST_LOG` sets for other targets stay.
 
 [Log format](#log-format) explains the log lines.
 
@@ -313,8 +325,8 @@ text and keep it in a safe place.
 
 To restore, tick _Advanced setup_ on the first page and choose _Restore a backup_, in the menu
 or on the next page of a new setup. Paste the text. It replaces all configured devices. An empty
-list removes all devices. The options of each Apple TV are in the backup, the driver settings
-are not. A backup of an earlier version cannot be restored: make a new backup after the update.
+list removes all devices. The options of each Apple TV are in the backup, the log level is
+not. A backup of an earlier version cannot be restored: make a new backup after the update.
 
 The backup contains the pairing keys of the Apple TV devices. Do not share it. The driver never
 writes the backup data to the log. With `UC_API_MSG_TRACING`, the backup data and the PIN are
@@ -346,7 +358,11 @@ MRP (Media Remote Protocol) gives most of the playback data.
 
 ### Log format
 
-Log line layout: `[<UTC time> <level> <target>] <message> <fields> <spans>`. Lines in the
+The log goes to the standard output. Log line layout:
+`<UTC time> <level> <spans>: <target>: <message> <fields>`, for example
+`2026-11-26T22:04:31.442817Z  INFO device{name="Living Room"}:
+uc_intg_appletv::device::actor::connect: [Living Room] connected in 80 ms (scan)` (one line). A
+line without spans has no `<spans>: ` part. In a terminal, the lines have colors. Lines in the
 [systemd journal](#systemd-journal) have a shorter layout.
 Nested spans are joined with `:`, for example
 `device{name="Living Room"}:session{protocol="apple tv" id=1}:session{protocol="mrp" id=3
@@ -360,30 +376,31 @@ addr=192.168.1.20:49152}` (one line).
 - `session{...}`: the ratv connection, pairing or connect. Each session gets its own `id`, so all
   lines of one connection have the same `id`.
 
-`device` and `setup` spans start only at debug level: with the debug log on, or with `RUST_LOG`
-set to `info,uc_intg_appletv=debug,ratv=debug`. `session` spans are on at every level and `conn`
-spans when info lines are on, so warnings show their connection. A `RUST_LOG` without a global level
-that turns on only some modules, for example `ratv::mrp=debug`, turns them off: add
-`ratv=info,ucr_integration=info` to it.
+`device` and `setup` spans start only when the driver logs at debug or trace level: with a debug or
+trace level from the setup or from `UC_LOG_LEVEL`, or with `RUST_LOG` set to
+`info,uc_intg_appletv=debug`. `session` spans are on at every level and `conn` spans when info
+lines are on, so warnings show their connection. A `RUST_LOG` that has levels only for some
+targets, for example `ratv::mrp=debug`, keeps the other targets at the default level, so these
+spans stay.
 
-A connection keeps the spans it got when it connected. After the debug log is turned on or off, or
-after the Apple TV is renamed, its lines show the new spans from the next connect.
+A connection keeps the spans it got when it connected. After the log level changes, or after the
+Apple TV is renamed, its lines show the new spans from the next connect.
 
 ### systemd journal
 
-On Linux, the output can go to the systemd journal (`JOURNAL_STREAM` names the stderr of the
-driver). Then each log entry starts with a priority prefix such as `<4>`:
+On Linux, the output can go to the systemd journal. systemd then sets `JOURNAL_STREAM` for the
+driver. When `JOURNAL_STREAM` is set and not empty, each log line starts with a priority prefix
+such as `<4>`:
 
 - The journal gets the level of each entry, and `journalctl -p warning` shows only warnings and
   errors.
 - The log export of the Remote leaves out the debug priority. So info lines get the notice
   priority, and debug and trace lines get the info priority. `journalctl -p info` shows debug
   lines too.
-- The text of the line has no level name: the priority is the level. Layout:
-  `<N>[<UTC time> <target>] <message> <fields> <spans>`.
-- The time in the line is UTC and has no date, for example `22:04:31.442Z`: the journal has the
-  date (`journalctl --utc` shows it in UTC). The time in the line is when the driver wrote the
-  entry. The time of the journal can be some milliseconds later.
+- The text of the line has no time and no level name: the journal has the time of each entry, and
+  the priority is the level. Layout: `<N><spans>: <target>: <message> <fields>`, for example
+  `<5>device{name="Living Room"}: uc_intg_appletv::device::actor::connect: [Living Room] connected
+  in 80 ms (scan)` (one line).
 - Each line break or NUL character in a message, its fields or its spans becomes a space, so that
   a message stays one entry.
 - The output of a panic gets the default priority of the journal.

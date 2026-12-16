@@ -47,23 +47,21 @@ async fn main() -> io::Result<()> {
 // Holds the manager, which is not `Send`.
 #[allow(clippy::future_not_send)]
 async fn run() -> io::Result<()> {
+    // The log level page of the setup offers debug and trace for these targets only. A name
+    // matches each target that starts with it, so `ratv` also covers the other ratv crates.
+    let log = ucr_integration::logging::init().with_driver_targets([
+        env!("CARGO_CRATE_NAME"),
+        "ratv",
+        "ucr_integration",
+    ]);
     let settings = Settings::from_env();
-    let loaded = config_store::load_settings(&settings.config_home).await;
-    let driver_settings = loaded.as_ref().copied().unwrap_or_default();
-    logging::init(driver_settings.debug_log);
     info!("Starting {} {APP_VERSION}", env!("CARGO_PKG_NAME"));
-    if let Err(e) = &loaded {
-        error!("{e}. Using the default settings");
-    }
     if settings.client_name_changed {
         warn!(
             "{} is not usable as it is. Using the name {:?}",
             configuration::ENV_CLIENT_NAME,
             settings.client_name
         );
-    }
-    if driver_settings.debug_log && !logging::rust_log_sets_filter() {
-        info!("Debug log is on");
     }
     let artwork_port = configuration::artwork_port().inspect_err(|e| error!("{e}"))?;
     let metadata = configuration::driver_metadata()
@@ -77,13 +75,14 @@ async fn run() -> io::Result<()> {
     let store = FileStore::new(settings.config_home.clone());
     let artwork = ArtworkStore::new(settings.config_home.join("artwork"));
 
-    let (host, requests) = manager::host(driver_settings);
     let network = Ratv {
         client_name: settings.client_name.clone(),
     };
-    let flow = setup::apple_tv_flow(host, network, devices.clone())
+    // The menu of the advanced setup offers the log level.
+    let flow = setup::apple_tv_flow(network, devices.clone())
         .inspect_err(|e| error!("Cannot read the setup texts: {e}"))
-        .map_err(io::Error::other)?;
+        .map_err(io::Error::other)?
+        .with_log_level(log);
     let integration = Integration::builder(metadata)
         .setup(flow)
         .bind()
@@ -119,7 +118,7 @@ async fn run() -> io::Result<()> {
     .await
     .inspect_err(|e| error!("Cannot add the devices: {e}"))
     .map_err(io::Error::other)?;
-    tokio::task::spawn_local(manager.run(requests));
+    tokio::task::spawn_local(manager.run());
 
     // Ctrl-C or SIGTERM stops the driver: the library closes each Remote connection with the
     // close code 1001 and waits up to 5 s for them. A second Ctrl-C or SIGTERM ends the process
@@ -129,7 +128,7 @@ async fn run() -> io::Result<()> {
         .await
         .inspect_err(|e| error!("Server error: {e}"))
         .map_err(io::Error::other);
-    // The settings and caches that are queued.
+    // The caches that are queued.
     store.flush().await;
     info!("Stopped");
     result

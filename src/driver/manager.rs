@@ -8,8 +8,7 @@
 //! setup flow changes the stored devices, and the manager adds, changes and removes the devices
 //! of the driver to match. It stores the values that a device actor finds on the network
 //! ([`ConfigChanged`]) and waits for the write, so the store has them before the manager reads
-//! the next change. The setup flow reads and changes the driver settings through
-//! [`ManagerHost`].
+//! the next change.
 //!
 //! Each device has one actor and one [`DeviceLink`], from when it is added until it is removed.
 //! A changed device keeps its actor: the actor gets the new configuration.
@@ -26,7 +25,7 @@
 //! changes the address or the manual address setting, or until the driver stops. A setup that
 //! ends the manual address and keeps the address stores the found address.
 
-use crate::config_store::{DeviceConfig, DriverSettings};
+use crate::config_store::DeviceConfig;
 use crate::device::{
     ActorStart, AppleTvActor, ConfigChanged, DeviceAddr, DeviceCache, DeviceContext, DeviceEvent,
     DeviceMsg,
@@ -37,14 +36,13 @@ use crate::driver::voice::SiriVoice;
 use crate::entities::{
     EntityKind, SelectKind, SensorKind, media_player, remote, select, sensor, voice,
 };
-use crate::logging;
-use futures::FutureExt;
+use futures::{FutureExt, Stream, StreamExt};
 use log::{info, warn};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 use strum::VariantArray;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 use ucr_integration::config::{DeviceChange, DeviceChanges, DeviceStore};
 use ucr_integration::entity::NoCommands;
@@ -205,63 +203,44 @@ impl Device {
     }
 }
 
-/// A request of the setup flow, see [`ManagerHost`].
-enum HostRequest {
-    ChangeSettings(DriverSettings, oneshot::Sender<()>),
-    /// The devices in memory, by key.
-    #[cfg(test)]
-    Devices(oneshot::Sender<Vec<DeviceConfig>>),
-}
+/// A read of the [`Manager`] between two changes. Only tests send one.
+type Inspect = Box<dyn FnOnce(&Manager) + Send>;
 
-/// The handle of the setup flow to the [`Manager`], which keeps the settings.
+/// The handle of a test to the [`Manager`].
+#[cfg(test)]
 #[derive(Clone)]
 pub struct ManagerHost {
-    requests: mpsc::UnboundedSender<HostRequest>,
-    settings: watch::Receiver<DriverSettings>,
+    requests: mpsc::UnboundedSender<Inspect>,
 }
 
-/// The requests of a [`ManagerHost`], for [`Manager::run`].
+/// The requests of a [`ManagerHost`], for [`Manager::run_with`].
+#[cfg(test)]
 pub struct HostRequests {
-    rx: mpsc::UnboundedReceiver<HostRequest>,
-    settings: watch::Sender<DriverSettings>,
+    rx: mpsc::UnboundedReceiver<Inspect>,
 }
 
-/// A [`ManagerHost`] with the loaded `settings`, and the receiver of its requests.
-pub fn host(settings: DriverSettings) -> (ManagerHost, HostRequests) {
+/// A [`ManagerHost`] and the receiver of its requests.
+#[cfg(test)]
+pub fn host() -> (ManagerHost, HostRequests) {
     let (requests, rx) = mpsc::unbounded_channel();
-    let (settings, settings_rx) = watch::channel(settings);
-    let host = ManagerHost {
-        requests,
-        settings: settings_rx,
-    };
-    (host, HostRequests { rx, settings })
+    (ManagerHost { requests }, HostRequests { rx })
 }
 
+#[cfg(test)]
 impl ManagerHost {
-    /// Send a request and wait for its answer. `None` if the manager has stopped.
-    async fn ask<T>(&self, request: impl FnOnce(oneshot::Sender<T>) -> HostRequest) -> Option<T> {
-        let (reply, answer) = oneshot::channel();
-        self.requests.send(request(reply)).ok()?;
-        answer.await.ok()
-    }
-
-    /// The settings as they are now.
-    pub fn settings(&self) -> DriverSettings {
-        *self.settings.borrow()
-    }
-
-    /// Use the new settings and save them. Only a changed value has an effect: a new debug log
-    /// setting changes the log filter. A failed save is only logged.
-    pub async fn change_settings(&self, settings: DriverSettings) {
-        let _ = self
-            .ask(|reply| HostRequest::ChangeSettings(settings, reply))
-            .await;
-    }
-
     /// The devices in memory, by key. Empty when the manager has stopped.
-    #[cfg(test)]
     pub(crate) async fn devices(&self) -> Vec<DeviceConfig> {
-        self.ask(HostRequest::Devices).await.unwrap_or_default()
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let read: Inspect = Box::new(move |manager| {
+            let mut devices: Vec<DeviceConfig> =
+                manager.devices.values().map(|d| d.cfg.clone()).collect();
+            devices.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+            let _ = reply.send(devices);
+        });
+        if self.requests.send(read).is_err() {
+            return Vec::new();
+        }
+        answer.await.unwrap_or_default()
     }
 }
 
@@ -323,25 +302,34 @@ impl Manager {
         Ok(manager)
     }
 
-    /// Follow the stored devices, and handle the requests of the setup flow and the
-    /// configurations of the actors. Ends when the driver stops.
-    pub async fn run(mut self, requests: HostRequests) {
-        let HostRequests {
-            rx: mut requests,
-            settings,
-        } = requests;
+    /// Follow the stored devices and handle the configurations of the actors. Ends when the
+    /// driver stops.
+    pub async fn run(self) {
+        self.serve(futures::stream::pending()).await;
+    }
+
+    /// As [`Self::run`], and answer the requests of a test. Ends also when the test drops its
+    /// [`ManagerHost`].
+    #[cfg(test)]
+    pub async fn run_with(self, requests: HostRequests) {
+        let requests = tokio_stream::wrappers::UnboundedReceiverStream::new(requests.rx);
+        self.serve(requests).await;
+    }
+
+    /// The loop of [`Self::run`]. Each item of `reads` reads the manager between two changes.
+    async fn serve(mut self, mut reads: impl Stream<Item = Inspect> + Unpin) {
         loop {
             let result = tokio::select! {
                 // The configurations that the actors found come before a later change.
                 biased;
                 Some(changed) = self.configs_rx.recv() => self.config_changed(changed).await,
                 Some(change) = self.changes.next() => self.store_changed(change).await,
-                request = requests.recv() => match request {
-                    Some(request) => {
-                        self.request(request, &settings);
+                read = reads.next() => match read {
+                    Some(read) => {
+                        read(&self);
                         Ok(())
                     }
-                    // The setup flow is gone: the driver stops.
+                    // The test is done.
                     None => break,
                 },
             };
@@ -354,41 +342,6 @@ impl Manager {
                 Err(e) => warn!("changing the devices failed: {e}"),
             }
         }
-    }
-
-    fn request(&self, request: HostRequest, settings: &watch::Sender<DriverSettings>) {
-        match request {
-            HostRequest::ChangeSettings(new, reply) => {
-                self.change_settings(settings, new);
-                let _ = reply.send(());
-            }
-            #[cfg(test)]
-            HostRequest::Devices(reply) => {
-                let mut devices: Vec<DeviceConfig> =
-                    self.devices.values().map(|d| d.cfg.clone()).collect();
-                devices.sort_unstable_by(|a, b| a.key.cmp(&b.key));
-                let _ = reply.send(devices);
-            }
-        }
-    }
-
-    /// Use the new settings and save them, see [`ManagerHost::change_settings`].
-    fn change_settings(&self, current: &watch::Sender<DriverSettings>, settings: DriverSettings) {
-        let old = current.send_replace(settings);
-        if settings == old {
-            return;
-        }
-        if old.debug_log != settings.debug_log {
-            let on = settings.debug_log;
-            logging::set_debug(on);
-            if logging::rust_log_sets_filter() {
-                let saved = if on { "saved" } else { "off" };
-                info!("debug log {saved}, RUST_LOG is used instead");
-            } else {
-                info!("debug log {}", if on { "on" } else { "off" });
-            }
-        }
-        self.ctx.store.save_settings(settings);
     }
 
     /// Change the devices of the driver to match a change of the store.
@@ -649,7 +602,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::artwork::ArtworkStore;
     use crate::config_store::tests::{device, test_dir};
-    use crate::config_store::{FileStore, SiriMode, device_key, load_settings, open_devices};
+    use crate::config_store::{FileStore, SiriMode, device_key, open_devices};
     use crate::device::{DeviceStatus, SiriEvent, local, save_cache_now};
     use crate::entities::media_player::PlayerChange;
     use crate::entities::voice::VOICE_SAMPLE_RATE;
@@ -761,7 +714,7 @@ pub(crate) mod tests {
         pub(crate) dir: PathBuf,
         /// The stored devices.
         pub(crate) devices: DeviceStore<DeviceConfig>,
-        /// The settings and cache files.
+        /// The cache files.
         pub(crate) files: FileStore,
     }
 
@@ -830,14 +783,14 @@ pub(crate) mod tests {
                 store: files.clone(),
                 artwork: ArtworkStore::new(dir.join("artwork")),
             });
-            let (host, requests) = host(DriverSettings::default());
-            let flow = apple_tv_flow(host.clone(), network, store.clone()).expect("texts");
+            let (host, requests) = host();
+            let flow = apple_tv_flow(network, store.clone()).expect("texts");
             let driver = TestDriver::start_with(|builder| builder.setup(flow)).await;
             let manager = Manager::new(driver.handle().clone(), ctx, store.clone(), start)
                 .await
                 .expect("load the devices");
             hook(&store).await;
-            tokio::task::spawn_local(manager.run(requests));
+            tokio::task::spawn_local(manager.run_with(requests));
             Self {
                 driver,
                 host,
@@ -1390,27 +1343,6 @@ pub(crate) mod tests {
             let keys: Vec<String> = reopened.all().into_iter().map(|d| d.key).collect();
             assert_eq!(vec![a.key, c.key], keys);
             let _ = std::fs::remove_dir_all(&dir);
-        })
-        .await;
-    }
-
-    /// A new debug log setting is saved and goes to no actor. Unchanged settings change nothing.
-    #[tokio::test]
-    async fn settings_are_saved() {
-        local(async {
-            let (actors, start) = fake_actors();
-            let running = Running::start("settings", &[&device(), &other()], &[], start).await;
-            // The tests do not set up the log filter: the change is only saved.
-            let debug = DriverSettings { debug_log: true };
-            running.host.change_settings(debug).await;
-            running.host.change_settings(debug).await;
-            for actor in actors.borrow_mut().iter_mut() {
-                assert_eq!(Vec::<String>::new(), actor.messages());
-            }
-            assert_eq!(debug, running.host.settings());
-            running.files.flush().await;
-            assert_eq!(debug, load_settings(&running.dir).await.expect("saved"));
-            running.stop([]).await;
         })
         .await;
     }

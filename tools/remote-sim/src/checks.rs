@@ -7,7 +7,7 @@
 //! compares Siri through ratv directly with Siri through the driver. `tools/manual_test.sh` has
 //! the steps that are not checked here yet.
 
-use crate::driver::log::{DriverLog, LogTail, RawLog, driver_log, has_any, log_after};
+use crate::driver::log::{DriverLog, LogTail, RawLog, driver_log, has_any};
 use crate::driver::{Driver, LogMark, RustLog};
 use crate::oracle::{Content, Modes, MrpView, NO_ORACLE_MRP, Oracle, plays};
 use crate::ws::{Client, Raw, field_ids, field_value, is_stop};
@@ -872,8 +872,7 @@ fn backup_text(ctx: &Ctx) -> Result<String, Fail> {
     Ok(devices.to_string())
 }
 
-/// First setup with the pairing of `--config`, through a restore. Then the debug log is turned
-/// on.
+/// First setup with the pairing of `--config`, through a restore.
 pub async fn setup_restore(ctx: &mut Ctx) -> Check {
     let backup = backup_text(ctx)?;
     let page = advanced_mode(ctx, "restore").await?;
@@ -892,7 +891,6 @@ pub async fn setup_restore(ctx: &mut Ctx) -> Check {
     );
     ctx.client.answer(json!({ "uc.config": backup })).await?;
     ctx.client.setup_done(20).await?;
-    save_debug_log(ctx, DebugLog::On).await?;
     Ok("restored the pairing of the configuration file".into())
 }
 
@@ -5077,8 +5075,9 @@ pub async fn siri_direct(ctx: &mut Ctx) -> Check {
     siri_answer(ctx, &note, audio_end).await
 }
 
-/// Settings file of the driver. It has the debug log option.
-const SETTINGS_FILE: &str = "settings.json";
+/// File of the driver with the log level that was chosen in the setup. There is no file while
+/// the default level is chosen.
+const LEVEL_FILE: &str = "log_level.json";
 
 /// Siri mode id of the device in `config.json`. The driver loads a missing or unknown value as
 /// `auto`.
@@ -6409,19 +6408,11 @@ async fn restart_ready(ctx: &mut Ctx, rust_log: RustLog) -> Result<(), Fail> {
     wait_available(ctx, 30).await.map(|_| ())
 }
 
-/// The debug log option of the setup.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DebugLog {
-    On,
-    Off,
-}
+/// Value of the log level page: debug for the driver, ratv and `ucr-integration`.
+const DRIVER_DEBUG: &str = "driver:debug";
 
-impl DebugLog {
-    /// The value in the settings file and in the setup.
-    const fn is_on(self) -> bool {
-        matches!(self, Self::On)
-    }
-}
+/// Value of the log level page: no chosen level.
+const DEFAULT_LEVEL: &str = "default";
 
 /// The Remote goes to standby and wakes, so the driver and ratv connect again and log.
 async fn wake_again(ctx: &mut Ctx) -> Result<(), Fail> {
@@ -6433,57 +6424,40 @@ async fn wake_again(ctx: &mut Ctx) -> Result<(), Fail> {
     ctx.client.listen(2).await
 }
 
-/// Turn the debug log option on or off with the driver settings in the configuration mode.
-async fn save_debug_log(ctx: &mut Ctx, option: DebugLog) -> Result<(), Fail> {
-    let page = menu_action(ctx, "driver_settings", 10).await?;
+/// Choose `level` on the log level page of the configuration mode.
+async fn save_log_level(ctx: &mut Ctx, level: &str) -> Result<(), Fail> {
+    let page = menu_action(ctx, "log_level", 10).await?;
     ensure!(
-        field_ids(&page).iter().any(|f| f == "debug_log"),
-        "driver settings page without debug_log: {page}"
+        field_ids(&page).iter().any(|f| f == "uc.log_level"),
+        "log level page without uc.log_level: {page}"
     );
-    ctx.client
-        .answer(json!({ "debug_log": option.is_on().to_string() }))
-        .await?;
+    ctx.client.answer(json!({ "uc.log_level": level })).await?;
     ctx.client.setup_done(20).await
 }
 
-/// Wait up to 2 s until the settings file has `option` for the debug log. The driver writes the
-/// file in another thread.
-async fn wait_settings(ctx: &Ctx, option: DebugLog) -> Result<(), Fail> {
-    let on = option.is_on();
-    let settings = ctx.driver.dir.join(SETTINGS_FILE);
+/// Wait up to 2 s until the level file has `level`. `None`: until there is no file.
+async fn wait_level_file(ctx: &Ctx, level: Option<&str>) -> Result<(), Fail> {
+    let file = ctx.driver.dir.join(LEVEL_FILE);
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        let saved = tokio::fs::read_to_string(&settings)
-            .await
-            .unwrap_or_default();
-        let value = serde_json::from_str::<Value>(&saved)
-            .ok()
-            .and_then(|v| v["debug_log"].as_bool());
-        if value == Some(on) {
+        let saved = tokio::fs::read_to_string(&file).await.ok();
+        let value = saved
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<String>(s).ok());
+        if value.as_deref() == level {
             return Ok(());
         }
         ensure!(
             Instant::now() < deadline,
-            "{SETTINGS_FILE} after 2 s, debug log {on} expected: {saved}"
+            "{LEVEL_FILE} after 2 s, {level:?} expected: {saved:?}"
         );
         sleep(Duration::from_millis(50)).await;
     }
 }
 
-/// The settings of `before` with the debug log option set to `option`. The other values stay. A
-/// missing file or one that is not a JSON object gives only the option.
-fn settings_with_debug_log(before: Option<&[u8]>, option: DebugLog) -> Value {
-    let mut settings: Value = before
-        .and_then(|s| serde_json::from_slice(s).ok())
-        .filter(Value::is_object)
-        .unwrap_or_else(|| json!({}));
-    settings["debug_log"] = option.is_on().into();
-    settings
-}
-
-/// Write `before` back to the settings file at `path`. `None` removes the file, because there
-/// was none before.
-async fn restore_settings(path: &std::path::Path, before: Option<&[u8]>) -> Result<(), Fail> {
+/// Write `before` back to the file at `path`. `None` removes the file, because there was none
+/// before.
+async fn restore_file(path: &std::path::Path, before: Option<&[u8]>) -> Result<(), Fail> {
     match before {
         Some(bytes) => tokio::fs::write(path, bytes).await,
         None => match tokio::fs::remove_file(path).await {
@@ -6494,95 +6468,69 @@ async fn restore_settings(path: &std::path::Path, before: Option<&[u8]>) -> Resu
     .map_err(|e| Fail::new(format!("{} not set back: {e}", path.display())))
 }
 
-/// Driver log text when the setup changes the debug log option but `RUST_LOG` is set.
-const RUST_LOG_USED: &str = "RUST_LOG is used instead";
-
-/// Driver log line when the setup turns the debug log on.
-const DEBUG_ON: &str = "debug log on";
-
-/// Driver log line when the setup turns the debug log off.
-const DEBUG_OFF: &str = "debug log off";
-
-/// Driver log line at the start when the debug log option is on.
-const DEBUG_AT_START: &str = "Debug log is on";
-
-/// Start the driver with the debug log option off, turn it on in the setup, then off, then start
-/// the driver with the option on. `settings` is the settings file before the step. The driver
-/// starts without `RUST_LOG`, because `RUST_LOG` overrides the option.
-async fn debug_log_checks(ctx: &mut Ctx, settings: Option<&[u8]>) -> Check {
-    let off = settings_with_debug_log(settings, DebugLog::Off);
+/// Start the driver with no chosen log level, choose debug for the driver in the setup, then the
+/// default, then start the driver with debug chosen. The driver starts without `RUST_LOG`, so
+/// its level is info without a chosen level.
+async fn debug_log_checks(ctx: &mut Ctx) -> Check {
     ctx.driver.stop().await;
-    let path = ctx.driver.dir.join(SETTINGS_FILE);
-    tokio::fs::write(&path, off.to_string())
-        .await
-        .map_err(|e| Fail::new(format!("{}: {e}", path.display())))?;
+    let path = ctx.driver.dir.join(LEVEL_FILE);
+    restore_file(&path, None).await?;
     let mark = ctx.driver.log_len();
     restart_ready(ctx, RustLog::Unset).await?;
     ctx.client.listen(2).await?;
     let lines = RawLog::since(&ctx.driver, mark).debug_lines();
     ensure!(
         lines == (0, 0),
-        "debug lines (driver, ratv) {lines:?} with the option off"
+        "debug lines (driver, ratv) {lines:?} with no chosen level"
     );
 
+    save_log_level(ctx, DRIVER_DEBUG).await?;
     let mark = ctx.driver.log_len();
-    save_debug_log(ctx, DebugLog::On).await?;
-    ensure!(
-        !driver_log(&ctx.driver, mark).contains(RUST_LOG_USED),
-        "the driver uses RUST_LOG, but it was started without it"
-    );
     wake_again(ctx).await?;
-    let (driver, ratv) = log_after(&ctx.driver, mark, DEBUG_ON)?.debug_lines();
+    let (driver, ratv) = RawLog::since(&ctx.driver, mark).debug_lines();
     ensure!(
         driver > 0 && ratv > 0,
-        "{driver} driver and {ratv} ratv debug lines after the option was turned on"
+        "{driver} driver and {ratv} ratv debug lines after debug was chosen"
     );
-    wait_settings(ctx, DebugLog::On).await?;
+    wait_level_file(ctx, Some(DRIVER_DEBUG)).await?;
 
-    let mark = ctx.driver.log_len();
-    save_debug_log(ctx, DebugLog::Off).await?;
-    log_after(&ctx.driver, mark, DEBUG_OFF)?;
-    wait_settings(ctx, DebugLog::Off).await?;
-    // A debug line that was written while the option changed does not count.
+    save_log_level(ctx, DEFAULT_LEVEL).await?;
+    wait_level_file(ctx, None).await?;
+    // A debug line that was written while the level changed does not count.
     let mark = ctx.driver.log_len();
     wake_again(ctx).await?;
     let after = RawLog::since(&ctx.driver, mark).debug_lines();
     ensure!(
         after == (0, 0),
-        "debug lines (driver, ratv) {after:?} after the option was turned off"
+        "debug lines (driver, ratv) {after:?} after the default was chosen"
     );
 
-    save_debug_log(ctx, DebugLog::On).await?;
-    wait_settings(ctx, DebugLog::On).await?;
+    save_log_level(ctx, DRIVER_DEBUG).await?;
+    wait_level_file(ctx, Some(DRIVER_DEBUG)).await?;
     ctx.driver.stop().await;
     let mark = ctx.driver.log_len();
     restart_ready(ctx, RustLog::Unset).await?;
     ensure!(
-        driver_log(&ctx.driver, mark).contains(DEBUG_AT_START),
-        "no 'Debug log is on' line after a start with the option on"
-    );
-    ensure!(
         RawLog::since(&ctx.driver, mark).debug_lines().0 > 0,
-        "no driver debug lines after a start with the option on"
+        "no driver debug lines after a start with debug chosen"
     );
     Ok(format!(
-        "option on ({driver} driver, {ratv} ratv debug lines), off, and on after a start"
+        "debug ({driver} driver, {ratv} ratv debug lines), default, and debug after a start"
     ))
 }
 
-/// The debug log option of the setup. The driver of the other checks gets `RUST_LOG`, so the
-/// option has no effect there. At the end, on all paths, the settings file is set back and the
-/// driver is started again with `RUST_LOG`.
+/// The log level page of the setup. At the end, on all paths, the level file is set back and
+/// the driver is started again with `RUST_LOG`.
 pub async fn debug_log(ctx: &mut Ctx) -> Check {
-    let settings = ctx.driver.dir.join(SETTINGS_FILE);
-    let before = match tokio::fs::read(&settings).await {
+    let level_file = ctx.driver.dir.join(LEVEL_FILE);
+    let before = match tokio::fs::read(&level_file).await {
         Ok(bytes) => Some(bytes),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(Fail::new(format!("{}: {e}", settings.display()))),
+        Err(e) => return Err(Fail::new(format!("{}: {e}", level_file.display()))),
     };
-    let result = debug_log_checks(ctx, before.as_deref()).await;
+    let result = debug_log_checks(ctx).await;
     ctx.driver.stop().await;
-    let file = restore_settings(&settings, before.as_deref()).await;
+    let file = restore_file(&level_file, before.as_deref()).await;
     // Start the driver also when the check fails, so the next steps have a driver.
     let started = restart_ready(ctx, RustLog::Set).await;
     // The check error comes first, then the errors from setting things back.
@@ -7230,7 +7178,7 @@ mod tests {
     #[test]
     fn a_partial_connect_is_not_a_full_connect() {
         let new = line("[ATV] connected in 80 ms (known)");
-        let missing = "[t WARN  uc_intg_appletv::device::actor] [ATV] not connected: now playing\n";
+        let missing = "t  WARN uc_intg_appletv::device::actor: [ATV] not connected: now playing\n";
         assert!(joined_of(&new));
         assert!(!joined_of(&format!("{new}{missing}")), "one protocol");
         let first = line("[ATV] Companion connected in 30 ms (known), MRP next");
@@ -7257,7 +7205,7 @@ mod tests {
             "a new connect after a full connect"
         );
         assert!(
-            joined_of(&format!("{new}[t WARN  ratv] [ATV] not connected: x\n")),
+            joined_of(&format!("{new}t  WARN ratv: [ATV] not connected: x\n")),
             "a ratv line does not count"
         );
     }
@@ -7265,23 +7213,23 @@ mod tests {
     #[test]
     fn full_connect_lines() {
         assert!(joined_of(
-            "[t INFO  uc_intg_appletv::device::actor] [ATV] connected in 812 ms"
+            "t  INFO uc_intg_appletv::device::actor: [ATV] connected in 812 ms"
         ));
         assert!(joined_of(
-            "[t INFO  uc_intg_appletv] [ATV] MRP connected in 1200 ms"
+            "t  INFO uc_intg_appletv: [ATV] MRP connected in 1200 ms"
         ));
         assert!(!joined_of(
-            "[t INFO  uc_intg_appletv] [ATV] Companion connected in 300 ms (mDNS), MRP next"
+            "t  INFO uc_intg_appletv: [ATV] Companion connected in 300 ms (mDNS), MRP next"
         ));
         assert!(
-            !joined_of("[t DEBUG ratv] [ATV] connected in 80 ms"),
+            !joined_of("t DEBUG ratv: [ATV] connected in 80 ms"),
             "ratv line"
         );
         assert!(
             !joined_of("INFO x] [ATV] connected in 812 ms"),
             "no line start"
         );
-        let both = "[t INFO  uc_intg_appletv] [ATV] Companion and MRP connected in 50 ms";
+        let both = "t  INFO uc_intg_appletv: [ATV] Companion and MRP connected in 50 ms";
         assert!(joined_of(both), "MRP after Companion in one line");
         assert_eq!(0, log_of(both).count(&CONNECT_LINES));
     }
@@ -7340,12 +7288,12 @@ mod tests {
             )),
             quick_wake_of(&two)
         );
-        let warn = |message: &str| line(message).replacen("INFO ", "WARN ", 1);
+        let warn = |message: &str| line(message).replacen(" INFO", " WARN", 1);
         let other = format!(
-            "{full}[t DEBUG ratv::apple_tv] connection failed protocol=mrp\n\
-             [t DEBUG ratv::mrp] connection closed\n\
-             [t WARN  ratv::mrp] connection failed\n\
-             [t ERROR ratv::apple_tv] broken\n{}",
+            "{full}t DEBUG ratv::apple_tv: connection failed protocol=mrp\n\
+             t DEBUG ratv::mrp: connection closed\n\
+             t  WARN ratv::mrp: connection failed\n\
+             t ERROR ratv::apple_tv: broken\n{}",
             line("[ATV] not found on the network")
         );
         assert_eq!(
@@ -7357,7 +7305,7 @@ mod tests {
             warn("[ATV] MRP did not connect: timeout. No Siri"),
             warn("[ATV] connect failed: timeout"),
             warn("[ATV] not connected: Mrp. No Siri"),
-            line("[ATV] broken").replacen("INFO ", "ERROR", 1),
+            line("[ATV] broken").replacen(" INFO", "ERROR", 1),
             line("[ATV] connection closed"),
             line("[ATV] Companion closed. No apps"),
         ] {
@@ -7381,44 +7329,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn settings_are_set_back() {
-        let dir = test_dir("settings");
-        let path = dir.join(SETTINGS_FILE);
-        std::fs::write(&path, r#"{"debug_log":false}"#).expect("write");
-        let before = br#"{"debug_log":true,"other":1}"#;
-        assert!(restore_settings(&path, Some(before)).await.is_ok());
+    async fn the_level_file_is_set_back() {
+        let dir = test_dir("level-file");
+        let path = dir.join(LEVEL_FILE);
+        std::fs::write(&path, r#""debug""#).expect("write");
+        let before = br#""driver:debug""#;
+        assert!(restore_file(&path, Some(before)).await.is_ok());
         assert_eq!(before.as_slice(), std::fs::read(&path).expect("read"));
-        assert!(restore_settings(&path, None).await.is_ok());
+        assert!(restore_file(&path, None).await.is_ok());
         assert!(!path.exists(), "a file that did not exist is removed");
-        assert!(restore_settings(&path, None).await.is_ok(), "no file");
+        assert!(restore_file(&path, None).await.is_ok(), "no file");
         // A folder at the path cannot be written or removed as a file.
         std::fs::create_dir(&path).expect("folder");
         for before in [Some(before.as_slice()), None] {
-            let error = restore_settings(&path, before).await.expect_err("folder");
+            let error = restore_file(&path, before).await.expect_err("folder");
             assert!(error.msg.contains("not set back"), "{}", error.msg);
         }
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn settings_keep_other_values() {
-        let before = br#"{"debug_log":true,"other":1}"#;
-        assert_eq!(
-            json!({ "debug_log": false, "other": 1 }),
-            settings_with_debug_log(Some(before), DebugLog::Off)
-        );
-        assert_eq!(
-            json!({ "debug_log": true }),
-            settings_with_debug_log(Some(b"{broken"), DebugLog::On)
-        );
-        assert_eq!(
-            json!({ "debug_log": false }),
-            settings_with_debug_log(Some(b"[1]"), DebugLog::Off)
-        );
-        assert_eq!(
-            json!({ "debug_log": false }),
-            settings_with_debug_log(None, DebugLog::Off)
-        );
     }
 
     #[test]
@@ -7441,9 +7368,9 @@ mod tests {
         ] {
             log.push_str(&line(message));
         }
-        log.push_str("[t DEBUG ratv::mrp] connection closed\n");
+        log.push_str("t DEBUG ratv::mrp: connection closed\n");
         // A driver line about the Home Screen, not about the connection.
-        log.push_str(&line(HOME_CLOSED).replacen("INFO ", "DEBUG", 1));
+        log.push_str(&line(HOME_CLOSED).replacen(" INFO", "DEBUG", 1));
         driver.append_test_log(&log);
         let after = [
             line("[A] connection closed: reset"),
@@ -7651,10 +7578,6 @@ mod tests {
         .map(code_part)
         .join("\n");
         let actor = ("src/device/actor/", actor_src.as_str());
-        let manager = (
-            "src/driver/manager.rs",
-            include_str!("../../../src/driver/manager.rs"),
-        );
         let config_store = (
             "src/config_store.rs",
             include_str!("../../../src/config_store.rs"),
@@ -7673,8 +7596,6 @@ mod tests {
         let select = |t: &str| t.replacen("select_option", "{name}", 1);
         let play_pause = |t: &str| t.replacen("play_pause", "{}", 1);
         let (mode, auto) = SIRI_AUTO.split_once(' ').unwrap();
-        let debug_log = DEBUG_ON.strip_suffix(" on").unwrap();
-        assert_eq!(Some(debug_log), DEBUG_OFF.strip_suffix(" off"));
         let config_file = BAD_CONFIG.strip_suffix(".bad-").unwrap();
         let (woke, read_again) = WOKE_READ_AGAIN.split_once(": ").unwrap();
         let (not_done, not_connected) = NOT_CONNECTED.split_once(": ").unwrap();
@@ -7802,13 +7723,6 @@ mod tests {
                 format!("Self::{auto} => \"{auto} ("),
                 config_store,
             ),
-            ("RUST_LOG_USED", format!(", {RUST_LOG_USED}\""), manager),
-            (
-                "DEBUG_ON",
-                format!("{debug_log} {{}}\", if on {{ \"on\" }} else {{ \"off\" }}"),
-                manager,
-            ),
-            ("DEBUG_AT_START", format!("\"{DEBUG_AT_START}\""), main),
             (
                 "DRIVER_STOPPED",
                 format!("info!(\"{DRIVER_STOPPED}\");"),

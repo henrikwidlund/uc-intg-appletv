@@ -3,22 +3,22 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! The setup of the driver on the standard setup flow of `ucr-integration`: discovery, pairing,
-//! the options of the Apple TVs and the driver settings.
+//! and the options of the Apple TVs.
 //!
 //! The library flow ([`DeviceSetupFlow`], built by [`apple_tv_flow`]) shows the menu, the
 //! advanced setup page, the address page, the "No device found" and "No new device found" pages,
 //! the choice of the found Apple TVs, the choice of a configured device and the backup and
 //! restore pages, and stores the devices in the [`DeviceStore`]. [`AppleTvSetup`] finds and pairs
 //! Apple TVs through a [`Network`], shows the options of a new Apple TV after the pairing, and
-//! runs the own actions of the menu. It changes the driver settings through a [`ManagerHost`].
+//! runs the own actions of the menu. With a log handle, the library flow also offers the log
+//! level in the menu of the advanced setup.
 //! The library runs one setup at a time and ends a setup that takes longer than
 //! `UC_SETUP_TIMEOUT`, if it is set.
 
 mod pages;
 
-use crate::config_store::{DeviceConfig, DriverSettings, SiriMode, device_key};
+use crate::config_store::{DeviceConfig, SiriMode, device_key};
 use crate::device::{discovery, pairing_not_valid};
-use crate::driver::manager::ManagerHost;
 use crate::errors::NOT_SENT;
 use log::{info, warn};
 use ratv::discovery::{Address, Device};
@@ -40,7 +40,6 @@ const DEVICE_PAGE: &str = "device";
 /// The own actions of the menu.
 const CONFIGURE_DEVICE: &str = "configure_device";
 const PAIR: &str = "pair";
-const DRIVER_SETTINGS: &str = "driver_settings";
 
 /// Finds and pairs Apple TVs. [`Ratv`] does it on the network. Only this module and its tests
 /// can build a [`Found`].
@@ -395,24 +394,15 @@ fn checked(cfg: DeviceConfig) -> Result<DeviceConfig, SetupError> {
 ///
 /// The texts of the driver cannot be read.
 pub fn apple_tv_flow<N: Network>(
-    host: ManagerHost,
     network: N,
     store: DeviceStore<DeviceConfig>,
 ) -> Result<DeviceSetupFlow<AppleTvSetup<N>>, CatalogError> {
     let texts = Catalog::builder().language("en_US", TEXTS).build()?;
     let setup = AppleTvSetup {
-        host,
         network,
         store: store.clone(),
     };
     Ok(DeviceSetupFlow::new(setup, store).with_texts(&texts))
-}
-
-/// The settings of the driver settings page. A missing value keeps the setting.
-fn page_settings(values: &InputValues, current: DriverSettings) -> DriverSettings {
-    DriverSettings {
-        debug_log: parse_bool(values.get("debug_log"), current.debug_log),
-    }
 }
 
 /// Read the optional IP address of a setup page. The error text does not contain the input.
@@ -507,7 +497,6 @@ fn discovery_failed(e: &ratv::Error) -> SetupError {
 /// The running driver can store values that it found on the network while a page is shown:
 /// [`DeviceSetup::merge`] keeps them for a device that is stored already.
 pub struct AppleTvSetup<N = Ratv> {
-    host: ManagerHost,
     network: N,
     store: DeviceStore<DeviceConfig>,
 }
@@ -591,16 +580,6 @@ impl<N: Network> AppleTvSetup<N> {
         configure(&mut cfg, &found, &values, address);
         checked(cfg)
     }
-
-    /// Show the driver settings and use the new values.
-    async fn driver_settings(&self, ui: &mut SetupUi) -> Result<(), SetupError> {
-        let current = self.host.settings();
-        let values = ui.ask(pages::settings(current)).await?;
-        self.host
-            .change_settings(page_settings(&values, current))
-            .await;
-        Ok(())
-    }
 }
 
 impl<N: Network> DeviceSetup for AppleTvSetup<N> {
@@ -674,7 +653,6 @@ impl<N: Network> DeviceSetup for AppleTvSetup<N> {
         vec![
             MenuAction::for_device(CONFIGURE_DEVICE, "Configure a device"),
             MenuAction::for_device(PAIR, "Pair a device again").advanced(),
-            MenuAction::new(DRIVER_SETTINGS, "Driver settings").advanced(),
         ]
     }
 
@@ -687,7 +665,6 @@ impl<N: Network> DeviceSetup for AppleTvSetup<N> {
         match (action, device) {
             (CONFIGURE_DEVICE, Some(cfg)) => self.configure_device(ui, cfg).await.map(Some),
             (PAIR, Some(cfg)) => self.pair_again(ui, cfg).await.map(Some),
-            (DRIVER_SETTINGS, _) => self.driver_settings(ui).await.map(|()| None),
             _ => Err(SetupError::not_supported()),
         }
     }
