@@ -53,25 +53,25 @@ flowchart LR
 - `ucr-integration` serves the Integration API: the WebSocket connections, the mDNS announcement,
   the Remote sessions with standby and subscriptions, the last attributes of each entity, the setup
   runs and the voice sessions.
-- The device manager (`driver/manager.rs`) is a local task. It adds each device of the
-  `DeviceStore` (`config.json`) with its 26 entities to the library, and starts the device actor
-  and the link of each device. It follows the changes of the store: the setup flow writes the
+- The device manager (`driver/manager.rs`) is a local task. It adds each device of the `DeviceStore`
+  (`config.json`) with one entity of each kind (`EntityKind`) to the library, and starts the device
+  actor and the link of each device. It follows the changes of the store: the setup flow writes the
   devices to the store, and the manager adds, changes or removes them. The setup flow changes the
   driver settings through the manager (`ManagerHost`). The manager saves the values that an actor
   finds on the network (`ConfigChanged`): name, ids and address. It waits for the write, so the
   store has them before it reads the next change. It stores a value only where the stored device
-  still has the value from before, so a setup change stays. A setup write that has the stored
-  values from before keeps the found values in memory, for example after a failed write. A
-  found value that is stored between the read of a setup and its write is undone until the
-  device finds it again. It gives the entities the new name when the device gets a new name.
+  still has the value from before, so a setup change stays. A setup write that has the stored values
+  from before keeps the found values in memory, for example after a failed write. A found value that
+  is stored between the read of a setup and its write is undone until the device finds it again. It
+  gives the entities the new name when the device gets a new name.
 - The link (`driver/link.rs`) connects one actor to its device in the library. It turns the
   `Wanted` value of the library into `Connect` and `Disconnect`, the status of the actor into the
   connection of the device, and the changes of the actor into entity updates. See
   [Connection in the library](#connection-in-the-library) and [State changes](#state-changes).
 - The command handlers (`driver/handlers.rs`) parse each command of the library and send it to
   the actor. The voice handler (`driver/voice.rs`) relays a voice session to Siri in the actor.
-  Both find the current actor of a device through an `ActorAddr`: another pairing id, for
-  example from a restore, gives a device a new actor.
+  Both hold the address of the actor of their device (`DeviceAddr`): a device has one actor from
+  when it is added until it is removed.
 - The tasks of the driver run on one thread (Tokio `current_thread` and a `LocalSet`). Each device
   actor is a Tokio task on that thread (`device/actor/ctx.rs`). It handles one message, or the
   callback of one ended future or timer or of one stream item, at a time. It schedules them as
@@ -207,11 +207,16 @@ stateDiagram-v2
   the pasted list; each device is checked like a device of `config.json` (`DeviceConfig::check`).
   Invalid text shows the page again. The text is not logged.
 - After a store change, the manager changes the devices. A new device gets a new actor with
-  empty lists. A device with the same pairing id keeps its actor and its lists and gets the new
-  configuration (`UpdateConfig`). A device with another pairing id gets a new actor with empty
-  lists. A removed device's actor stops and deletes its cache file, and the device and its
-  entities are removed from the library. Entities that stay keep their state and their
-  subscriptions.
+  empty lists. A changed device keeps its actor and its lists and gets the new configuration
+  (`UpdateConfig`). While a connection is wanted, the actor connects again when the pairing
+  id, the credentials, the address or the device ids changed. A removed device's actor stops
+  and deletes its cache file, and the device and its entities are removed from the library.
+  Entities that stay keep their state and their subscriptions.
+- With a manual address, the store keeps the entered address. An address that the actor finds
+  for such a device stays only in memory, until a setup changes the address or the manual
+  address setting, or until the driver stops. A setup write that changes neither keeps the
+  found address in memory, so the actor does not connect again. A setup that ends the manual
+  address and keeps the address stores the found address.
 
 ## Device connection
 

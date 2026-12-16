@@ -835,7 +835,9 @@ impl AppleTvActor {
 
     /// See [`DeviceMsg::UpdateConfig`].
     fn update_config(&mut self, cfg: DeviceConfig, ctx: &mut Ctx<Self>) {
+        // Another pairing id is another pairing, like other credentials.
         let reconnect = cfg.credentials != self.cfg.credentials
+            || cfg.pairing_id != self.cfg.pairing_id
             || cfg.address != self.cfg.address
             || !discovery::same_ids(&cfg.known_ids, &self.cfg.known_ids);
         self.set_config(cfg);

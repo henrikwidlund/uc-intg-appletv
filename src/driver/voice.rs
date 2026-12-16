@@ -10,7 +10,6 @@
 //! actor gets a [`DeviceMsg::VoiceAbort`] and ends Siri itself.
 
 use crate::device::{DEVICE_STOPPED, DeviceAddr, DeviceMsg, SiriEvent, VoiceStart, VoiceToken};
-use crate::driver::handlers::ActorAddr;
 use crate::entities::voice::{VOICE_SAMPLE_RATE, siri_audio};
 use crate::errors::ServiceError;
 use bytes::Bytes;
@@ -20,20 +19,19 @@ use ucr_integration::voice::{AudioConfig, VoiceError, VoiceHandler, VoiceSession
 
 /// The voice handler of the voice assistant entity of one Apple TV.
 pub struct SiriVoice {
-    actor: ActorAddr,
+    actor: DeviceAddr,
 }
 
 impl SiriVoice {
-    /// A handler that runs Siri on the device actor of `actor`. A session stays with the actor
-    /// that it started on.
-    pub const fn new(actor: ActorAddr) -> Self {
+    /// A handler that runs Siri on the device actor at `actor`.
+    pub const fn new(actor: DeviceAddr) -> Self {
         Self { actor }
     }
 }
 
 impl VoiceHandler for SiriVoice {
     async fn session(&self, session: VoiceSession) -> Result<(), VoiceError> {
-        relay(&self.actor.get(), session).await
+        relay(&self.actor, session).await
     }
 }
 
@@ -335,10 +333,7 @@ mod tests {
         let entity = VoiceAssistant::entity(ENTITY, "Siri").with_audio(siri_audio());
         driver
             .handle()
-            .add_voice_assistant(
-                entity,
-                SiriVoice::new(ActorAddr::fixed(DeviceAddr::new(tx))),
-            )
+            .add_voice_assistant(entity, SiriVoice::new(DeviceAddr::new(tx)))
             .await
             .expect("add the entity");
         (driver, FakeActor(rx))

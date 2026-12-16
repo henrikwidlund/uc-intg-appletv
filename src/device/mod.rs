@@ -45,9 +45,8 @@ pub const fn pairing_not_valid(e: &ratv::Error) -> bool {
     e.is_auth() || e.is_other_device()
 }
 
-/// Text of the error for a request to a device actor that has stopped: the device was removed,
-/// or it got a new actor with another pairing id.
-pub const DEVICE_STOPPED: &str = "The Apple TV was removed or changed.";
+/// Text of the error for a request to a device actor that has stopped: the device was removed.
+pub const DEVICE_STOPPED: &str = "The Apple TV was removed.";
 
 /// Current time in MRP time, for playback positions.
 pub fn now() -> f64 {

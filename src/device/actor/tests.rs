@@ -826,6 +826,23 @@ async fn siri_mode_change_without_connection_changes_nothing() {
     .await;
 }
 
+/// Another pairing id is handled like other credentials: a pairing error ends.
+#[tokio::test]
+async fn another_pairing_id_ends_a_pairing_error() {
+    local(async {
+        let actor = idle_actor("pairing-id", None);
+        let fail = Run(|act: &mut AppleTvActor| act.set_status(DeviceStatus::AuthError));
+        actor.send(fail).await.expect("send");
+        let mut cfg = crate::config_store::tests::device();
+        cfg.pairing_id = "aa:bb:cc:dd:ee:ff".into();
+        let update = actor.send(DeviceMsg::UpdateConfig(cfg));
+        update.await.expect("send");
+        let status = actor.send(Run(|act: &mut AppleTvActor| act.status));
+        assert_eq!(DeviceStatus::Disconnected, status.await.expect("send"));
+    })
+    .await;
+}
+
 /// A new configuration with another address.
 pub(super) fn new_address() -> DeviceMsg {
     let mut cfg = crate::config_store::tests::device();

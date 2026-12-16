@@ -331,7 +331,8 @@ MRP (Media Remote Protocol) gives most of the playback data.
   also works when the Apple TV is in another network (VLAN) and only mDNS is forwarded between
   the networks.
 - If the Apple TV gets a new IP address, the driver finds it on the network and saves the new
-  address.
+  address. With an entered IP address, the driver uses the found address until it stops or you
+  change the address in the setup, and keeps the entered address in the configuration.
 - After the Remote wakes up, the driver connects to the last address first. While the network of the
   Remote starts, it tries again every 50 ms for up to 3 seconds. A connect step without an answer in
   0.5 seconds is started again once.

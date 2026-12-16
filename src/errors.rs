@@ -91,8 +91,14 @@ impl ServiceError {
     /// True if the command was not done and the user can send it again: the Apple TV is not
     /// connected, or the time was over. The Remote shows an error for each answer that is not
     /// OK, and the user must close it. So the answer to such a command is OK, and the log says
-    /// why it was not done. `ServiceUnavailable` stays an error: the pairing is not valid and
-    /// the user must pair again.
+    /// why it was not done.
+    ///
+    /// An entity command is answered when the device actor accepts it. Only one
+    /// `ServiceUnavailable` comes before that answer and is answered as an error: the pairing
+    /// is not valid, and the user must pair again. The others come from the run after the
+    /// answer and are only logged: a protocol that is not connected, a command that was not
+    /// sent ([`NOT_SENT`]), an output id that is not known, and a ratv error that has no other
+    /// variant here. The error of a Siri start is not answered through this function.
     pub const fn answers_ok(&self) -> bool {
         // No `_` arm, so a new variant must be added to one of the arms.
         match self {
@@ -106,7 +112,7 @@ impl ServiceError {
 
     /// Error for a message to a device actor that was not handled.
     pub fn from_device_stopped(_: DeviceStopped) -> Self {
-        // The device actor is stopped: the device was removed or got a new actor.
+        // The device actor is stopped: the device was removed.
         Self::NotFound(DEVICE_STOPPED.into())
     }
 }
@@ -326,7 +332,7 @@ mod tests {
     #[test]
     fn device_stopped_error() {
         assert_eq!(
-            ServiceError::NotFound("The Apple TV was removed or changed.".into()),
+            ServiceError::NotFound("The Apple TV was removed.".into()),
             ServiceError::from_device_stopped(DeviceStopped)
         );
     }

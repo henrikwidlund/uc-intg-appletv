@@ -14,40 +14,15 @@ use crate::entities::SelectKind;
 use crate::entities::command::EntityCommand;
 use crate::errors::ServiceError;
 use log::{Level, log};
-use tokio::sync::watch;
 use ucr_integration::entity::{
     CommandError, CommandHandler, EntityHandle, EntityKind as LibKind, MediaPlayer,
     MediaPlayerCommand, Remote, RemoteCommand, Select, SelectCommand,
 };
 use ucr_integration::media::{BrowseRequest, BrowseResult, MediaBrowser};
 
-/// The address of the device actor of one Apple TV. The device manager gives the device a new
-/// actor when it gets another pairing id, for example from a restore of a backup, and the
-/// handlers then send to the new one.
-#[derive(Clone)]
-pub struct ActorAddr(watch::Receiver<DeviceAddr>);
-
-impl ActorAddr {
-    /// The address of `slot`, and of each actor that `slot` gets later.
-    pub fn new(slot: &watch::Sender<DeviceAddr>) -> Self {
-        Self(slot.subscribe())
-    }
-
-    /// An address that always sends to the actor of `addr`.
-    #[cfg(test)]
-    pub fn fixed(addr: DeviceAddr) -> Self {
-        Self(watch::channel(addr).1)
-    }
-
-    /// The address of the current actor.
-    pub fn get(&self) -> DeviceAddr {
-        self.0.borrow().clone()
-    }
-}
-
 /// The command handler and media browser of the media player entity.
 pub struct MediaPlayerHandler {
-    pub actor: ActorAddr,
+    pub actor: DeviceAddr,
     /// For the log of a browse error.
     pub entity_id: String,
 }
@@ -72,7 +47,7 @@ impl MediaBrowser for MediaPlayerHandler {
             paging: request.paging,
         };
         // The library runs each browse on a task of its own: no order with the commands.
-        let answer = self.actor.get().send(browse);
+        let answer = self.actor.send(browse);
         async move {
             answer
                 .await
@@ -91,7 +66,7 @@ impl MediaBrowser for MediaPlayerHandler {
 
 /// The command handler of the remote entity.
 pub struct RemoteHandler {
-    pub actor: ActorAddr,
+    pub actor: DeviceAddr,
 }
 
 impl CommandHandler<Remote> for RemoteHandler {
@@ -106,7 +81,7 @@ impl CommandHandler<Remote> for RemoteHandler {
 
 /// The command handler of one select entity.
 pub struct SelectHandler {
-    pub actor: ActorAddr,
+    pub actor: DeviceAddr,
     pub kind: SelectKind,
 }
 
@@ -127,13 +102,13 @@ impl CommandHandler<Select> for SelectHandler {
 /// Parse `command`, send it to the actor and return its answer. A refused command is not sent.
 /// The command is queued before the returned future runs.
 fn send<K: LibKind>(
-    actor: &ActorAddr,
+    actor: &DeviceAddr,
     entity: &EntityHandle<K>,
     command: EntityCommand,
 ) -> impl Future<Output = Result<(), CommandError>> + Send + use<K> {
     let kind = command.kind();
     let (name, run) = command.parse();
-    let sent = run.map(|run| actor.get().send(Command { kind, name, run }));
+    let sent = run.map(|run| actor.send(Command { kind, name, run }));
     // For the log. A clone of the handle does not allocate.
     let entity = entity.clone();
     async move {
@@ -211,7 +186,6 @@ mod tests {
             .add_device(cfg.key.clone())
             .await
             .expect("add the device");
-        let actor = ActorAddr::fixed(actor);
         device
             .add_media_player(
                 media_player::entity(&cfg),
@@ -336,7 +310,7 @@ mod tests {
         stop(driver, remote).await;
     }
 
-    /// F6: a command that the Remote may send again is answered OK when the Apple TV was not
+    /// A command that the Remote may send again is answered OK when the Apple TV was not
     /// connected or did not answer in time. Other errors keep their status code. A command for
     /// a stopped actor is not found.
     #[tokio::test]
@@ -441,7 +415,7 @@ mod tests {
         stop(driver, remote).await;
     }
 
-    /// R2-16: all entities of a device share one command lane in the library, so a handler must
+    /// All entities of a device share one command lane in the library, so a handler must
     /// not wait for a connect. A command while the actor connects is answered at once, and
     /// waits in the actor.
     #[tokio::test]

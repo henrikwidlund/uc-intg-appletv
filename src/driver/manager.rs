@@ -11,10 +11,8 @@
 //! the next change. The setup flow reads and changes the driver settings through
 //! [`ManagerHost`].
 //!
-//! Each device has one actor at a time. A device that gets another pairing id gets a new actor
-//! with an empty cache; its library device, entities and subscriptions stay. The command and
-//! voice handlers find the current actor through an [`ActorAddr`]. Each actor has its own
-//! [`DeviceLink`].
+//! Each device has one actor and one [`DeviceLink`], from when it is added until it is removed.
+//! A changed device keeps its actor: the actor gets the new configuration.
 //!
 //! A setup write that has the stored values from before keeps the found values in memory, for
 //! example after a failed write: the manager stores them again. The own setup actions keep a
@@ -23,13 +21,18 @@
 //! a first setup or a reset, a found value that is stored between the read of the setup and its
 //! write is undone until the device finds it again. After a failed write, a found value is
 //! stored again only with the next setup write or at the next start.
+//!
+//! With a manual address, the store keeps the address that the user entered. An address that
+//! the actor finds for such a device is kept only in memory. It stays there until a setup
+//! changes the address or the manual address setting, or until the driver stops. A setup that
+//! ends the manual address and keeps the address stores the found address.
 
 use crate::config_store::{DeviceConfig, DriverSettings};
 use crate::device::{
     ActorStart, AppleTvActor, ConfigChanged, DeviceAddr, DeviceCache, DeviceContext, DeviceEvent,
     DeviceMsg,
 };
-use crate::driver::handlers::{ActorAddr, MediaPlayerHandler, RemoteHandler, SelectHandler};
+use crate::driver::handlers::{MediaPlayerHandler, RemoteHandler, SelectHandler};
 use crate::driver::link::{DeviceLink, Entities};
 use crate::driver::voice::SiriVoice;
 use crate::entities::{
@@ -46,7 +49,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::AbortHandle;
 use ucr_integration::config::{DeviceChange, DeviceChanges, DeviceStore};
 use ucr_integration::entity::NoCommands;
-use ucr_integration::{DeviceConnection, DeviceHandle, Error, IntegrationHandle, Wanted};
+use ucr_integration::{DeviceHandle, Error, IntegrationHandle, Wanted};
 
 /// Starts a device actor and returns its address.
 pub type StartActor = Box<dyn Fn(ActorStart) -> DeviceAddr>;
@@ -88,8 +91,9 @@ impl Learned {
         cfg.address = self.address;
     }
 
-    /// Put each value into `cfg` that still has its value of `before`: a change that another
-    /// writer stored meanwhile stays. An address that the user entered stays.
+    /// Put each value into `cfg`, the stored device, that still has its value of `before`: a
+    /// change that another writer stored meanwhile stays. With a manual address, the address of
+    /// `cfg` stays: the store keeps the address that the user entered.
     fn apply_over(self, before: &Self, cfg: &mut DeviceConfig) {
         if cfg.name == before.name {
             cfg.name = self.name;
@@ -97,15 +101,25 @@ impl Learned {
         if cfg.known_ids == before.known_ids {
             cfg.known_ids = self.known_ids;
         }
-        if !cfg.manual_address && cfg.address == before.address {
+        if stores_address(cfg) && cfg.address == before.address {
             cfg.address = self.address;
         }
     }
 }
 
+/// Returns `true` if an address that the actor finds for `cfg` goes to the store. With a manual
+/// address, the store keeps the address that the user entered, see [`Learned::apply_over`].
+const fn stores_address(cfg: &DeviceConfig) -> bool {
+    !cfg.manual_address
+}
+
 /// Keep the learned values of `memory` in `new` that a setup did not change: those that are
-/// the same in `new` and in `old`, the stored device before the setup. The address only when
-/// it is not entered by the user. Returns `true` if a value was kept.
+/// the same in `new` and in `old`, the stored device before the setup. With a manual address
+/// in `new`, the address is kept only if `old` also has a manual address: a setup that turns
+/// the manual address on wins.
+///
+/// Returns `true` if a kept value must be stored. A kept address of a device with a manual
+/// address is not stored, see [`stores_address`].
 fn keep_learned(new: &mut DeviceConfig, old: &DeviceConfig, memory: &DeviceConfig) -> bool {
     let name = new.name == old.name && new.name != memory.name;
     if name {
@@ -115,17 +129,26 @@ fn keep_learned(new: &mut DeviceConfig, old: &DeviceConfig, memory: &DeviceConfi
     if ids {
         new.known_ids.clone_from(&memory.known_ids);
     }
-    let address =
-        !new.manual_address && new.address == old.address && new.address != memory.address;
+    let address = new.address == old.address
+        && (!new.manual_address || old.manual_address)
+        && new.address != memory.address;
     if address {
         new.address = memory.address;
     }
-    name || ids || address
+    name || ids || (address && stores_address(new))
 }
 
 /// Returns `true` if `a` and `b` have the same learned values.
 fn same_learned(a: &DeviceConfig, b: &DeviceConfig) -> bool {
     a.name == b.name && a.known_ids == b.known_ids && a.address == b.address
+}
+
+/// Returns `true` if `found` has a learned value that differs from `cfg` and that is stored:
+/// the name, the known ids, or the address when [`stores_address`] is `true` for `cfg`.
+fn stored_differs(cfg: &DeviceConfig, found: &DeviceConfig) -> bool {
+    cfg.name != found.name
+        || cfg.known_ids != found.known_ids
+        || (stores_address(cfg) && cfg.address != found.address)
 }
 
 /// Store the learned values in the device with `key`, if it has the pairing id. A value is
@@ -149,24 +172,24 @@ async fn store_learned(
 
 /// One configured Apple TV.
 struct Device {
-    /// The key that the current actor got: a [`ConfigChanged`] of an old actor has another key
-    /// instance.
+    /// The key that the actor got: a [`ConfigChanged`] from the actor of a removed device with
+    /// the same key has another key instance.
     key: Arc<str>,
     cfg: DeviceConfig,
-    /// Number of [`DeviceMsg::UpdateConfig`] messages sent to the current actor.
+    /// Number of [`DeviceMsg::UpdateConfig`] messages sent to the actor.
     cfg_version: u64,
-    /// The address of the current actor, for the handlers.
-    actor: watch::Sender<DeviceAddr>,
+    /// The address of the actor.
+    actor: DeviceAddr,
     handle: DeviceHandle,
     entities: Entities,
-    /// The link of the current actor.
+    /// The link of the actor.
     link: AbortHandle,
 }
 
 impl Device {
-    /// Send `msg` to the current actor.
+    /// Send `msg` to the actor.
     fn send(&self, msg: DeviceMsg) {
-        self.actor.borrow().do_send(msg);
+        self.actor.do_send(msg);
     }
 
     /// Use `cfg` and send it to the actor.
@@ -176,10 +199,10 @@ impl Device {
         self.send(DeviceMsg::UpdateConfig(self.cfg.clone()));
     }
 
-    /// Stop the link and the actor.
-    fn stop(&self, remove_cache: bool) {
+    /// Stop the link and the actor, which deletes its cache file.
+    fn stop(&self) {
         self.link.abort();
-        self.send(DeviceMsg::Stop { remove_cache });
+        self.send(DeviceMsg::Stop { remove_cache: true });
     }
 }
 
@@ -372,15 +395,9 @@ impl Manager {
     /// Change the devices of the driver to match a change of the store.
     async fn store_changed(&mut self, change: DeviceChange<DeviceConfig>) -> Result<(), Error> {
         match change {
-            // A device that the manager has comes again after it was removed meanwhile.
             DeviceChange::Added(cfg) => {
-                if let Some(device) = self.devices.get(cfg.key.as_str()) {
-                    let old = device.cfg.clone();
-                    self.updated(&old, cfg).await
-                } else {
-                    info!("[{}] added", cfg.name);
-                    self.add(cfg, DeviceCache::default()).await
-                }
+                info!("[{}] added", cfg.name);
+                self.add(cfg, DeviceCache::default()).await
             }
             DeviceChange::Updated { old, new } => self.updated(&old, new).await,
             DeviceChange::Removed(cfg) => {
@@ -393,9 +410,9 @@ impl Manager {
     }
 
     /// A stored device changed from `old` to `new`: by the manager itself, a setup or a
-    /// restore. A new pairing id gives the device a new actor with an empty cache. Else the
-    /// actor gets the new configuration, with the learned values that the change did not
-    /// change, see the module docs.
+    /// restore. The actor gets the new configuration, with the learned values that the change
+    /// did not change, see the module docs. An actor that has these values already gets no
+    /// message.
     async fn updated(&mut self, old: &DeviceConfig, new: DeviceConfig) -> Result<(), Error> {
         let key = new.key.clone();
         let Some(device) = self.devices.get_mut(key.as_str()) else {
@@ -405,20 +422,18 @@ impl Manager {
         if new == device.cfg {
             return Ok(());
         }
-        if new.pairing_id != device.cfg.pairing_id {
-            info!("[{}] paired with another identifier", new.name);
-            let Some(device) = self.devices.remove(key.as_str()) else {
-                return Ok(());
-            };
-            return self.replace(device, new).await;
-        }
-        info!("[{}] configuration changed", new.name);
         let stored = Learned::of(&new);
         let mut cfg = new;
-        let kept = keep_learned(&mut cfg, old, &device.cfg);
+        let store = keep_learned(&mut cfg, old, &device.cfg);
         let renamed = device.cfg.name != cfg.name;
-        device.update_config(cfg);
-        if kept {
+        // No message when only kept values differ from the stored device, for example a found
+        // address of a device with a manual address after the manager stored a found name: the
+        // actor has them.
+        if cfg != device.cfg {
+            info!("[{}] configuration changed", cfg.name);
+            device.update_config(cfg);
+        }
+        if store {
             self.store_learned(&key, &stored).await;
         }
         if renamed && let Some(device) = self.devices.get(key.as_str()) {
@@ -439,8 +454,7 @@ impl Manager {
         let wanted = handle.wanted();
         let key: Arc<str> = cfg.key.as_str().into();
         let (addr, events) = self.start(key.clone(), cfg.clone(), cache);
-        let actor = watch::Sender::new(addr.clone());
-        let entities = match add_entities(&handle, &cfg, &actor).await {
+        let entities = match add_entities(&handle, &cfg, &addr).await {
             Ok(entities) => entities,
             Err(e) => {
                 addr.do_send(DeviceMsg::Stop {
@@ -450,12 +464,12 @@ impl Manager {
                 return Err(e);
             }
         };
-        let link = spawn_link(&handle, wanted, &entities, addr, events);
+        let link = spawn_link(&handle, wanted, &entities, addr.clone(), events);
         let device = Device {
             key: key.clone(),
             cfg,
             cfg_version: 0,
-            actor,
+            actor: addr,
             handle,
             entities,
             link,
@@ -464,42 +478,13 @@ impl Manager {
         Ok(())
     }
 
-    /// Give `device`, which the caller took out of the map, a new actor for `cfg` with an empty
-    /// cache, and put it back. The library device, its entities and their subscriptions stay.
-    /// The old actor keeps the cache file: the new actor writes the same file.
-    async fn replace(&mut self, mut device: Device, cfg: DeviceConfig) -> Result<(), Error> {
-        device.stop(false);
-        // Before the first wait, so that no command or voice session goes to the old actor.
-        let key: Arc<str> = cfg.key.as_str().into();
-        let (addr, events) = self.start(key.clone(), cfg.clone(), DeviceCache::default());
-        device.actor.send_replace(addr.clone());
-        // The old link is gone. A pairing error of the old actor must not stay.
-        let disconnected = device
-            .handle
-            .set_connection(DeviceConnection::Disconnected)
-            .await;
-        let renamed = device.cfg.name != cfg.name;
-        let wanted = device.handle.wanted();
-        device.link = spawn_link(&device.handle, wanted, &device.entities, addr, events);
-        device.key = key.clone();
-        device.cfg = cfg;
-        device.cfg_version = 0;
-        let result = if renamed && disconnected.is_ok() {
-            redefine(&device.entities, &device.cfg).await
-        } else {
-            Ok(())
-        };
-        self.devices.insert(key, device);
-        disconnected.and(result)
-    }
-
     /// Remove a device: stop its actor, which deletes its cache file, and remove it from the
     /// library. A key that is not configured changes nothing.
     async fn remove(&mut self, key: &str) -> Result<(), Error> {
         let Some(device) = self.devices.remove(key) else {
             return Ok(());
         };
-        device.stop(true);
+        device.stop();
         device.handle.remove().await
     }
 
@@ -526,7 +511,7 @@ impl Manager {
     /// Take the values that the device found on the network, and store them.
     async fn config_changed(&mut self, changed: ConfigChanged) -> Result<(), Error> {
         let ConfigChanged { key, cfg, version } = changed;
-        // From a removed or replaced actor, or from an actor that did not handle the last
+        // From the actor of a removed device, or from an actor that did not handle the last
         // `UpdateConfig` yet: it has old values.
         let Some(device) = self
             .devices
@@ -539,7 +524,11 @@ impl Manager {
             return Ok(());
         }
         let renamed = device.cfg.name != cfg.name;
-        let before = Learned::of(&device.cfg);
+        // An address alone is stored only without a manual address.
+        let store = stored_differs(&device.cfg, &cfg);
+        // The values in memory from before, if the found values are stored. The store has
+        // them too, except the address of a device with a manual address.
+        let before = store.then(|| Learned::of(&device.cfg));
         let mut learned = device.cfg.clone();
         Learned::of_owned(cfg).apply(&mut learned);
         // A device that cannot be read again is not stored.
@@ -547,14 +536,18 @@ impl Manager {
             warn!("[{}] found values not saved: {e}", device.cfg.name);
             return Ok(());
         }
-        info!("[{}] saving changed configuration", learned.name);
+        if before.is_some() {
+            info!("[{}] saving changed configuration", learned.name);
+        }
         device.cfg = learned;
         let result = if renamed {
             redefine(&device.entities, &device.cfg).await
         } else {
             Ok(())
         };
-        self.store_learned(&key, &before).await;
+        if let Some(before) = &before {
+            self.store_learned(&key, before).await;
+        }
         result
     }
 
@@ -581,13 +574,14 @@ fn spawn_link(
     tokio::task::spawn_local(link.run()).abort_handle()
 }
 
-/// Add the 26 entities of the device of `cfg`, with handlers that send to `actor`.
+/// Add the entities of the device of `cfg`, one of each [`EntityKind`], with handlers that
+/// send to `actor`.
 async fn add_entities(
     device: &DeviceHandle,
     cfg: &DeviceConfig,
-    actor: &watch::Sender<DeviceAddr>,
+    actor: &DeviceAddr,
 ) -> Result<Entities, Error> {
-    let addr = || ActorAddr::new(actor);
+    let addr = || actor.clone();
     let media_player = device
         .add_media_player(
             media_player::entity(cfg),
@@ -661,7 +655,6 @@ pub(crate) mod tests {
     use crate::entities::media_player::PlayerChange;
     use crate::entities::voice::VOICE_SAMPLE_RATE;
     use crate::entities::{Change, entity_name};
-    use crate::errors::ServiceError;
     use crate::setup::{Network, Ratv, apple_tv_flow};
     use crate::test_support::{TestDriver, WAIT_LIMIT, until, until_async, until_with};
     use serde_json::{Value, json};
@@ -752,7 +745,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// [`device`] paired again under another pairing id with the same key.
+    /// [`device`] with another pairing id that has the same key, as a backup can have it.
     fn repaired() -> DeviceConfig {
         let cfg = DeviceConfig {
             pairing_id: "aa:bb:cc:dd:ee:ff".into(),
@@ -918,8 +911,8 @@ pub(crate) mod tests {
             .map_or(Value::Null, |s| s["attributes"]["state"].clone())
     }
 
-    /// Each device has its 26 entities, and one actor: the first changes of the store do not
-    /// add the devices again. A subscription connects only the device of the subscribed entity.
+    /// Each device has one entity of each kind, and one actor: the first changes of the store do
+    /// not add the devices again. A subscription connects only the device of the subscribed entity.
     #[tokio::test]
     async fn each_device_has_its_entities() {
         local(async {
@@ -1005,18 +998,22 @@ pub(crate) mod tests {
         .await;
     }
 
-    /// A device with a pairing error is shown as unavailable. Another pairing id gives it a new
-    /// actor with an empty cache: it is not unavailable any more, and its commands and voice
-    /// sessions go to the new actor.
+    /// A device with a pairing error is shown as unavailable. A device that gets another
+    /// pairing id keeps its actor: the actor gets the new configuration, and the commands go
+    /// to it.
     #[tokio::test]
-    async fn another_pairing_ends_the_error_and_gets_the_commands() {
+    async fn another_pairing_id_keeps_the_actor() {
         local(async {
             let (actors, start) = fake_actors();
             let cfg = device();
-            let running = Running::start("replace", &[&cfg], &[], start).await;
+            let running = Running::start("pairing-id", &[&cfg], &[], start).await;
             let mut remote = running.driver.remote().await;
             let player = EntityKind::MediaPlayer.entity_id(&cfg.key);
             subscribe(&mut remote, &[&player]).await;
+            until("the connect", || {
+                actors.borrow_mut()[0].messages() == ["Connect"]
+            })
+            .await;
             let status = DeviceEvent::Status {
                 status: DeviceStatus::AuthError,
                 wanted: true,
@@ -1037,47 +1034,24 @@ pub(crate) mod tests {
                 .replace(vec![repaired()])
                 .await
                 .expect("restored");
-            until("the new actor", || actors.borrow().len() == 2).await;
-            assert_eq!(json!([]), actors.borrow()[1].cache["apps"]);
-            until_async(
-                "the end of the error",
-                async || state(&mut remote, &player).await,
-                |s| *s != "UNAVAILABLE",
-            )
-            .await;
-            let data = json!({ "entity_id": player, "cmd_id": "play_pause" });
             let (_, mut rx) = mpsc::unbounded_channel();
-            std::mem::swap(&mut rx, &mut actors.borrow_mut()[1].rx);
+            std::mem::swap(&mut rx, &mut actors.borrow_mut()[0].rx);
+            let msg = tokio::time::timeout(WAIT_LIMIT, rx.recv()).await;
+            let Ok(Some(DeviceMsg::UpdateConfig(new))) = msg else {
+                panic!("the new configuration reaches the actor");
+            };
+            assert_eq!(repaired(), new);
+            assert_eq!(Some(repaired()), running.device(&cfg.key).await);
+            let data = json!({ "entity_id": player, "cmd_id": "play_pause" });
             let (answer, ()) = tokio::join!(remote.request("entity_command", Some(data)), async {
-                // The new actor is connected first: the Remote uses the device.
-                let msg = tokio::time::timeout(WAIT_LIMIT, rx.recv());
-                assert!(matches!(msg.await, Ok(Some(DeviceMsg::Connect))));
                 let msg = tokio::time::timeout(WAIT_LIMIT, rx.recv());
                 let Ok(Some(DeviceMsg::Command(_, reply))) = msg.await else {
-                    panic!("the command reaches the new actor");
+                    panic!("the command reaches the actor");
                 };
                 let _ = reply.send(Ok(()));
             });
             assert_eq!(200, answer.expect("an answer")["code"]);
-            let voice = json!({
-                "entity_type": "voice_assistant",
-                "entity_id": EntityKind::VoiceAssistant.entity_id(&cfg.key),
-                "cmd_id": "voice_start",
-                "params": { "session_id": 1 },
-            });
-            remote
-                .send_request("entity_command", Some(voice))
-                .await
-                .expect("sent");
-            let msg = tokio::time::timeout(WAIT_LIMIT, rx.recv()).await;
-            let Ok(Some(DeviceMsg::VoiceStart(_, reply))) = msg else {
-                panic!("the voice session reaches the new actor");
-            };
-            let _ = reply.send(Err(ServiceError::NotConnected));
-            assert_eq!(
-                vec!["Connect", "Stop(false)"],
-                actors.borrow_mut()[0].messages()
-            );
+            assert_eq!(1, actors.borrow().len());
             running.stop([remote]).await;
         })
         .await;
@@ -1115,33 +1089,10 @@ pub(crate) mod tests {
         .await;
     }
 
-    /// A device with another pairing id keeps its cache file after a save that its old actor
-    /// had queued: the new actor writes the same file.
-    #[tokio::test]
-    async fn another_pairing_keeps_the_cache_after_a_late_save() {
-        local(async {
-            let (started, start) = real_actors();
-            let cfg = device();
-            let running = Running::start("restore-cache", &[&cfg], &[], start).await;
-            let actor = started.borrow()[0].clone();
-            actor.do_send(save_cache_now());
-            running
-                .devices
-                .replace(vec![repaired()])
-                .await
-                .expect("restored");
-            until("the stop of the old actor", || !actor.connected()).await;
-            running.files.flush().await;
-            let cache = running.dir.join(format!("cache_{}.json", cfg.key));
-            assert!(cache.exists());
-            running.stop([]).await;
-        })
-        .await;
-    }
-
     /// A configuration that the actor found before it handled the last `UpdateConfig`, or that
-    /// an old actor of the device found, is dropped. A new name changes the entity names. The
-    /// found values are stored, and their own change of the store changes nothing.
+    /// the actor of a removed device with the same key found, is dropped. A new name changes
+    /// the entity names. The found values are stored, and their own change of the store
+    /// changes nothing.
     #[tokio::test]
     async fn config_of_an_old_version_is_dropped() {
         local(async {
@@ -1180,7 +1131,7 @@ pub(crate) mod tests {
                 };
                 configs.send(changed).expect("the manager runs");
             };
-            // The values of the current actor are taken.
+            // The values of the actor are taken.
             send(&key, found("Kitchen", &["marker"]), 1);
             let stored = || running.devices.get(&cfg.key).expect("stored");
             until("the stored ids", || stored().known_ids == ["marker"]).await;
@@ -1349,10 +1300,11 @@ pub(crate) mod tests {
         .await;
     }
 
-    /// A voice session that runs while the device gets another pairing stays on the actor that
-    /// it started on: its audio goes to the old actor, not to the new one.
+    /// A restore that changes the device does not end a voice session in the manager: the actor
+    /// is kept and gets the new configuration, and the audio goes to its audio queue. The actor
+    /// ends the session itself when the change needs a reconnect.
     #[tokio::test]
-    async fn a_voice_session_stays_on_its_actor_during_a_restore() {
+    async fn a_voice_session_goes_on_during_a_restore() {
         local(async {
             let (actors, start) = fake_actors();
             let cfg = device();
@@ -1388,7 +1340,11 @@ pub(crate) mod tests {
                 .replace(vec![repaired()])
                 .await
                 .expect("restored");
-            until("the new actor", || actors.borrow().len() == 2).await;
+            let msg = tokio::time::timeout(WAIT_LIMIT, rx.recv()).await;
+            assert!(
+                matches!(msg, Ok(Some(DeviceMsg::UpdateConfig(_)))),
+                "the new configuration reaches the actor"
+            );
             remote
                 .voice_begin(3, 1, VOICE_SAMPLE_RATE, "I16")
                 .await
@@ -1399,7 +1355,7 @@ pub(crate) mod tests {
                 panic!("the audio reaches the actor");
             };
             assert_eq!(&[1, 0][..], &data[..]);
-            assert_eq!(Vec::<String>::new(), actors.borrow_mut()[1].messages());
+            assert_eq!(1, actors.borrow().len());
             running.stop([remote]).await;
         })
         .await;
@@ -1590,6 +1546,127 @@ pub(crate) mod tests {
         .await;
     }
 
+    /// The `UpdateConfig` messages that wait for `actor`. Other messages are dropped.
+    fn new_configs(actors: &Actors, actor: usize) -> Vec<DeviceConfig> {
+        let rx = &mut actors.borrow_mut()[actor].rx;
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|msg| match msg {
+                DeviceMsg::UpdateConfig(cfg) => Some(cfg),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// [`device`] with an address that the user entered.
+    fn typed_device() -> DeviceConfig {
+        DeviceConfig {
+            manual_address: true,
+            ..device()
+        }
+    }
+
+    /// An address that the actor finds for a device with a manual address stays in memory, and
+    /// the store keeps the entered address. The write of a found name and a setup write of an
+    /// option keep both: the actor gets no stored address.
+    #[tokio::test]
+    async fn a_found_address_stays_in_memory_with_a_manual_address() {
+        local(async {
+            let (actors, start) = fake_actors();
+            let cfg = typed_device();
+            let running = Running::start("typed-found", &[&cfg], &[], start).await;
+            let moved = Some(IpAddr::from([192, 0, 2, 50]));
+            let stored = || running.devices.get(&cfg.key).expect("stored");
+
+            // Only the address: nothing is stored.
+            let at_moved = DeviceConfig {
+                address: moved,
+                ..cfg.clone()
+            };
+            found(&actors, 0, at_moved.clone());
+            assert_eq!(Some(at_moved), running.device(&cfg.key).await);
+            assert_eq!(cfg, stored());
+
+            // A found name is stored. The change of the store is no new configuration.
+            let in_memory = DeviceConfig {
+                name: "Found".into(),
+                address: moved,
+                ..cfg.clone()
+            };
+            found(&actors, 0, in_memory.clone());
+            let in_store = DeviceConfig {
+                name: "Found".into(),
+                ..cfg.clone()
+            };
+            until("the stored name", || stored() == in_store).await;
+            assert_eq!(Some(in_memory), running.device(&cfg.key).await);
+            assert_eq!(Vec::<DeviceConfig>::new(), new_configs(&actors, 0));
+
+            // A setup write of an option.
+            running
+                .devices
+                .update(&cfg.key, |c| c.global_volume = false)
+                .await
+                .expect("stored");
+            let expected = DeviceConfig {
+                name: "Found".into(),
+                address: moved,
+                global_volume: false,
+                ..cfg.clone()
+            };
+            until_async(
+                "the option in memory",
+                async || running.device(&cfg.key).await,
+                |d| d.as_ref() == Some(&expected),
+            )
+            .await;
+            assert_eq!(vec![expected], new_configs(&actors, 0));
+            let in_store = DeviceConfig {
+                global_volume: false,
+                ..in_store
+            };
+            assert_eq!(in_store, stored());
+            running.stop([]).await;
+        })
+        .await;
+    }
+
+    /// A setup that enters another address for a device with a manual address wins over an
+    /// address that the actor found.
+    #[tokio::test]
+    async fn a_new_entered_address_wins_over_a_found_address() {
+        local(async {
+            let (actors, start) = fake_actors();
+            let cfg = typed_device();
+            let running = Running::start("typed-again", &[&cfg], &[], start).await;
+            let at_moved = DeviceConfig {
+                address: Some(IpAddr::from([192, 0, 2, 50])),
+                ..cfg.clone()
+            };
+            found(&actors, 0, at_moved.clone());
+            assert_eq!(Some(at_moved), running.device(&cfg.key).await);
+
+            let expected = DeviceConfig {
+                address: Some(IpAddr::from([192, 0, 2, 1])),
+                ..cfg.clone()
+            };
+            running
+                .devices
+                .add_or_update(expected.clone())
+                .await
+                .expect("stored");
+            until_async(
+                "the entered address in memory",
+                async || running.device(&cfg.key).await,
+                |d| d.as_ref() == Some(&expected),
+            )
+            .await;
+            assert_eq!(vec![expected.clone()], new_configs(&actors, 0));
+            assert_eq!(expected, running.devices.get(&cfg.key).expect("stored"));
+            running.stop([]).await;
+        })
+        .await;
+    }
+
     /// A device that is removed after the manager loaded the devices and before it runs is
     /// removed.
     #[tokio::test]
@@ -1670,8 +1747,9 @@ pub(crate) mod tests {
     }
 
     /// A setup write that has the learned values of the stored device before it keeps the
-    /// newer values in memory. A value that the setup changed is taken. An address that the
-    /// user entered is always taken.
+    /// newer values in memory. A value that the setup changed is taken. With a manual address,
+    /// the address in memory is kept, and not stored, only when the setup changed neither the
+    /// address nor the manual address setting.
     #[test]
     fn a_setup_keeps_the_newer_learned_values() {
         let old = device();
@@ -1713,6 +1791,42 @@ pub(crate) mod tests {
         };
         keep_learned(&mut new, &old, &memory);
         assert_eq!(old.address, new.address);
+        // A manual address before and after, and the same address: the address in memory is
+        // kept, with nothing to store.
+        let typed = DeviceConfig {
+            manual_address: true,
+            ..old.clone()
+        };
+        let moved = DeviceConfig {
+            address: memory.address,
+            ..typed.clone()
+        };
+        let mut new = DeviceConfig {
+            global_volume: false,
+            ..typed.clone()
+        };
+        assert!(!keep_learned(&mut new, &typed, &moved));
+        assert_eq!(memory.address, new.address);
+        // With a found name, the name is stored.
+        let mut new = typed.clone();
+        let named = DeviceConfig {
+            name: "Found".into(),
+            ..moved.clone()
+        };
+        assert!(keep_learned(&mut new, &typed, &named));
+        assert_eq!(named, new);
+        // Another entered address: taken.
+        let mut new = DeviceConfig {
+            address: entered,
+            ..typed.clone()
+        };
+        assert!(!keep_learned(&mut new, &typed, &moved));
+        assert_eq!(entered, new.address);
+        // The manual address ends with the same address: the address in memory is kept and
+        // stored.
+        let mut new = old.clone();
+        assert!(keep_learned(&mut new, &typed, &moved));
+        assert_eq!(memory.address, new.address);
         // Nothing learned: nothing kept.
         let mut new = old.clone();
         assert!(!keep_learned(&mut new, &old, &old));
@@ -1752,6 +1866,29 @@ pub(crate) mod tests {
         let stored = store.get(&a.key).expect("stored");
         assert_eq!("Setup", stored.name);
         assert_eq!(["late"], stored.known_ids.as_slice());
+        fs_cleanup(&dir);
+    }
+
+    /// A name and an address that are found in one change for a device with a manual address:
+    /// the name is stored, and the store keeps the entered address.
+    #[tokio::test]
+    async fn a_found_address_is_not_stored_with_a_manual_address() {
+        let dir = test_dir("learned-manual");
+        let store = open_devices(&dir).await.expect("open");
+        let cfg = typed_device();
+        store.replace(vec![cfg.clone()]).await.expect("add");
+        let before = Learned::of(&cfg);
+        let found = Learned {
+            name: "Found".into(),
+            address: Some(IpAddr::from([192, 0, 2, 50])),
+            ..Learned::of(&cfg)
+        };
+        store_learned(&store, &cfg.key, &cfg.pairing_id, &before, found).await;
+        let expected = DeviceConfig {
+            name: "Found".into(),
+            ..cfg.clone()
+        };
+        assert_eq!(Some(expected), store.get(&cfg.key));
         fs_cleanup(&dir);
     }
 
