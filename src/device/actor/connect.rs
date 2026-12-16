@@ -64,10 +64,10 @@ pub(super) struct ConnectWait {
 impl AppleTvActor {
     /// What to wait on while a connect runs and there is no connection yet, or while MRP
     /// connects after a connect with Companion only.
-    /// Uses the shown status: it stays `Connecting` between quick retries while the network is
-    /// not ready.
+    /// The status stays `Connecting` between quick retries while the network is not ready, so
+    /// the wait goes on over them.
     pub(super) fn running_connect(&self) -> Option<ConnectWait> {
-        let connecting = self.tv.is_none() && *self.status_tx.borrow() == DeviceStatus::Connecting;
+        let connecting = self.tv.is_none() && self.status == DeviceStatus::Connecting;
         (connecting || self.joining()).then(|| ConnectWait {
             status: self.status_tx.subscribe(),
             mrp_join: self.mrp_join.subscribe(),
@@ -97,6 +97,7 @@ impl AppleTvActor {
         options
     }
 
+    /// Start a connect if a connection is wanted, and there is no connection and no connect.
     fn connect(&mut self, ctx: &mut Ctx<Self>) {
         if !self.want
             || matches!(
@@ -106,9 +107,22 @@ impl AppleTvActor {
         {
             return;
         }
+        self.connect_now(ctx);
+    }
+
+    /// Start a connect. The caller has checked that there is no connection and that no connect
+    /// runs. Only [`Self::close`] stops the connect, so its result comes while the connection is
+    /// still wanted and the status is still `Connecting`: a [`Disconnect`] closes at once in
+    /// this status.
+    ///
+    /// [`Disconnect`]: crate::device::DeviceMsg::Disconnect
+    fn connect_now(&mut self, ctx: &mut Ctx<Self>) {
+        debug_assert!(self.timers.connect.is_none() && self.tv.is_none());
         self.set_status(DeviceStatus::Connecting);
-        self.attempt += 1;
-        let attempt = self.attempt;
+        #[cfg(test)]
+        {
+            self.connects += 1;
+        }
         let cfg = self.cfg.clone();
         let version = self.cfg_version;
         let options = self.client_options();
@@ -116,35 +130,22 @@ impl AppleTvActor {
         let start = Instant::now();
         let fut = connect_device(known, cfg, options);
         let handle = ctx.spawn(fut.into_span(self), move |(cfg, result), act, ctx| {
-            // What discovery found is valid also for an old attempt.
+            // The connect has ended: the slot is free for the next one.
+            act.timers.connect = None;
             if let Some(cfg) = cfg
                 && act.cfg_version == version
             {
                 act.set_config(cfg.clone());
                 act.config_changed(cfg, version);
             }
-            // The rest of the result of an old attempt is not used.
-            if act.attempt != attempt {
-                debug!(
-                    "[{}] result of an old connect attempt ignored",
-                    act.cfg.name
-                );
-                // Dropping the handle closes it in the background.
-                return;
-            }
-            // The slot holds the handle of this attempt. An old attempt must not clear it.
-            act.timers.connect = None;
             match result {
-                Ok(Connected { tv, ep, via, join })
-                    if act.want && act.status == DeviceStatus::Connecting =>
-                {
+                Ok(Connected { tv, ep, via, join }) => {
+                    debug_assert!(act.want && act.status == DeviceStatus::Connecting);
                     if act.cfg_version == version {
                         act.endpoints = Some(ep);
                     }
                     act.on_connected(tv, Link::New { via, join }, start, ctx);
                 }
-                // Dropping the handle closes it in the background.
-                Ok(Connected { .. }) => {}
                 Err(ConnectError::Failed(e)) if pairing_not_valid(&e) => {
                     warn!(
                         "[{}] pairing is not valid anymore, pair again: {e}",
@@ -447,6 +448,8 @@ impl AppleTvActor {
             self.s.siri = siri;
             dirty |= Dirty::CONNECTION;
         }
+        // The own output uid stays after an MRP loss: it is the fixed AirPlay id of the Apple TV,
+        // and it keeps the Apple TV out of the output list.
         dirty |= self.clear_protocol_state(protocol);
         self.emit(dirty);
         self.watch_closed(ctx);
@@ -538,18 +541,35 @@ impl AppleTvActor {
     }
 
     /// Connect again soon while the network is not ready. Returns `false` when the time for this
-    /// is over.
+    /// is over. The status stays `Connecting` during the wait, see
+    /// [`Self::waits_network_retry`].
     fn network_retry(&mut self, ctx: &mut Ctx<Self>) -> bool {
         if !retry_window_open(&mut self.network_retry_end, Instant::now()) {
             warn!("[{}] network not ready", self.cfg.name);
             return false;
         }
-        self.status = DeviceStatus::Disconnected;
         self.timers.reconnect = Some(ctx.run_later(NETWORK_RETRY_INTERVAL, |act, ctx| {
             act.timers.reconnect = None;
-            act.connect(ctx);
+            // The connection is still wanted, and no connect runs: a `Disconnect` and each
+            // other path that ends the wait stop this timer.
+            act.connect_now(ctx);
         }));
         true
+    }
+
+    /// The wait for the next connect while the network is not ready, see
+    /// [`Self::network_retry`]: the status is `Connecting`, no connect runs, and the reconnect
+    /// timer starts the next one. A connect request or a command starts it at once.
+    pub(super) fn waits_network_retry(&self) -> bool {
+        self.status == DeviceStatus::Connecting
+            && self.timers.connect.is_none()
+            && self.timers.reconnect.is_some()
+    }
+
+    /// There is no connection and no connect runs, so a connect can start: the status is
+    /// `Disconnected`, or the next connect waits while the network is not ready.
+    pub(super) fn can_connect(&self) -> bool {
+        self.status == DeviceStatus::Disconnected || self.waits_network_retry()
     }
 
     /// Connect again if too many commands or state reads timed out in a short time.
@@ -594,14 +614,14 @@ impl AppleTvActor {
         if self.status == DeviceStatus::AuthError {
             self.set_status(DeviceStatus::Disconnected);
         }
-        if self.status == DeviceStatus::Disconnected {
+        if self.can_connect() {
             if let Some(handle) = self.timers.reconnect.take() {
                 ctx.cancel(handle);
             }
             self.attempts = 0;
             // A running fast network retry keeps its end, so key presses cannot extend it.
             self.network_retry_end = running_window(self.network_retry_end, Instant::now());
-            self.connect(ctx);
+            self.connect_now(ctx);
         }
     }
 
@@ -668,7 +688,6 @@ impl AppleTvActor {
         }
         self.missing_running = true;
         let start = Instant::now();
-        let generation = self.generation;
         let version = self.cfg_version;
         let mut cfg = self.cfg.clone();
         let ep = ep.or(self.endpoints).unwrap_or_default();
@@ -702,18 +721,15 @@ impl AppleTvActor {
             (changed.then_some(cfg), ep, result)
         };
         let handle = ctx.spawn(fut.into_span(self), move |(cfg, ep, result), act, ctx| {
-            // A newer try needs a new connection, so the slot does not hold the handle of a
-            // newer try.
+            // The try has ended: the slot is free for the next one. `close` stops a running
+            // try, and no other try or connect runs with it, so the handle of the actor is the
+            // one that the try started with.
             act.timers.missing_try = None;
             if let Some(cfg) = cfg
                 && act.cfg_version == version
             {
                 act.set_config(cfg.clone());
                 act.config_changed(cfg, version);
-            }
-            if act.generation != generation {
-                // Dropping the handle closes it in the background.
-                return;
             }
             act.missing_running = false;
             if act.cfg_version == version {
@@ -1111,8 +1127,11 @@ fn running_window(end: Option<Instant>, now: Instant) -> Option<Instant> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::DeviceMsg;
-    use crate::device::actor::tests::{LONG, Run, Slot, Step, idle_actor, local, step, task};
+    use crate::device::actor::tests::{
+        LONG, Run, RunCtx, Slot, Step, command, idle_actor, local, new_address, step, task,
+    };
+    use crate::device::{DeviceAddr, DeviceMsg};
+    use crate::entities::EntityKind;
     use std::collections::VecDeque;
     use std::net::SocketAddr;
 
@@ -1135,6 +1154,136 @@ mod tests {
         assert_eq!(None, end);
         assert!(retry_window_open(&mut end, later));
         assert_eq!(Some(later + NETWORK_RETRY_TIMEOUT), end);
+    }
+
+    /// What the network retry tests read: the status, the shown status, `want`, the number of
+    /// connects started, and whether the reconnect timer and a connect run.
+    type RetryState = (DeviceStatus, DeviceStatus, bool, u64, bool, bool);
+
+    fn retry_state(act: &AppleTvActor) -> RetryState {
+        (
+            act.status,
+            *act.status_tx.borrow(),
+            act.want,
+            act.connects,
+            act.timers.reconnect.is_some(),
+            act.timers.connect.is_some(),
+        )
+    }
+
+    /// An actor in the wait for the next connect while the network is not ready, as after a
+    /// connect that failed for that reason.
+    async fn network_retry_wait(name: &str) -> DeviceAddr {
+        let actor = idle_actor(name, None);
+        let waits = actor
+            .send(RunCtx(|act: &mut AppleTvActor, ctx: &mut Ctx<_>| {
+                act.want = true;
+                act.set_status(DeviceStatus::Connecting);
+                assert!(act.network_retry(ctx), "the retry window is open");
+                (
+                    act.waits_network_retry(),
+                    act.running_connect().is_some(),
+                    retry_state(act),
+                )
+            }))
+            .await
+            .unwrap();
+        let connecting = DeviceStatus::Connecting;
+        let state = (connecting, connecting, true, 0, true, false);
+        assert_eq!(
+            (true, true, state),
+            waits,
+            "a command waits for the connect"
+        );
+        actor
+    }
+
+    /// Handles `msg` in the wait for the network retry. Returns the state after it. The connect
+    /// that it started is stopped at once, so the test does no IO.
+    async fn in_network_retry_wait(name: &str, msg: DeviceMsg) -> RetryState {
+        let actor = network_retry_wait(name).await;
+        actor
+            .send(RunCtx(move |act: &mut AppleTvActor, ctx: &mut Ctx<_>| {
+                act.dispatch(msg, ctx);
+                let state = retry_state(act);
+                act.close(ctx);
+                state
+            }))
+            .await
+            .unwrap()
+    }
+
+    /// In the wait for the next connect while the network is not ready, the status and the
+    /// shown status are `Connecting`. A connect request, a command and a new address start
+    /// the next connect at once. A disconnect ends the wait.
+    #[tokio::test]
+    async fn network_retry_wait_keeps_the_status_and_ends_at_a_message() {
+        local(async {
+            use DeviceStatus::{Connecting, Disconnected};
+            let connect = (Connecting, Connecting, true, 1, false, true);
+            assert_eq!(
+                connect,
+                in_network_retry_wait("retry-connect", DeviceMsg::Connect).await,
+                "connect request"
+            );
+            let key = command(
+                EntityKind::Remote,
+                "send_cmd",
+                serde_json::json!({ "command": "CURSOR_UP" }),
+            );
+            let (reply, mut answer) = tokio::sync::oneshot::channel();
+            assert_eq!(
+                connect,
+                in_network_retry_wait("retry-command", DeviceMsg::Command(key, reply)).await,
+                "command"
+            );
+            assert!(
+                matches!(answer.try_recv(), Ok(Ok(()))),
+                "the command waits for the connect"
+            );
+            assert_eq!(
+                connect,
+                in_network_retry_wait("retry-config", new_address()).await,
+                "new address"
+            );
+            assert_eq!(
+                (Disconnected, Disconnected, false, 0, false, false),
+                in_network_retry_wait("retry-disconnect", DeviceMsg::Disconnect).await,
+                "disconnect"
+            );
+        })
+        .await;
+    }
+
+    /// The reconnect timer starts the next connect after [`NETWORK_RETRY_INTERVAL`].
+    #[tokio::test(start_paused = true)]
+    async fn network_retry_wait_ends_with_a_connect() {
+        local(async {
+            let actor = network_retry_wait("retry-timer").await;
+            let state = || {
+                actor.send(RunCtx(|act: &mut AppleTvActor, ctx: &mut Ctx<_>| {
+                    let state = retry_state(act);
+                    if state.3 > 0 {
+                        // Stops the connect of the timer. Its first poll can have sent a scan
+                        // query.
+                        act.close(ctx);
+                    }
+                    state
+                }))
+            };
+            // Part of the time check: just before the end of `NETWORK_RETRY_INTERVAL`.
+            tokio::time::sleep(NETWORK_RETRY_INTERVAL.saturating_sub(Duration::from_millis(1)))
+                .await;
+            assert_eq!(0, state().await.unwrap().3, "the wait runs");
+            // Part of the time check: just after the end of `NETWORK_RETRY_INTERVAL`.
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            let connecting = DeviceStatus::Connecting;
+            assert_eq!(
+                (connecting, connecting, true, 1, false, true),
+                state().await.unwrap()
+            );
+        })
+        .await;
     }
 
     #[tokio::test]

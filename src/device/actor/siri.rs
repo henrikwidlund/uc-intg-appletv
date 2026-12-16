@@ -15,13 +15,13 @@ use ratv::{AppleTv, Protocol};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use ucr_integration::voice::VoiceError;
 
 /// Siri ends if no audio arrives in this time.
 const SIRI_AUDIO_TIMEOUT: Duration = Duration::from_secs(10);
-/// Audio chunks that wait to be sent to Siri. The Remote sends audio after `Ready`, which comes
-/// after the start of Siri.
+/// Audio chunks that wait to be sent to Siri. The voice handler waits while the queue is full.
+/// The Remote sends audio after `Ready`, which comes after the start of Siri.
 const SIRI_QUEUE: usize = 256;
 /// Longest wait for the session before to end.
 const SIRI_WAIT: Duration = Duration::from_secs(15);
@@ -33,11 +33,8 @@ const SIRI_CLOSED: &str = "The connection to the Apple TV closed before Siri sta
 pub(super) struct SiriSession {
     /// Session id of the Remote, for the log.
     session_id: u32,
-    audio: mpsc::Sender<Bytes>,
     /// Shared with the future that runs the session.
     flags: Arc<SiriFlags>,
-    /// Audio came from the Remote.
-    got_audio: bool,
 }
 
 /// State of a Siri session that the actor sets and the session future reads.
@@ -52,13 +49,13 @@ pub(super) struct SiriFlags {
     ///
     /// [`Disconnect`]: crate::device::DeviceMsg::Disconnect
     closed: AtomicBool,
-    /// Set when the end marker came before any audio. Siri is then not started.
-    no_audio: AtomicBool,
     /// Set by a [`VoiceAbort`]. Siri is then not started, or it ends before the next audio
     /// chunk.
     ///
     /// [`VoiceAbort`]: crate::device::DeviceMsg::VoiceAbort
     aborted: AtomicBool,
+    /// Notified when the actor lets go of the session, see [`Self::let_go`].
+    let_go: Notify,
 }
 
 impl SiriFlags {
@@ -67,9 +64,21 @@ impl SiriFlags {
             token,
             replaced: AtomicBool::new(false),
             closed: AtomicBool::new(false),
-            no_audio: AtomicBool::new(false),
             aborted: AtomicBool::new(false),
+            let_go: Notify::const_new(),
         }
+    }
+
+    /// The actor lets go of the session. Sets the flag of `why` and ends the wait of
+    /// [`relay_audio`] for audio.
+    fn let_go(&self, why: SiriDrop) {
+        match why {
+            SiriDrop::Replaced => self.replaced.store(true, Ordering::Relaxed),
+            SiriDrop::Aborted => self.aborted.store(true, Ordering::Relaxed),
+            SiriDrop::Done => {}
+        }
+        // Kept until `relay_audio` waits, if it does not wait now.
+        self.let_go.notify_one();
     }
 
     fn aborted(&self) -> bool {
@@ -94,8 +103,6 @@ impl SiriFlags {
             Some(NoStart::Replaced)
         } else if self.aborted() {
             Some(NoStart::Aborted)
-        } else if self.no_audio.load(Ordering::Relaxed) {
-            Some(NoStart::NoAudio)
         } else {
             None
         }
@@ -108,18 +115,15 @@ enum NoStart {
     Closed,
     Replaced,
     Aborted,
-    NoAudio,
 }
 
-impl NoStart {
-    /// The number of audio chunks sent, as the session future returns it. No chunks gives the
-    /// "no audio" error, `None` means that Siri was not started.
-    const fn chunks(self) -> Option<u32> {
-        match self {
-            Self::Closed | Self::Replaced | Self::Aborted => None,
-            Self::NoAudio => Some(0),
-        }
-    }
+/// How far a Siri session came, as its future returns it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SiriRun {
+    /// Siri was not started.
+    NotStarted(NoStart),
+    /// Siri was started and has ended, with the number of audio chunks sent to the Apple TV.
+    Sent(u32),
 }
 
 /// Why the actor lets go of its Siri session, see [`AppleTvActor::drop_siri`].
@@ -131,85 +135,50 @@ pub(super) enum SiriDrop {
     ///
     /// [`VoiceAbort`]: crate::device::DeviceMsg::VoiceAbort
     Aborted,
-    /// The end marker of the audio came, the session ended, the connection closed or the actor
-    /// stops. A session that has not started Siri can still start it and send the audio in
-    /// its queue, see [`SiriFlags::closed`] for when it does not.
+    /// The session ended, the connection closed or the actor stops. A session that waits for
+    /// the connect or for the session before goes on to the start of Siri, see
+    /// [`SiriFlags::closed`] for when it does not.
     Done,
 }
 
-impl SiriSession {
-    /// Notes a chunk from the Remote. An end marker before any audio stops the start of Siri.
-    fn note_chunk(&mut self, end: bool) {
-        if !end {
-            self.got_audio = true;
-        } else if !self.got_audio {
-            self.flags.no_audio.store(true, Ordering::Relaxed);
-        }
-    }
-}
-
 impl AppleTvActor {
-    /// Result of a Siri session with `flags` for the Remote. See [`siri_result`]. A session that
-    /// did not start Siri for [`NoStart::Closed`] gets the [`SIRI_CLOSED`] error.
+    /// Result of a Siri session with `flags` for the Remote, see [`siri_result`].
     fn siri_end(
         &self,
         session_id: u32,
-        chunks: Result<Option<u32>, ratv::Error>,
+        run: Result<SiriRun, ratv::Error>,
         flags: &SiriFlags,
     ) -> Result<(), VoiceError> {
-        if flags.no_start() == Some(NoStart::Closed) && matches!(chunks, Ok(None)) {
-            info!(
-                "[{}] Siri session {session_id} not started: connection closed",
-                self.cfg.name
-            );
-            return Err(VoiceError::service_unavailable(SIRI_CLOSED));
-        }
         // No audio is not an error for a session that the Remote does not wait for.
         let quiet = flags.replaced.load(Ordering::Relaxed) || flags.aborted();
-        let text = auth_error_text(self.status, &chunks);
-        let result = siri_result(&self.cfg.name, session_id, chunks, quiet);
-        match text {
-            // A missing connection is unavailable, see `siri_result`: only the text changes.
-            Some(text) => result.map_err(|_| VoiceError::service_unavailable(text)),
-            None => result,
-        }
+        let auth_error = self.status == DeviceStatus::AuthError;
+        siri_result(&self.cfg.name, session_id, run, quiet, auth_error)
     }
 
     /// Let go of the Siri session. Every path that ends or replaces the session calls this. A
-    /// replaced or aborted session is told so. Its audio queue closes when the returned session
-    /// is dropped.
+    /// replaced or aborted session is told so. A session that sends audio takes no new audio
+    /// and ends Siri after the audio in its queue. An aborted session drops that audio.
     pub(super) fn drop_siri(&mut self, why: SiriDrop) -> Option<SiriSession> {
         let siri = self.siri.take()?;
-        match why {
-            SiriDrop::Replaced => siri.flags.replaced.store(true, Ordering::Relaxed),
-            SiriDrop::Aborted => siri.flags.aborted.store(true, Ordering::Relaxed),
-            SiriDrop::Done => {}
-        }
+        siri.flags.let_go(why);
         Some(siri)
     }
 
-    /// Replaces the Siri session. Returns its audio queue and flags.
-    fn new_siri_session(
-        &mut self,
-        token: VoiceToken,
-        session_id: u32,
-    ) -> (mpsc::Receiver<Bytes>, Arc<SiriFlags>) {
+    /// Replaces the Siri session. Returns the flags of the new one.
+    fn new_siri_session(&mut self, token: VoiceToken, session_id: u32) -> Arc<SiriFlags> {
         if let Some(old) = self.drop_siri(SiriDrop::Replaced) {
             info!(
                 "[{}] Siri session {} replaced by {session_id}",
                 self.cfg.name, old.session_id
             );
         }
-        let (audio, rx) = mpsc::channel::<Bytes>(SIRI_QUEUE);
         let flags = Arc::new(SiriFlags::new(token));
         self.siri_running.push(flags.clone());
         self.siri = Some(SiriSession {
             session_id,
-            audio,
             flags: flags.clone(),
-            got_audio: false,
         });
-        (rx, flags)
+        flags
     }
 
     /// Starts a Siri session. The session sends its events on `msg.events`, see [`VoiceStart`].
@@ -237,7 +206,7 @@ impl AppleTvActor {
                 return Err(ServiceError::ServiceUnavailable(siri_needs(mode).into()));
             }
         }
-        let (mut rx, flags) = self.new_siri_session(token, session_id);
+        let flags = self.new_siri_session(token, session_id);
 
         debug!(
             "[{}] Siri session {session_id}: mode {}",
@@ -247,13 +216,11 @@ impl AppleTvActor {
         let ready_events = events.clone();
         let lock = self.siri_lock.clone();
         let ended = flags.clone();
-        // Returns the number of audio chunks sent to the Apple TV.
         let fut = move |tv: Option<AppleTv>| async move {
             let no_start = || flags.no_start_after_wait(&counter, disconnects);
-            // Closed, replaced, aborted or ended without audio during the wait for the
-            // connect.
+            // Closed, replaced or aborted during the wait for the connect.
             if let Some(no) = no_start() {
-                return Ok(no.chunks());
+                return Ok(SiriRun::NotStarted(no));
             }
             // The error of ratv `start_siri` when no protocol is open.
             let tv = tv.ok_or(ratv::Error::NotConnected(Protocol::Companion))?;
@@ -263,11 +230,14 @@ impl AppleTvActor {
                 .map_err(|_| ratv::Error::SiriActive)?;
             // The same during the wait for the session before.
             if let Some(no) = no_start() {
-                return Ok(no.chunks());
+                return Ok(SiriRun::NotStarted(no));
             }
             let siri = start_siri(&tv, mode).await?;
-            let _ = ready_events.send(SiriEvent::Ready);
-            relay_audio(siri, &mut rx, &flags).await.map(Some)
+            // The queue closes when this future ends. A handler that is gone drops the sender,
+            // which ends the audio.
+            let (audio, mut rx) = mpsc::channel(SIRI_QUEUE);
+            let _ = ready_events.send(SiriEvent::Ready(audio));
+            relay_audio(siri, &mut rx, &flags).await.map(SiriRun::Sent)
         };
         // Siri over MRP needs MRP. Over Companion it starts after the short join wait.
         let join_wait = if mode == SiriMode::Mrp {
@@ -315,9 +285,12 @@ impl SiriAudio for ratv::Siri {
     }
 }
 
-/// Sends the audio of `rx` to `siri` until the end of the audio, a [`VoiceAbort`], the audio
-/// timeout or the end of Siri on the Apple TV. Then ends Siri with `finish`. On a push error,
-/// Siri is released when it is dropped. Returns the number of audio chunks sent.
+/// Sends the audio of `rx` to `siri` until the end of the audio (the sender is dropped), a
+/// [`VoiceAbort`], the audio timeout or the end of Siri on the Apple TV. When the actor lets go
+/// of the session, the queue is closed: the voice handler cannot add audio, and the audio in the
+/// queue is still sent. After a [`VoiceAbort`], the audio in the queue is dropped. Then ends
+/// Siri with `finish`. On a push error, Siri is released when it is dropped. Returns the number
+/// of audio chunks sent.
 ///
 /// [`VoiceAbort`]: crate::device::DeviceMsg::VoiceAbort
 async fn relay_audio(
@@ -327,10 +300,27 @@ async fn relay_audio(
 ) -> Result<u32, ratv::Error> {
     let mut pcm = Vec::new();
     let mut chunks = 0_u32;
+    let mut open = true;
     loop {
-        match tokio::time::timeout(SIRI_AUDIO_TIMEOUT, rx.recv()).await {
+        let chunk = tokio::select! {
+            // The let go comes first, so it is seen also while audio keeps coming.
+            biased;
+            () = flags.let_go.notified(), if open => {
+                // `recv` gives the audio in the queue, and the chunks that the voice handler
+                // has a place for, then `None`.
+                rx.close();
+                open = false;
+                // An aborted session drops this audio.
+                if flags.aborted() {
+                    break;
+                }
+                continue;
+            }
+            chunk = tokio::time::timeout(SIRI_AUDIO_TIMEOUT, rx.recv()) => chunk,
+        };
+        match chunk {
             // The abort can come while the chunk waits in the queue.
-            Ok(Some(chunk)) if !chunk.is_empty() && !flags.aborted() => {
+            Ok(Some(chunk)) if !flags.aborted() => {
                 pcm.clear();
                 pcm.extend(
                     chunk
@@ -346,7 +336,7 @@ async fn relay_audio(
                     break;
                 }
             }
-            // End of audio, session replaced or aborted, or timeout.
+            // End of audio, abort or timeout.
             _ => break,
         }
     }
@@ -386,65 +376,64 @@ async fn start_siri(tv: &AppleTv, mode: SiriMode) -> Result<ratv::Siri, ratv::Er
     }
 }
 
-/// Result of a Siri session for the Remote. `chunks` is the number of audio chunks sent to the
-/// Apple TV, `None` if Siri was not started. `quiet`: the session was replaced or aborted, so no
-/// audio is not an error.
+/// Result of a Siri session for the Remote. `quiet`: the session was replaced or aborted, so no
+/// audio is not an error. `auth_error`: the connect failed on the pairing, so a missing
+/// connection gets the [`PAIRING_INVALID`] text.
 fn siri_result(
     name: &str,
     session_id: u32,
-    chunks: Result<Option<u32>, ratv::Error>,
+    run: Result<SiriRun, ratv::Error>,
     quiet: bool,
+    auth_error: bool,
 ) -> Result<(), VoiceError> {
-    // ratv returns `SiriNoAudio` from `finish` when no audio was pushed.
-    let no_audio = matches!(chunks, Ok(Some(0)) | Err(ratv::Error::SiriNoAudio));
-    let message = match chunks {
-        // No audio is an error, unless a newer session replaced this one or it was aborted.
-        _ if no_audio && !quiet => {
-            warn!("[{name}] Siri session {session_id}: no audio from the Remote");
-            "no audio from the Remote".to_string()
+    match run {
+        Ok(SiriRun::NotStarted(NoStart::Closed)) => {
+            info!("[{name}] Siri session {session_id} not started: connection closed");
+            Err(VoiceError::service_unavailable(SIRI_CLOSED))
         }
-        Ok(_) | Err(ratv::Error::SiriNoAudio) => return Ok(()),
+        // ratv returns `SiriNoAudio` from `finish` when no audio was pushed. No audio is an
+        // error, unless a newer session replaced this one or it was aborted.
+        Ok(SiriRun::Sent(0)) | Err(ratv::Error::SiriNoAudio) => {
+            if quiet {
+                return Ok(());
+            }
+            warn!("[{name}] Siri session {session_id}: no audio from the Remote");
+            Err(VoiceError::unexpected("no audio from the Remote"))
+        }
+        // Siri got audio, or the Remote does not wait for a session that did not start Siri.
+        Ok(SiriRun::Sent(_) | SiriRun::NotStarted(NoStart::Replaced | NoStart::Aborted)) => Ok(()),
         Err(e @ ratv::Error::SiriDisabled) => {
             warn!("[{name}] Siri failed: {e}");
-            return Err(VoiceError::service_unavailable(
+            Err(VoiceError::service_unavailable(
                 "Siri is off on the Apple TV: Settings > General > Siri.",
-            ));
+            ))
         }
         // Seen on MRP when Siri is off on the Apple TV.
         Err(e @ ratv::Error::SiriNotRecording) => {
             warn!("[{name}] Siri failed: {e}. Is Siri on in the Apple TV settings?");
-            return Err(VoiceError::service_unavailable(
+            Err(VoiceError::service_unavailable(
                 "Apple TV did not start listening. Check that Siri is on: Settings > General > \
                  Siri.",
-            ));
+            ))
         }
         // A protocol that Siri needs is not open. Companion: no protocol is open, from ratv
         // `start_siri`, or no handle. The code is the same as for a refused `voice_start`
         // without a connection.
         Err(e @ ratv::Error::NotConnected(protocol)) => {
             warn!("[{name}] Siri failed: {e}");
-            return Err(if protocol == Protocol::Companion {
+            Err(if auth_error {
+                VoiceError::service_unavailable(PAIRING_INVALID)
+            } else if protocol == Protocol::Companion {
                 VoiceError::service_unavailable("Apple TV is not connected")
             } else {
                 VoiceError::service_unavailable(e.to_string())
-            });
+            })
         }
         Err(e) => {
             warn!("[{name}] Siri failed: {e}");
-            e.to_string()
+            Err(VoiceError::unexpected(e.to_string()))
         }
-    };
-    Err(VoiceError::unexpected(message))
-}
-
-/// Error text for a Siri session whose connect failed on the pairing. `None` keeps the text of
-/// [`siri_result`].
-fn auth_error_text(
-    status: DeviceStatus,
-    chunks: &Result<Option<u32>, ratv::Error>,
-) -> Option<&'static str> {
-    (status == DeviceStatus::AuthError && matches!(chunks, Err(ratv::Error::NotConnected(_))))
-        .then_some(PAIRING_INVALID)
+    }
 }
 
 impl AppleTvActor {
@@ -471,32 +460,13 @@ impl AppleTvActor {
             debug!("[{}] abort of ended Siri session {token:?}", self.cfg.name);
         }
     }
-
-    /// See [`AudioChunk`].
-    ///
-    /// [`AudioChunk`]: crate::device::DeviceMsg::AudioChunk
-    pub(super) fn audio_chunk(&mut self, token: VoiceToken, data: Bytes) {
-        let Some(siri) = self.siri.as_mut().filter(|s| s.flags.token == token) else {
-            debug!("[{}] audio for ended Siri session {token:?}", self.cfg.name);
-            return;
-        };
-        let end = data.is_empty();
-        siri.note_chunk(end);
-        if siri.audio.try_send(data).is_err() {
-            warn!("[{}] Siri audio queue full, chunk dropped", self.cfg.name);
-        }
-        if end {
-            // Dropping the sender also ends the session if the end marker was dropped.
-            self.drop_siri(SiriDrop::Done);
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::device::actor::tests::{
-        Run, SiriEvents, Step, idle_actor, local, new_address, status_and_want, step,
+        Run, RunCtx, SiriEvents, Step, idle_actor, local, new_address, status_and_want, step,
     };
     use crate::device::{DeviceAddr, DeviceMsg};
     use std::sync::atomic::AtomicU32;
@@ -522,41 +492,8 @@ mod tests {
         }
     }
 
-    /// Audio of another session with the same session id, for example of another Remote, is
-    /// not taken, and its end marker does not end the session.
-    #[tokio::test]
-    async fn siri_audio_of_another_session_is_not_taken() {
-        local(async {
-            let actor = idle_actor("siri-two-sessions", None);
-            let (own, other) = (VoiceToken::next(), VoiceToken::next());
-            let _queue = actor
-                .send(Run(move |act: &mut AppleTvActor| {
-                    act.new_siri_session(own, 5)
-                }))
-                .await
-                .unwrap();
-            let chunk = |token, data: &'static [u8]| DeviceMsg::AudioChunk {
-                token,
-                data: Bytes::from_static(data),
-            };
-            let got_audio = || {
-                actor.send(Run(|act: &mut AppleTvActor| {
-                    act.siri.as_ref().map(|s| s.got_audio)
-                }))
-            };
-            actor.send(chunk(other, b"pcm")).await.unwrap();
-            actor.send(chunk(other, b"")).await.unwrap();
-            assert_eq!(Some(false), got_audio().await.unwrap(), "other session");
-            actor.send(chunk(own, b"pcm")).await.unwrap();
-            assert_eq!(Some(true), got_audio().await.unwrap());
-            actor.send(chunk(own, b"")).await.unwrap();
-            assert_eq!(None, got_audio().await.unwrap(), "ended");
-        })
-        .await;
-    }
-
-    /// An actor with a running connect, and a voice start with session id 5 that waits for
-    /// it. The result of the connect itself is not used: the test ends the connect.
+    /// An actor that shows a connect, and a voice start with session id 5 that waits for it.
+    /// The connect itself is stopped: the test ends the connect.
     async fn waiting_voice_start(name: &str) -> (DeviceAddr, SiriEvents, VoiceToken) {
         let actor = idle_actor(name, None);
         let (events, tx) = SiriEvents::new();
@@ -568,8 +505,9 @@ mod tests {
         };
         actor.send(start).await.unwrap().expect("accepted");
         let connecting = actor
-            .send(Run(|act: &mut AppleTvActor| {
-                act.attempt += 1;
+            .send(RunCtx(|act: &mut AppleTvActor, ctx: &mut Ctx<_>| {
+                let connect = act.timers.connect.take().expect("a running connect");
+                ctx.cancel(connect);
                 (act.status, act.want, act.siri.is_some())
             }))
             .await
@@ -640,32 +578,6 @@ mod tests {
         .await;
     }
 
-    /// Audio of the session, and the end marker after it.
-    async fn all_audio(actor: &DeviceAddr, token: VoiceToken) {
-        for data in [&b"pcm!"[..], b""] {
-            let chunk = DeviceMsg::AudioChunk {
-                token,
-                data: Bytes::from_static(data),
-            };
-            actor.send(chunk).await.unwrap();
-        }
-    }
-
-    /// The same when all audio came before the new configuration: the actor has let go of the
-    /// session, and its future still waits.
-    #[tokio::test]
-    async fn waiting_voice_start_with_all_audio_ends_at_a_config_reconnect() {
-        local(async {
-            let (actor, mut events, token) = waiting_voice_start("siri-config-audio").await;
-            all_audio(&actor, token).await;
-            assert_eq!((false, 1), sessions(&actor).await, "all audio came");
-            actor.send(new_address()).await.unwrap();
-            let _ = step(&actor, Step::ConnectFailed).await;
-            assert_eq!(SIRI_CLOSED, one_event(&mut events).await);
-        })
-        .await;
-    }
-
     #[tokio::test]
     async fn waiting_voice_start_ends_at_a_disconnect() {
         local(async {
@@ -711,39 +623,11 @@ mod tests {
         assert_eq!(1, events.all().len());
     }
 
+    /// For an abort while Siri runs, see `relay_audio_ends_siri_once`.
     #[tokio::test]
     async fn abort_before_the_start_ends_the_session_once() {
         local(async {
             let (actor, mut events, token) = waiting_voice_start("siri-abort-start").await;
-            aborted_session_ends_once(&actor, &mut events, token).await;
-        })
-        .await;
-    }
-
-    /// The audio waits in the queue, and Siri has not started. For an abort while Siri runs,
-    /// see `relay_audio_ends_siri_once`.
-    #[tokio::test]
-    async fn abort_during_the_audio_ends_the_session_once() {
-        local(async {
-            let (actor, mut events, token) = waiting_voice_start("siri-abort-audio").await;
-            let chunk = DeviceMsg::AudioChunk {
-                token,
-                data: Bytes::from_static(b"pcm!"),
-            };
-            actor.send(chunk).await.unwrap();
-            assert_eq!((true, 1), sessions(&actor).await);
-            aborted_session_ends_once(&actor, &mut events, token).await;
-        })
-        .await;
-    }
-
-    /// The actor let go of the session at the end marker, and its future still waits.
-    #[tokio::test]
-    async fn abort_after_the_end_marker_ends_the_session_once() {
-        local(async {
-            let (actor, mut events, token) = waiting_voice_start("siri-abort-end").await;
-            all_audio(&actor, token).await;
-            assert_eq!((false, 1), sessions(&actor).await);
             aborted_session_ends_once(&actor, &mut events, token).await;
         })
         .await;
@@ -770,8 +654,8 @@ mod tests {
         .await;
     }
 
-    /// What `no_start` gives for a session dropped with `Done`, a closed one, a replaced one,
-    /// an aborted one and one that ended without audio.
+    /// What `no_start` gives for a session dropped with `Done`, a closed one, a replaced one
+    /// and an aborted one.
     #[tokio::test]
     async fn dropped_siri_session_tells_if_it_may_start() {
         local(async {
@@ -779,7 +663,7 @@ mod tests {
             let reasons = actor
                 .send(Run(|act: &mut AppleTvActor| {
                     let session =
-                        |act: &mut AppleTvActor| act.new_siri_session(VoiceToken::next(), 1).1;
+                        |act: &mut AppleTvActor| act.new_siri_session(VoiceToken::next(), 1);
                     let done = session(act);
                     act.drop_siri(SiriDrop::Done);
                     // The session future does this after a wait before the start.
@@ -794,9 +678,7 @@ mod tests {
                     let replaced = session(act);
                     let aborted = session(act);
                     act.drop_siri(SiriDrop::Aborted);
-                    let no_audio = session(act);
-                    act.siri.as_mut().expect("session").note_chunk(true);
-                    let active = [done, closed, replaced, aborted, no_audio].map(|f| f.no_start());
+                    let active = [done, closed, replaced, aborted].map(|f| f.no_start());
                     (active, act.siri.is_some())
                 }))
                 .await
@@ -806,9 +688,8 @@ mod tests {
                 Some(NoStart::Closed),
                 Some(NoStart::Replaced),
                 Some(NoStart::Aborted),
-                Some(NoStart::NoAudio),
             ];
-            assert_eq!((expected, true), reasons);
+            assert_eq!((expected, false), reasons);
         })
         .await;
     }
@@ -818,11 +699,11 @@ mod tests {
     async fn failed_voice_start_keeps_the_running_session() {
         local(async {
             let actor = idle_actor("siri-failed-start", None);
-            let (_queue, flags) = actor
+            let flags = actor
                 .send(Run(|act: &mut AppleTvActor| {
                     // No connect starts in this state, so the start fails. The test sets the state
                     // by hand, because it cannot hold a connection.
-                    act.status = DeviceStatus::AuthError;
+                    act.set_status(DeviceStatus::AuthError);
                     act.new_siri_session(VoiceToken::next(), 5)
                 }))
                 .await
@@ -891,14 +772,14 @@ mod tests {
         AfterFirstPush,
     }
 
-    /// Runs [`relay_audio`] on a queue with two chunks of two samples and the end marker. The
-    /// sender is dropped, as after the end marker. Returns the result, the number of pushes and
-    /// the number of `finish` calls.
+    /// Runs [`relay_audio`] on a queue with two chunks of two samples. The sender is dropped,
+    /// as at the end of the audio. Returns the result, the number of pushes and the number of
+    /// `finish` calls.
     async fn relay(abort: Abort, ends_after: Option<u32>) -> (u32, u32, u32) {
         let flags = SiriFlags::new(VoiceToken::next());
         let (tx, mut rx) = mpsc::channel(SIRI_QUEUE);
-        for data in [&b"pcm!"[..], b"pcm!", b""] {
-            tx.try_send(Bytes::from_static(data)).unwrap();
+        for _ in 0..2 {
+            tx.try_send(Bytes::from_static(b"pcm!")).unwrap();
         }
         drop(tx);
         if abort == Abort::Before {
@@ -915,11 +796,11 @@ mod tests {
         (chunks, pushed.into_inner(), finished.into_inner())
     }
 
-    /// Siri ends once with `finish`: at the end marker, at an abort while Siri starts (before
-    /// the first chunk) or while the audio is sent, and when the Apple TV ends Siri.
+    /// Siri ends once with `finish`: at the end of the audio, at an abort while Siri starts
+    /// (before the first chunk) or while the audio is sent, and when the Apple TV ends Siri.
     #[tokio::test]
     async fn relay_audio_ends_siri_once() {
-        assert_eq!((2, 2, 1), relay(Abort::No, None).await, "end marker");
+        assert_eq!((2, 2, 1), relay(Abort::No, None).await, "end of audio");
         assert_eq!((0, 0, 1), relay(Abort::Before, None).await, "abort before");
         assert_eq!(
             (1, 1, 1),
@@ -933,71 +814,115 @@ mod tests {
         );
     }
 
-    /// The abort ends the wait for audio: the actor drops the sender of the queue.
+    /// The actor lets go of the session while [`relay_audio`] waits for audio on an empty
+    /// queue: the wait ends, also while the voice handler keeps the sender of the queue.
     #[tokio::test(start_paused = true)]
-    async fn relay_audio_ends_siri_at_an_abort_in_the_wait() {
-        let flags = SiriFlags::new(VoiceToken::next());
-        let (tx, mut rx) = mpsc::channel::<Bytes>(SIRI_QUEUE);
-        let (pushed, finished) = (AtomicU32::new(0), AtomicU32::new(0));
-        let siri = FakeSiri {
-            pushed: &pushed,
-            finished: &finished,
-            abort_after_push: None,
-            ends_after: None,
-        };
-        let abort = async {
-            tokio::task::yield_now().await;
-            flags.aborted.store(true, Ordering::Relaxed);
-            drop(tx);
-        };
-        let start = tokio::time::Instant::now();
-        let (chunks, ()) = tokio::join!(relay_audio(siri, &mut rx, &flags), abort);
-        assert_eq!(Some(0), chunks.ok());
-        assert_eq!(1, finished.into_inner());
-        assert!(start.elapsed() < SIRI_AUDIO_TIMEOUT, "not the timeout");
+    async fn relay_audio_ends_siri_when_the_actor_lets_go_in_the_wait() {
+        for why in [SiriDrop::Aborted, SiriDrop::Replaced, SiriDrop::Done] {
+            let flags = SiriFlags::new(VoiceToken::next());
+            let (_tx, mut rx) = mpsc::channel::<Bytes>(SIRI_QUEUE);
+            let (pushed, finished) = (AtomicU32::new(0), AtomicU32::new(0));
+            let siri = FakeSiri {
+                pushed: &pushed,
+                finished: &finished,
+                abort_after_push: None,
+                ends_after: None,
+            };
+            let let_go = async {
+                tokio::task::yield_now().await;
+                flags.let_go(why);
+            };
+            let start = tokio::time::Instant::now();
+            let (chunks, ()) = tokio::join!(relay_audio(siri, &mut rx, &flags), let_go);
+            assert_eq!(Some(0), chunks.ok());
+            assert_eq!(1, finished.into_inner());
+            assert!(start.elapsed() < SIRI_AUDIO_TIMEOUT, "not the timeout");
+        }
     }
 
-    #[test]
-    fn siri_text_after_auth_error() {
-        let not_connected = || Err(ratv::Error::NotConnected(Protocol::Companion));
-        assert_eq!(
-            Some(PAIRING_INVALID),
-            auth_error_text(DeviceStatus::AuthError, &not_connected())
-        );
-        assert_eq!(
-            None,
-            auth_error_text(DeviceStatus::Disconnected, &not_connected())
-        );
-        assert_eq!(None, auth_error_text(DeviceStatus::AuthError, &Ok(Some(0))));
-        assert_eq!(
-            None,
-            auth_error_text(DeviceStatus::AuthError, &Err(ratv::Error::Timeout))
-        );
+    /// The actor lets go of the session before [`relay_audio`] waits, while the voice handler
+    /// keeps the sender and two chunks are in the queue: both chunks are sent, then Siri ends
+    /// with `finish`, without the audio timeout. The queue is closed: the handler cannot add
+    /// a chunk.
+    #[tokio::test(start_paused = true)]
+    async fn relay_audio_sends_the_queue_after_the_actor_let_go() {
+        for why in [SiriDrop::Done, SiriDrop::Replaced] {
+            let flags = SiriFlags::new(VoiceToken::next());
+            let (tx, mut rx) = mpsc::channel(SIRI_QUEUE);
+            for _ in 0..2 {
+                tx.try_send(Bytes::from_static(b"pcm!")).unwrap();
+            }
+            flags.let_go(why);
+            let (pushed, finished) = (AtomicU32::new(0), AtomicU32::new(0));
+            let siri = FakeSiri {
+                pushed: &pushed,
+                finished: &finished,
+                abort_after_push: None,
+                ends_after: None,
+            };
+            let start = tokio::time::Instant::now();
+            let chunks = relay_audio(siri, &mut rx, &flags).await.expect("relay");
+            assert_eq!(
+                (2, 2, 1),
+                (chunks, pushed.into_inner(), finished.into_inner())
+            );
+            assert!(start.elapsed() < SIRI_AUDIO_TIMEOUT, "not the timeout");
+            assert!(tx.is_closed(), "the queue is closed");
+            assert!(tx.try_send(Bytes::from_static(b"pcm!")).is_err());
+        }
     }
 
-    #[test]
-    fn end_before_audio_stops_the_start() {
-        let session = |got_audio| SiriSession {
-            session_id: 1,
-            audio: mpsc::channel(1).0,
-            flags: Arc::new(SiriFlags::new(VoiceToken::next())),
-            got_audio,
-        };
-        let mut s = session(false);
-        s.note_chunk(true);
-        assert!(s.flags.no_audio.load(Ordering::Relaxed));
-
-        let mut s = session(false);
-        s.note_chunk(false);
-        s.note_chunk(true);
-        assert!(!s.flags.no_audio.load(Ordering::Relaxed));
+    /// The actor lets go of the session while the voice handler keeps the queue filled: the
+    /// audio that is in the queue then is sent, the next chunk of the handler is refused, and
+    /// Siri ends with `finish`.
+    #[tokio::test(start_paused = true)]
+    async fn relay_audio_takes_no_new_audio_after_the_actor_let_go() {
+        for why in [SiriDrop::Done, SiriDrop::Replaced] {
+            let flags = SiriFlags::new(VoiceToken::next());
+            let (tx, mut rx) = mpsc::channel(2);
+            let (pushed, finished) = (AtomicU32::new(0), AtomicU32::new(0));
+            let siri = FakeSiri {
+                pushed: &pushed,
+                finished: &finished,
+                abort_after_push: None,
+                ends_after: None,
+            };
+            // Like the voice handler: a place in the queue first, then the chunk.
+            let handler = async {
+                let mut queued = 0_u32;
+                // The limit ends the test when the queue is not closed.
+                while queued < 64
+                    && let Ok(permit) = tx.reserve().await
+                {
+                    permit.send(Bytes::from_static(b"pcm!"));
+                    queued += 1;
+                    if queued == 5 {
+                        flags.let_go(why);
+                    }
+                }
+                queued
+            };
+            let start = tokio::time::Instant::now();
+            let (chunks, queued) = tokio::join!(relay_audio(siri, &mut rx, &flags), handler);
+            let chunks = chunks.expect("relay");
+            // Each queued chunk is sent. At most the queue and one waiting chunk came after
+            // the let go.
+            assert_eq!(queued, chunks);
+            assert!((5..=8).contains(&queued), "{queued}");
+            assert_eq!((chunks, 1), (pushed.into_inner(), finished.into_inner()));
+            assert!(start.elapsed() < SIRI_AUDIO_TIMEOUT, "not the timeout");
+        }
     }
 
     /// A missing connection has the kind of a refused `voice_start` without a connection. Siri
     /// off is unavailable too, other errors are unexpected.
     #[test]
     fn siri_without_connection_is_unavailable() {
-        let kind = |e| siri_result("tv", 1, Err(e), false).err().map(|e| e.kind());
+        let kind = |e| {
+            siri_result("tv", 1, Err(e), false, false)
+                .err()
+                .map(|e| e.kind())
+        };
         let unavailable = [
             ratv::Error::NotConnected(Protocol::Companion),
             ratv::Error::NotConnected(Protocol::Mrp),
@@ -1012,23 +937,23 @@ mod tests {
 
     #[test]
     fn siri_without_audio_is_an_error() {
-        let event = |chunks, quiet| {
-            siri_result("tv", 1, chunks, quiet)
+        let event = |run, quiet| {
+            siri_result("tv", 1, run, quiet, false)
                 .err()
                 .map(|e| e.message().to_owned())
         };
+        let sent = |chunks| Ok(SiriRun::Sent(chunks));
         assert_eq!(
             Some("no audio from the Remote".into()),
-            event(Ok(Some(0)), false)
+            event(sent(0), false)
         );
-        assert_eq!(None, event(Ok(Some(0)), true));
+        assert_eq!(None, event(sent(0), true));
         assert_eq!(
             Some("no audio from the Remote".into()),
             event(Err(ratv::Error::SiriNoAudio), false)
         );
         assert_eq!(None, event(Err(ratv::Error::SiriNoAudio), true));
-        assert_eq!(None, event(Ok(Some(3)), false));
-        assert_eq!(None, event(Ok(None), false));
+        assert_eq!(None, event(sent(3), false));
         assert!(event(Err(ratv::Error::Timeout), false).is_some());
         assert!(
             event(Err(ratv::Error::SiriNotRecording), false)
@@ -1042,5 +967,41 @@ mod tests {
             Some("MRP is not connected".into()),
             event(Err(ratv::Error::NotConnected(Protocol::Mrp)), false)
         );
+    }
+
+    /// A session that did not start Siri is an error only when the connection closed.
+    #[test]
+    fn siri_not_started_is_an_error_only_when_closed() {
+        let event = |no| {
+            siri_result("tv", 1, Ok(SiriRun::NotStarted(no)), false, false)
+                .err()
+                .map(|e| (e.kind(), e.message().to_owned()))
+        };
+        assert_eq!(
+            Some((VoiceErrorKind::ServiceUnavailable, SIRI_CLOSED.into())),
+            event(NoStart::Closed)
+        );
+        assert_eq!(None, event(NoStart::Replaced));
+        assert_eq!(None, event(NoStart::Aborted));
+    }
+
+    /// After a connect that failed on the pairing, a missing connection tells to pair again.
+    /// Other results keep their text.
+    #[test]
+    fn siri_text_after_auth_error() {
+        let event = |run, auth_error| {
+            siri_result("tv", 1, run, true, auth_error)
+                .err()
+                .map(|e| (e.kind(), e.message().to_owned()))
+        };
+        let not_connected = |p| Err(ratv::Error::NotConnected(p));
+        let pair = Some((VoiceErrorKind::ServiceUnavailable, PAIRING_INVALID.into()));
+        assert_eq!(pair, event(not_connected(Protocol::Companion), true));
+        assert_eq!(pair, event(not_connected(Protocol::Mrp), true));
+        assert_ne!(pair, event(not_connected(Protocol::Companion), false));
+        assert_eq!(None, event(Ok(SiriRun::Sent(0)), true));
+        let timeout = event(Err(ratv::Error::Timeout), true);
+        assert_eq!(event(Err(ratv::Error::Timeout), false), timeout);
+        assert!(timeout.is_some());
     }
 }

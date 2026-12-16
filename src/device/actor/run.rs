@@ -95,13 +95,13 @@ impl AppleTvActor {
         })
     }
 
-    /// Start a connect for a command if there is no connection. The core can send a command
-    /// before `exit_standby`. While a [`Disconnect`] waits for a running command, the
-    /// connection is kept.
+    /// Start a connect for a command if there is no connection and no connect runs. The core
+    /// can send a command before `exit_standby`. While a [`Disconnect`] waits for a running
+    /// command, the connection is kept.
     ///
     /// [`Disconnect`]: crate::device::DeviceMsg::Disconnect
     pub(super) fn connect_for_command(&mut self, ctx: &mut Ctx<Self>) {
-        if self.tv.is_none() && self.status == DeviceStatus::Disconnected {
+        if self.tv.is_none() && self.can_connect() {
             debug!("[{}] command while disconnected, connecting", self.cfg.name);
             self.start_connect(ctx);
         } else if !self.want && self.status == DeviceStatus::Connected {
@@ -136,13 +136,7 @@ impl AppleTvActor {
         // A stop ends only long remote runs, so a single press is never lost. The epoch is read
         // after the stop of this command: the command does not stop itself.
         let epoch = (kind == EntityKind::Remote && run.is_long()).then(|| *self.stop.borrow());
-        let start = Start {
-            queued: Instant::now(),
-            epoch,
-            disconnects: self.disconnect_count(),
-            again: false,
-            running: false,
-        };
+        let start = Start::queued(epoch, self.disconnect_count());
         // The Remote core waits at most 10 s for the answer, so the command runs in the
         // background. Later errors are only logged.
         // Plan after the command before has ended, so toggles see its result.
@@ -183,19 +177,13 @@ impl AppleTvActor {
             // A `Disconnect` after the command waits for it if it runs (see `Start::running`).
             // Other commands from before a `Disconnect` or a reconnect for a new configuration
             // are not sent.
-            let check = Start {
-                running: at_once && act.status == DeviceStatus::Connected,
-                ..start
-            };
-            if let Some(reason) = act.skip_reason(check) {
+            let connected = act.status == DeviceStatus::Connected;
+            if let Some(reason) = act.skip_reason(start.with_lock(at_once, connected)) {
                 info!("[{}] {} not sent: {reason}", act.cfg.name, name);
                 return;
             }
             let generation = act.generation;
-            let check = Start {
-                running: act.status == DeviceStatus::Connected,
-                ..check
-            };
+            let check = start.at_run(connected);
             act.run_command(name, run, guard, check, ctx, move |mut end, act, ctx| {
                 // The lock is kept, so a later command cannot run before this one.
                 if let Some(e) = end.first_error.take() {
@@ -379,6 +367,37 @@ struct Start {
     running: bool,
 }
 
+/// The three values of [`Start::running`], in the order of a command.
+impl Start {
+    /// A new command. It waits for the connect or for the command lock: it does not run.
+    fn queued(epoch: Option<u64>, disconnects: u64) -> Self {
+        Self {
+            queued: Instant::now(),
+            epoch,
+            disconnects,
+            again: false,
+            running: false,
+        }
+    }
+
+    /// The command has the command lock, for the skip check before its run: it runs if it took
+    /// the lock when it came (`at_once`) and the device is still `connected`.
+    const fn with_lock(self, at_once: bool, connected: bool) -> Self {
+        Self {
+            running: at_once && connected,
+            ..self
+        }
+    }
+
+    /// The run of the command starts: it runs if the device is `connected`.
+    const fn at_run(self, connected: bool) -> Self {
+        Self {
+            running: connected,
+            ..self
+        }
+    }
+}
+
 /// Error for a command without a connection.
 pub(super) fn not_connected(status: DeviceStatus) -> ServiceError {
     if status == DeviceStatus::AuthError {
@@ -549,20 +568,19 @@ impl AppleTvActor {
                 act.joining(),
             );
             let send_again = sends_again(unsent, stays_missing, start, start.queued.elapsed());
-            let result = match result {
-                Ok(true) => Ok(()),
+            let (ok, error) = match result {
+                Ok(true) => (true, None),
                 Ok(false) => {
                     let reason = Skip::Stopped;
                     info!("[{}] {name} {reason}", act.cfg.name);
-                    // The device state after a partial run is not known.
-                    Err(ServiceError::ServiceUnavailable("stopped".into()))
+                    // Not ok: the device state after a partial run is not known.
+                    (false, None)
                 }
                 Err(e) => {
                     act.log_failure(name, &e, send_again);
-                    Err(e)
+                    (false, Some(e))
                 }
             };
-            let ok = result.is_ok();
             if act.generation == generation && timed_out {
                 act.command_timed_out(ctx);
             }
@@ -578,7 +596,7 @@ impl AppleTvActor {
             if act.companion_gen == companion_gen && power.is_some() {
                 act.expected_power = power.filter(|_| ok);
             }
-            let first_error = result.err().filter(|_| send_again);
+            let first_error = error.filter(|_| send_again);
             if ok {
                 if let Some(id) = account {
                     act.s.current_account = Some(id);
@@ -920,10 +938,10 @@ mod tests {
             // Part of the time check: the failed command waits `SEND_AGAIN_DELAY` to be sent again.
             tokio::time::sleep(SEND_AGAIN_DELAY / 4).await;
             // Like a lost connection.
-            let attempt = actor
+            let connects = actor
                 .send(Run(|act: &mut AppleTvActor| {
                     act.set_status(DeviceStatus::Disconnected);
-                    act.attempt
+                    act.connects
                 }))
                 .await
                 .unwrap();
@@ -932,11 +950,11 @@ mod tests {
                 SEND_AGAIN_DELAY,
                 async || {
                     actor
-                        .send(Run(|act: &mut AppleTvActor| act.attempt))
+                        .send(Run(|act: &mut AppleTvActor| act.connects))
                         .await
                         .unwrap()
                 },
-                |&now| now > attempt,
+                |&now| now > connects,
             )
             .await;
         })
@@ -975,10 +993,10 @@ mod tests {
             actor.send(DeviceMsg::Disconnect).await.unwrap();
             actor.send(DeviceMsg::Connect).await.unwrap();
             // Like a lost connection.
-            let attempt = actor
+            let connects = actor
                 .send(Run(|act: &mut AppleTvActor| {
                     act.set_status(DeviceStatus::Disconnected);
-                    act.attempt
+                    act.connects
                 }))
                 .await
                 .unwrap();
@@ -987,11 +1005,11 @@ mod tests {
                 SEND_AGAIN_DELAY,
                 async || {
                     actor
-                        .send(Run(|act: &mut AppleTvActor| act.attempt))
+                        .send(Run(|act: &mut AppleTvActor| act.connects))
                         .await
                         .unwrap()
                 },
-                |&now| now > attempt,
+                |&now| now > connects,
             )
             .await;
         })

@@ -95,14 +95,11 @@ async fn alloc_position_emit() {
             }))
             .await
             .expect("send");
-        // The list of changes: 1 block with room for 4 changes, 320 bytes. The media player
+        // No allocation for an emit: the change is sent in the event itself. The media player
         // change has no update of the library: the link builds it when it sends the pair. The
-        // mean is rounded up, so a rare small block counts as 1 more. Without the reads, the
-        // channel adds a block of about 4 KB per 32 sends.
-        assert!(
-            (1..=2).contains(&allocs.blocks) && allocs.bytes <= 350,
-            "{allocs:?}"
-        );
+        // mean is rounded up, so the one channel block of about 2.6 KB that all runs together
+        // add counts as 1 block. Without the reads, the channel adds a block per 32 sends.
+        assert!(allocs.blocks <= 1 && allocs.bytes <= 40, "{allocs:?}");
     })
     .await;
 }
@@ -119,14 +116,17 @@ enum Seen {
     Changes,
 }
 
-/// The status and changes events that are queued, without their data.
+/// The status and change events that are queued, without their data. Changes in a row count
+/// once.
 fn take_seen(events: &mut mpsc::UnboundedReceiver<DeviceEvent>) -> Vec<Seen> {
-    std::iter::from_fn(|| events.try_recv().ok())
+    let mut seen: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
         .map(|msg| match msg {
             DeviceEvent::Status { status, wanted } => Seen::Status(status, wanted),
-            DeviceEvent::Changes { .. } => Seen::Changes,
+            DeviceEvent::Change(_) => Seen::Changes,
         })
-        .collect()
+        .collect();
+    seen.dedup_by(|a, b| *a == Seen::Changes && *b == Seen::Changes);
+    seen
 }
 
 /// Run `end` on an actor that connects, and return the events that it sends. With `connected`,
@@ -166,7 +166,7 @@ async fn status_tells_whether_the_connection_is_wanted() {
         let statuses: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
             .filter_map(|msg| match msg {
                 DeviceEvent::Status { status, wanted } => Some((status, wanted)),
-                DeviceEvent::Changes { .. } => None,
+                DeviceEvent::Change(_) => None,
             })
             .collect();
         assert_eq!(
@@ -243,7 +243,7 @@ impl SiriEvents {
     pub(super) fn all(&mut self) -> Vec<String> {
         while let Ok(event) = self.rx.try_recv() {
             let text = match event {
-                SiriEvent::Ready => "ready".into(),
+                SiriEvent::Ready(_) => "ready".into(),
                 SiriEvent::End(Ok(())) => "finished".into(),
                 SiriEvent::End(Err(e)) => {
                     self.errors.push(e.kind());

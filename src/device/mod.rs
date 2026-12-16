@@ -68,8 +68,10 @@ pub enum DeviceStatus {
 /// Event from a device actor to the link of its device.
 #[derive(Debug)]
 pub enum DeviceEvent {
-    /// Attributes that might have changed, per entity.
-    Changes { changes: Vec<Change> },
+    /// Attributes of one entity that might have changed. The actor sends the changes of one
+    /// state update in a row, without a wait between them, so the link finds them queued
+    /// together.
+    Change(Change),
     /// The connection status changed. Also sent when the status stays
     /// [`DeviceStatus::Disconnected`] and `wanted` changes: a disconnect was asked for after the
     /// connection was lost.
@@ -117,8 +119,9 @@ pub struct Command {
     pub run: RemoteRun,
 }
 
-/// Id of a voice session, made by the driver. Unique in the driver, so equal session ids of two
-/// Remotes stay apart.
+/// Id of a voice session, made by the driver. Unique in the driver. A Remote can use a session
+/// id again, and the abort of one session and the start of the next one can reach the actor in
+/// any order: the token tells which session an abort is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct VoiceToken(u64);
 
@@ -133,8 +136,10 @@ impl VoiceToken {
 /// Event of a Siri session, from the device actor to the voice handler.
 #[derive(Debug)]
 pub enum SiriEvent {
-    /// Siri listens.
-    Ready,
+    /// Siri listens. The handler sends the PCM audio of the Remote on this queue and waits while
+    /// it is full. Dropping the sender ends the audio. The queue closes when the session ends on
+    /// the actor: the end event follows.
+    Ready(mpsc::Sender<Bytes>),
     /// The session has ended on the actor, with this result for the Remote.
     End(Result<(), VoiceError>),
 }
@@ -165,8 +170,7 @@ impl VoiceStart {
         (start, rx)
     }
 
-    /// The token for the [`DeviceMsg::AudioChunk`] and [`DeviceMsg::VoiceAbort`] messages of the
-    /// session.
+    /// The token for the [`DeviceMsg::VoiceAbort`] message of the session.
     pub const fn token(&self) -> VoiceToken {
         self.token
     }
@@ -210,8 +214,6 @@ pub enum DeviceMsg {
     /// the audio that was sent. The session still sends its end event. A [`SiriEvent::Ready`]
     /// can still come before it, when Siri was starting.
     VoiceAbort(VoiceToken),
-    /// PCM audio for a Siri session. Empty data ends the audio.
-    AudioChunk { token: VoiceToken, data: Bytes },
     /// Runs the function on the actor.
     #[cfg(test)]
     Run(TestFn),

@@ -192,7 +192,7 @@ pub struct Snapshot {
     pub skip_forward_interval: Option<f64>,
     pub skip_backward_interval: Option<f64>,
     pub artwork_id: Option<String>,
-    /// CDN artwork URL, or the fallback route URL.
+    /// CDN artwork URL, or the URL of the artwork listener.
     pub artwork_url: Option<String>,
     /// The app gives no artwork URL: the driver fetches the image.
     pub artwork_fetch: bool,

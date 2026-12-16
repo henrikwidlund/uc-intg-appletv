@@ -130,6 +130,68 @@ struct Timers {
     missing_try: Option<SpawnHandle>,
 }
 
+/// Names a field of [`Timers`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Timer {
+    Reconnect,
+    Poll,
+    Chapter,
+    Missing,
+    Closed,
+    FirstState,
+    Screen,
+    Scan,
+    NowPlaying,
+    Volume,
+    Companion,
+    Connect,
+    MissingTry,
+}
+
+impl Timers {
+    /// Cancel all timers, streams and tasks except those in `keep`.
+    fn cancel_except(&mut self, ctx: &mut Ctx<AppleTvActor>, keep: &[Timer]) {
+        // No `..`: a new timer field must be added here, with its name in `Timer`.
+        let Self {
+            reconnect,
+            poll,
+            chapter,
+            missing,
+            closed,
+            first_state,
+            screen,
+            scan,
+            now_playing,
+            volume,
+            companion,
+            connect,
+            missing_try,
+        } = self;
+        let all = [
+            (Timer::Reconnect, reconnect),
+            (Timer::Poll, poll),
+            (Timer::Chapter, chapter),
+            (Timer::Missing, missing),
+            (Timer::Closed, closed),
+            (Timer::FirstState, first_state),
+            (Timer::Screen, screen),
+            (Timer::Scan, scan),
+            (Timer::NowPlaying, now_playing),
+            (Timer::Volume, volume),
+            (Timer::Companion, companion),
+            (Timer::Connect, connect),
+            (Timer::MissingTry, missing_try),
+        ];
+        for (timer, slot) in all {
+            if !keep.contains(&timer)
+                && let Some(handle) = slot.take()
+            {
+                ctx.cancel(handle);
+            }
+        }
+    }
+}
+
 /// Runs a future inside a new device log span. ratv puts its connection spans inside it.
 trait IntoSpan: Future + Sized {
     fn into_span(self, act: &AppleTvActor) -> tracing::instrument::Instrumented<Self> {
@@ -166,6 +228,8 @@ pub struct AppleTvActor {
     configs: mpsc::UnboundedSender<ConfigChanged>,
     tv: Option<AppleTv>,
     s: Snapshot,
+    /// The shown status, set with [`Self::set_status`]. It stays `Connecting` between the quick
+    /// connects while the network is not ready, see [`Self::waits_network_retry`].
     status: DeviceStatus,
     /// Sends each status change. Commands wait on it while a connect runs.
     status_tx: watch::Sender<DeviceStatus>,
@@ -177,10 +241,11 @@ pub struct AppleTvActor {
     /// Delete the cache file in [`Self::stopped`]. Set by [`DeviceMsg::Stop`].
     remove_cache: bool,
     /// Number of reconnects scheduled since the last connect request, configuration change or
-    /// stable connection. Sets the reconnect delay. Not the same as `attempt`.
+    /// stable connection. Sets the reconnect delay.
     attempts: u32,
-    /// Incremented on each connect attempt and on close. Results of older attempts are ignored.
-    attempt: u64,
+    /// Number of connects started.
+    #[cfg(test)]
+    connects: u64,
     /// Time of the last successful connect.
     connected_at: Option<Instant>,
     /// Incremented on each connect and disconnect. Results of older connections are ignored.
@@ -304,7 +369,8 @@ impl AppleTvActor {
             shown_want: false,
             remove_cache: false,
             attempts: 0,
-            attempt: 0,
+            #[cfg(test)]
+            connects: 0,
             connected_at: None,
             generation: 0,
             disconnects: Arc::default(),
@@ -368,11 +434,11 @@ impl AppleTvActor {
         if dirty.is_empty() {
             return;
         }
-        let changes: Vec<_> = EntityKind::all()
-            .filter_map(|kind| entities::change(&self.s, kind, dirty, now))
-            .collect();
-        if !changes.is_empty() {
-            let _ = self.events.send(DeviceEvent::Changes { changes });
+        // Sent in a row: the link finds the changes of this update queued together.
+        for kind in EntityKind::all() {
+            if let Some(change) = entities::change(&self.s, kind, dirty, now) {
+                let _ = self.events.send(DeviceEvent::Change(change));
+            }
         }
     }
 
@@ -441,7 +507,6 @@ impl AppleTvActor {
         self.generation += 1;
         self.companion_gen += 1;
         self.mrp_gen += 1;
-        self.attempt += 1;
         // A connection that drops at once keeps the reconnect delay growing.
         if self
             .connected_at
@@ -471,42 +536,9 @@ impl AppleTvActor {
         self.mrp_first = false;
         self.artwork_after_mrp = false;
         self.refreshing = None;
-        // No `..`: a new timer field must be handled here. The reconnect timer stays.
-        let Timers {
-            reconnect,
-            poll,
-            chapter,
-            missing,
-            closed,
-            first_state,
-            screen,
-            scan,
-            now_playing,
-            volume,
-            companion,
-            connect,
-            missing_try,
-        } = std::mem::take(&mut self.timers);
-        self.timers.reconnect = reconnect;
-        for handle in [
-            poll,
-            chapter,
-            missing,
-            closed,
-            first_state,
-            screen,
-            scan,
-            now_playing,
-            volume,
-            companion,
-            connect,
-            missing_try,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            ctx.cancel(handle);
-        }
+        // The reconnect timer stays. A running connect and a running try of the missing
+        // protocols stop.
+        self.timers.cancel_except(ctx, &[Timer::Reconnect]);
         // Dropping the handle closes the connection in the background, after running requests
         // that hold a clone end.
         self.tv = None;
@@ -515,87 +547,23 @@ impl AppleTvActor {
     /// Cancel the timers of a handle that is replaced. The reconnect, chapter and screen timers,
     /// the Companion stream, a running connect and a running try of the missing protocols stay.
     fn cancel_handle_timers(&mut self, ctx: &mut Ctx<Self>) {
-        // No `..`: a new timer field must be handled here. The Companion stream goes on if
-        // Companion stays open.
-        let Timers {
-            reconnect,
-            poll,
-            chapter,
-            missing,
-            closed,
-            first_state,
-            screen,
-            scan,
-            now_playing,
-            volume,
-            companion,
-            connect,
-            missing_try,
-        } = std::mem::take(&mut self.timers);
-        self.timers = Timers {
-            reconnect,
-            chapter,
-            screen,
-            companion,
-            connect,
-            missing_try,
-            ..Timers::default()
-        };
-        for handle in [
-            poll,
-            missing,
-            closed,
-            first_state,
-            scan,
-            now_playing,
-            volume,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            ctx.cancel(handle);
-        }
+        // The Companion stream goes on if Companion stays open.
+        let keep = [
+            Timer::Reconnect,
+            Timer::Chapter,
+            Timer::Screen,
+            Timer::Companion,
+            Timer::Connect,
+            Timer::MissingTry,
+        ];
+        self.timers.cancel_except(ctx, &keep);
     }
 
     /// Cancel all timers and streams. A running connect and a running try of the missing
     /// protocols stay.
     fn cancel_timers(&mut self, ctx: &mut Ctx<Self>) {
-        // No `..`: a new timer field must be handled here.
-        let Timers {
-            reconnect,
-            poll,
-            chapter,
-            missing,
-            closed,
-            first_state,
-            screen,
-            scan,
-            now_playing,
-            volume,
-            companion,
-            connect,
-            missing_try,
-        } = std::mem::take(&mut self.timers);
-        self.timers.connect = connect;
-        self.timers.missing_try = missing_try;
-        for handle in [
-            reconnect,
-            poll,
-            chapter,
-            missing,
-            closed,
-            first_state,
-            screen,
-            scan,
-            now_playing,
-            volume,
-            companion,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            ctx.cancel(handle);
-        }
+        self.timers
+            .cancel_except(ctx, &[Timer::Connect, Timer::MissingTry]);
     }
 }
 
@@ -710,7 +678,6 @@ impl AppleTvActor {
                 let _ = reply.send(self.voice_start(msg, ctx));
             }
             DeviceMsg::VoiceAbort(token) => self.voice_abort(token),
-            DeviceMsg::AudioChunk { token, data } => self.audio_chunk(token, data),
             #[cfg(test)]
             DeviceMsg::Run(f) => f(self, ctx),
         }

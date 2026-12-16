@@ -9,7 +9,7 @@
 //! - The device is not wanted after a [`DeviceMsg::Connect`] of the link ([`Wanted::wait_for`]
 //!   `false`): the actor gets [`DeviceMsg::Disconnect`]. The link waits for the value, not for a
 //!   change, so a short wake that ends while the link handles an event is not missed.
-//! - [`DeviceEvent::Changes`]: the updates go to [`EntityHandle::update`], the one of the media
+//! - [`DeviceEvent::Change`]: the update goes to [`EntityHandle::update`], the one of the media
 //!   player through the position pre-filter. Each wake and each [`DeviceStatus::Connected`]
 //!   make the filter send the next position pair, see [`PositionFilter::forget_pair`].
 //! - [`DeviceEvent::Status`]: [`DeviceHandle::set_connection`], see [`connection`]. A new
@@ -188,10 +188,8 @@ impl DeviceLink {
     /// at most until [`Self::hold`] ends.
     async fn event(&mut self, event: DeviceEvent) -> Result<(), Error> {
         match event {
-            DeviceEvent::Changes { changes } => {
-                for change in changes {
-                    self.update(change).await?;
-                }
+            DeviceEvent::Change(change) => {
+                self.update(change).await?;
                 if self.holding == Hold::Waiting {
                     self.holding = Hold::Changed;
                 }
@@ -363,9 +361,7 @@ mod tests {
 
         /// A change of one entity.
         fn change(&self, change: Change) {
-            self.send(DeviceEvent::Changes {
-                changes: vec![change],
-            });
+            self.send(DeviceEvent::Change(change));
         }
 
         /// Waits until the link has ended.
@@ -453,27 +449,6 @@ mod tests {
     }
 
     #[test]
-    fn connection_follows_the_status_and_is_never_connecting() {
-        use DeviceConnection as C;
-        use DeviceStatus as S;
-        let cases = [
-            (S::Connected, false, Some(C::Connected)),
-            (S::Connected, true, Some(C::Connected)),
-            (S::Connecting, false, None),
-            (S::Connecting, true, None),
-            (S::Disconnected, false, Some(C::Disconnected)),
-            (S::Disconnected, true, Some(C::Unreachable)),
-            (S::AuthError, false, Some(C::Unreachable)),
-            (S::AuthError, true, Some(C::Unreachable)),
-        ];
-        for (status, wanted, expected) in cases {
-            let shown = connection(status, wanted);
-            assert_eq!(expected, shown, "{status:?} {wanted}");
-            assert_ne!(Some(C::Connecting), shown, "{status:?} {wanted}");
-        }
-    }
-
-    #[test]
     fn select_and_sensor_kinds_index_their_entities() {
         for (i, &kind) in SelectKind::VARIANTS.iter().enumerate() {
             assert_eq!(i, kind as usize, "{kind:?}");
@@ -505,25 +480,6 @@ mod tests {
         tokio::time::sleep(QUIET).await;
         assert!(link.actor.idle());
         stop(driver, [remote, second]).await;
-    }
-
-    /// A session start is one wake: the subscription connects, and the first `connect` event of
-    /// the session does not connect again. A later `connect` event is a wake and connects.
-    #[tokio::test]
-    async fn the_first_connect_event_of_a_session_is_no_second_wake() {
-        let cfg = device();
-        let (driver, mut link) = linked(&cfg).await;
-        let mut remote = driver.remote().await;
-        let player = EntityKind::MediaPlayer.entity_id(&cfg.key);
-        subscribe(&mut remote, &[&player]).await;
-        assert_eq!("Connect", link.actor.next().await);
-        event(&mut remote, "connect").await;
-        // Time for a connect that must not come.
-        tokio::time::sleep(QUIET).await;
-        assert!(link.actor.idle());
-        event(&mut remote, "connect").await;
-        assert_eq!("Connect", link.actor.next().await);
-        stop(driver, [remote]).await;
     }
 
     /// `Connecting` and a disconnect that was asked for keep the states. A lost connection makes

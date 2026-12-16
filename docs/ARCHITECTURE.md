@@ -39,8 +39,8 @@ flowchart LR
     mgr -- "start, Stop, UpdateConfig" --> dev
     dev -- "ConfigChanged" --> mgr
     cmd -- "Command, Browse" --> dev
-    vh -- "VoiceStart, AudioChunk,<br/>VoiceAbort" --> dev
-    dev -- "DeviceEvent:<br/>Changes, Status" --> lnk
+    vh -- "VoiceStart, VoiceAbort,<br/>audio (queue of the session)" --> dev
+    dev -- "DeviceEvent:<br/>Change, Status" --> lnk
     lnk -- "Connect, Disconnect" --> dev
     lnk -- "updates, connection" --> lib
     dev -- "save cache" --> store
@@ -259,6 +259,26 @@ stateDiagram-v2
 - The driver device state does not show `AuthError`. The entities of the device show as
   unavailable, and the log says why.
 
+The actor has its own connect and reconnect logic and does not use the `Supervisor` of the
+library, because the `Supervisor` does not fit how an Apple TV connects:
+
+- The `Supervisor` starts its connect function with `tokio::spawn`, so the function and its
+  future must be `Send`. The actor is not `Send`: it runs with `spawn_local` on the one thread of
+  the driver.
+- The `Supervisor` connects only while a Remote uses the device, and ends a connect when no
+  Remote uses it. The actor also connects for a command that comes while no Remote uses the
+  device (`connect_for_command`).
+- The `Supervisor` knows one connection per device. An Apple TV has two protocols, Companion and
+  MRP. One can close while the other stays open, and the actor connects it again while the status
+  stays `Connected`, see [Missing protocol](#missing-protocol).
+- While the network is not ready, the actor tries again every 50 ms for up to 3 s. The
+  `Supervisor` has one delay rule for all failed tries, and no short retry window only for a
+  network that is not ready.
+- The `Supervisor` sets the library connection to `Connected` when the connect function calls
+  `Link::connected`, and has no wait for the first changes of the device. The link of the driver
+  (`driver/link.rs`) holds `Connected` until the next changes of the actor (`CONNECTED_HOLD`),
+  see below.
+
 ### Connection in the library
 
 The link (`driver/link.rs`) sets the connection of the device in the library (`connection`):
@@ -275,7 +295,7 @@ The link (`driver/link.rs`) sets the connection of the device in the library (`c
   wants a connection: a `Connect` or a command asked for one, and no `Disconnect` came since. This
   is the case when the connection was lost or could not be made, or when the actor connects again
   for a changed configuration.
-- `Connected` is held until the next `Changes` of the actor, at most 500 ms (`CONNECTED_HOLD`).
+- `Connected` is held until the next `Change` of the actor, at most 500 ms (`CONNECTED_HOLD`).
   The link applies those changes, and the events queued with them, first. So the entities show
   again with the state of the connection, not with the state from before it.
 - The library value `Wanted` is true while a Remote uses one of the entities of the device: the
@@ -367,7 +387,7 @@ sequenceDiagram
     Note over D,T: The command runs in the background,<br/>after the connect and the command before it.
     D->>T: request
     T-->>D: state change (watch channel or event)
-    D->>L: DeviceEvent::Changes (through the link)
+    D->>L: DeviceEvent::Change per entity (through the link)
     L->>R: entity_change (subscribed Remotes not in standby)
 ```
 
@@ -430,16 +450,16 @@ sequenceDiagram
     V->>D: VoiceStart (token, event channel)
     D-->>V: answer
     D->>T: start Siri
-    D->>V: Ready (event channel)
+    D->>V: Ready with the audio queue (event channel)
     V->>L: ready()
     L->>R: assistant_event Ready
     R->>L: binary VoiceData
     L->>V: next_chunk()
-    V->>D: AudioChunk (token)
+    V->>D: chunk (audio queue)
     D->>T: audio
     R->>L: binary VoiceEnd
     L->>V: end of the audio
-    V->>D: AudioChunk (token, empty)
+    V->>D: drops the sender of the audio queue
     D->>T: finish
     D->>V: End: Ok or error (event channel)
     V-->>L: Ok or VoiceError
@@ -455,7 +475,10 @@ sequenceDiagram
   by its token, and sends its events on the channel of the session (`SiriEvent`).
 - The handler calls `ready()` only after the actor says that Siri listens. The Remote sends audio
   after `Ready`, and the audio queue of the library holds only 64 chunks. An empty chunk from the
-  Remote is skipped. The end of the audio goes to the actor as an empty chunk, the end marker.
+  Remote is skipped.
+- `Ready` (`SiriEvent::Ready`) holds the sender of the audio queue of the session. The handler
+  puts each chunk in the queue and waits while it is full. Dropping the sender ends the audio.
+  The queue closes when the session ends on the actor, and the end event follows.
 - A drop guard (`SiriGuard`) sends `VoiceAbort` when the handler ends before the end event of the
   actor: at an abort, at an error, and when the library drops the handler (session timeout, or
   5 s after an abort). So the actor always ends Siri. The library aborts the sessions of a Remote
@@ -466,7 +489,7 @@ sequenceDiagram
 - The actor has one session (`siri`). A new `VoiceStart` that is accepted replaces it: a replaced
   session that has not started Siri does not start it. The actor keeps the flags of each session
   whose future runs (`siri_running`), so a `VoiceAbort` also finds a session that it let go of
-  (end marker, replaced or closed connection). An aborted session does not start Siri, or it ends
+  (replaced or closed connection). An aborted session does not start Siri, or it ends
   Siri with `finish` before the next audio chunk. Each session sends one end event. `VoiceStart`
   starts a connect if needed. When no connect runs, it needs a connection with the protocol of the
   Siri mode (`siri_available`), else it fails at once.
@@ -474,10 +497,13 @@ sequenceDiagram
   uses MRP only. A new mode reaches the actor with `UpdateConfig`. The session waits for the
   connect and the MRP join as described in Device connection.
 - ratv allows one Siri session. A session waits up to 15 s (`SIRI_WAIT`) for the one before to
-  end (`siri_lock`). Up to 256 chunks (`SIRI_QUEUE`) wait to be sent to Siri. More are dropped.
-- Siri ends at the end marker, when no audio comes for 10 s (`SIRI_AUDIO_TIMEOUT`), when the
-  Apple TV ends Siri, or when the session is replaced or aborted. An end marker before any audio
-  gives the error "no audio from the Remote".
+  end (`siri_lock`). Up to 256 chunks (`SIRI_QUEUE`) wait to be sent to Siri. No chunk is
+  dropped: while the queue is full, the handler waits, and the audio queue of the library fills.
+  When that one is full too, the library ends the session with an error.
+- Siri ends at the end of the audio, when no audio comes for 10 s (`SIRI_AUDIO_TIMEOUT`), when
+  the Apple TV ends Siri, or when the session is replaced or aborted. A replaced session first
+  sends the audio in its queue. A session without audio gives the error "no audio from the
+  Remote".
 - A `Disconnect` or a reconnect for a new configuration during the wait before the start gives
   the error `SIRI_CLOSED`. A pairing error gives `PAIRING_INVALID`.
 
@@ -500,7 +526,7 @@ sequenceDiagram
 
 - ratv reports changes through watch channels and events. `AppleTvActor` updates its `Snapshot`
   and marks what changed with `Dirty` flags. `emit` builds the changes of the entities that the
-  flags touch (`entities::change`) and sends them as `DeviceEvent::Changes`.
+  flags touch (`entities::change`) and sends one `DeviceEvent::Change` per entity, in a row.
 - The actor also reads the lists of apps, accounts and AirPlay devices every 5 minutes, and reads
   the state again at a `Connect` while it is connected.
 - The link sends the changes of each entity to the library (`EntityHandle::update`). The changes

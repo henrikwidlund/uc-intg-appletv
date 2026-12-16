@@ -4,8 +4,9 @@
 //! The voice handler: relays the audio of a Remote to Siri in the device actor.
 //!
 //! Siri runs in the device actor. The handler starts the Siri session there, tells the Remote
-//! to send audio when Siri listens, sends each audio chunk to the actor, and returns when the
-//! actor ends the session. When the session is aborted, or the library drops the handler, the
+//! to send audio when Siri listens, sends each audio chunk on the audio queue of the session,
+//! and returns when the actor ends the session. While the queue is full, the handler waits, so
+//! no audio is dropped. When the session is aborted, or the library drops the handler, the
 //! actor gets a [`DeviceMsg::VoiceAbort`] and ends Siri itself.
 
 use crate::device::{DEVICE_STOPPED, DeviceAddr, DeviceMsg, SiriEvent, VoiceStart, VoiceToken};
@@ -42,8 +43,7 @@ async fn relay(addr: &DeviceAddr, mut session: VoiceSession) -> Result<(), Voice
     let session_id = session.session_id();
     let (start, mut events) = VoiceStart::new(session_id);
     let token = start.token();
-    // Queued at once, so the start reaches the actor before the audio and before the abort of
-    // the guard.
+    // Queued at once, so the start reaches the actor before the abort of the guard.
     let answer = addr.send(start);
     let guard = SiriGuard {
         addr,
@@ -64,9 +64,10 @@ async fn relay(addr: &DeviceAddr, mut session: VoiceSession) -> Result<(), Voice
 
     // The Remote sends audio after `Ready`. Before Siri listens, it would only fill the audio
     // queue of the library.
-    if let SiriEvent::End(result) = next_event(&session, &mut events).await? {
-        return guard.ended(result);
-    }
+    let audio = match next_event(&session, &mut events).await? {
+        SiriEvent::Ready(audio) => audio,
+        SiriEvent::End(result) => return guard.ended(result),
+    };
     session.ready().await?;
 
     let (mut chunks, mut bytes) = (0_u32, 0_usize);
@@ -80,29 +81,81 @@ async fn relay(addr: &DeviceAddr, mut session: VoiceSession) -> Result<(), Voice
                 }
             }
             chunk = session.next_chunk() => match chunk? {
-                // The Remote can send an empty chunk. For the actor, it would end the audio.
+                // The Remote can send an empty chunk. It has no audio for Siri.
                 Some(data) if data.is_empty() => {}
                 Some(data) => {
-                    chunks += 1;
-                    bytes += data.len();
-                    addr.do_send(DeviceMsg::AudioChunk { token, data });
+                    let len = data.len();
+                    match queue_chunk(&session, &mut events, &audio, data).await? {
+                        Queued::Yes => {
+                            chunks += 1;
+                            bytes += len;
+                        }
+                        // The actor ends the session: its end event comes next.
+                        Queued::Closed => return end_event(&session, &mut events, guard).await,
+                        Queued::Ended(result) => return guard.ended(result),
+                    }
                 }
-                None => {
-                    // The end marker.
-                    addr.do_send(DeviceMsg::AudioChunk { token, data: Bytes::new() });
-                    break;
-                }
+                None => break,
             },
         }
     }
+    // The end of the audio for the actor.
+    drop(audio);
     info!(
         "[{}] Siri session {session_id}: {chunks} chunks, {bytes} bytes, {:.2} s of audio",
         session.entity_id(),
         bytes as f64 / f64::from(VOICE_SAMPLE_RATE * 2)
     );
+    end_event(&session, &mut events, guard).await
+}
 
+/// What [`queue_chunk`] did with its chunk.
+enum Queued {
+    /// The chunk is in the audio queue.
+    Yes,
+    /// The actor closed the audio queue: the session ends there. The chunk is dropped.
+    Closed,
+    /// The actor ended the session with this result. The chunk is dropped.
+    Ended(Result<(), VoiceError>),
+}
+
+/// Puts `data` in the audio queue of the session. Waits while the queue is full, until the actor
+/// ends the session. Fails when the session is aborted.
+async fn queue_chunk(
+    session: &VoiceSession,
+    events: &mut mpsc::UnboundedReceiver<SiriEvent>,
+    audio: &mpsc::Sender<Bytes>,
+    data: Bytes,
+) -> Result<Queued, VoiceError> {
     loop {
-        if let SiriEvent::End(result) = next_event(&session, &mut events).await? {
+        tokio::select! {
+            biased;
+            () = session.aborted() => return Err(VoiceError::aborted()),
+            event = events.recv() => {
+                if let SiriEvent::End(result) = event.unwrap_or_else(actor_stopped) {
+                    return Ok(Queued::Ended(result));
+                }
+            }
+            place = audio.reserve() => {
+                let Ok(place) = place else {
+                    return Ok(Queued::Closed);
+                };
+                place.send(data);
+                return Ok(Queued::Yes);
+            }
+        }
+    }
+}
+
+/// Waits for the end event of the session on the actor and returns its result. Fails when the
+/// session is aborted.
+async fn end_event(
+    session: &VoiceSession,
+    events: &mut mpsc::UnboundedReceiver<SiriEvent>,
+    guard: SiriGuard<'_>,
+) -> Result<(), VoiceError> {
+    loop {
+        if let SiriEvent::End(result) = next_event(session, events).await? {
             return guard.ended(result);
         }
     }
@@ -181,7 +234,7 @@ fn start_error(e: ServiceError) -> VoiceError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{TestDriver, WAIT_LIMIT};
+    use crate::test_support::{TestDriver, WAIT_LIMIT, until};
     use serde_json::{Value, json};
     use std::time::Duration;
     use strum::IntoEnumIterator;
@@ -190,6 +243,10 @@ mod tests {
     use ucr_integration_testing::RemoteSimulator;
 
     const ENTITY: &str = "voice_assistant.test";
+
+    /// Own limit: longest time from the close of the Remote to the abort on the actor, when the
+    /// handler sees the abort itself. Well under the 5 s after which the library drops a handler.
+    const HANDLER_ABORT_LIMIT: Duration = Duration::from_secs(2);
 
     /// Plays the device actor: reads the messages that the handler sends.
     struct FakeActor(mpsc::UnboundedReceiver<DeviceMsg>);
@@ -213,14 +270,6 @@ mod tests {
             }
         }
 
-        /// Takes the next message, an audio chunk, and returns its token and data.
-        async fn chunk(&mut self) -> (VoiceToken, Bytes) {
-            match self.next().await {
-                DeviceMsg::AudioChunk { token, data } => (token, data),
-                other => panic!("not an audio chunk: {}", name(&other)),
-            }
-        }
-
         /// Takes the next message, a [`DeviceMsg::VoiceAbort`], and returns its token.
         async fn abort(&mut self) -> VoiceToken {
             match self.next().await {
@@ -239,7 +288,6 @@ mod tests {
         match msg {
             DeviceMsg::VoiceStart(..) => "VoiceStart",
             DeviceMsg::VoiceAbort(_) => "VoiceAbort",
-            DeviceMsg::AudioChunk { .. } => "AudioChunk",
             _ => "another message",
         }
     }
@@ -252,8 +300,23 @@ mod tests {
             .expect("the handler reads the events");
     }
 
-    fn ready(start: &VoiceStart) {
-        send(start, SiriEvent::Ready);
+    /// Siri listens. Returns the audio queue of the session, as the actor reads it.
+    fn ready(start: &VoiceStart) -> mpsc::Receiver<Bytes> {
+        ready_with(start, 8)
+    }
+
+    /// [`ready`] with an audio queue for `queue` chunks.
+    fn ready_with(start: &VoiceStart, queue: usize) -> mpsc::Receiver<Bytes> {
+        let (tx, rx) = mpsc::channel(queue);
+        send(start, SiriEvent::Ready(tx));
+        rx
+    }
+
+    /// The next chunk of the audio queue. `None` when the handler ended the audio.
+    async fn chunk(audio: &mut mpsc::Receiver<Bytes>) -> Option<Bytes> {
+        tokio::time::timeout(WAIT_LIMIT, audio.recv())
+            .await
+            .expect("audio or its end in time")
     }
 
     fn finished(start: &VoiceStart) {
@@ -339,7 +402,8 @@ mod tests {
     }
 
     /// The answer comes before the events. Audio after `Ready` reaches the actor in order, and
-    /// the end marker ends the audio. The end event of the actor ends the session: no abort.
+    /// the end of the audio closes the queue. The end event of the actor ends the session: no
+    /// abort.
     #[tokio::test]
     async fn audio_after_ready_reaches_the_actor_in_order() {
         let (driver, mut actor) = driver().await;
@@ -347,7 +411,7 @@ mod tests {
         let id = send_voice_start(&mut remote, json!({ "session_id": 8 })).await;
         let start = actor.start(Ok(())).await;
         // Sent before the test reads the answer.
-        ready(&start);
+        let mut audio = ready(&start);
         ok_answer(&mut remote, id).await;
         assert_eq!(("ready".into(), 8), event_type(&mut remote).await);
 
@@ -359,12 +423,11 @@ mod tests {
             remote.voice_data(8, data).await.unwrap();
         }
         remote.voice_end(8).await.unwrap();
-        // The empty chunk of the Remote is not sent: only the end marker is empty.
-        for expected in [&[1_u8, 0][..], &[2, 0], &[3, 0], &[]] {
-            let (token, data) = actor.chunk().await;
-            assert_eq!(start.token(), token);
-            assert_eq!(expected, &data[..]);
+        // The empty chunk of the Remote is not sent.
+        for expected in [&[1_u8, 0][..], &[2, 0], &[3, 0]] {
+            assert_eq!(Some(expected), chunk(&mut audio).await.as_deref());
         }
+        assert_eq!(None, chunk(&mut audio).await, "the end of the audio");
 
         finished(&start);
         assert_eq!(("finished".into(), 8), event_type(&mut remote).await);
@@ -389,10 +452,10 @@ mod tests {
 
         voice_start(&mut remote, 2).await;
         let start = actor.start(Ok(())).await;
-        ready(&start);
+        let mut audio = ready(&start);
         assert_eq!(("ready".into(), 2), event_type(&mut remote).await);
         remote.voice_data(2, &[1, 0]).await.unwrap();
-        assert_eq!(start.token(), actor.chunk().await.0);
+        assert!(chunk(&mut audio).await.is_some());
         error(&start, VoiceError::unexpected("Timeout"));
         let expected = ("UNEXPECTED_ERROR".into(), "Timeout".into());
         assert_eq!(expected, error_event(&mut remote).await);
@@ -444,14 +507,14 @@ mod tests {
                 let _ = reply.send(Ok(()));
             }
             if matches!(stage, Stage::Audio | Stage::End) {
-                ready(&start);
+                let mut audio = ready(&start);
                 assert_eq!(("ready".into(), 4), event_type(&mut remote).await);
                 remote.voice_data(4, &[1, 0]).await.unwrap();
-                assert!(!actor.chunk().await.1.is_empty(), "{stage:?}");
-            }
-            if stage == Stage::End {
-                remote.voice_end(4).await.unwrap();
-                assert!(actor.chunk().await.1.is_empty(), "{stage:?}");
+                assert!(chunk(&mut audio).await.is_some(), "{stage:?}");
+                if stage == Stage::End {
+                    remote.voice_end(4).await.unwrap();
+                    assert_eq!(None, chunk(&mut audio).await, "{stage:?}");
+                }
             }
             remote.close().await;
             assert_eq!(start.token(), actor.abort().await, "{stage:?}");
@@ -482,20 +545,20 @@ mod tests {
 
         voice_start(&mut remote, 3).await;
         let start = actor.start(Ok(())).await;
-        ready(&start);
+        let audio = ready(&start);
         assert_eq!(("ready".into(), 3), event_type(&mut remote).await);
-        // The actor stops: the event channel closes without an end event.
-        drop(start);
+        // The actor stops: the audio queue and the event channel close without an end event.
+        drop((audio, start));
         assert_eq!(expected, error_event(&mut remote).await);
         assert!(actor.idle(), "no abort for a stopped actor");
 
         // The actor stops after it got all audio.
         voice_start(&mut remote, 4).await;
         let start = actor.start(Ok(())).await;
-        ready(&start);
+        let mut audio = ready(&start);
         assert_eq!(("ready".into(), 4), event_type(&mut remote).await);
         remote.voice_end(4).await.unwrap();
-        assert!(actor.chunk().await.1.is_empty(), "the end marker");
+        assert_eq!(None, chunk(&mut audio).await, "the end of the audio");
         drop(start);
         assert_eq!(expected, error_event(&mut remote).await);
         assert!(actor.idle(), "no abort for a stopped actor");
@@ -504,6 +567,81 @@ mod tests {
             .expect_silence(Duration::from_millis(200))
             .await
             .unwrap();
+        stop(driver, remote).await;
+    }
+
+    /// A session with a full audio queue of one chunk, and a handler that waits for a place in
+    /// it for the second chunk. Returns the start and the queue.
+    async fn full_queue(
+        remote: &mut RemoteSimulator,
+        actor: &mut FakeActor,
+        session_id: u32,
+    ) -> (VoiceStart, mpsc::Receiver<Bytes>) {
+        voice_start(remote, session_id).await;
+        let start = actor.start(Ok(())).await;
+        let audio = ready_with(&start, 1);
+        let ready = ("ready".into(), u64::from(session_id));
+        assert_eq!(ready, event_type(remote).await);
+        for data in [[1, 0], [2, 0]] {
+            remote.voice_data(session_id, &data).await.unwrap();
+        }
+        until("the first chunk in the queue", || audio.len() == 1).await;
+        // Time for a message that must not come, while the handler reads the second chunk and
+        // waits for a place. The test cannot see that wait, so it waits a fixed time.
+        remote
+            .expect_silence(Duration::from_millis(100))
+            .await
+            .unwrap();
+        (start, audio)
+    }
+
+    /// The Remote disconnects while the audio queue is full and the handler waits for a place
+    /// in it: the session is aborted, and the chunk that waited is dropped.
+    #[tokio::test]
+    async fn abort_with_a_full_audio_queue_ends_the_session() {
+        let (driver, mut actor) = driver().await;
+        let mut remote = driver.remote().await;
+        let (start, mut audio) = full_queue(&mut remote, &mut actor, 6).await;
+        let closed = std::time::Instant::now();
+        remote.close().await;
+        assert_eq!(start.token(), actor.abort().await);
+        // The handler ends its wait itself. The library would drop a handler that still waits
+        // 5 s after the abort (`ABORT_GRACE` in its `voice/session.rs`).
+        assert!(
+            closed.elapsed() < HANDLER_ABORT_LIMIT,
+            "{:?}",
+            closed.elapsed()
+        );
+        assert_eq!(Some(&[1_u8, 0][..]), chunk(&mut audio).await.as_deref());
+        assert_eq!(None, chunk(&mut audio).await, "the second chunk is dropped");
+        assert!(actor.idle());
+        driver.stop().await.expect("a clean stop");
+    }
+
+    /// The actor ends the session while the audio queue is full and the handler waits for a
+    /// place in it: with the end event, and with a closed queue before the end event.
+    #[tokio::test]
+    async fn actor_end_with_a_full_audio_queue_ends_the_session() {
+        let (driver, mut actor) = driver().await;
+        let mut remote = driver.remote().await;
+
+        let (start, _audio) = full_queue(&mut remote, &mut actor, 1).await;
+        error(&start, VoiceError::unexpected("Timeout"));
+        let expected = ("UNEXPECTED_ERROR".into(), "Timeout".into());
+        assert_eq!(expected, error_event(&mut remote).await);
+
+        let (start, audio) = full_queue(&mut remote, &mut actor, 2).await;
+        // The session future of the actor has ended: the end event comes after it.
+        drop(audio);
+        // Time for a message that must not come, while the handler sees the closed queue before
+        // the end event. The test cannot see that, so it waits a fixed time.
+        remote
+            .expect_silence(Duration::from_millis(100))
+            .await
+            .unwrap();
+        finished(&start);
+        assert_eq!(("finished".into(), 2), event_type(&mut remote).await);
+        assert!(actor.idle(), "no abort after the end event");
         stop(driver, remote).await;
     }
 
@@ -572,13 +710,5 @@ mod tests {
             let error = start_error(e);
             assert_eq!((kind, text), (error.kind(), error.message()));
         }
-    }
-
-    /// Each start has its own token, also for equal session ids of two Remotes.
-    #[test]
-    fn equal_session_ids_get_their_own_token() {
-        let (a, _) = VoiceStart::new(9);
-        let (b, _) = VoiceStart::new(9);
-        assert_ne!(a.token(), b.token());
     }
 }

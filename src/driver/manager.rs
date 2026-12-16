@@ -989,13 +989,13 @@ pub(crate) mod tests {
                 vec!["UpdateConfig(Bedroom)"],
                 actors.borrow_mut()[0].messages()
             );
-            let changes = vec![Change::MediaPlayer(PlayerChange {
+            let change = Change::MediaPlayer(PlayerChange {
                 update: Some(ucr_integration::entity::MediaPlayerUpdate::new().title("Song")),
                 ..PlayerChange::default()
-            })];
+            });
             let events = actors.borrow()[0].events.clone();
             events
-                .send(DeviceEvent::Changes { changes })
+                .send(DeviceEvent::Change(change))
                 .expect("the link runs");
             let event = remote.expect_event("entity_change").await.expect("event");
             assert_eq!(player, event["msg_data"]["entity_id"]);
@@ -1375,9 +1375,10 @@ pub(crate) mod tests {
                 panic!("the voice session reaches the actor");
             };
             let _ = reply.send(Ok(()));
+            let (audio, mut audio_rx) = mpsc::channel(1);
             session
                 .events()
-                .send(SiriEvent::Ready)
+                .send(SiriEvent::Ready(audio))
                 .expect("the session runs");
             let event = remote.expect_event("assistant_event").await.expect("ready");
             assert_eq!("ready", event["msg_data"]["type"], "{event}");
@@ -1393,14 +1394,10 @@ pub(crate) mod tests {
                 .await
                 .expect("begin");
             remote.voice_data(3, &[1, 0]).await.expect("data");
-            let (token, data) = loop {
-                match tokio::time::timeout(WAIT_LIMIT, rx.recv()).await {
-                    Ok(Some(DeviceMsg::AudioChunk { token, data })) => break (token, data),
-                    Ok(Some(DeviceMsg::Stop { .. })) => {}
-                    _ => panic!("the audio reaches the old actor"),
-                }
+            let data = tokio::time::timeout(WAIT_LIMIT, audio_rx.recv()).await;
+            let Ok(Some(data)) = data else {
+                panic!("the audio reaches the actor");
             };
-            assert_eq!(session.token(), token);
             assert_eq!(&[1, 0][..], &data[..]);
             assert_eq!(Vec::<String>::new(), actors.borrow_mut()[1].messages());
             running.stop([remote]).await;
