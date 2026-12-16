@@ -15,12 +15,18 @@ pub mod voice;
 
 use crate::device::state::{Dirty, Snapshot};
 use crate::errors::ServiceError;
+use std::borrow::Cow;
 use uc_api::EntityType;
 use ucr_integration::entity as lib;
 
+/// The parse of a command: its log name and its value, or the log name and the error of a
+/// command that is refused. The log name is the command id, or the name of a simple command. An
+/// owned name is text from the Remote.
+pub type Parsed<T> = Result<(&'static str, T), (Cow<'static, str>, ServiceError)>;
+
 /// The log name `name` of a command that is not supported (501), and its error.
-pub fn not_supported<T>(name: &'static str) -> (&'static str, Result<T, ServiceError>) {
-    (name, Err(ServiceError::NotSupported(name.into())))
+pub fn not_supported(name: &'static str) -> (Cow<'static, str>, ServiceError) {
+    (Cow::Borrowed(name), ServiceError::NotSupported(name.into()))
 }
 
 /// Longest entity id that this driver makes. A rule of this driver, not a limit of the Remote.

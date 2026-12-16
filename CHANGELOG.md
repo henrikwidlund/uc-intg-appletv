@@ -20,6 +20,7 @@ their notes only on GitHub.
 - The log lines have a new layout and go to the standard output. `UC_LOG_LEVEL` sets the log
   level.
 - `UC_API_MSG_TRACING` shows the messages only with a debug log level.
+- A stop request while the driver starts stops it cleanly after the start.
 - The driver runs on the integration library of Unfolded Circle.
 - Images that the Apple TV sends without a URL come from a separate port. `UC_ARTWORK_PORT` sets
   a fixed port.

@@ -4,8 +4,7 @@
 //! Entity commands as the library parses them, and their parse to a run of the device actor.
 
 use crate::entities::remote::RemoteRun;
-use crate::entities::{EntityKind, SelectKind, media_player, remote, select};
-use crate::errors::ServiceError;
+use crate::entities::{EntityKind, Parsed, SelectKind, media_player, remote, select};
 use ucr_integration::entity as lib;
 
 /// A library command of an entity whose commands go to the device actor.
@@ -31,18 +30,16 @@ impl EntityCommand {
 
     /// The log name and the parse of the command. A media player or select command is a run of
     /// one action.
-    pub fn parse(self) -> (&'static str, Result<RemoteRun, ServiceError>) {
+    pub fn parse(self) -> Parsed<RemoteRun> {
         match self {
             Self::MediaPlayer(cmd) => {
-                let (name, action) = media_player::parse(cmd);
-                (name, action.map(RemoteRun::once))
+                media_player::parse(cmd).map(|(name, action)| (name, RemoteRun::once(action)))
             }
             Self::Remote(cmd) => remote::parse(cmd),
-            Self::Select(kind, cmd) => {
-                let (name, op) = select::parse(cmd);
-                let run = op.map(|op| RemoteRun::once(media_player::Action::Select(kind, op)));
-                (name, run)
-            }
+            Self::Select(kind, cmd) => select::parse(cmd).map(|(name, op)| {
+                let action = media_player::Action::Select(kind, op);
+                (name, RemoteRun::once(action))
+            }),
         }
     }
 }

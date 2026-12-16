@@ -855,12 +855,9 @@ pub(super) fn new_address() -> DeviceMsg {
 /// A command with checked parameters, as a handler sends it. Panics on a command that the
 /// library or the parse refuses.
 pub(super) fn command(kind: EntityKind, cmd_id: &str, params: Value) -> Command {
-    let (name, run) = entities::command::tests::typed(kind, cmd_id, params);
-    Command {
-        kind,
-        name,
-        run: run.unwrap_or_else(|e| panic!("{cmd_id}: {e}")),
-    }
+    let (name, run) = entities::command::tests::typed(kind, cmd_id, params)
+        .unwrap_or_else(|(_, e)| panic!("{cmd_id}: {e}"));
+    Command { kind, name, run }
 }
 
 /// The actor looks connected, and the test holds the command lock like a running command.

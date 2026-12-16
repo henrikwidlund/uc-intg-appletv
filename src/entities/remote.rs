@@ -6,11 +6,11 @@
 use crate::config_store::DeviceConfig;
 use crate::device::state::{Power, Snapshot};
 use crate::entities::media_player::{self, Action, SimpleCommand};
-use crate::entities::{EntityKind, entity_name, not_supported};
+use crate::entities::{EntityKind, Parsed, entity_name, not_supported};
 use crate::errors::ServiceError;
 use crate::logging::RemoteText;
+use std::borrow::Cow;
 use std::time::Duration;
-use uc_api::intg::IntgRemoteCommand;
 use ucr_integration::entity as lib;
 use ucr_integration::entity::ui::{ButtonMapping, Item, Page, PhysicalButton, UiCommand};
 
@@ -160,36 +160,36 @@ impl RemoteRun {
 /// checked the parameters and limits them to its own maximums. This applies the limits of this
 /// driver and the `repeat: 4` rule, see [`limit_repeat`]. The hold time is used as the library
 /// gives it, at most 10 s: the device command lock is held for this time, and a new command for
-/// the device ends the hold. The name is the command id, or `"unknown"` for a command that this
-/// driver does not know.
-pub(super) fn parse(cmd: lib::RemoteCommand) -> (&'static str, Result<RemoteRun, ServiceError>) {
-    use IntgRemoteCommand as W;
+/// the device ends the hold. The name is the command id. A command that this driver does not
+/// know is not supported (501).
+pub(super) fn parse(cmd: lib::RemoteCommand) -> Parsed<RemoteRun> {
     use lib::RemoteCommand as C;
+    let name = cmd.name();
     let single = |action| Ok(RemoteRun::once(action));
-    let (wire, run): (&'static W, _) = match cmd {
-        C::On => (&W::On, single(Action::On)),
-        C::Off => (&W::Off, single(Action::Off)),
-        C::Toggle => (&W::Toggle, single(Action::Toggle)),
+    let run = match cmd {
+        C::On => single(Action::On),
+        C::Off => single(Action::Off),
+        C::Toggle => single(Action::Toggle),
         C::Send {
             command,
             repeat,
             delay,
             hold,
             ..
-        } => (&W::SendCmd, send(&command, repeat, delay, hold)),
+        } => send(&command, repeat, delay, hold),
         C::SendSequence {
             sequence,
             repeat,
             delay,
             hold,
             ..
-        } => (
-            &W::SendCmdSequence,
-            send_sequence(&sequence, repeat, delay, hold),
-        ),
-        _ => return not_supported("unknown"),
+        } => send_sequence(&sequence, repeat, delay, hold),
+        _ => return Err(not_supported(name)),
     };
-    (wire.as_ref(), run)
+    match run {
+        Ok(run) => Ok((name, run)),
+        Err(e) => Err((Cow::Borrowed(name), e)),
+    }
 }
 
 /// The run of `send_cmd`.
@@ -281,7 +281,9 @@ mod tests {
 
     /// The run of a command that the library takes.
     fn typed(cmd_id: &str, params: Value) -> Result<RemoteRun, ServiceError> {
-        parse(library(cmd_id, params).expect("the library takes the command")).1
+        parse(library(cmd_id, params).expect("the library takes the command"))
+            .map(|(_, run)| run)
+            .map_err(|(_, e)| e)
     }
 
     /// The run of a command of a button or a page item: a command of the entity (`remote.` and
@@ -400,8 +402,12 @@ mod tests {
             ("send_cmd_sequence", json!({ "sequence": ["HOME"] })),
         ] {
             let cmd = library(cmd_id, params).expect("the library takes the command");
-            assert_eq!(cmd_id, parse(cmd).0);
+            assert_eq!(cmd_id, parse(cmd).expect(cmd_id).0);
         }
+        // A refused command keeps its command id.
+        let cmd = library("send_cmd", json!({ "command": "NOT_OURS" })).expect("send_cmd");
+        let (name, _) = parse(cmd).expect_err("an unknown command");
+        assert!(matches!(name, Cow::Borrowed("send_cmd")), "{name}");
     }
 
     #[test]
@@ -692,7 +698,7 @@ mod tests {
             p.insert("repeat".into(), repeat);
             p.insert("delay".into(), delay);
             p.insert("hold".into(), hold);
-            if let Ok(Ok(run)) = library(cmd_id, Value::from(p)).map(|cmd| parse(cmd).1) {
+            if let Ok(Ok((_, run))) = library(cmd_id, Value::from(p)).map(parse) {
                 prop_assert!((1..=MAX_REPEAT).contains(&run.repeat));
                 prop_assert!(run.delay <= MAX_DELAY);
             }
@@ -706,7 +712,7 @@ mod tests {
         ) {
             let names: Vec<&str> = commands.iter().map(AsRef::as_ref).collect();
             let cmd = library("send_cmd_sequence", json!({ "sequence": names })).expect("sequence");
-            let run = parse(cmd).1.expect("sequence");
+            let (_, run) = parse(cmd).expect("sequence");
             prop_assert_eq!(names.len(), run.actions.len());
         }
     }

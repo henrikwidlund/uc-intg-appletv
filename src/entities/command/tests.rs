@@ -5,9 +5,8 @@
 //! device actor.
 
 use super::EntityCommand;
-use crate::entities::EntityKind;
 use crate::entities::remote::RemoteRun;
-use crate::errors::ServiceError;
+use crate::entities::{EntityKind, Parsed};
 use serde_json::Value;
 use ucr_integration::entity::{self as lib, EntityKind as _};
 
@@ -40,11 +39,7 @@ impl EntityCommand {
 }
 
 /// The log name and the parse of a command that the library takes, see [`EntityCommand::of`].
-pub(crate) fn typed(
-    kind: EntityKind,
-    cmd_id: &str,
-    params: Value,
-) -> (&'static str, Result<RemoteRun, ServiceError>) {
+pub(crate) fn typed(kind: EntityKind, cmd_id: &str, params: Value) -> Parsed<RemoteRun> {
     EntityCommand::of(kind, cmd_id, params).parse()
 }
 
@@ -56,6 +51,7 @@ mod props {
     use crate::entities::{EntityKind, SelectKind};
     use proptest::prelude::*;
     use serde_json::json;
+    use std::borrow::Cow;
     use std::time::Duration;
     use strum::{VariantArray, VariantNames};
     use test_strategy::proptest;
@@ -174,9 +170,15 @@ mod props {
         #[strategy(prop_oneof![media_player(), remote(), select()])] cmd: EntityCommand,
     ) {
         let remote = cmd.kind() == EntityKind::Remote;
-        let (name, run) = cmd.parse();
+        let (name, run) = match cmd.parse() {
+            Ok(parsed) => parsed,
+            // The name of a refused simple command is any text from the Remote, also an empty text.
+            Err((name, _)) => {
+                prop_assert!(matches!(name, Cow::Owned(_)) || !name.is_empty());
+                return Ok(());
+            }
+        };
         prop_assert!(!name.is_empty());
-        let Ok(run) = run else { return Ok(()) };
         if !remote {
             let shape = (run.actions.len(), run.repeat, run.delay);
             prop_assert_eq!((1, 1, Duration::ZERO), shape);

@@ -13,7 +13,10 @@ use crate::device::{Browse, Command, DeviceAddr};
 use crate::entities::SelectKind;
 use crate::entities::command::EntityCommand;
 use crate::errors::ServiceError;
+use crate::logging::RemoteText;
 use log::{Level, log};
+use std::borrow::Cow;
+use std::fmt;
 use ucr_integration::entity::{
     CommandError, CommandHandler, EntityHandle, EntityKind as LibKind, MediaPlayer,
     MediaPlayerCommand, Remote, RemoteCommand, Select, SelectCommand,
@@ -107,8 +110,13 @@ fn send<K: LibKind>(
     command: EntityCommand,
 ) -> impl Future<Output = Result<(), CommandError>> + Send + use<K> {
     let kind = command.kind();
-    let (name, run) = command.parse();
-    let sent = run.map(|run| actor.send(Command { kind, name, run }));
+    let (name, sent) = match command.parse() {
+        Ok((name, run)) => {
+            let sent = actor.send(Command { kind, name, run });
+            (Cow::Borrowed(name), Ok(sent))
+        }
+        Err((name, e)) => (name, Err(e)),
+    };
     // For the log. A clone of the handle does not allocate.
     let entity = entity.clone();
     async move {
@@ -118,7 +126,20 @@ fn send<K: LibKind>(
                 .unwrap_or_else(|e| Err(ServiceError::from_device_stopped(e))),
             Err(e) => Err(e),
         };
-        answer(name, entity.id(), result)
+        answer(&LogName(&name), entity.id(), result)
+    }
+}
+
+/// The name of a command for a log line: a command id as it is. An owned name is text from the
+/// Remote and is written as a [`RemoteText`].
+struct LogName<'a>(&'a Cow<'static, str>);
+
+impl fmt::Display for LogName<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Cow::Borrowed(id) => f.write_str(id),
+            Cow::Owned(text) => RemoteText(text).fmt(f),
+        }
     }
 }
 
@@ -127,7 +148,7 @@ fn send<K: LibKind>(
 /// [`ServiceError::NotConnected`], so this log is at debug level for it. Other errors are
 /// logged at the level of [`error_level`].
 fn answer(
-    name: &str,
+    name: &LogName<'_>,
     entity_id: &str,
     result: Result<(), ServiceError>,
 ) -> Result<(), CommandError> {
@@ -308,6 +329,15 @@ mod tests {
         );
         assert!(actor.try_recv().is_err());
         stop(driver, remote).await;
+    }
+
+    /// A command id is logged as it is. Text from the Remote is logged in quotes and on one line.
+    #[test]
+    fn log_names() {
+        let id = Cow::Borrowed("play_pause");
+        assert_eq!("play_pause", LogName(&id).to_string());
+        let text = Cow::Owned("A\nB".to_owned());
+        assert_eq!(r#""A\nB""#, LogName(&text).to_string());
     }
 
     /// A command that the Remote may send again is answered OK when the Apple TV was not

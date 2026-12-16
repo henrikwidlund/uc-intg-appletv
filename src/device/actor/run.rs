@@ -654,8 +654,8 @@ mod tests {
                         let runs = crate::util::alloc_count::RUNS as usize + 1;
                         let mut cmds = vec![cmd.clone(); runs];
                         let (calls, allocs) = crate::util::alloc_count::measure(|| {
-                            let (_, run) = cmds.pop().expect("a command for each run").parse();
-                            let run = run.expect("a run");
+                            let cmd = cmds.pop().expect("a command for each run");
+                            let (_, run) = cmd.parse().expect("a run");
                             act.plan(&run).expect("plan")
                         });
                         assert_eq!(1, calls.len(), "{calls:?}");

@@ -5,7 +5,7 @@
 
 use crate::config_store::DeviceConfig;
 use crate::device::state::{Dirty, Power, Snapshot};
-use crate::entities::{EntityKind, SelectKind, entity_name, not_supported, select};
+use crate::entities::{EntityKind, Parsed, SelectKind, entity_name, not_supported, select};
 use crate::errors::ServiceError;
 use crate::logging::RemoteText;
 use ratv::Key;
@@ -13,7 +13,7 @@ use ratv::mrp::{MediaSubType, MediaType, PlaybackState, RepeatMode, ShuffleMode}
 use std::borrow::Cow;
 use std::str::FromStr;
 use std::time::Duration;
-use uc_api::{MediaContentType, MediaPlayerCommand as Cmd};
+use uc_api::MediaContentType;
 use ucr_integration::entity as lib;
 
 /// Additional commands that are not covered by the media player features.
@@ -513,7 +513,10 @@ pub fn named(name: &str) -> Result<Action, ServiceError> {
         std::str::from_utf8(lower).unwrap_or(name)
     });
     match lib::MediaPlayerCommand::from_name(cmd_id, serde_json::Map::new()) {
-        Ok(cmd) => parse(cmd).1,
+        Ok(cmd) => match parse(cmd) {
+            Ok((_, action)) => Ok(action),
+            Err((_, e)) => Err(e),
+        },
         // A command without its parameter. The library gives no other error here.
         Err(lib::CommandError::BadRequest(text)) => Err(ServiceError::BadRequest(text)),
         Err(e) => Err(ServiceError::BadRequest(e.to_string())),
@@ -523,29 +526,42 @@ pub fn named(name: &str) -> Result<Action, ServiceError> {
 /// Map a media player command of the library to its name for the log and its action. The
 /// library has checked the parameters.
 ///
-/// The name is the command id, or the name of a simple command: `"simple"` for a simple command
-/// that this driver does not have, `"digit"` for a digit above 9, and `"unknown"` for a command
-/// that this driver does not know. A command without an action here is not supported (501), as
-/// the library answers an unknown command id.
-pub(super) fn parse(cmd: lib::MediaPlayerCommand) -> (&'static str, Result<Action, ServiceError>) {
+/// The name is the command id, or the name of a simple command. A simple command that this
+/// driver does not have is refused with its text from the Remote as the name. A command without
+/// an action here is not supported (501), as the library answers an unknown command id.
+pub(super) fn parse(cmd: lib::MediaPlayerCommand) -> Parsed<Action> {
     use lib::MediaPlayerCommand as C;
-    let (wire, action): (&'static Cmd, Option<Action>) = match cmd {
-        C::On => (&Cmd::On, Some(Action::On)),
-        C::Off => (&Cmd::Off, Some(Action::Off)),
-        C::Toggle => (&Cmd::Toggle, Some(Action::Toggle)),
-        C::PlayPause => (&Cmd::PlayPause, Some(Action::PlayPause)),
-        C::Stop => (&Cmd::Stop, Some(Action::Stop)),
-        C::Previous => (&Cmd::Previous, Some(Action::Previous)),
-        C::Next => (&Cmd::Next, Some(Action::Next)),
-        C::FastForward => (&Cmd::FastForward, Some(Action::FastForwardBegin)),
-        C::Rewind => (&Cmd::Rewind, Some(Action::RewindBegin)),
-        C::Seek { position, .. } => (&Cmd::Seek, Some(Action::Seek(f64::from(position)))),
-        C::Volume(volume) => (&Cmd::Volume, Some(Action::Volume(volume))),
-        C::VolumeUp => (&Cmd::VolumeUp, Some(Action::VolumeUp)),
-        C::VolumeDown => (&Cmd::VolumeDown, Some(Action::VolumeDown)),
-        C::MuteToggle => (&Cmd::MuteToggle, Some(Action::MuteToggle)),
-        C::Mute => (&Cmd::Mute, Some(Action::Mute(true))),
-        C::Unmute => (&Cmd::Unmute, Some(Action::Mute(false))),
+    let cmd = match cmd {
+        C::Simple(name) => {
+            return SimpleCommand::from_str(&name).map_or_else(
+                |_| Err(unknown(name)),
+                |simple| Ok((simple.into(), simple_command(simple))),
+            );
+        }
+        cmd => cmd,
+    };
+    let name = match cmd.name() {
+        Cow::Borrowed(id) => id,
+        // Only a simple command has a name that is not a command id.
+        Cow::Owned(name) => return Err(unknown(name)),
+    };
+    let action = match cmd {
+        C::On => Some(Action::On),
+        C::Off => Some(Action::Off),
+        C::Toggle => Some(Action::Toggle),
+        C::PlayPause => Some(Action::PlayPause),
+        C::Stop => Some(Action::Stop),
+        C::Previous => Some(Action::Previous),
+        C::Next => Some(Action::Next),
+        C::FastForward => Some(Action::FastForwardBegin),
+        C::Rewind => Some(Action::RewindBegin),
+        C::Seek { position, .. } => Some(Action::Seek(f64::from(position))),
+        C::Volume(volume) => Some(Action::Volume(volume)),
+        C::VolumeUp => Some(Action::VolumeUp),
+        C::VolumeDown => Some(Action::VolumeDown),
+        C::MuteToggle => Some(Action::MuteToggle),
+        C::Mute => Some(Action::Mute(true)),
+        C::Unmute => Some(Action::Mute(false)),
         C::Repeat(mode) => {
             let mode = match mode {
                 lib::RepeatMode::Off => Some(RepeatMode::Off),
@@ -553,7 +569,7 @@ pub(super) fn parse(cmd: lib::MediaPlayerCommand) -> (&'static str, Result<Actio
                 lib::RepeatMode::One => Some(RepeatMode::One),
                 _ => None,
             };
-            (&Cmd::Repeat, mode.map(Action::Repeat))
+            mode.map(Action::Repeat)
         }
         C::Shuffle(on) => {
             let mode = if on {
@@ -561,73 +577,42 @@ pub(super) fn parse(cmd: lib::MediaPlayerCommand) -> (&'static str, Result<Actio
             } else {
                 ShuffleMode::Off
             };
-            (&Cmd::Shuffle, Some(Action::Shuffle(mode)))
+            Some(Action::Shuffle(mode))
         }
-        C::ChannelUp => (&Cmd::ChannelUp, Some(Action::Press(Key::ChannelUp))),
-        C::ChannelDown => (&Cmd::ChannelDown, Some(Action::Press(Key::ChannelDown))),
-        C::CursorUp => (&Cmd::CursorUp, Some(Action::Press(Key::Up))),
-        C::CursorDown => (&Cmd::CursorDown, Some(Action::Press(Key::Down))),
-        C::CursorLeft => (&Cmd::CursorLeft, Some(Action::Press(Key::Left))),
-        C::CursorRight => (&Cmd::CursorRight, Some(Action::Press(Key::Right))),
-        C::CursorEnter => (&Cmd::CursorEnter, Some(Action::Press(Key::Select))),
-        C::Digit(digit) => match DIGITS.get(usize::from(digit)) {
-            Some(wire) => (*wire, None),
-            None => return not_supported("digit"),
-        },
-        C::FunctionRed => (&Cmd::FunctionRed, None),
-        C::FunctionGreen => (&Cmd::FunctionGreen, None),
-        C::FunctionYellow => (&Cmd::FunctionYellow, None),
-        C::FunctionBlue => (&Cmd::FunctionBlue, None),
-        C::Home => (&Cmd::Home, Some(Action::Press(Key::Home))),
+        C::ChannelUp => Some(Action::Press(Key::ChannelUp)),
+        C::ChannelDown => Some(Action::Press(Key::ChannelDown)),
+        C::CursorUp => Some(Action::Press(Key::Up)),
+        C::CursorDown => Some(Action::Press(Key::Down)),
+        C::CursorLeft => Some(Action::Press(Key::Left)),
+        C::CursorRight => Some(Action::Press(Key::Right)),
+        C::CursorEnter => Some(Action::Press(Key::Select)),
+        C::Home => Some(Action::Press(Key::Home)),
         // The Menu key opens Control Center.
-        C::Menu => (&Cmd::Menu, Some(Action::ControlCenter)),
-        C::ContextMenu => (&Cmd::ContextMenu, Some(Action::ContextMenu)),
-        C::Guide => (&Cmd::Guide, Some(Action::Press(Key::Guide))),
-        C::Info => (&Cmd::Info, None),
-        C::Back => (&Cmd::Back, Some(Action::Press(Key::Menu))),
-        C::SelectSource(source) => (&Cmd::SelectSource, Some(Action::SelectSource(source))),
-        C::SelectSoundMode(mode) => (&Cmd::SelectSoundMode, Some(Action::SelectSoundMode(mode))),
-        C::Record => (&Cmd::Record, None),
-        C::MyRecordings => (&Cmd::MyRecordings, None),
-        C::Live => (&Cmd::Live, None),
-        C::Eject => (&Cmd::Eject, None),
-        C::OpenClose => (&Cmd::OpenClose, None),
-        C::AudioTrack => (&Cmd::AudioTrack, Some(Action::CycleAudioTrack)),
-        C::Subtitle => (&Cmd::Subtitle, Some(Action::CycleSubtitle)),
-        C::Settings => (&Cmd::Settings, None),
-        C::PlayMedia { media_id, .. } => (&Cmd::PlayMedia, Some(Action::PlayMedia(media_id))),
-        C::ClearPlaylist => (&Cmd::ClearPlaylist, None),
-        C::Simple(name) => {
-            return SimpleCommand::from_str(&name).map_or_else(
-                |_| {
-                    let text = format!("Unknown command: {}", RemoteText(&name));
-                    ("simple", Err(ServiceError::NotSupported(text)))
-                },
-                |simple| (simple.into(), Ok(simple_command(simple))),
-            );
-        }
-        _ => return not_supported("unknown"),
+        C::Menu => Some(Action::ControlCenter),
+        C::ContextMenu => Some(Action::ContextMenu),
+        C::Guide => Some(Action::Press(Key::Guide)),
+        C::Back => Some(Action::Press(Key::Menu)),
+        C::SelectSource(source) => Some(Action::SelectSource(source)),
+        C::SelectSoundMode(mode) => Some(Action::SelectSoundMode(mode)),
+        C::AudioTrack => Some(Action::CycleAudioTrack),
+        C::Subtitle => Some(Action::CycleSubtitle),
+        C::PlayMedia { media_id, .. } => Some(Action::PlayMedia(media_id)),
+        // The digits, the color keys, `info`, `record`, `my_recordings`, `live`, `eject`,
+        // `open_close`, `settings`, `clear_playlist`, and a command that this driver does not
+        // know.
+        _ => None,
     };
-    let name = wire.as_ref();
-    (
-        name,
-        action.ok_or_else(|| ServiceError::NotSupported(name.into())),
-    )
+    action
+        .map(|action| (name, action))
+        .ok_or_else(|| not_supported(name))
 }
 
-/// The digit commands, at the index of their digit.
-const DIGITS: [&Cmd; 10] = [
-    &Cmd::Digit_0,
-    &Cmd::Digit_1,
-    &Cmd::Digit_2,
-    &Cmd::Digit_3,
-    &Cmd::Digit_4,
-    &Cmd::Digit_5,
-    &Cmd::Digit_6,
-    &Cmd::Digit_7,
-    &Cmd::Digit_8,
-    &Cmd::Digit_9,
-];
+/// The log name and the error of a simple command that this driver does not have (501). `name`
+/// is its text from the Remote.
+fn unknown(name: String) -> (Cow<'static, str>, ServiceError) {
+    let text = format!("Unknown command: {}", RemoteText(&name));
+    (Cow::Owned(name), ServiceError::NotSupported(text))
+}
 
 const fn simple_command(cmd: SimpleCommand) -> Action {
     match cmd {
@@ -660,6 +645,7 @@ mod tests {
     use super::*;
     use lib::EntityKind as _;
     use serde_json::{Map, Value, json};
+    use uc_api::MediaPlayerCommand as Cmd;
 
     /// The attributes that the library sends for the change of the dirty groups, without the
     /// position pre-filter. Empty without a change.
@@ -792,7 +778,9 @@ mod tests {
 
     /// The action of a command that the library takes.
     fn typed(cmd_id: &str, params: Value) -> Result<Action, ServiceError> {
-        parse(library(cmd_id, params).expect("the library takes the command")).1
+        parse(library(cmd_id, params).expect("the library takes the command"))
+            .map(|(_, action)| action)
+            .map_err(|(_, e)| e)
     }
 
     /// Parameters for each media player command that takes one.
@@ -857,28 +845,44 @@ mod tests {
             Err(ServiceError::NotSupported("eject".into())),
             typed("eject", json!({}))
         );
-        // The library gives the digits 0 to 9 only.
+        // The library gives the digits 0 to 9 only, and names a digit above 9 `digit_9`.
         assert_eq!(
-            ("digit", Err(ServiceError::NotSupported("digit".into()))),
+            Err(not_supported("digit_9")),
             parse(lib::MediaPlayerCommand::Digit(10))
         );
     }
 
     /// The name of each command of the library is its command id, or the name of the simple
-    /// command.
+    /// command. A refused name that is text from the Remote is owned, a command id is not.
     #[test]
     fn command_names_are_the_command_ids() {
         use strum::{VariantArray, VariantNames};
         for name in Cmd::VARIANTS {
             let cmd = library(name, all_params()).expect("the library takes the command");
-            assert_eq!(*name, parse(cmd).0);
+            match parse(cmd) {
+                Ok((cmd_name, _)) => assert_eq!(*name, cmd_name),
+                Err((cmd_name, _)) => {
+                    assert!(
+                        matches!(cmd_name, Cow::Borrowed(id) if id == *name),
+                        "{name}"
+                    );
+                }
+            }
         }
         for simple in SimpleCommand::VARIANTS {
             let cmd = library(simple.as_ref(), json!({})).expect("a simple command");
-            assert_eq!(simple.as_ref(), parse(cmd).0);
+            assert_eq!(simple.as_ref(), parse(cmd).expect("a simple command").0);
         }
         let unknown = library("NOT_OURS", json!({})).expect("a simple command");
-        assert_eq!("simple", parse(unknown).0);
+        let (name, error) = parse(unknown).expect_err("not a command of this driver");
+        assert!(
+            matches!(&name, Cow::Owned(text) if text == "NOT_OURS"),
+            "{name}"
+        );
+        assert_eq!(
+            ServiceError::NotSupported(r#"Unknown command: "NOT_OURS""#.into()),
+            error
+        );
     }
 
     /// A command name maps to the same action as the command of the library. A command that

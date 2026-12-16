@@ -36,7 +36,7 @@ use startup::{APP_VERSION, built_info};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use ucr_integration::Integration;
+use ucr_integration::{Integration, ShutdownSignal};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> io::Result<()> {
@@ -54,6 +54,9 @@ async fn run() -> io::Result<()> {
         "ratv",
         "ucr_integration",
     ]);
+    // Catches Ctrl-C and SIGTERM from here on, also while the driver starts. After the logger, so
+    // that a failure to listen for a signal is logged.
+    let signal = ShutdownSignal::new();
     let settings = Settings::from_env();
     info!("Starting {} {APP_VERSION}", env!("CARGO_PKG_NAME"));
     if settings.client_name_changed {
@@ -124,7 +127,7 @@ async fn run() -> io::Result<()> {
     // close code 1001 and waits up to 5 s for them. A second Ctrl-C or SIGTERM ends the process
     // at once, also during the flush below.
     let result = integration
-        .run_until_shutdown()
+        .run_until(signal)
         .await
         .inspect_err(|e| error!("Server error: {e}"))
         .map_err(io::Error::other);
