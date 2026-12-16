@@ -104,36 +104,68 @@ fn stored_address_is_the_typed_ipv4_address_of_the_device() {
     }
 }
 
+/// The one rule for the address and the manual address of a configured device.
 #[test]
-fn again_address_keeps_an_entered_address_of_the_device() {
+fn device_address_keeps_an_entered_address_only_on_its_apple_tv() {
+    use AddressField::{Empty, Entered, Missing};
+
     let entered = IpAddr::from([192, 0, 2, 7]);
-    let picked = Some(IpAddr::from([192, 0, 2, 8]));
-    let has = [
-        Address::from(entered),
-        Address::from(IpAddr::from([192, 0, 2, 8])),
-    ];
-    let base = DeviceConfig {
+    let typed = IpAddr::from([192, 0, 2, 50]);
+    let seen = IpAddr::from([192, 0, 2, 8]);
+    let manual = DeviceConfig {
         address: Some(entered),
+        manual_address: true,
         ..device()
     };
-    // Manual address, the device has the address, expected.
-    for (manual, addresses, expected) in [
-        (true, &has[..], Some(entered)),
-        (true, &has[1..], picked),
-        (false, &has[..], picked),
-    ] {
-        let cfg = DeviceConfig {
-            manual_address: manual,
-            ..base.clone()
-        };
-        assert_eq!(expected, again_address(&cfg, addresses, picked), "{manual}");
-    }
-    let no_address = DeviceConfig {
-        address: None,
-        manual_address: true,
-        ..base
+    let auto = DeviceConfig {
+        manual_address: false,
+        ..manual.clone()
     };
-    assert_eq!(picked, again_address(&no_address, &has, picked));
+    let has = Found {
+        address: Some(seen),
+        addresses: vec![entered, seen],
+        ..found_again()
+    };
+    let moved = found("moved", Some(seen), &["UUID-1"]);
+    let other = found("other", Some(seen), &["OTHER-1"]);
+    let bare = found("bare", None, &["BARE-1"]);
+    // Device, field, Apple TV in the search, expected address and manual address.
+    for (cfg, field, found, expected) in [
+        // A shown field decides.
+        (
+            &manual,
+            Entered(typed),
+            Seen::Same(&moved),
+            (Some(typed), true),
+        ),
+        (&auto, Entered(typed), Seen::Unknown, (Some(typed), true)),
+        (&manual, Empty, Seen::Same(&has), (Some(entered), false)),
+        // An empty field gives the same address as a missing one when the Apple TV moved.
+        (&manual, Empty, Seen::Same(&moved), (Some(seen), false)),
+        (&manual, Empty, Seen::Unknown, (Some(entered), false)),
+        (&manual, Empty, Seen::Other(&other), (Some(seen), false)),
+        (&manual, Empty, Seen::Other(&bare), (Some(entered), false)),
+        (&auto, Empty, Seen::Same(&has), (Some(entered), false)),
+        (&auto, Empty, Seen::Same(&moved), (Some(seen), false)),
+        // Without the field: kept while its Apple TV has it, or is not found. The manual address
+        // stays only then.
+        (&manual, Missing, Seen::Same(&has), (Some(entered), true)),
+        (&manual, Missing, Seen::Unknown, (Some(entered), true)),
+        (&auto, Missing, Seen::Unknown, (Some(entered), false)),
+        // Else the found address, and the manual address ends.
+        (&manual, Missing, Seen::Same(&moved), (Some(seen), false)),
+        (&manual, Missing, Seen::Other(&has), (Some(seen), false)),
+        (&auto, Missing, Seen::Same(&has), (Some(entered), false)),
+        (&auto, Missing, Seen::Same(&moved), (Some(seen), false)),
+        (&manual, Missing, Seen::Other(&bare), (Some(entered), false)),
+    ] {
+        assert_eq!(
+            expected,
+            device_address(cfg.address, cfg.manual_address, field, found),
+            "{} {field:?} {found:?}",
+            cfg.manual_address
+        );
+    }
 }
 
 fn found(id: &str, address: Option<IpAddr>, known_ids: &[&str]) -> Found {
@@ -142,6 +174,7 @@ fn found(id: &str, address: Option<IpAddr>, known_ids: &[&str]) -> Found {
         name: id.into(),
         model: String::new(),
         address,
+        addresses: address.into_iter().collect(),
         endpoints: Endpoints::default(),
         known_ids: known_ids.iter().map(|k| (*k).to_owned()).collect(),
     }
@@ -151,8 +184,9 @@ fn input(values: &[(&str, &str)]) -> InputValues {
     values.iter().copied().collect()
 }
 
-/// The options of `values` with the typed `address`.
+/// The options of `values` with the typed `address` of a page with the address field.
 fn options(address: Option<IpAddr>, values: &[(&str, &str)]) -> DeviceOptions {
+    let address = address.map_or(AddressField::Empty, AddressField::Entered);
     DeviceOptions::read(&input(values), address)
 }
 
@@ -162,8 +196,13 @@ fn configure_sets_the_address() {
     let stored = base.address;
     let typed = IpAddr::from([192, 0, 2, 7]);
     let seen = IpAddr::from([192, 0, 2, 8]);
+    // The Apple TV of the device still has the stored address.
+    let same = Found {
+        addresses: vec![seen, stored.expect("stored address")],
+        ..found("same", Some(seen), &["UUID-1"])
+    };
     let list = [
-        found("same", Some(seen), &["UUID-1"]),
+        same,
         found("bare", None, &["BARE-1"]),
         found("other", Some(seen), &["OTHER-1"]),
     ];
@@ -208,6 +247,63 @@ fn configure_sets_the_address() {
         };
         assert_eq!(*start, rest, "{case}");
     }
+}
+
+/// A page without the address field keeps the entered address while the Apple TV of the
+/// device has it, or is not found. Else the found address replaces it.
+#[test]
+fn configure_without_the_address_field_keeps_the_address() {
+    let typed = IpAddr::from([192, 0, 2, 7]);
+    let start = DeviceConfig {
+        address: Some(typed),
+        manual_address: true,
+        ..device()
+    };
+    let has = Found {
+        addresses: vec![typed, IpAddr::from([192, 0, 2, 9])],
+        ..found_again()
+    };
+    let options = DeviceOptions::read(&input(&[("global_volume", "false")]), AddressField::Missing);
+    for (found, address, manual) in [
+        (vec![has], Some(typed), true),
+        (Vec::new(), Some(typed), true),
+        (vec![found_again()], found_again().address, false),
+    ] {
+        let mut cfg = start.clone();
+        configure(&mut cfg, &found, &options);
+        let expected = DeviceConfig {
+            global_volume: false,
+            address,
+            manual_address: manual,
+            ..start.clone()
+        };
+        assert_eq!(expected, cfg, "{found:?}");
+    }
+}
+
+/// A link to another Apple TV from a page without the address field ends the manual address
+/// and takes the address of that Apple TV.
+#[test]
+fn a_link_without_the_address_field_ends_the_manual_address() {
+    let start = DeviceConfig {
+        address: Some(IpAddr::from([192, 0, 2, 7])),
+        manual_address: true,
+        ..device()
+    };
+    let mut cfg = start.clone();
+    let values = input(&[("device", "02:00:00:00:00:02")]);
+    configure(
+        &mut cfg,
+        &[new_found()],
+        &DeviceOptions::read(&values, AddressField::Missing),
+    );
+    let expected = DeviceConfig {
+        known_ids: new_found().known_ids,
+        address: new_found().address,
+        manual_address: false,
+        ..start
+    };
+    assert_eq!(expected, cfg);
 }
 
 #[test]
@@ -263,6 +359,91 @@ fn configure_links_the_chosen_device_and_sets_the_options() {
     }
 }
 
+/// The values that the running driver found stay where the own action did not change them.
+#[test]
+fn merged_keeps_found_values_that_the_action_did_not_change() {
+    let base = device();
+    let found_address = Some(IpAddr::from([192, 0, 2, 77]));
+    let stored = DeviceConfig {
+        name: "Renamed".into(),
+        known_ids: vec!["UUID-1".into(), "NEW-ID".into()],
+        address: found_address,
+        ..base.clone()
+    };
+    let learned = |edited: &DeviceConfig| DeviceConfig {
+        name: stored.name.clone(),
+        known_ids: stored.known_ids.clone(),
+        address: stored.address,
+        ..edited.clone()
+    };
+
+    // Options only.
+    let edited = DeviceConfig {
+        global_volume: false,
+        siri_mode: SiriMode::Mrp,
+        ..base.clone()
+    };
+    assert_eq!(learned(&edited), merged(&stored, edited.clone()));
+
+    // An entered address.
+    let typed = Some(IpAddr::from([192, 0, 2, 50]));
+    let edited = DeviceConfig {
+        address: typed,
+        manual_address: true,
+        ..base.clone()
+    };
+    let expected = DeviceConfig {
+        address: typed,
+        ..learned(&edited)
+    };
+    assert_eq!(expected, merged(&stored, edited));
+
+    // A link to another Apple TV.
+    let edited = DeviceConfig {
+        known_ids: new_found().known_ids,
+        address: new_found().address,
+        ..base.clone()
+    };
+    let expected = DeviceConfig {
+        name: stored.name.clone(),
+        ..edited.clone()
+    };
+    assert_eq!(expected, merged(&stored, edited));
+
+    // The action ended the manual address: its address stays.
+    let stored_manual = DeviceConfig {
+        manual_address: true,
+        ..stored.clone()
+    };
+    let edited = DeviceConfig {
+        address: Some(IpAddr::from([192, 0, 2, 9])),
+        manual_address: false,
+        ..base.clone()
+    };
+    let expected = DeviceConfig {
+        address: edited.address,
+        ..learned(&edited)
+    };
+    assert_eq!(expected, merged(&stored_manual, edited));
+
+    // A new pairing.
+    let edited = DeviceConfig {
+        credentials: new_credentials(),
+        known_ids: found_again().known_ids,
+        address: found_again().address,
+        ..base
+    };
+    let expected = DeviceConfig {
+        name: stored.name.clone(),
+        ..edited.clone()
+    };
+    assert_eq!(expected, merged(&stored, edited));
+
+    // Another device.
+    let edited = other();
+    assert_eq!(edited, merged(&stored, edited.clone()));
+}
+
 #[test]
 fn matching_config_prefers_the_pairing_id() {
     let exact = device();
@@ -277,6 +458,7 @@ fn matching_config_prefers_the_pairing_id() {
         name: "Living Room".into(),
         model: String::new(),
         address: None,
+        addresses: Vec::new(),
         endpoints: Endpoints::default(),
         known_ids: vec![exact.pairing_id.clone(), "UUID-1".into()],
     };
@@ -299,7 +481,12 @@ fn matching_config_prefers_the_pairing_id() {
 #[test]
 fn configure_links_only_another_apple_tv() {
     let cfg = device();
-    let found = [found_again(), new_found()];
+    // The Apple TV of the device still has the stored address.
+    let again = Found {
+        addresses: vec![cfg.address.expect("address"), IpAddr::from([192, 0, 2, 9])],
+        ..found_again()
+    };
+    let found = [again, new_found()];
     for values in [
         &[("device", "UUID-1")][..],
         &[("device", "")],
@@ -337,10 +524,69 @@ fn page_settings_keep_missing_values() {
 // The `#[proptest]` macro writes paths that the lint finds too long.
 #[allow(unused_qualifications)]
 mod props {
-    use super::super::{parse_address, parse_bool};
+    use super::super::{AddressField, Found, Seen, device_address, parse_address, parse_bool};
     use proptest::prelude::*;
+    use ratv::Endpoints;
     use std::net::IpAddr;
     use test_strategy::proptest;
+
+    /// A few addresses, so that found Apple TVs often have the address of the device.
+    const ADDRESSES: [[u8; 4]; 4] = [
+        [192, 0, 2, 1],
+        [192, 0, 2, 2],
+        [192, 0, 2, 3],
+        [192, 0, 2, 4],
+    ];
+
+    fn address() -> impl Strategy<Value = IpAddr> {
+        prop::sample::select(&ADDRESSES[..]).prop_map(IpAddr::from)
+    }
+
+    /// A found Apple TV with its address to store and all its addresses.
+    fn apple_tv() -> impl Strategy<Value = Found> {
+        (
+            prop::option::of(address()),
+            prop::collection::vec(address(), 0..4),
+        )
+            .prop_map(|(address, addresses)| Found {
+                id: "TV".into(),
+                name: "TV".into(),
+                model: String::new(),
+                address,
+                addresses,
+                endpoints: Endpoints::default(),
+                known_ids: Vec::new(),
+            })
+    }
+
+    /// The invariants of the address rule, for each address field and search result.
+    #[proptest]
+    fn device_address_rule(
+        #[strategy(prop::option::of(address()))] stored: Option<IpAddr>,
+        manual: bool,
+        #[strategy(address())] entered: IpAddr,
+        #[strategy(0..3_u8)] kind: u8,
+        #[strategy(apple_tv())] tv: Found,
+    ) {
+        let seen = match kind {
+            0 => Seen::Unknown,
+            1 => Seen::Same(&tv),
+            _ => Seen::Other(&tv),
+        };
+        let rule = |field| device_address(stored, manual, field, seen);
+        prop_assert_eq!((Some(entered), true), rule(AddressField::Entered(entered)));
+        let has_stored = stored.is_some_and(|a| tv.addresses.contains(&a));
+        let missing = match kind {
+            // Not found: unchanged.
+            0 => (stored, manual),
+            // Its own Apple TV still has the address: unchanged.
+            1 if has_stored => (stored, manual),
+            // Moved, or another Apple TV: the found address, the manual address ends.
+            _ => (tv.address.or(stored), false),
+        };
+        prop_assert_eq!(missing, rule(AddressField::Missing));
+        prop_assert_eq!((missing.0, false), rule(AddressField::Empty));
+    }
 
     /// An address with white space around it is read.
     #[proptest]
@@ -537,6 +783,7 @@ fn new_found() -> Found {
         name: "Bedroom".into(),
         model: String::new(),
         address: Some(IpAddr::from([192, 0, 2, 8])),
+        addresses: vec![IpAddr::from([192, 0, 2, 8])],
         endpoints: Endpoints::default(),
         known_ids: vec!["02:00:00:00:00:02".into()],
     }
@@ -549,6 +796,7 @@ fn found_again() -> Found {
         name: "Living Room".into(),
         model: String::new(),
         address: Some(IpAddr::from([192, 0, 2, 9])),
+        addresses: vec![IpAddr::from([192, 0, 2, 9])],
         endpoints: Endpoints::default(),
         known_ids: vec!["UUID-1".into(), "NEW-ID".into()],
     }
@@ -558,6 +806,14 @@ fn found_again() -> Found {
 async fn start(remote: &mut RemoteSimulator, reconfigure: bool) -> SetupSession<'_> {
     remote
         .start_setup(reconfigure, json!({}))
+        .await
+        .expect("a setup")
+}
+
+/// Starts a setup with "Advanced setup" ticked on the intro page.
+async fn start_expert(remote: &mut RemoteSimulator, reconfigure: bool) -> SetupSession<'_> {
+    remote
+        .start_setup(reconfigure, json!({ "expert": "true" }))
         .await
         .expect("a setup")
 }
@@ -591,16 +847,28 @@ fn field_value<'a>(page: &'a SetupPage, id: &str) -> &'a Value {
 
 /// A first setup up to the PIN page of the found Apple TV with the key `key`.
 async fn to_pin_page(setup: &mut SetupSession<'_>, key: &str) {
-    let search = page(setup, SEARCH).await;
-    assert_eq!(["info", "address"], search.field_ids().as_slice());
-    assert_eq!("IP address (optional)", field_label(&search, "address"));
-    let choice = answer(setup, json!({ "address": "" }), CHOICE).await;
+    let choice = page(setup, CHOICE).await;
     assert!(choice.items("choice").contains(&key), "{choice:?}");
     assert_eq!("Apple TV", field_label(&choice, "choice"));
     answer(setup, json!({ "choice": key }), PIN).await;
 }
 
-const SEARCH: &str = "Search for Apple TV";
+/// An advanced first setup up to the address page.
+async fn to_address_page(setup: &mut SetupSession<'_>) -> SetupPage {
+    let advanced = page(setup, ADVANCED).await;
+    assert_eq!(vec!["search", "address", "restore"], advanced.items("mode"));
+    let address = answer(setup, json!({ "mode": "address" }), ADDRESS).await;
+    assert_eq!("IP address", field_label(&address, "address"));
+    assert_eq!(
+        "Enter the IP address of the Apple TV, for example when it is on another network.",
+        field_value(&address, "info")["en"]
+    );
+    address
+}
+
+const ADVANCED: &str = "Advanced setup";
+const ADDRESS: &str = "IP address of the Apple TV";
+const ONLY_CONFIGURED: &str = "No new device found";
 const CHOICE: &str = "Choose your Apple TV";
 const PIN: &str = "Enter the PIN";
 const DEVICE: &str = "Apple TV settings";
@@ -676,7 +944,8 @@ fn own_actions_have_no_library_id() {
         "configure",
         "remove",
         "reset",
-        "backup_restore",
+        "backup",
+        "restore",
         "log_level",
     ];
     for id in [CONFIGURE_DEVICE, PAIR, DRIVER_SETTINGS] {
@@ -690,8 +959,8 @@ async fn invalid_input_shows_the_page_again() {
         let setup = Setup::start("invalid-input", &[], Vec::new()).await;
         let mut a = setup.remote().await;
         let mut b = setup.remote().await;
-        let mut session = start(&mut a, false).await;
-        page(&mut session, SEARCH).await;
+        let mut session = start_expert(&mut a, false).await;
+        to_address_page(&mut session).await;
 
         // Another Remote cannot send input.
         let data = json!({ "input_values": { "address": "" } });
@@ -699,12 +968,17 @@ async fn invalid_input_shows_the_page_again() {
         assert_eq!(400, other.expect("an answer")["code"]);
 
         for text in ["no-ip", "also-no-ip"] {
-            let again = answer(&mut session, json!({ "address": text }), SEARCH).await;
+            let again = answer(&mut session, json!({ "address": text }), ADDRESS).await;
             assert_eq!(Some("INVALID_INPUT"), again.error(), "{again:?}");
             assert_eq!(Some("Invalid IP address"), again.error_message());
         }
-        // Nothing found: the search page again.
-        let again = answer(&mut session, json!({ "address": "" }), SEARCH).await;
+        let again = answer(&mut session, json!({ "address": "" }), ADDRESS).await;
+        assert_eq!(
+            Some("Enter the IP address of the Apple TV."),
+            again.error_message()
+        );
+        // Nothing found: the address page again.
+        let again = answer(&mut session, json!({ "address": "192.0.2.8" }), ADDRESS).await;
         assert_eq!(Some("No device was found."), again.error_message());
     })
     .await;
@@ -722,23 +996,10 @@ async fn a_first_setup_pairs_and_replaces_the_devices() {
         let key = device_key(&new_found().id);
         to_pin_page(&mut session, &key).await;
         let options = answer(&mut session, json!({ "pin": "0123" }), DEVICE).await;
-        assert_eq!(
-            ["address", "global_volume", "siri_mode"],
-            options.field_ids().as_slice()
-        );
-        assert_eq!("", field_value(&options, "address"));
-        assert_eq!(
-            "IP address (leave empty to search the network)",
-            field_label(&options, "address")
-        );
+        // Without the advanced setup: no address and no Siri protocol.
+        assert_eq!(["global_volume"], options.field_ids().as_slice());
         assert_eq!(true, *field_value(&options, "global_volume"));
-        assert_eq!("auto", field_value(&options, "siri_mode"));
-        let values = json!({
-            "address": "",
-            "global_volume": "false",
-            "debug_log": "true",
-            "siri_mode": "mrp",
-        });
+        let values = json!({ "global_volume": "false", "debug_log": "true" });
         assert_eq!(SetupResult::Completed, last(&mut session, values).await);
         let expected = DeviceConfig {
             pairing_id: new_found().id,
@@ -749,7 +1010,7 @@ async fn a_first_setup_pairs_and_replaces_the_devices() {
             manual_address: false,
             credentials: new_credentials(),
             global_volume: false,
-            siri_mode: SiriMode::Mrp,
+            siri_mode: SiriMode::Auto,
         };
         assert_eq!(vec![expected], setup.stored());
         assert_eq!(DriverSettings::default(), setup.settings());
@@ -768,18 +1029,28 @@ async fn a_first_setup_pairs_and_replaces_the_devices() {
     .await;
 }
 
-/// With a typed address, the one Apple TV there is paired without the choice page. The
-/// address is the entered address of the device.
+/// With a typed address in the advanced setup, the one Apple TV there is paired without the
+/// choice page. The address is the entered address of the device. The device page has the
+/// address and the Siri protocol.
 #[tokio::test]
 async fn a_typed_address_is_entered_for_the_device() {
     local(async {
         let setup = Setup::start("typed", &[], vec![new_found()]).await;
         let mut remote = setup.remote().await;
-        let mut session = start(&mut remote, false).await;
-        page(&mut session, SEARCH).await;
+        let mut session = start_expert(&mut remote, false).await;
+        to_address_page(&mut session).await;
         answer(&mut session, json!({ "address": " 192.0.2.8 " }), PIN).await;
         let options = answer(&mut session, json!({ "pin": "1234" }), DEVICE).await;
+        assert_eq!(
+            ["address", "global_volume", "siri_mode"],
+            options.field_ids().as_slice()
+        );
         assert_eq!("192.0.2.8", field_value(&options, "address"));
+        assert_eq!(
+            "IP address (leave empty to search the network)",
+            field_label(&options, "address")
+        );
+        assert_eq!("auto", field_value(&options, "siri_mode"));
         // A bad address shows the page again.
         let again = answer(&mut session, json!({ "address": "x" }), DEVICE).await;
         assert_eq!(Some("Invalid IP address"), again.error_message());
@@ -813,19 +1084,29 @@ async fn first_setup_and_reset_keep_the_devices_until_a_device_is_paired() {
         let mut session = start(&mut remote, true).await;
         let menu = page(&mut session, MENU).await;
         assert_eq!(
+            ["add", "remove", "reset", CONFIGURE_DEVICE],
+            menu.items("action").as_slice()
+        );
+        assert_eq!("add", field_value(&menu, "action"));
+        answer(&mut session, json!({ "action": "reset" }), CHOICE).await;
+        session.abort().await.expect("abort");
+
+        // The advanced menu adds backup, restore and the advanced own actions.
+        let mut session = start_expert(&mut remote, true).await;
+        let menu = page(&mut session, MENU).await;
+        assert_eq!(
             [
                 "add",
                 "remove",
                 "reset",
-                "backup_restore",
+                "backup",
+                "restore",
                 CONFIGURE_DEVICE,
                 PAIR,
                 DRIVER_SETTINGS
             ],
             menu.items("action").as_slice()
         );
-        assert_eq!("add", field_value(&menu, "action"));
-        answer(&mut session, json!({ "action": "reset" }), SEARCH).await;
         session.abort().await.expect("abort");
 
         assert_eq!(vec![cfg.clone()], setup.stored());
@@ -849,7 +1130,8 @@ async fn a_first_setup_of_a_configured_apple_tv_keeps_its_key() {
         to_pin_page(&mut session, &cfg.key).await;
         let options = answer(&mut session, json!({ "pin": "1234" }), DEVICE).await;
         assert_eq!(false, *field_value(&options, "global_volume"));
-        assert_eq!("mrp", field_value(&options, "siri_mode"));
+        // The page has no Siri protocol: it stays.
+        assert!(options.field("siri_mode").is_none(), "{options:?}");
         assert_eq!(SetupResult::Completed, last(&mut session, json!({})).await);
         let expected = DeviceConfig {
             known_ids: found_again().known_ids,
@@ -862,15 +1144,54 @@ async fn a_first_setup_of_a_configured_apple_tv_keeps_its_key() {
     .await;
 }
 
-/// The own action `pair` keeps the changes of the stored device from during the PIN page.
+/// A first setup of a configured Apple TV with an entered address keeps it when the found Apple
+/// TV still has it. Otherwise it takes the found address and ends the entered address.
 #[tokio::test]
-async fn pairing_again_keeps_device_changes_from_during_the_pin_page() {
+async fn a_first_setup_keeps_an_entered_address_of_the_device() {
+    local(async {
+        let entered = IpAddr::from([192, 0, 2, 7]);
+        let cfg = DeviceConfig {
+            address: Some(entered),
+            manual_address: true,
+            ..device()
+        };
+        let has = Found {
+            addresses: vec![entered, IpAddr::from([192, 0, 2, 9])],
+            ..found_again()
+        };
+        for (found, address, manual) in [
+            (has, Some(entered), true),
+            (found_again(), found_again().address, false),
+        ] {
+            let name = if manual {
+                "first-entered-kept"
+            } else {
+                "first-entered-moved"
+            };
+            let setup = Setup::start(name, &[&cfg], vec![found]).await;
+            let mut remote = setup.remote().await;
+            let mut session = start(&mut remote, false).await;
+            to_pin_page(&mut session, &cfg.key).await;
+            answer(&mut session, json!({ "pin": "1234" }), DEVICE).await;
+            assert_eq!(SetupResult::Completed, last(&mut session, json!({})).await);
+            let stored = setup.running.devices.get(&cfg.key).expect("stored");
+            assert_eq!(address, stored.address, "{manual}");
+            assert_eq!(manual, stored.manual_address);
+        }
+    })
+    .await;
+}
+
+/// The own action `pair` keeps a name that the device found during the PIN page. The new
+/// pairing gives the identifiers and the address.
+#[tokio::test]
+async fn pairing_again_keeps_a_name_found_during_the_pin_page() {
     local(async {
         let cfg = device();
         let setup = Setup::start("pair-again-changed", &[&cfg], Vec::new()).await;
         *setup.network.again.lock().expect("lock") = Some(found_again());
         let mut remote = setup.remote().await;
-        let mut session = start(&mut remote, true).await;
+        let mut session = start_expert(&mut remote, true).await;
         page(&mut session, MENU).await;
         answer(&mut session, json!({ "action": PAIR }), PIN).await;
         setup
@@ -878,7 +1199,7 @@ async fn pairing_again_keeps_device_changes_from_during_the_pin_page() {
             .devices
             .update(&cfg.key, |c| {
                 c.name = "Renamed".into();
-                c.global_volume = false;
+                c.address = Some(IpAddr::from([192, 0, 2, 77]));
             })
             .await
             .expect("stored");
@@ -886,32 +1207,8 @@ async fn pairing_again_keeps_device_changes_from_during_the_pin_page() {
         assert_eq!(SetupResult::Completed, result);
         let stored = setup.running.devices.get(&cfg.key).expect("stored");
         assert_eq!("Renamed", stored.name);
-        assert!(!stored.global_volume);
-        assert_eq!(new_credentials(), stored.credentials);
-    })
-    .await;
-}
-
-/// A first setup of a configured Apple TV keeps a name that the device found while the device
-/// page was shown.
-#[tokio::test]
-async fn the_device_page_keeps_a_found_name() {
-    local(async {
-        let cfg = device();
-        let setup = Setup::start("device-page-name", &[&cfg], vec![found_again()]).await;
-        let mut remote = setup.remote().await;
-        let mut session = start(&mut remote, false).await;
-        to_pin_page(&mut session, &cfg.key).await;
-        answer(&mut session, json!({ "pin": "1234" }), DEVICE).await;
-        setup
-            .running
-            .devices
-            .update(&cfg.key, |c| c.name = "Renamed".into())
-            .await
-            .expect("stored");
-        assert_eq!(SetupResult::Completed, last(&mut session, json!({})).await);
-        let stored = setup.running.devices.get(&cfg.key).expect("stored");
-        assert_eq!("Renamed", stored.name);
+        assert_eq!(found_again().address, stored.address);
+        assert_eq!(found_again().known_ids, stored.known_ids);
         assert_eq!(new_credentials(), stored.credentials);
     })
     .await;
@@ -928,7 +1225,7 @@ async fn pairing_again_keeps_the_key_and_name() {
         let setup = Setup::start("pair-again", &[&cfg], Vec::new()).await;
         *setup.network.again.lock().expect("lock") = Some(found_again());
         let mut remote = setup.remote().await;
-        let mut session = start(&mut remote, true).await;
+        let mut session = start_expert(&mut remote, true).await;
         page(&mut session, MENU).await;
         // One device: no device page.
         let pin = answer(&mut session, json!({ "action": PAIR }), PIN).await;
@@ -938,9 +1235,11 @@ async fn pairing_again_keeps_the_key_and_name() {
             SetupResult::Completed,
             last(&mut session, json!({ "pin": "1234" })).await
         );
+        // The Apple TV moved: the found address, and the manual address ends.
         let expected = DeviceConfig {
             known_ids: found_again().known_ids,
             address: found_again().address,
+            manual_address: false,
             credentials: new_credentials(),
             ..cfg.clone()
         };
@@ -955,7 +1254,7 @@ async fn pairing_again_keeps_the_key_and_name() {
 
         // Not found: the setup ends.
         *setup.network.again.lock().expect("lock") = None;
-        let mut session = start(&mut remote, true).await;
+        let mut session = start_expert(&mut remote, true).await;
         page(&mut session, MENU).await;
         let result = last(&mut session, json!({ "action": PAIR })).await;
         assert_eq!(SetupResult::Failed("NOT_FOUND".into()), result);
@@ -963,15 +1262,186 @@ async fn pairing_again_keeps_the_key_and_name() {
     .await;
 }
 
+/// An advanced first setup of a configured device with an entered address, at a typed address:
+/// the typed address is the manual address.
+#[tokio::test]
+async fn a_typed_address_replaces_the_entered_address() {
+    local(async {
+        let cfg = DeviceConfig {
+            address: Some(IpAddr::from([192, 0, 2, 7])),
+            manual_address: true,
+            ..device()
+        };
+        let setup = Setup::start("typed-configured", &[&cfg], vec![found_again()]).await;
+        let mut remote = setup.remote().await;
+        let mut session = start_expert(&mut remote, false).await;
+        to_address_page(&mut session).await;
+        answer(&mut session, json!({ "address": "192.0.2.9" }), PIN).await;
+        answer(&mut session, json!({ "pin": "1234" }), DEVICE).await;
+        assert_eq!(SetupResult::Completed, last(&mut session, json!({})).await);
+        let stored = setup.running.devices.get(&cfg.key).expect("stored");
+        assert_eq!(Some(IpAddr::from([192, 0, 2, 9])), stored.address);
+        assert!(stored.manual_address);
+    })
+    .await;
+}
+
+/// A scan at a typed address that finds two Apple TVs: the one without the typed address is
+/// stored without a manual address. An Apple TV that stores another address than the typed one
+/// gets no manual address either.
+#[tokio::test]
+async fn a_typed_address_is_entered_only_for_its_apple_tv() {
+    local(async {
+        // Has the typed IPv6 address but stores its IPv4 address.
+        let unstored = Found {
+            address: Some(IpAddr::from([192, 0, 2, 20])),
+            addresses: vec![
+                IpAddr::from([192, 0, 2, 20]),
+                "2001:db8::8".parse().expect("ip"),
+            ],
+            ..new_found()
+        };
+        let other = Found {
+            id: "02:00:00:00:00:03".into(),
+            known_ids: vec!["02:00:00:00:00:03".into()],
+            address: Some(IpAddr::from([192, 0, 2, 30])),
+            addresses: vec![IpAddr::from([192, 0, 2, 30])],
+            ..new_found()
+        };
+        // Name, typed address, found Apple TVs, chosen Apple TV, the page after the address
+        // page.
+        for (name, typed, found, chosen, next) in [
+            (
+                "typed-two",
+                "192.0.2.8",
+                vec![new_found(), other.clone()],
+                other,
+                CHOICE,
+            ),
+            (
+                "typed-unstored",
+                "2001:db8::8",
+                vec![unstored.clone()],
+                unstored,
+                PIN,
+            ),
+        ] {
+            let setup = Setup::start(name, &[], found.clone()).await;
+            let mut remote = setup.remote().await;
+            let mut session = start_expert(&mut remote, false).await;
+            to_address_page(&mut session).await;
+            let key = device_key(&chosen.id);
+            answer(&mut session, json!({ "address": typed }), next).await;
+            if next == CHOICE {
+                answer(&mut session, json!({ "choice": key }), PIN).await;
+            }
+            answer(&mut session, json!({ "pin": "1234" }), DEVICE).await;
+            assert_eq!(SetupResult::Completed, last(&mut session, json!({})).await);
+            let stored = setup.running.devices.get(&key).expect("stored");
+            assert_eq!(chosen.address, stored.address, "{name}");
+            assert!(!stored.manual_address, "{name}");
+        }
+    })
+    .await;
+}
+
+/// Pairing again keeps an entered address that the Apple TV still has.
+#[tokio::test]
+async fn pairing_again_keeps_an_entered_address_of_the_device() {
+    local(async {
+        let entered = IpAddr::from([192, 0, 2, 7]);
+        let cfg = DeviceConfig {
+            address: Some(entered),
+            manual_address: true,
+            ..device()
+        };
+        let setup = Setup::start("pair-again-entered", &[&cfg], Vec::new()).await;
+        let has = Found {
+            addresses: vec![entered, IpAddr::from([192, 0, 2, 9])],
+            ..found_again()
+        };
+        *setup.network.again.lock().expect("lock") = Some(has);
+        let mut remote = setup.remote().await;
+        let mut session = start_expert(&mut remote, true).await;
+        page(&mut session, MENU).await;
+        answer(&mut session, json!({ "action": PAIR }), PIN).await;
+        let result = last(&mut session, json!({ "pin": "1234" })).await;
+        assert_eq!(SetupResult::Completed, result);
+        let stored = setup.running.devices.get(&cfg.key).expect("stored");
+        assert_eq!(Some(entered), stored.address);
+        assert!(stored.manual_address);
+    })
+    .await;
+}
+
+/// Without the advanced setup, a link to another Apple TV ends the entered address and takes
+/// the address of that Apple TV.
+#[tokio::test]
+async fn configure_link_without_advanced_setup_ends_the_entered_address() {
+    local(async {
+        let cfg = DeviceConfig {
+            address: Some(IpAddr::from([192, 0, 2, 7])),
+            manual_address: true,
+            ..device()
+        };
+        let setup = Setup::start("configure-link-normal", &[&cfg], vec![new_found()]).await;
+        let mut remote = setup.remote().await;
+        let mut session = start(&mut remote, true).await;
+        page(&mut session, MENU).await;
+        let options = answer(&mut session, json!({ "action": CONFIGURE_DEVICE }), OPTIONS).await;
+        assert!(options.field("address").is_none(), "{options:?}");
+        let values = json!({ "device": new_found().id });
+        assert_eq!(SetupResult::Completed, last(&mut session, values).await);
+        let stored = setup.running.devices.get(&cfg.key).expect("stored");
+        assert_eq!(new_found().known_ids, stored.known_ids);
+        assert_eq!(new_found().address, stored.address);
+        assert!(!stored.manual_address);
+    })
+    .await;
+}
+
+/// An advanced first setup by search of a configured device with an entered address shows the
+/// kept address on the device page. The field value decides.
+#[tokio::test]
+async fn an_advanced_search_shows_the_kept_address() {
+    local(async {
+        let entered = IpAddr::from([192, 0, 2, 7]);
+        let cfg = DeviceConfig {
+            address: Some(entered),
+            manual_address: true,
+            ..device()
+        };
+        let has = Found {
+            addresses: vec![entered, IpAddr::from([192, 0, 2, 9])],
+            ..found_again()
+        };
+        let setup = Setup::start("advanced-search-entered", &[&cfg], vec![has]).await;
+        let mut remote = setup.remote().await;
+        let mut session = start_expert(&mut remote, false).await;
+        page(&mut session, ADVANCED).await;
+        answer(&mut session, json!({ "mode": "search" }), CHOICE).await;
+        answer(&mut session, json!({ "choice": cfg.key }), PIN).await;
+        let options = answer(&mut session, json!({ "pin": "1234" }), DEVICE).await;
+        assert_eq!("192.0.2.7", field_value(&options, "address"));
+        let values = json!({ "address": "" });
+        assert_eq!(SetupResult::Completed, last(&mut session, values).await);
+        let stored = setup.running.devices.get(&cfg.key).expect("stored");
+        assert_eq!(Some(entered), stored.address);
+        assert!(!stored.manual_address);
+    })
+    .await;
+}
+
 /// A change of the stored device while the options page is shown stays: the page changes
-/// only its options. The Apple TV of the device itself keeps the stored ids and address.
+/// only its options. The Apple TV of the device itself keeps the stored ids; the address that
+/// the running driver stored stays (merge).
 #[tokio::test]
 async fn configure_keeps_device_changes_from_during_the_page() {
     local(async {
         let cfg = device();
         let setup = Setup::start("configure", &[&cfg], vec![found_again()]).await;
         let mut remote = setup.remote().await;
-        let mut session = start(&mut remote, true).await;
+        let mut session = start_expert(&mut remote, true).await;
         page(&mut session, MENU).await;
         let options = answer(&mut session, json!({ "action": CONFIGURE_DEVICE }), OPTIONS).await;
         // The device itself is found: no item that keeps the identifiers.
@@ -1013,6 +1483,38 @@ async fn configure_keeps_device_changes_from_during_the_page() {
     .await;
 }
 
+/// Without the advanced setup, the options page has no address and no Siri protocol: they keep
+/// their values, also a manual address.
+#[tokio::test]
+async fn configure_without_advanced_setup_keeps_the_address_and_siri_mode() {
+    local(async {
+        let cfg = DeviceConfig {
+            manual_address: true,
+            siri_mode: SiriMode::Mrp,
+            ..device()
+        };
+        // The Apple TV still has the entered address.
+        let has = Found {
+            addresses: vec![IpAddr::from([192, 0, 2, 6]), IpAddr::from([192, 0, 2, 9])],
+            ..found_again()
+        };
+        let setup = Setup::start("configure-normal", &[&cfg], vec![has]).await;
+        let mut remote = setup.remote().await;
+        let mut session = start(&mut remote, true).await;
+        page(&mut session, MENU).await;
+        let options = answer(&mut session, json!({ "action": CONFIGURE_DEVICE }), OPTIONS).await;
+        assert_eq!(["device", "global_volume"], options.field_ids().as_slice());
+        let values = json!({ "device": "UUID-1", "global_volume": "false" });
+        assert_eq!(SetupResult::Completed, last(&mut session, values).await);
+        let expected = DeviceConfig {
+            global_volume: false,
+            ..cfg
+        };
+        assert_eq!(vec![expected], setup.stored());
+    })
+    .await;
+}
+
 /// The options page offers the device itself and the Apple TVs that are not configured. A
 /// chosen Apple TV links the device to its ids. The options change only that device.
 #[tokio::test]
@@ -1027,7 +1529,7 @@ async fn options_page_hides_apple_tvs_of_other_devices() {
         let found = vec![found_again(), den_found, new_found()];
         let setup = Setup::start("options", &[&cfg, &den], found).await;
         let mut remote = setup.remote().await;
-        let mut session = start(&mut remote, true).await;
+        let mut session = start_expert(&mut remote, true).await;
         page(&mut session, MENU).await;
         let devices = answer(
             &mut session,
@@ -1069,7 +1571,7 @@ async fn options_page_keeps_the_ids_of_a_device_that_is_not_found() {
         assert_eq!("Apple TV on the network", field_label(&options, "device"));
         let items = &options.field("device").expect("the list")["field"]["dropdown"]["items"];
         assert_eq!("Not in the list: no change", items[1]["label"]["en"]);
-        let values = json!({ "device": "", "address": "", "global_volume": "false" });
+        let values = json!({ "device": "", "global_volume": "false" });
         assert_eq!(SetupResult::Completed, last(&mut session, values).await);
         let expected = DeviceConfig {
             global_volume: false,
@@ -1088,7 +1590,7 @@ async fn options_page_without_found_apple_tvs_has_no_list() {
         let cfg = device();
         let setup = Setup::start("options-none", &[&cfg], Vec::new()).await;
         let mut remote = setup.remote().await;
-        let mut session = start(&mut remote, true).await;
+        let mut session = start_expert(&mut remote, true).await;
         page(&mut session, MENU).await;
         let options = answer(&mut session, json!({ "action": CONFIGURE_DEVICE }), OPTIONS).await;
         assert_eq!(
@@ -1129,10 +1631,7 @@ async fn options_page_without_apple_tvs_to_link_has_no_list() {
         )
         .await;
         let options = answer(&mut session, json!({ "device": cfg.key }), OPTIONS).await;
-        assert_eq!(
-            ["address", "global_volume", "siri_mode"],
-            options.field_ids().as_slice()
-        );
+        assert_eq!(["global_volume"], options.field_ids().as_slice());
         session.abort().await.expect("abort");
     })
     .await;
@@ -1146,9 +1645,8 @@ async fn abort_stops_the_pairing() {
         setup.set_pairing(Pairing::Pending(flag.clone()));
         let mut remote = setup.remote().await;
         let mut session = start(&mut remote, false).await;
-        page(&mut session, SEARCH).await;
+        page(&mut session, CHOICE).await;
         let key = device_key(&new_found().id);
-        answer(&mut session, json!({ "address": "" }), CHOICE).await;
         session
             .answer(json!({ "choice": key }))
             .await
@@ -1217,10 +1715,10 @@ async fn settings_action_changes_the_settings() {
         // The action needs no device.
         let setup = Setup::start("settings", &[], Vec::new()).await;
         let mut remote = setup.remote().await;
-        let mut session = start(&mut remote, true).await;
+        let mut session = start_expert(&mut remote, true).await;
         let menu = page(&mut session, MENU).await;
         assert_eq!(
-            ["add", "backup_restore", DRIVER_SETTINGS],
+            ["add", "restore", DRIVER_SETTINGS],
             menu.items("action").as_slice()
         );
         let page = answer(
@@ -1251,8 +1749,7 @@ async fn add_shows_only_devices_that_are_not_configured() {
         let mut remote = setup.remote().await;
         let mut session = start(&mut remote, true).await;
         page(&mut session, MENU).await;
-        answer(&mut session, json!({ "action": "add" }), SEARCH).await;
-        let choice = answer(&mut session, json!({ "address": "" }), CHOICE).await;
+        let choice = answer(&mut session, json!({ "action": "add" }), CHOICE).await;
         assert_eq!(vec![device_key(&new_found().id)], choice.items("choice"));
         session.abort().await.expect("abort");
 
@@ -1260,9 +1757,12 @@ async fn add_shows_only_devices_that_are_not_configured() {
         *setup.network.found.lock().expect("lock") = vec![found_again()];
         let mut session = start(&mut remote, true).await;
         page(&mut session, MENU).await;
-        answer(&mut session, json!({ "action": "add" }), SEARCH).await;
-        let result = last(&mut session, json!({ "address": "" })).await;
-        assert_eq!(SetupResult::Failed("ALREADY_CONFIGURED".into()), result);
+        let again = answer(&mut session, json!({ "action": "add" }), ONLY_CONFIGURED).await;
+        assert_eq!(
+            Some("Living Room is already set up."),
+            again.error_message()
+        );
+        session.abort().await.expect("abort");
     })
     .await;
 }
@@ -1276,15 +1776,13 @@ async fn failed_steps_end_the_setup_with_their_error() {
 
         setup.network.fail_scan.store(true, Ordering::Relaxed);
         let mut session = start(&mut remote, false).await;
-        page(&mut session, SEARCH).await;
-        let result = last(&mut session, json!({ "address": "" })).await;
+        let result = session.expect_result().await.expect("a result");
         assert_eq!(SetupResult::Failed("OTHER".into()), result);
         setup.network.fail_scan.store(false, Ordering::Relaxed);
 
         setup.set_pairing(Pairing::Fail);
         let mut session = start(&mut remote, false).await;
-        page(&mut session, SEARCH).await;
-        answer(&mut session, json!({ "address": "" }), CHOICE).await;
+        page(&mut session, CHOICE).await;
         let result = last(&mut session, json!({ "choice": key })).await;
         assert_eq!(SetupResult::Failed("TIMEOUT".into()), result);
         setup.set_pairing(Pairing::Ok);
@@ -1299,11 +1797,10 @@ async fn failed_steps_end_the_setup_with_their_error() {
     .await;
 }
 
-/// The backup page has the stored devices with their Siri mode. A changed list replaces them, a
-/// list that fails the check of a device is refused on the same page. An unknown Siri mode is
-/// restored as Auto.
+/// The backup page of the advanced setup has the stored devices with their Siri mode. It
+/// changes nothing.
 #[tokio::test]
-async fn backup_page_has_the_devices_and_restores_them() {
+async fn backup_page_has_the_devices() {
     local(async {
         let cfg = DeviceConfig {
             siri_mode: SiriMode::Mrp,
@@ -1311,10 +1808,14 @@ async fn backup_page_has_the_devices_and_restores_them() {
         };
         let setup = Setup::start("backup", &[&cfg], Vec::new()).await;
         let mut remote = setup.remote().await;
-        let mut session = start(&mut remote, true).await;
+        let mut session = start_expert(&mut remote, true).await;
         page(&mut session, MENU).await;
-        let title = "Back up or restore";
-        let backup = answer(&mut session, json!({ "action": "backup_restore" }), title).await;
+        let backup = answer(&mut session, json!({ "action": "backup" }), "Backup").await;
+        assert_eq!(
+            "To back up, copy the text in the field below and keep it safe: it holds the \
+             pairing keys.",
+            field_value(&backup, "info")["en"]
+        );
         assert_eq!("Backup", field_label(&backup, "config"));
         let text = field_value(&backup, "config")
             .as_str()
@@ -1324,6 +1825,36 @@ async fn backup_page_has_the_devices_and_restores_them() {
         assert_eq!(cfg.key, list[0]["key"]);
         assert_eq!(cfg.pairing_id, list[0]["id"]);
         assert_eq!("mrp", list[0]["siri_mode"]);
+        let result = last(&mut session, json!({ "config": "x" })).await;
+        assert_eq!(SetupResult::Completed, result);
+        assert_eq!(vec![cfg], setup.stored());
+    })
+    .await;
+}
+
+/// A list on the restore page replaces the devices; a list that fails the check of a device is
+/// refused on the same page. An unknown Siri mode is restored as Auto.
+#[tokio::test]
+async fn restore_page_restores_the_devices() {
+    local(async {
+        let cfg = DeviceConfig {
+            siri_mode: SiriMode::Mrp,
+            ..device()
+        };
+        let setup = Setup::start("restore", &[&cfg], Vec::new()).await;
+        let list = serde_json::to_value([&cfg]).expect("json");
+        let mut remote = setup.remote().await;
+        let mut session = start_expert(&mut remote, true).await;
+        page(&mut session, MENU).await;
+        let title = "Restore a backup";
+        let restore = answer(&mut session, json!({ "action": "restore" }), title).await;
+        assert_eq!(
+            "Paste the text of a backup of this integration into the field below and continue. \
+             It replaces all configured Apple TVs.",
+            field_value(&restore, "info")["en"]
+        );
+        assert_eq!("Backup", field_label(&restore, "config"));
+        assert_eq!("", field_value(&restore, "config"));
 
         let again = answer(&mut session, json!({ "config": "x" }), title).await;
         assert_eq!(
@@ -1354,17 +1885,20 @@ async fn backup_page_has_the_devices_and_restores_them() {
     .await;
 }
 
-/// The first setup restores a backup when the first page chose it.
+/// An advanced first setup restores a backup when the advanced page chose it.
 #[tokio::test]
 async fn a_first_setup_restores_a_backup() {
     local(async {
         let setup = Setup::start("first-restore", &[], Vec::new()).await;
         let mut remote = setup.remote().await;
-        let mut session = remote
-            .start_setup(false, json!({ "setup_mode": "restore" }))
-            .await
-            .expect("a setup");
-        page(&mut session, "Restore a backup").await;
+        let mut session = start_expert(&mut remote, false).await;
+        page(&mut session, ADVANCED).await;
+        answer(
+            &mut session,
+            json!({ "mode": "restore" }),
+            "Restore a backup",
+        )
+        .await;
         let list = serde_json::to_string(&[device()]).expect("json");
         let result = last(&mut session, json!({ "config": list })).await;
         assert_eq!(SetupResult::Completed, result);
@@ -1382,7 +1916,15 @@ async fn remove_removes_the_device() {
         let mut remote = setup.remote().await;
         let mut session = start(&mut remote, true).await;
         page(&mut session, MENU).await;
-        let result = last(&mut session, json!({ "action": "remove" })).await;
+        // The device page also with one device.
+        let devices = answer(
+            &mut session,
+            json!({ "action": "remove" }),
+            "Remove a device",
+        )
+        .await;
+        assert_eq!(vec![cfg.key.as_str()], devices.items("device"));
+        let result = last(&mut session, json!({ "device": cfg.key })).await;
         assert_eq!(SetupResult::Completed, result);
         assert_eq!(Vec::<String>::new(), setup.keys());
         until("the stop of the actor", || {

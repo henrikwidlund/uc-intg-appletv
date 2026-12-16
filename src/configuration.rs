@@ -122,6 +122,7 @@ pub fn driver_metadata() -> Result<DriverMetadata, ucr_integration::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ucr_integration::i18n::Catalog;
 
     #[test]
     fn clean_name_drops_control_characters() {
@@ -187,23 +188,19 @@ mod tests {
         assert_eq!("Apple TV (Rust)", json["name"]["en"]);
         // The library keeps it without a check. The Remote shows it as the first setup page.
         assert!(json["setup_data_schema"].is_object());
-        // The choice that the setup flow of the library reads to restore a backup.
+        // The checkbox of the advanced setup, which the setup flow of the library reads, with
+        // the English label of the library.
         let settings = json["setup_data_schema"]["settings"]
             .as_array()
             .expect("list");
-        let mode = settings
+        let expert = settings
             .iter()
-            .find(|s| s["id"] == "setup_mode")
-            .expect("the setup mode");
-        let dropdown = &mode["field"]["dropdown"];
-        assert_eq!("new", dropdown["value"]);
-        let items: Vec<&serde_json::Value> = dropdown["items"]
-            .as_array()
-            .expect("items")
-            .iter()
-            .map(|i| &i["id"])
-            .collect();
-        assert_eq!(["new", "restore"], items.as_slice());
+            .find(|s| s["id"] == "expert")
+            .expect("the advanced setup");
+        assert_eq!(false, expert["field"]["checkbox"]["value"]);
+        let label = Catalog::library().text("setup.devices.advanced.label");
+        assert_eq!(label.get("en"), expert["label"]["en"].as_str());
+        assert_eq!(1, expert["label"].as_object().expect("label").len());
         // A release build sets the date of `UC_RELEASE_DATE`.
         if let Some(date) = built_info::RELEASE_DATE {
             let driver = serde_json::to_value(&driver).expect("json");

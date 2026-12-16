@@ -65,8 +65,8 @@ One pairing with one PIN covers all features.
   5 minutes. The built-in integration also asks the Apple TV every 10 seconds what plays.
 - Entities keep their state while the Remote sleeps. They do not show as unavailable when it wakes
   up.
-- _Pair a device again_ in the setup.
-- _Siri protocol_ setting for each Apple TV and _Debug log_ setting in the setup.
+- _Pair a device again_ in the setup (_Advanced setup_).
+- _Siri protocol_ setting for each Apple TV and _Debug log_ setting in the setup (_Advanced setup_).
 
 The built-in integration has some things that this driver does not have:
 
@@ -98,16 +98,16 @@ from one integration to the other.
    `uc-intg-appletv-rs-v1.2.3-aarch64.tar.gz`, from the
    [releases](https://github.com/henrikwidlund/uc-intg-appletv/releases).
 2. Web configurator: Integrations > Add new > Install custom. Choose the file.
-3. Start the setup of _Apple TV (Rust)_. On the first page, keep _Setup_ in
-   _What do you want to do?_.
-4. On _Search for Apple TV_, leave the IP address empty to search the network. When nothing is
-   found, the page is shown again.
+3. Start the setup of _Apple TV (Rust)_. On the first page, leave _Advanced setup_ off.
+4. The setup searches the network. When it finds nothing, a page says so: check the
+   [requirements](#requirements) and choose _Next_ to search again.
 5. Choose the Apple TV and enter the PIN that the TV shows.
 6. Set the options of the Apple TV. See [Setup options](#setup-options).
 
-Start the setup again to add, remove or configure a device, to pair it again, to change the
-driver settings, or to reset the configuration. _Remove all devices and set up again_ starts
-a new setup. When an Apple TV is paired in it, all other devices are removed.
+Start the setup again to add, remove or configure a device, or to reset the configuration.
+Tick _Advanced setup_ on the first page for more: enter the IP address of the Apple TV, back up,
+restore, pair a device again, or change the driver settings. _Remove all devices and set up
+again_ starts a new setup. When an Apple TV is paired in it, all other devices are removed.
 
 A first setup replaces the configured devices when it pairs an Apple TV or restores a backup. A
 setup that is canceled keeps them. The devices are listed in the order in which they were added.
@@ -128,11 +128,19 @@ For each Apple TV, on the page after the PIN and in _Configure a device_:
 - _Change volume on all connected devices_ is on by default. The volume slider then changes all
   AirPlay outputs that play with the Apple TV, and the volume shows their average. Turn it off to
   change only the Apple TV.
+
+With _Advanced setup_ ticked on the first page, the page also has:
+
 - _IP address (leave empty to search the network)_: leave it empty to find the Apple TV by
   search.
 - _Siri protocol_: keep it at _Auto_. Siri then uses Companion, the protocol of the iPhone remote,
   and MRP only when Companion is not connected. _MRP only_ is only for finding errors. See
   [Network and wake-up](#network-and-wake-up) for the protocols.
+
+Without _Advanced setup_, the Siri protocol keeps its value. An IP address that you entered stays
+while the Apple TV still has it, or while the search does not find the Apple TV. When the Apple TV
+has another address, or when you choose another Apple TV in _Apple TV on the network_, the driver
+uses the address that the search found. A link to another Apple TV always ends the entered address.
 
 _Configure a device_ has one more field:
 
@@ -141,7 +149,7 @@ _Configure a device_ has one more field:
   not in the list. After a tvOS update, choose the Apple TV in the list.
   When the search finds no Apple TV that can be linked, the field is not shown.
 
-For the driver, with _Driver settings_ when you run the setup again:
+For the driver, with _Driver settings_ when you run the setup again with _Advanced setup_:
 
 - _Debug log_ writes more lines to the log. See [Debug log](#debug-log).
 
@@ -228,9 +236,9 @@ docker run -d --name uc-intg-appletv --network host \
   Linux only.
 - Without host networking, publish the WebSocket port with `-p 9090:9090` and add
   `-e UC_DISABLE_MDNS_PUBLISH=true`. Add the driver to the Remote with the IP address of the
-  computer. Enter the IP address of the Apple TV in the setup. Images that the Apple TV sends
-  without a URL do not show: their URL has the address of the container, which the Remote cannot
-  reach. Use host networking to see them.
+  computer. Enter the IP address of the Apple TV in the setup (_Advanced setup_). Images that the
+  Apple TV sends without a URL do not show: their URL has the address of the container, which the
+  Remote cannot reach. Use host networking to see them.
 - The image has no shell. To change a setting, use the variables in the table above.
 
 ## Known limits
@@ -266,8 +274,10 @@ docker run -d --name uc-intg-appletv --network host \
 
 ## Troubleshooting
 
-- **The Apple TV is not in the setup list**: check that mDNS is not blocked between the Apple TV
-  and the Remote, or enter the IP address of the Apple TV in the setup. Only Apple TV HD and
+- **The Apple TV is not in the setup list**: the search finds Apple TV devices on the same
+  network as the Remote (or the computer that runs the driver), or through an mDNS reflector.
+  Check that mDNS is not blocked between the Apple TV and the Remote, or tick _Advanced setup_ on
+  the first page of the setup and enter the IP address of the Apple TV. Only Apple TV HD and
   Apple TV 4K are shown. See [Requirements](#requirements). When you run the setup again, an Apple
   TV that is already configured is not shown.
 - **The pairing does not work**: in the AirPlay settings of the Apple TV, set _Allow Access_ to
@@ -275,7 +285,8 @@ docker run -d --name uc-intg-appletv --network host \
 - **The Apple TV is not found after a tvOS update**: run the setup again, use
   _Configure a device_ and choose it in _Apple TV on the network_. The entity ids stay the same.
 - **Siri does nothing**: Siri must be on in Settings > General > Siri on the Apple TV. Keep
-  _Siri protocol_ of the Apple TV at _Auto_ (_Configure a device_ in the setup).
+  _Siri protocol_ of the Apple TV at _Auto_ (_Configure a device_ in the setup, with
+  _Advanced setup_).
 - **Volume does nothing**: the Apple TV must control the TV or receiver with HDMI CEC. See
   [Known limits](#known-limits).
 - **Other errors**: turn on the [debug log](#debug-log) and add the log to a
@@ -283,8 +294,8 @@ docker run -d --name uc-intg-appletv --network host \
 
 ## Debug log
 
-For an error report, turn on the debug log: run the setup again, choose _Driver settings_ and
-turn on _Debug log_.
+For an error report, turn on the debug log: run the setup again, tick _Advanced setup_ on the
+first page, choose _Driver settings_ and turn on _Debug log_.
 
 The driver, ratv and ucr-integration then write more lines to the log. It takes effect at once and
 stays on after a restart. Turn it off the same way when you are done. `RUST_LOG` overrides this
@@ -294,13 +305,14 @@ setting.
 
 ## Backup and restore
 
-Run the setup again on the Remote and choose _Back up or restore (copy or paste the text)_. The
-driver shows the configured devices in a text field. Copy the text and keep it in a safe place.
+Run the setup again on the Remote, tick _Advanced setup_ on the first page, and choose
+_Back up the configuration_. The driver shows the configured devices in a text field. Copy the
+text and keep it in a safe place.
 
-To restore, paste the text on the same page, or choose _Restore a backup_ on the first page of a
-new setup. It replaces all configured devices. An empty list removes all devices. The options
-of each Apple TV are in the backup, the driver settings are not. A backup of an earlier version cannot be restored: make a new
-backup after the update.
+To restore, tick _Advanced setup_ on the first page and choose _Restore a backup_, in the menu
+or on the next page of a new setup. Paste the text. It replaces all configured devices. An empty
+list removes all devices. The options of each Apple TV are in the backup, the driver settings
+are not. A backup of an earlier version cannot be restored: make a new backup after the update.
 
 The backup contains the pairing keys of the Apple TV devices. Do not share it. The driver never
 writes the backup data to the log. With `UC_API_MSG_TRACING`, the backup data and the PIN are
@@ -315,8 +327,9 @@ This part explains how the driver works inside. Most users do not need it.
 The driver uses two protocols of the Apple TV. Companion is the protocol of the iPhone remote.
 MRP (Media Remote Protocol) gives most of the playback data.
 
-- With an IP address in the setup, the driver asks that address directly. This also works when the
-  Apple TV is in another network (VLAN) and only mDNS is forwarded between the networks.
+- With an IP address in the setup (_Advanced setup_), the driver asks that address directly. This
+  also works when the Apple TV is in another network (VLAN) and only mDNS is forwarded between
+  the networks.
 - If the Apple TV gets a new IP address, the driver finds it on the network and saves the new
   address.
 - After the Remote wakes up, the driver connects to the last address first. While the network of the

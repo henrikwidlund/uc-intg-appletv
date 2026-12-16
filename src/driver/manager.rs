@@ -17,10 +17,12 @@
 //! [`DeviceLink`].
 //!
 //! A setup write that has the stored values from before keeps the found values in memory, for
-//! example after a failed write: the manager stores them again. A found value that is stored
-//! between the read of a setup and its write is undone until the device finds it again. After a
-//! failed write, a found value is stored again only with the next setup write or at the next
-//! start.
+//! example after a failed write: the manager stores them again. The own setup actions keep a
+//! found value that is stored while they run, where the action did not change it
+//! (`DeviceSetup::merge`). Without a manual address, the address of the running driver wins. In
+//! a first setup or a reset, a found value that is stored between the read of the setup and its
+//! write is undone until the device finds it again. After a failed write, a found value is
+//! stored again only with the next setup write or at the next start.
 
 use crate::config_store::{DeviceConfig, DriverSettings};
 use crate::device::{

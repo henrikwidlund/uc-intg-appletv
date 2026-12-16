@@ -105,31 +105,46 @@ the connections. A second signal ends the driver at once.
 
 The setup runs on `DeviceSetupFlow` of the library. `AppleTvSetup` in `src/setup/mod.rs` gives it
 the Apple TV steps: the search, the pairing with the PIN page, the page with the device options,
-and the own actions of the menu. The library shows the common pages:
-the search page, the choice of the found Apple TV, the menu, the choice of a configured device
-for an action when there is more than one, and the backup page. It removes
-a device, and it stores the devices in the `DeviceStore`. The Remote shows the first page, from
-`resources/driver.json`.
+and the own actions of the menu. The library shows the common pages: the advanced setup page,
+the address page, the "No device found" and "No new device found" pages, the choice of the found
+Apple TV, the menu, the choice of a configured device, and the backup and restore pages. It
+removes a device, and it stores the devices in the `DeviceStore`. The Remote shows the intro
+page, from `resources/driver.json`.
+
+The normal setup searches the network and has no address field. The checkbox _Advanced setup_
+(`expert`) on the intro page chooses the advanced setup: in a first setup, a reset or an add, a
+page to search, to enter the IP address, or to restore a backup (restore not for add); in the
+menu, backup, restore and the own actions `pair` and `driver_settings`. The device page and the
+options page show the IP address and the Siri protocol only in the advanced setup.
 
 ```mermaid
 stateDiagram-v2
     state "Setup ends: Ok or error" as Done
 
-    [*] --> Search: first setup, new
-    [*] --> Restore: first setup, restore
+    [*] --> Scan: first setup
+    [*] --> Advanced: first setup, advanced
     [*] --> Menu: reconfigure
 
-    Menu --> Search: add, reset
+    Advanced --> Scan: search
+    Advanced --> Address: address
+    Advanced --> Restore: restore
+    Menu --> Scan: add, reset
+    Menu --> Advanced: add, reset (advanced)
     Menu --> Options: configure_device
-    Menu --> Pin: pair
-    Menu --> Settings: driver_settings
-    Menu --> Backup: backup_restore
-    Menu --> Done: remove
+    Menu --> Pin: pair (advanced)
+    Menu --> Settings: driver_settings (advanced)
+    Menu --> Backup: backup (advanced)
+    Menu --> Restore: restore (advanced)
+    Menu --> Remove: remove
 
-    Search --> Search: invalid address, none found
-    Search --> Choice: Apple TVs found
-    Search --> Pin: one Apple TV at the typed address
-    Search --> Done: scan failed
+    Scan --> NotFound: none found, or only configured ones (add)
+    NotFound --> Scan: next
+    Scan --> Choice: Apple TVs found
+    Scan --> Done: scan failed
+    Address --> Address: empty or invalid address, none found, or only configured ones (add)
+    Address --> Pin: one Apple TV at the address
+    Address --> Choice: Apple TVs found
+    Address --> Done: scan failed
     Choice --> Pin: pairing started
     Pin --> Device: PIN checked
     Device --> Done: stored
@@ -138,32 +153,44 @@ stateDiagram-v2
     Settings --> Done: saved
     Restore --> Done: stored
     Backup --> Done
+    Remove --> Done: removed
     Done --> [*]
 ```
 
-- The first page is in `resources/driver.json`. Its `setup_mode` choice starts a restore
-  instead of a search.
+- The intro page is in `resources/driver.json`, with the checkbox `expert`. Its label is in
+  English, like the rest of the page.
 - `locales/en_US.json` gives own English texts for some library pages, with the keys of the
   library. Other languages keep the library texts.
 - The PIN page is shown only when pairing could start. A pairing error ends the setup with an
   error. The driver refuses an empty PIN or one with a non-digit and shows the page again.
 - The own action `pair` first searches for the configured device (`Network::find`). If it is
   not found, the setup ends with an error.
-- The device page (`device`) follows the PIN of a new device. It has the address, the
-  `global_volume` option and the Siri mode. The debug log is only on the `driver_settings` page.
+- The device page (`device`) follows the PIN of a new device. It has the `global_volume`
+  option, and in the advanced setup the address and the Siri mode. A field that the page does
+  not show keeps its value; the address follows the address rule below. The debug log is only
+  on the `driver_settings` page.
+- Address rule (`device_address`), for every setup path: an entered address in a shown field is
+  the manual address. Otherwise the address stays while the own Apple TV of the device still has
+  it, or while the search did not find its Apple TV; else the device takes the address of the
+  found Apple TV, its own or a new link, if it has one. An empty field ends the manual address;
+  without the field, the manual address stays only when the address stays. With an empty or
+  hidden field, a link to another Apple TV always ends the entered address. The address page is
+  the field of a pairing: only the found Apple TV that has the typed address and stores it gets
+  it as the entered address.
 - `configure_device` searches the network and shows the options page: an Apple TV on the
-  network to link the device to (its ids), an optional IP address, the `global_volume` option
-  and the Siri mode.
+  network to link the device to (its ids), the `global_volume` option, and in the advanced setup
+  an optional IP address and the Siri mode.
   The list hides the Apple TVs of other configured devices. When the device itself is not
   found, the list ends with a selected item that keeps the ids. When the search finds no Apple TV
   that can be linked, the page has no list; the other options are saved in each case. The Apple
-  TV of the device itself keeps the stored ids and address; another Apple TV gives its ids, and
-  its address when there is no manual address.
-- The own actions `pair` and `configure_device` read the device from the store again right
-  before they store it, and change only what the user changed. The device page keeps a name
-  that the device found while it was shown. Values that an actor found during the setup stay.
-  A value that an actor stores in the short time between that read and the store is undone
-  until the actor finds it again.
+  TV of the device itself keeps the stored ids; another Apple TV gives its ids. The address
+  follows the address rule.
+- The library stores the device of the own actions `pair` and `configure_device` through
+  `DeviceSetup::merge`, in the same change of the store: the name, ids and address that an
+  actor stored during the setup stay where the action did not change them. A new pairing or a
+  new link gives the ids and the address. The address of the action also stays when the device
+  has a manual address before or after the action. Without a manual address, the address of the
+  actor wins. A device of a first setup, a reset or an add is stored as the setup made it.
 - The library runs one setup at a time, and aborts the setup when its Remote sends
   `abort_driver_setup` or disconnects, and when the setup takes longer than `UC_SETUP_TIMEOUT`
   (no limit by default, `0` turns it off). An abort drops a running scan or pairing. Nothing is
@@ -174,7 +201,8 @@ stateDiagram-v2
   setup and `reset` list all.
 - A first setup and `reset` replace all devices, but only when an Apple TV is paired. They keep
   the key, name and options of the configured device that matches the paired Apple TV
-  (`matching_config`, `paired_config`). The entity ids then stay the same.
+  (`matching_config`, `paired_config`). The entity ids then stay the same. The address follows
+  the address rule.
 - The backup is the device list of `config.json`. It holds the pairing keys. The library checks
   the pasted list; each device is checked like a device of `config.json` (`DeviceConfig::check`).
   Invalid text shows the page again. The text is not logged.

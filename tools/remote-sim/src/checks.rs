@@ -313,6 +313,11 @@ async fn start_setup(ctx: &mut Ctx, reconfigure: bool) -> Result<Value, Fail> {
     start_setup_with(ctx, reconfigure, json!({})).await
 }
 
+/// Start a setup with _Advanced setup_ ticked on the first page.
+async fn start_advanced_setup(ctx: &mut Ctx, reconfigure: bool) -> Result<Value, Fail> {
+    start_setup_with(ctx, reconfigure, json!({ "expert": "true" })).await
+}
+
 /// Start a setup with the values of the first page.
 async fn start_setup_with(ctx: &mut Ctx, reconfigure: bool, data: Value) -> Result<Value, Fail> {
     ctx.client
@@ -324,11 +329,11 @@ async fn start_setup_with(ctx: &mut Ctx, reconfigure: bool, data: Value) -> Resu
     ctx.client.next_page(10).await
 }
 
-/// Start a setup in the configuration mode and choose `action` in the menu. For an action of a
-/// device, the device of `ctx.key` is chosen when the device page comes. Returns the page of
-/// the action. `wait` is the time in s for that page.
+/// Start a setup in the configuration mode with _Advanced setup_ and choose `action` in the
+/// menu. For an action of a device, the device of `ctx.key` is chosen when the device page
+/// comes. Returns the page of the action. `wait` is the time in s for that page.
 async fn menu_action(ctx: &mut Ctx, action: &str, wait: u64) -> Result<Value, Fail> {
-    let menu = start_setup(ctx, true).await?;
+    let menu = start_advanced_setup(ctx, true).await?;
     ensure!(
         field_ids(&menu).contains(&"action".to_owned()),
         "configuration mode page: {menu}"
@@ -370,38 +375,55 @@ async fn abort_open_setup(ctx: &mut Ctx) -> Result<(), Fail> {
     Ok(())
 }
 
-/// Start a first setup and check that the first page is the search page.
-async fn start_first_setup(ctx: &mut Ctx) -> Result<(), Fail> {
-    let page = start_setup(ctx, false).await?;
+/// Start an advanced first setup and choose `mode` on the advanced setup page. Returns the next
+/// page.
+async fn advanced_mode(ctx: &mut Ctx, mode: &str) -> Result<Value, Fail> {
+    let page = start_advanced_setup(ctx, false).await?;
+    ensure!(
+        field_ids(&page).contains(&"mode".to_owned()),
+        "advanced setup page: {page}"
+    );
+    ctx.client.answer(json!({ "mode": mode })).await?;
+    ctx.client.next_page(10).await
+}
+
+/// Start an advanced first setup and check that the next page is the address page.
+async fn start_address_page(ctx: &mut Ctx) -> Result<(), Fail> {
+    let page = advanced_mode(ctx, "address").await?;
     ensure!(
         field_ids(&page).contains(&"address".to_owned()),
-        "search page: {page}"
+        "address page: {page}"
     );
     Ok(())
 }
 
-/// Invalid input on the first setup pages shows the page again.
+/// Invalid input on the address page shows the page again.
 pub async fn setup_input(ctx: &mut Ctx) -> Check {
-    start_first_setup(ctx).await?;
+    start_address_page(ctx).await?;
     ctx.client
         .answer(json!({ "address": "not an address" }))
         .await?;
     let again = ctx.client.next_page(10).await?;
     ensure!(
         field_ids(&again).contains(&"address".to_owned()),
-        "no discover page after a bad address: {again}"
+        "no address page after a bad address: {again}"
     );
     abort_open_setup(ctx).await?;
     Ok("bad address refused, setup aborted".into())
 }
 
-/// Pair the driver with the Apple TV at `--address` through the setup flow. The PIN is read
-/// from the terminal.
+/// Pair the driver with the Apple TV at `--address` through the setup flow, or with a found
+/// Apple TV without it. The PIN is read from the terminal.
 pub async fn pair_driver(ctx: &mut Ctx) -> Check {
-    start_first_setup(ctx).await?;
-    let address = ctx.opt.address.map(|a| a.to_string()).unwrap_or_default();
-    ctx.client.answer(json!({ "address": address })).await?;
-    let mut page = ctx.client.next_page(30).await?;
+    let mut page = if let Some(address) = ctx.opt.address {
+        start_address_page(ctx).await?;
+        ctx.client
+            .answer(json!({ "address": address.to_string() }))
+            .await?;
+        ctx.client.next_page(30).await?
+    } else {
+        start_setup(ctx, false).await?
+    };
     if field_ids(&page).contains(&"choice".to_owned()) {
         let choice = field_value(&page, "choice")
             .filter(|c| !c.is_empty())
@@ -854,7 +876,7 @@ fn backup_text(ctx: &Ctx) -> Result<String, Fail> {
 /// on.
 pub async fn setup_restore(ctx: &mut Ctx) -> Check {
     let backup = backup_text(ctx)?;
-    let page = start_setup_with(ctx, false, json!({ "setup_mode": "restore" })).await?;
+    let page = advanced_mode(ctx, "restore").await?;
     ensure!(
         field_ids(&page).contains(&"config".to_owned()),
         "restore page: {page}"
@@ -5913,10 +5935,11 @@ pub async fn configure(ctx: &mut Ctx) -> Check {
     Ok("global_volume saved".into())
 }
 
+/// Back up, then restore the backup.
 pub async fn backup_restore(ctx: &mut Ctx) -> Check {
     let key = ctx.key.clone();
     let ids = entity_ids(ctx).await?;
-    let page = menu_action(ctx, "backup_restore", 10).await?;
+    let page = menu_action(ctx, "backup", 10).await?;
     let backup = field_value(&page, "config")
         .filter(|b| !b.is_empty())
         .ok_or_else(|| Fail::new("no backup text"))?;
@@ -5926,6 +5949,14 @@ pub async fn backup_restore(ctx: &mut Ctx) -> Check {
         parsed[0]["key"] == key.as_str(),
         "backup has another device"
     );
+    // The backup page changes nothing.
+    ctx.client.answer(json!({ "config": backup })).await?;
+    ctx.client.setup_done(10).await?;
+    let page = menu_action(ctx, "restore", 10).await?;
+    ensure!(
+        field_ids(&page).contains(&"config".to_owned()),
+        "restore page: {page}"
+    );
     // A wrong text keeps the page.
     ctx.client
         .answer(json!({ "config": "not a backup" }))
@@ -5933,7 +5964,7 @@ pub async fn backup_restore(ctx: &mut Ctx) -> Check {
     let again = ctx.client.next_page(10).await?;
     ensure!(
         field_ids(&again).contains(&"config".to_owned()),
-        "no backup page after a wrong text: {again}"
+        "no restore page after a wrong text: {again}"
     );
     ctx.client.answer(json!({ "config": backup })).await?;
     ctx.client.setup_done(20).await?;

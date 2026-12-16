@@ -40,10 +40,17 @@ their notes only on GitHub.
   on the page after the PIN.
 - The _Siri protocol_ setting is set for each Apple TV, in its options. It starts at _Auto_. A
   choice of an earlier version is not kept.
-- When the search finds nothing, the search page is shown again.
-- Backup and restore are on one page, in a new format. A backup of an earlier version cannot be
+- The setup searches the network without asking for an IP address. When it finds nothing, a
+  page says so, and _Next_ searches again.
+- _Advanced setup_ on the first page of the setup offers more: enter the IP address of the
+  Apple TV, back up, restore, _Pair a device again_, _Driver settings_, and the IP address and
+  Siri protocol of each Apple TV.
+- Without _Advanced setup_, an IP address that you entered stays while the Apple TV has it, or
+  while the search does not find the Apple TV. Otherwise the setup uses the address that it
+  found.
+- _Remove a device_ always asks which device.
+- Backup and restore are separate, in a new format. A backup of an earlier version cannot be
   restored: make a new backup after the update. A restored empty list removes all devices.
-- A backup can be restored from the first page of a new setup.
 - The devices are listed in the order in which they were added.
 - A configuration file with a device that is not valid is moved aside, and the driver starts
   without devices.
