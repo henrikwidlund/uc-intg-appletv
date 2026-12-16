@@ -1,10 +1,8 @@
 // Copyright (c) 2024 Unfolded Circle ApS, Markus Zehnder <markus.z@unfoldedcircle.com>
 // SPDX-License-Identifier: MPL-2.0
 
-/// Build information like timestamp, git hash, etc.
-#[allow(dead_code, clippy::pedantic)]
+/// Build information: the version and the release date.
 pub mod built_info {
-    include!(concat!(env!("OUT_DIR"), "/built.rs"));
     include!(concat!(env!("OUT_DIR"), "/git_built.rs"));
 }
 

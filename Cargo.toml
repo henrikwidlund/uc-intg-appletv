@@ -65,9 +65,6 @@ proptest = { version = "1.12", default-features = false, features = ["std"] }
 # `#[proptest]` test functions, which rustfmt formats.
 test-strategy = "0.4"
 
-[build-dependencies]
-built = "0.9"
-
 [lints.rust]
 unsafe_code = "forbid"
 non_ascii_idents = "forbid"

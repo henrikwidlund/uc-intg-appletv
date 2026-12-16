@@ -15,7 +15,7 @@ mod build_version;
 
 /// The files and folders that go into the build. A change in one of them runs this script again
 /// and sets the dirty flag.
-const BUILD_INPUTS: [&str; 7] = [
+const BUILD_INPUTS: [&str; 8] = [
     "build.rs",
     "build_version.rs",
     "Cargo.toml",
@@ -23,6 +23,7 @@ const BUILD_INPUTS: [&str; 7] = [
     ".cargo",
     "src",
     "resources",
+    "locales",
 ];
 
 fn main() {
@@ -34,10 +35,7 @@ fn main() {
         .ok()
         .filter(|d| !d.trim().is_empty());
 
-    built::write_built_file().expect("Failed to acquire build-time information");
-
-    // Write the version and the release date to `git_built.rs`, next to the file of the `built`
-    // crate.
+    // Write the version and the release date to `git_built.rs`.
     write_git_info(&version, release_date.as_deref().map(str::trim));
 }
 
@@ -73,7 +71,7 @@ fn get_git_version() -> Option<String> {
 /// Run the build script again when the commit or tags change.
 ///
 /// Any `rerun-if-changed` turns off the default check of all package files, so the files used by
-/// this script and `built` are listed too.
+/// this script are listed too.
 fn rerun_if_git_changed() {
     // Changed files, for the dirty flag. Cargo checks all files in a folder.
     for path in BUILD_INPUTS {
@@ -113,6 +111,8 @@ fn rerun_if_git_changed() {
     rerun_if_exists(&common_dir.join("packed-refs"));
     // Changes to tracked files, for the dirty flag.
     rerun_if_exists(&git_dir.join("index"));
+    // The ignore rules decide which files that git does not track count for the dirty flag.
+    rerun_if_exists(Path::new(".gitignore"));
 }
 
 fn rerun_if_exists(path: &Path) {
@@ -122,14 +122,22 @@ fn rerun_if_exists(path: &Path) {
 }
 
 fn is_git_dirty() -> bool {
-    // Check if there are any uncommitted changes in the build inputs. `git diff` compares the
-    // content, so files that were touched but not changed are not dirty. It does not write the
-    // index.
+    // Check if the build inputs have changes that are not committed, or files that git does not
+    // track. `git status` prints one line for each of them, and none for ignored files. It
+    // compares the content, so files that were touched but not changed are not dirty. With
+    // `--no-optional-locks` it does not write the index. `--untracked-files=normal` lists files
+    // that git does not track also when the git configuration turns that off.
     Command::new("git")
-        .args(["--no-optional-locks", "diff", "--quiet", "HEAD", "--"])
+        .args([
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "--untracked-files=normal",
+            "--",
+        ])
         .args(BUILD_INPUTS)
-        .status()
-        .is_ok_and(|s| s.code() == Some(1))
+        .output()
+        .is_ok_and(|o| o.status.success() && !o.stdout.is_empty())
 }
 
 fn write_git_info(version: &str, release_date: Option<&str>) {

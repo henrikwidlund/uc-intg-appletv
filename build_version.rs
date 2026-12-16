@@ -2,10 +2,13 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! Driver version from git. The `driver.json` of an install archive allows a version of at most
-//! 20 characters, and all builds use the same rule. `build.rs` uses this file, and the tests of
-//! the driver include it.
+//! 20 characters, and all builds use the same rule. The lengths here are counted in bytes: a
+//! version tag is ASCII, so each character is one byte. `build.rs` uses this file, and the tests
+//! of the driver include it.
 
-/// Longest version that the `driver.json` of an install archive allows.
+/// Longest version that the `driver.json` of an install archive allows. All lengths are counted
+/// in bytes: a version with only ASCII characters has one byte for each character, and other
+/// versions get a stricter limit.
 pub const MAX_VERSION_LEN: usize = 20;
 
 /// Mark of a build with changes that are not committed.
@@ -27,10 +30,7 @@ const MIN_HASH_LEN: usize = 4;
 pub fn fit_version(describe: &str, dirty: bool) -> Result<String, String> {
     let mark = if dirty { DIRTY_MARK } else { "" };
     let Some((tag, count, hash)) = split_describe(describe) else {
-        let end = describe
-            .char_indices()
-            .nth(MAX_VERSION_LEN - mark.len())
-            .map_or(describe.len(), |(i, _)| i);
+        let end = describe.floor_char_boundary(MAX_VERSION_LEN - mark.len());
         return Ok(format!("{}{mark}", &describe[..end]));
     };
     if count == 0 {
@@ -50,21 +50,21 @@ pub fn fit_version(describe: &str, dirty: bool) -> Result<String, String> {
     if room < MIN_HASH_LEN {
         return Err(format!(
             "tag v{tag} leaves fewer than {MIN_HASH_LEN} hash characters in a version of \
-             {MAX_VERSION_LEN} characters"
+             {MAX_VERSION_LEN} bytes"
         ));
     }
     let hash = &hash[..hash.len().min(room)];
     Ok(format!("{tag}{sep}g{hash}{mark}"))
 }
 
-/// An error when `version` is empty or longer than [`MAX_VERSION_LEN`] characters.
+/// An error when `version` is empty or longer than [`MAX_VERSION_LEN`] bytes.
 pub fn check_length(version: &str) -> Result<(), String> {
     if version.is_empty() {
         return Err("the version is empty".to_owned());
     }
-    if version.chars().count() > MAX_VERSION_LEN {
+    if version.len() > MAX_VERSION_LEN {
         return Err(format!(
-            "version {version} is longer than {MAX_VERSION_LEN} characters"
+            "version {version} is longer than {MAX_VERSION_LEN} bytes"
         ));
     }
     Ok(())
@@ -132,15 +132,22 @@ mod tests {
         let long = "7e804a1c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a";
         assert_eq!(fit_version(long, false).unwrap(), "7e804a1c9d0e1f2a3b4c");
         assert_eq!(fit_version(long, true).unwrap(), "7e804a1c9d0e1f2a3b+d");
+        // Bytes count: the cut is at the last full character that fits.
+        let wide = "é".repeat(11);
+        assert_eq!(fit_version(&wide, false).unwrap(), "é".repeat(10));
+        assert_eq!(
+            fit_version(&wide, true).unwrap(),
+            format!("{}+d", "é".repeat(9))
+        );
     }
 
     #[test]
-    fn check_length_refuses_an_empty_version_and_more_than_20_characters() {
+    fn check_length_refuses_an_empty_version_and_more_than_20_bytes() {
         assert!(check_length("0.0.4-pre04g7e804a1c").is_ok());
         assert!(check_length("0.0.4-pre04g7e804a1c9").is_err());
         assert!(check_length("").is_err());
-        // Characters count, not bytes.
-        assert!(check_length("0.0.4-préé04g7e804a1").is_ok());
+        // Bytes count, not characters: 20 characters in 22 bytes.
+        assert!(check_length("0.0.4-préé04g7e804a1").is_err());
     }
 
     #[test]
@@ -162,11 +169,11 @@ mod tests {
         assert!(fit_version("0.0.4-pre04-abcdefghi-0-g7e804a1", false).is_err());
     }
 
-    /// Each version fits in 20 characters, and a commit after a tag gives an error exactly when
+    /// Each version fits in 20 bytes, and a commit after a tag gives an error exactly when
     /// fewer than 4 hash characters fit. The mark is there exactly when it fits, and the hash
     /// takes all room that is left. Tags with and without `-` take both separators.
     #[test]
-    fn every_fitted_version_has_at_most_20_characters() {
+    fn every_fitted_version_has_at_most_20_bytes() {
         const HASH: &str = "0123456789abcdef";
         for tag_len in 1..=MAX_VERSION_LEN + 1 {
             for tag in ["1".repeat(tag_len), format!("1-{}", "1".repeat(tag_len))] {

@@ -418,7 +418,8 @@ It stops when the version is longer than 15 characters (pre-release) or 14 chara
 that dev builds after the tag fit in 20 characters.
 
 The `driver.json` of an install archive allows a version of at most 20 characters, and all builds
-use this rule. A commit after a tag gets `<tag>g<hash>` after a pre-release tag (for example
+use this rule. `build.rs` counts bytes: a version tag is ASCII, so each character is one byte. A
+commit after a tag gets `<tag>g<hash>` after a pre-release tag (for example
 `0.0.4-pre02g515633c`), or `<tag>-g<hash>` after a stable tag (for example `0.0.4-g515633c`).
 The hash is cut to fit. The build fails when fewer than 4 hash characters fit.
 A tagged commit gets the tag. When `git describe` finds no version tag, the version is the commit
@@ -427,12 +428,12 @@ hash; `build.rs` cuts it to fit.
 The version is `UC_VERSION` when it is set, without a leading `v`. The Docker workflow sets it to
 the image version, and the build of the Remote package sets it on each run with the rule above.
 Without `UC_VERSION`, `build.rs` makes the version from `git describe` with the same rule. A build
-with changes to the build inputs (`src`, `resources`, `.cargo`, the Cargo files and the build
-scripts) that are not committed gets `+d` at the end. After a tag, the mark takes the room of hash
+gets `+d` at the end when the build inputs (`src`, `resources`, `locales`, `.cargo`, the Cargo
+files and the build scripts) have changes that are not committed, or files that git does not
+track. Files that git ignores do not count. After a tag, the mark takes the room of hash
 characters and is left out when fewer than 4 hash characters would be left. On a tagged commit, it
-is left out when the version would be longer than 20 characters. A build without git data has the
-version `<Cargo.toml version>-non-git`. A version that is longer than 20 characters stops the
-build.
+is left out when the version would be longer than 20 bytes. A build without git data has the
+version `<Cargo.toml version>-non-git`. A version that is longer than 20 bytes stops the build.
 
 `UC_RELEASE_DATE` (`YYYY-MM-DD`) sets the release date. The release and Docker workflows set it to
 the build date. Without it, the date of `resources/driver.json` is used. The driver does not start

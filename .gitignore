@@ -13,3 +13,5 @@ UCR3_logs*
 # Files with pairing keys are ignored in every folder.
 config.json*
 remote-sim-credentials
+# Finder files would set the dirty mark of the version.
+.DS_Store

@@ -52,7 +52,7 @@ async fn run() -> io::Result<()> {
     let loaded = config_store::load_settings(&settings.config_home).await;
     let driver_settings = loaded.as_ref().copied().unwrap_or_default();
     logging::init(driver_settings.debug_log);
-    info!("Starting {} {APP_VERSION}", built_info::PKG_NAME);
+    info!("Starting {} {APP_VERSION}", env!("CARGO_PKG_NAME"));
     if let Err(e) = &loaded {
         error!("{e}. Using the default settings");
     }

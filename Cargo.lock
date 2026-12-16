@@ -85,12 +85,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "built"
-version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6192709ebc97997197804bcbb092ef897b5a6a2f33e2c77779f694dbe90fec1e"
-
-[[package]]
 name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2418,7 +2412,6 @@ name = "uc-intg-appletv"
 version = "0.1.0"
 dependencies = [
  "allocation-counter",
- "built",
  "bytes",
  "futures",
  "hostname",
