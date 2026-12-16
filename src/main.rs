@@ -30,7 +30,7 @@ use crate::config_store::FileStore;
 use crate::configuration::Settings;
 use crate::device::DeviceContext;
 use crate::driver::manager::{self, Manager};
-use crate::setup::{AppleTvFlow, Ratv};
+use crate::setup::Ratv;
 use log::{error, info, warn};
 use startup::{APP_VERSION, built_info};
 use std::io;
@@ -81,7 +81,7 @@ async fn run() -> io::Result<()> {
     let network = Ratv {
         client_name: settings.client_name.clone(),
     };
-    let flow = AppleTvFlow::new(host, network, devices.clone())
+    let flow = setup::apple_tv_flow(host, network, devices.clone())
         .inspect_err(|e| error!("Cannot read the setup texts: {e}"))
         .map_err(io::Error::other)?;
     let integration = Integration::builder(metadata)

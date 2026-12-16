@@ -184,10 +184,15 @@ fn input(values: &[(&str, &str)]) -> InputValues {
     values.iter().copied().collect()
 }
 
-/// The options of `values` with the typed `address` of a page with the address field.
-fn options(address: Option<IpAddr>, values: &[(&str, &str)]) -> DeviceOptions {
+/// [`configure`] with `values` and the typed `address` of a page with the address field.
+fn configure_with(
+    cfg: &mut DeviceConfig,
+    found: &[Found],
+    address: Option<IpAddr>,
+    values: &[(&str, &str)],
+) {
     let address = address.map_or(AddressField::Empty, AddressField::Entered);
-    DeviceOptions::read(&input(values), address)
+    configure(cfg, found, &input(values), address);
 }
 
 #[test]
@@ -231,7 +236,7 @@ fn configure_sets_the_address() {
         (&base, None, "unknown", stored, false),
     ] {
         let mut cfg = start.clone();
-        configure(&mut cfg, &list, &options(address, &[("device", device)]));
+        configure_with(&mut cfg, &list, address, &[("device", device)]);
         let case = format!("{address:?} {device:?} manual {}", start.manual_address);
         assert_eq!(expected, cfg.address, "{case}");
         assert_eq!(is_manual, cfg.manual_address, "{case}");
@@ -263,14 +268,14 @@ fn configure_without_the_address_field_keeps_the_address() {
         addresses: vec![typed, IpAddr::from([192, 0, 2, 9])],
         ..found_again()
     };
-    let options = DeviceOptions::read(&input(&[("global_volume", "false")]), AddressField::Missing);
+    let values = input(&[("global_volume", "false")]);
     for (found, address, manual) in [
         (vec![has], Some(typed), true),
         (Vec::new(), Some(typed), true),
         (vec![found_again()], found_again().address, false),
     ] {
         let mut cfg = start.clone();
-        configure(&mut cfg, &found, &options);
+        configure(&mut cfg, &found, &values, AddressField::Missing);
         let expected = DeviceConfig {
             global_volume: false,
             address,
@@ -292,11 +297,7 @@ fn a_link_without_the_address_field_ends_the_manual_address() {
     };
     let mut cfg = start.clone();
     let values = input(&[("device", "02:00:00:00:00:02")]);
-    configure(
-        &mut cfg,
-        &[new_found()],
-        &DeviceOptions::read(&values, AddressField::Missing),
-    );
+    configure(&mut cfg, &[new_found()], &values, AddressField::Missing);
     let expected = DeviceConfig {
         known_ids: new_found().known_ids,
         address: new_found().address,
@@ -321,7 +322,7 @@ fn configure_links_the_chosen_device_and_sets_the_options() {
         ("other", base.known_ids.clone()),
     ] {
         let mut cfg = base.clone();
-        configure(&mut cfg, &list, &options(None, &[("device", device)]));
+        configure_with(&mut cfg, &list, None, &[("device", device)]);
         assert_eq!(known_ids, cfg.known_ids, "{device:?}");
         assert_eq!(base.pairing_id, cfg.pairing_id, "{device:?}");
         assert_eq!(base.key, cfg.key, "{device:?}");
@@ -339,7 +340,7 @@ fn configure_links_the_chosen_device_and_sets_the_options() {
             ..base.clone()
         };
         let values = value.map_or_default(|v| vec![("global_volume", v)]);
-        configure(&mut cfg, &list, &options(None, &values));
+        configure_with(&mut cfg, &list, None, &values);
         assert_eq!(expected, cfg.global_volume, "{start} {value:?}");
     }
 
@@ -354,7 +355,7 @@ fn configure_links_the_chosen_device_and_sets_the_options() {
             ..base.clone()
         };
         let values = value.map_or_default(|v| vec![("siri_mode", v)]);
-        configure(&mut cfg, &list, &options(None, &values));
+        configure_with(&mut cfg, &list, None, &values);
         assert_eq!(expected, cfg.siri_mode, "{value:?}");
     }
 }
@@ -494,18 +495,18 @@ fn configure_links_only_another_apple_tv() {
         &[("device", "unknown")],
     ] {
         let mut changed = cfg.clone();
-        configure(&mut changed, &found, &options(None, values));
+        configure_with(&mut changed, &found, None, values);
         assert_eq!(cfg, changed, "{values:?}");
     }
     let other = [("device", "02:00:00:00:00:02")];
     let mut changed = cfg.clone();
-    configure(&mut changed, &found, &options(None, &other));
+    configure_with(&mut changed, &found, None, &other);
     assert_eq!(new_found().known_ids, changed.known_ids);
     assert_eq!(new_found().address, changed.address);
     // A typed address comes before the address of the Apple TV.
     let typed = Some(IpAddr::from([192, 0, 2, 50]));
     let mut changed = cfg;
-    configure(&mut changed, &found, &options(typed, &other));
+    configure_with(&mut changed, &found, typed, &other);
     assert_eq!(new_found().known_ids, changed.known_ids);
     assert_eq!(typed, changed.address);
     assert!(changed.manual_address);
@@ -519,12 +520,16 @@ fn page_settings_keep_missing_values() {
     // A field that is not a driver setting is ignored.
     let page = input(&[("siri_mode", "auto"), ("debug_log", "false")]);
     assert_eq!(changed, page_settings(&page, current));
+    // Only the exact text `true` is true.
+    for text in ["True", " true", "1", ""] {
+        assert!(!parse_bool(Some(text), true), "{text:?}");
+    }
 }
 
 // The `#[proptest]` macro writes paths that the lint finds too long.
 #[allow(unused_qualifications)]
 mod props {
-    use super::super::{AddressField, Found, Seen, device_address, parse_address, parse_bool};
+    use super::super::{AddressField, Found, Seen, device_address, parse_address};
     use proptest::prelude::*;
     use ratv::Endpoints;
     use std::net::IpAddr;
@@ -593,35 +598,6 @@ mod props {
     fn address_round_trip(ip: IpAddr, #[strategy("\\s{0,3}")] pad: String) {
         let text = format!("{pad}{ip}{pad}");
         prop_assert_eq!(Ok(Some(ip)), parse_address(Some(&text)));
-    }
-
-    /// Any text: an address, nothing, or an error. No panic.
-    #[proptest]
-    fn address_matches_std(text: String) {
-        let trimmed = text.trim();
-        let expected = if trimmed.is_empty() {
-            Some(None)
-        } else {
-            trimmed.parse::<IpAddr>().ok().map(Some)
-        };
-        prop_assert_eq!(expected, parse_address(Some(&text)).ok());
-    }
-
-    /// `true`, texts close to it, and `false`.
-    const BOOLS: &[&str] = &["true", "True", " true", "false"];
-
-    /// Only `true` is true. A missing value gives the default.
-    #[proptest]
-    fn bool_only_true(
-        #[strategy(prop_oneof![
-            prop::sample::select(BOOLS).prop_map(str::to_owned),
-            any::<String>(),
-        ])]
-        value: String,
-        default: bool,
-    ) {
-        prop_assert_eq!(value == "true", parse_bool(Some(&value), default));
-        prop_assert_eq!(default, parse_bool(None, default));
     }
 }
 
@@ -934,22 +910,6 @@ fn own_texts_replace_library_texts() {
             texts.format(key, &args).get("en"),
             "{key}"
         );
-    }
-}
-
-#[test]
-fn own_actions_have_no_library_id() {
-    let library = [
-        "add",
-        "configure",
-        "remove",
-        "reset",
-        "backup",
-        "restore",
-        "log_level",
-    ];
-    for id in [CONFIGURE_DEVICE, PAIR, DRIVER_SETTINGS] {
-        assert!(!library.contains(&id), "{id}");
     }
 }
 

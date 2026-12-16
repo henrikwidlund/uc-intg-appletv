@@ -5,13 +5,14 @@
 //! The setup of the driver on the standard setup flow of `ucr-integration`: discovery, pairing,
 //! the options of the Apple TVs and the driver settings.
 //!
-//! The library flow ([`DeviceSetupFlow`]) shows the menu, the advanced setup page, the address
-//! page, the "No device found" and "No new device found" pages, the choice of the found Apple
-//! TVs, the choice of a configured device and the backup and restore pages, and stores the
-//! devices in the [`DeviceStore`]. [`AppleTvSetup`] finds and pairs Apple TVs through a
-//! [`Network`], shows the options of a new Apple TV after the pairing, and runs the own actions
-//! of the menu. It changes the driver settings through a [`ManagerHost`]. The library runs one
-//! setup at a time and ends a setup that takes longer than `UC_SETUP_TIMEOUT`, if it is set.
+//! The library flow ([`DeviceSetupFlow`], built by [`apple_tv_flow`]) shows the menu, the
+//! advanced setup page, the address page, the "No device found" and "No new device found" pages,
+//! the choice of the found Apple TVs, the choice of a configured device and the backup and
+//! restore pages, and stores the devices in the [`DeviceStore`]. [`AppleTvSetup`] finds and pairs
+//! Apple TVs through a [`Network`], shows the options of a new Apple TV after the pairing, and
+//! runs the own actions of the menu. It changes the driver settings through a [`ManagerHost`].
+//! The library runs one setup at a time and ends a setup that takes longer than
+//! `UC_SETUP_TIMEOUT`, if it is set.
 
 mod pages;
 
@@ -28,7 +29,7 @@ use ucr_integration::config::DeviceStore;
 use ucr_integration::i18n::{Catalog, CatalogError};
 use ucr_integration::setup::{
     Candidate, Confirmation, DeviceSetup, DeviceSetupFlow, Form, InputValues, MenuAction, Search,
-    SettingsContext, SetupContext, SetupError, SetupErrorKind, SetupFlow, SetupUi,
+    SettingsContext, SetupError, SetupErrorKind, SetupUi,
 };
 
 /// The texts of the driver for the library pages, in English.
@@ -216,32 +217,6 @@ fn device_address(
     }
 }
 
-/// The values of the options page of a configured device.
-#[derive(Debug)]
-pub struct DeviceOptions {
-    /// Id of the chosen Apple TV on the network. The device's own Apple TV, empty, missing (the
-    /// page had no list) or unknown: keep the identifiers.
-    pub(crate) device: String,
-    /// The address field.
-    pub(crate) address: AddressField,
-    /// `None`: keep the volume option.
-    pub(crate) global_volume: Option<bool>,
-    /// `None`: keep the Siri mode.
-    pub(crate) siri_mode: Option<SiriMode>,
-}
-
-impl DeviceOptions {
-    /// `address`: the parsed address field.
-    fn read(values: &InputValues, address: AddressField) -> Self {
-        Self {
-            device: values.get("device").unwrap_or_default().to_owned(),
-            address,
-            global_volume: values.get("global_volume").map(|v| v == "true"),
-            siri_mode: read_siri_mode(values),
-        }
-    }
-}
-
 /// The address field of the device page or the options page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AddressField {
@@ -263,21 +238,29 @@ impl AddressField {
     }
 }
 
-/// Apply the options page to the configuration of a device, and log a new link. The Apple TV of
-/// the device itself keeps the stored identifiers; only another Apple TV gives its identifiers.
-/// See [`device_address`] for the address.
-fn configure(cfg: &mut DeviceConfig, found: &[Found], options: &DeviceOptions) {
-    if let Some(on) = options.global_volume {
-        cfg.global_volume = on;
-    }
-    if let Some(mode) = options.siri_mode {
+/// Apply the volume option and the Siri mode of a page to the configuration of a device. A
+/// missing field keeps its value, and so does a Siri mode that is not known.
+fn apply_options(cfg: &mut DeviceConfig, values: &InputValues) {
+    cfg.global_volume = parse_bool(values.get("global_volume"), cfg.global_volume);
+    if let Some(mode) = values.get("siri_mode").and_then(|id| id.parse().ok()) {
         cfg.siri_mode = mode;
     }
+}
+
+/// Apply the options page to the configuration of a device, and log a new link. `address` is
+/// the parsed address field: see [`device_address`] for the address.
+///
+/// The field `device` is the id of the chosen Apple TV on the network. The Apple TV of the
+/// device itself keeps the stored identifiers; only another Apple TV gives its identifiers. An
+/// empty, missing (the page had no list) or unknown id keeps them too.
+fn configure(cfg: &mut DeviceConfig, found: &[Found], values: &InputValues, address: AddressField) {
+    apply_options(cfg, values);
+    let device = values.get("device").unwrap_or_default();
     // The identifiers can all change, for example after a tvOS update. Link to another chosen
     // Apple TV.
     let linked = found
         .iter()
-        .find(|f| f.id == options.device && !cfg.matches_any(f.ids()));
+        .find(|f| f.id == device && !cfg.matches_any(f.ids()));
     let seen = linked.map_or_else(
         || {
             found
@@ -288,7 +271,7 @@ fn configure(cfg: &mut DeviceConfig, found: &[Found], options: &DeviceOptions) {
         Seen::Other,
     );
     (cfg.address, cfg.manual_address) =
-        device_address(cfg.address, cfg.manual_address, options.address, seen);
+        device_address(cfg.address, cfg.manual_address, address, seen);
     if let Some(f) = linked {
         info!("[{}] linked to {} ({:?})", cfg.name, f.name, f.known_ids);
         cfg.known_ids.clone_from(&f.known_ids);
@@ -339,13 +322,12 @@ fn matching_config<'a>(
 
 /// The configuration of a new pairing, with the identifiers and credentials of `found`, and the
 /// address of [`device_address`] with the address `field` of the path. `existing`, the
-/// configuration of the same device, keeps its key, pairing id, name and Siri mode. The callers
-/// keep its volume option.
+/// configuration of the same device, keeps its key, pairing id, name, volume option and Siri
+/// mode. A new device has the volume option on.
 fn paired_config(
     existing: Option<DeviceConfig>,
     credentials: Credentials,
     found: Found,
-    global_volume: bool,
     field: AddressField,
 ) -> DeviceConfig {
     let (address, manual_address) = match &existing {
@@ -358,7 +340,6 @@ fn paired_config(
             cfg.known_ids = found.known_ids;
             cfg.address = address;
             cfg.manual_address = manual_address;
-            cfg.global_volume = global_volume;
             cfg
         }
         None => DeviceConfig {
@@ -369,21 +350,18 @@ fn paired_config(
             address,
             manual_address,
             credentials,
-            global_volume,
+            global_volume: true,
             siri_mode: SiriMode::default(),
         },
     }
 }
 
-/// The values of the device page. A missing field keeps its value.
+/// The values of the device page. A missing field keeps its value, see [`apply_options`].
 fn device_page(mut cfg: DeviceConfig, input: &InputValues) -> Result<DeviceConfig, SetupError> {
     let field = AddressField::parse(input.get("address")).map_err(invalid_input)?;
     (cfg.address, cfg.manual_address) =
         device_address(cfg.address, cfg.manual_address, field, Seen::Unknown);
-    cfg.global_volume = parse_bool(input.get("global_volume"), cfg.global_volume);
-    if let Some(mode) = read_siri_mode(input) {
-        cfg.siri_mode = mode;
-    }
+    apply_options(&mut cfg, input);
     Ok(cfg)
 }
 
@@ -398,42 +376,24 @@ fn checked(cfg: DeviceConfig) -> Result<DeviceConfig, SetupError> {
     }
 }
 
-/// The setup flow of the driver: the library flow with [`AppleTvSetup`].
-pub struct AppleTvFlow<N: Network = Ratv> {
-    flow: DeviceSetupFlow<AppleTvSetup<N>>,
-}
-
-impl<N: Network> AppleTvFlow<N> {
-    /// The setup flow of the driver, with its texts.
-    ///
-    /// # Errors
-    ///
-    /// The texts of the driver cannot be read.
-    pub fn new(
-        host: ManagerHost,
-        network: N,
-        store: DeviceStore<DeviceConfig>,
-    ) -> Result<Self, CatalogError> {
-        let texts = Catalog::builder().language("en_US", TEXTS).build()?;
-        let setup = AppleTvSetup {
-            host,
-            network,
-            store: store.clone(),
-        };
-        Ok(Self {
-            flow: DeviceSetupFlow::new(setup, store).with_texts(&texts),
-        })
-    }
-}
-
-impl<N: Network> SetupFlow for AppleTvFlow<N> {
-    async fn run(&self, ctx: SetupContext) -> Result<(), SetupError> {
-        self.flow.run(ctx).await
-    }
-
-    fn intro_fields(&self) -> &'static [&'static str] {
-        self.flow.intro_fields()
-    }
+/// The setup flow of the driver: the library flow with [`AppleTvSetup`] and the texts of the
+/// driver.
+///
+/// # Errors
+///
+/// The texts of the driver cannot be read.
+pub fn apple_tv_flow<N: Network>(
+    host: ManagerHost,
+    network: N,
+    store: DeviceStore<DeviceConfig>,
+) -> Result<DeviceSetupFlow<AppleTvSetup<N>>, CatalogError> {
+    let texts = Catalog::builder().language("en_US", TEXTS).build()?;
+    let setup = AppleTvSetup {
+        host,
+        network,
+        store: store.clone(),
+    };
+    Ok(DeviceSetupFlow::new(setup, store).with_texts(&texts))
 }
 
 /// The settings of the driver settings page. A missing value keeps the setting.
@@ -441,11 +401,6 @@ fn page_settings(values: &InputValues, current: DriverSettings) -> DriverSetting
     DriverSettings {
         debug_log: parse_bool(values.get("debug_log"), current.debug_log),
     }
-}
-
-/// The Siri mode of a page. `None` for a missing or unknown value.
-fn read_siri_mode(values: &InputValues) -> Option<SiriMode> {
-    values.get("siri_mode").and_then(|id| id.parse().ok())
 }
 
 /// Read the optional IP address of a setup page. The error text does not contain the input.
@@ -482,6 +437,24 @@ fn pin_error(pin: &str) -> Option<&'static str> {
 /// Only `true` is true. A missing value gives `default`.
 fn parse_bool(value: Option<&str>, default: bool) -> bool {
     value.map_or(default, |v| v == "true")
+}
+
+/// The value that `read` gets from the answers of the shown page. While `read` gives an error
+/// text, the page is shown again with it. Returns the value and the answers it comes from.
+async fn ask_until_valid<T>(
+    ui: &mut SetupUi,
+    mut values: InputValues,
+    read: impl Fn(&InputValues) -> Result<T, &'static str>,
+) -> Result<(T, InputValues), SetupError> {
+    loop {
+        match read(&values) {
+            Ok(value) => return Ok((value, values)),
+            Err(message) => {
+                info!("invalid setup input: {message}");
+                values = ui.ask_again(message).await?;
+            }
+        }
+    }
 }
 
 /// Log span of the network work of the setup. Debug level: it costs very little while debug
@@ -540,17 +513,12 @@ impl<N: Network> AppleTvSetup<N> {
             .instrument(setup_span())
             .await
             .map_err(|e| pairing_failed(&e))?;
-        let mut values = ui.ask(pages::pin(&found.name)).await?;
-        let pin = loop {
+        let values = ui.ask(pages::pin(&found.name)).await?;
+        let (pin, _) = ask_until_valid(ui, values, |values| {
             let pin = values.get("pin").map_or("", str::trim);
-            match pin_error(pin) {
-                None => break pin.to_owned(),
-                Some(message) => {
-                    info!("invalid setup input: {message}");
-                    values = ui.ask_again(message).await?;
-                }
-            }
-        };
+            pin_error(pin).map_or_else(|| Ok(pin.to_owned()), Err)
+        })
+        .await?;
         let credentials = self
             .network
             .finish(prompt, &pin)
@@ -574,16 +542,12 @@ impl<N: Network> AppleTvSetup<N> {
             .await
             .map_err(|e| discovery_failed(&e))?
             .ok_or(SetupErrorKind::NotFound)?;
-        // Keep the id from the first pairing.
-        found.id.clone_from(&cfg.pairing_id);
         found.name.clone_from(&cfg.name);
         let credentials = self.pair_with(ui, &found).await?;
-        let global_volume = cfg.global_volume;
         checked(paired_config(
             Some(cfg),
             credentials,
             found,
-            global_volume,
             AddressField::Missing,
         ))
     }
@@ -607,18 +571,12 @@ impl<N: Network> AppleTvSetup<N> {
         found.retain(|f| {
             cfg.matches_any(f.ids()) || !devices.iter().any(|c| c.matches_any(f.ids()))
         });
-        let mut values = ui.ask(pages::configure(&cfg, &found, ui.expert())).await?;
-        let address = loop {
-            match AddressField::parse(values.get("address")) {
-                Ok(address) => break address,
-                Err(message) => {
-                    info!("invalid setup input: {message}");
-                    values = ui.ask_again(message).await?;
-                }
-            }
-        };
-        let options = DeviceOptions::read(&values, address);
-        configure(&mut cfg, &found, &options);
+        let values = ui.ask(pages::configure(&cfg, &found, ui.expert())).await?;
+        let (address, values) = ask_until_valid(ui, values, |values| {
+            AddressField::parse(values.get("address"))
+        })
+        .await?;
+        configure(&mut cfg, &found, &values, address);
         checked(cfg)
     }
 
@@ -675,16 +633,9 @@ impl<N: Network> DeviceSetup for AppleTvSetup<N> {
         let credentials = self.pair_with(ui, &found).await?;
         // The device can have changed while the PIN page was shown.
         let existing = self.store.get(&key);
-        let global_volume = existing.as_ref().is_none_or(|c| c.global_volume);
         // The address page is the address field of this path.
         let field = typed.map_or(AddressField::Missing, AddressField::Entered);
-        checked(paired_config(
-            existing,
-            credentials,
-            found,
-            global_volume,
-            field,
-        ))
+        checked(paired_config(existing, credentials, found, field))
     }
 
     /// The options of a new Apple TV, after the pairing. A configured device has none: the own

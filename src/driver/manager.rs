@@ -662,7 +662,7 @@ pub(crate) mod tests {
     use crate::entities::voice::VOICE_SAMPLE_RATE;
     use crate::entities::{Change, entity_name};
     use crate::errors::ServiceError;
-    use crate::setup::{AppleTvFlow, Network, Ratv};
+    use crate::setup::{Network, Ratv, apple_tv_flow};
     use crate::test_support::{TestDriver, WAIT_LIMIT, until, until_async, until_with};
     use serde_json::{Value, json};
     use std::cell::RefCell;
@@ -839,7 +839,7 @@ pub(crate) mod tests {
                 artwork: ArtworkStore::new(dir.join("artwork")),
             });
             let (host, requests) = host(DriverSettings::default());
-            let flow = AppleTvFlow::new(host.clone(), network, store.clone()).expect("texts");
+            let flow = apple_tv_flow(host.clone(), network, store.clone()).expect("texts");
             let driver = TestDriver::start_with(|builder| builder.setup(flow)).await;
             let manager = Manager::new(driver.handle().clone(), ctx, store.clone(), start)
                 .await
