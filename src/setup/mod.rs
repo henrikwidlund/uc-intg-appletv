@@ -278,21 +278,33 @@ fn configure(cfg: &mut DeviceConfig, found: &[Found], values: &InputValues, addr
     }
 }
 
-/// The device to store after an own action: `edited`, with the values that the running driver
-/// found on the network and stored meanwhile, where the action did not change them. The actions
-/// never change the name. A new pairing gives new identifiers and an address. Without one, the
-/// identifiers of `edited` stay only when they belong to another Apple TV (a new link). The
-/// address of `edited` (see [`device_address`]) stays with a new link, and when the device has
-/// a manual address before or after the action: the running driver never changes the manual
-/// address. Without a manual address, the address of the running driver wins.
-fn merged(stored: &DeviceConfig, mut edited: DeviceConfig) -> DeviceConfig {
+/// The device to store in place of the stored device with its id, after a pairing, the device
+/// page or an own action: `edited`, with the values that the running driver found on the
+/// network and stored meanwhile, where the setup did not change them. `before` is the device
+/// when the setup took its copy, `stored` the device as it is stored now.
+///
+/// The setup never changes the name: it comes from `stored`. A new pairing (other credentials
+/// than `before`) or a new link (other identifiers than `before`) gives the identifiers and the
+/// address of `edited`. Without one, the identifiers of `stored` stay. The address of `edited`
+/// (see [`device_address`]) also stays when the device has a manual address in `stored` or in
+/// `edited`: the running driver never changes the manual address. Otherwise the address of
+/// `stored`, from the running driver, wins. Without `before`, the device was stored only after
+/// the setup took its copy: `edited` comes from a pairing. A device with another pairing id is
+/// stored as `edited`. A restore does not merge.
+fn merged(
+    before: Option<&DeviceConfig>,
+    stored: &DeviceConfig,
+    mut edited: DeviceConfig,
+) -> DeviceConfig {
     if stored.pairing_id != edited.pairing_id {
         return edited;
     }
     edited.name.clone_from(&stored.name);
-    let paired = edited.credentials != stored.credentials;
-    let linked = !edited.known_ids.is_empty()
-        && !stored.matches_any(edited.known_ids.iter().map(String::as_str));
+    let Some(before) = before else {
+        return edited;
+    };
+    let paired = edited.credentials != before.credentials;
+    let linked = edited.known_ids != before.known_ids;
     if !paired && !linked {
         edited.known_ids.clone_from(&stored.known_ids);
         if !edited.manual_address && !stored.manual_address {
@@ -493,7 +505,7 @@ fn discovery_failed(e: &ratv::Error) -> SetupError {
 /// The Apple TV part of the setup flow. See the module documentation.
 ///
 /// The running driver can store values that it found on the network while a page is shown:
-/// [`DeviceSetup::merge`] keeps them for the device of an own action.
+/// [`DeviceSetup::merge`] keeps them for a device that is stored already.
 pub struct AppleTvSetup<N = Ratv> {
     host: ManagerHost,
     network: N,
@@ -681,8 +693,13 @@ impl<N: Network> DeviceSetup for AppleTvSetup<N> {
     }
 
     /// See [`merged`].
-    fn merge(&self, stored: &DeviceConfig, edited: DeviceConfig) -> DeviceConfig {
-        merged(stored, edited)
+    fn merge(
+        &self,
+        before: Option<&DeviceConfig>,
+        stored: &DeviceConfig,
+        edited: DeviceConfig,
+    ) -> DeviceConfig {
+        merged(before, stored, edited)
     }
 }
 

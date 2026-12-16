@@ -315,7 +315,7 @@ async fn start_setup(ctx: &mut Ctx, reconfigure: bool) -> Result<Value, Fail> {
 
 /// Start a setup with _Advanced setup_ ticked on the first page.
 async fn start_advanced_setup(ctx: &mut Ctx, reconfigure: bool) -> Result<Value, Fail> {
-    start_setup_with(ctx, reconfigure, json!({ "expert": "true" })).await
+    start_setup_with(ctx, reconfigure, json!({ "uc.expert": "true" })).await
 }
 
 /// Start a setup with the values of the first page.
@@ -335,16 +335,16 @@ async fn start_setup_with(ctx: &mut Ctx, reconfigure: bool, data: Value) -> Resu
 async fn menu_action(ctx: &mut Ctx, action: &str, wait: u64) -> Result<Value, Fail> {
     let menu = start_advanced_setup(ctx, true).await?;
     ensure!(
-        field_ids(&menu).contains(&"action".to_owned()),
+        field_ids(&menu).contains(&"uc.action".to_owned()),
         "configuration mode page: {menu}"
     );
-    ctx.client.answer(json!({ "action": action })).await?;
+    ctx.client.answer(json!({ "uc.action": action })).await?;
     let page = ctx.client.next_page(wait).await?;
     let ids = field_ids(&page);
     // The device page has only the device choice.
-    if ids == ["device"] {
+    if ids == ["uc.device"] {
         let key = ctx.key.clone();
-        ctx.client.answer(json!({ "device": key })).await?;
+        ctx.client.answer(json!({ "uc.device": key })).await?;
         return ctx.client.next_page(wait).await;
     }
     Ok(page)
@@ -380,10 +380,10 @@ async fn abort_open_setup(ctx: &mut Ctx) -> Result<(), Fail> {
 async fn advanced_mode(ctx: &mut Ctx, mode: &str) -> Result<Value, Fail> {
     let page = start_advanced_setup(ctx, false).await?;
     ensure!(
-        field_ids(&page).contains(&"mode".to_owned()),
+        field_ids(&page).contains(&"uc.mode".to_owned()),
         "advanced setup page: {page}"
     );
-    ctx.client.answer(json!({ "mode": mode })).await?;
+    ctx.client.answer(json!({ "uc.mode": mode })).await?;
     ctx.client.next_page(10).await
 }
 
@@ -391,7 +391,7 @@ async fn advanced_mode(ctx: &mut Ctx, mode: &str) -> Result<Value, Fail> {
 async fn start_address_page(ctx: &mut Ctx) -> Result<(), Fail> {
     let page = advanced_mode(ctx, "address").await?;
     ensure!(
-        field_ids(&page).contains(&"address".to_owned()),
+        field_ids(&page).contains(&"uc.address".to_owned()),
         "address page: {page}"
     );
     Ok(())
@@ -401,11 +401,11 @@ async fn start_address_page(ctx: &mut Ctx) -> Result<(), Fail> {
 pub async fn setup_input(ctx: &mut Ctx) -> Check {
     start_address_page(ctx).await?;
     ctx.client
-        .answer(json!({ "address": "not an address" }))
+        .answer(json!({ "uc.address": "not an address" }))
         .await?;
     let again = ctx.client.next_page(10).await?;
     ensure!(
-        field_ids(&again).contains(&"address".to_owned()),
+        field_ids(&again).contains(&"uc.address".to_owned()),
         "no address page after a bad address: {again}"
     );
     abort_open_setup(ctx).await?;
@@ -418,17 +418,17 @@ pub async fn pair_driver(ctx: &mut Ctx) -> Check {
     let mut page = if let Some(address) = ctx.opt.address {
         start_address_page(ctx).await?;
         ctx.client
-            .answer(json!({ "address": address.to_string() }))
+            .answer(json!({ "uc.address": address.to_string() }))
             .await?;
         ctx.client.next_page(30).await?
     } else {
         start_setup(ctx, false).await?
     };
-    if field_ids(&page).contains(&"choice".to_owned()) {
-        let choice = field_value(&page, "choice")
+    if field_ids(&page).contains(&"uc.choice".to_owned()) {
+        let choice = field_value(&page, "uc.choice")
             .filter(|c| !c.is_empty())
             .ok_or_else(|| Fail::new(format!("no device to choose: {page}")))?;
-        ctx.client.answer(json!({ "choice": choice })).await?;
+        ctx.client.answer(json!({ "uc.choice": choice })).await?;
         page = ctx.client.next_page(30).await?;
     }
     ensure!(
@@ -878,19 +878,19 @@ pub async fn setup_restore(ctx: &mut Ctx) -> Check {
     let backup = backup_text(ctx)?;
     let page = advanced_mode(ctx, "restore").await?;
     ensure!(
-        field_ids(&page).contains(&"config".to_owned()),
+        field_ids(&page).contains(&"uc.config".to_owned()),
         "restore page: {page}"
     );
     // A wrong text keeps the page.
     ctx.client
-        .answer(json!({ "config": "not a backup" }))
+        .answer(json!({ "uc.config": "not a backup" }))
         .await?;
     let again = ctx.client.next_page(10).await?;
     ensure!(
-        field_ids(&again).contains(&"config".to_owned()),
+        field_ids(&again).contains(&"uc.config".to_owned()),
         "no restore page after a wrong text: {again}"
     );
-    ctx.client.answer(json!({ "config": backup })).await?;
+    ctx.client.answer(json!({ "uc.config": backup })).await?;
     ctx.client.setup_done(20).await?;
     save_debug_log(ctx, DebugLog::On).await?;
     Ok("restored the pairing of the configuration file".into())
@@ -5940,7 +5940,7 @@ pub async fn backup_restore(ctx: &mut Ctx) -> Check {
     let key = ctx.key.clone();
     let ids = entity_ids(ctx).await?;
     let page = menu_action(ctx, "backup", 10).await?;
-    let backup = field_value(&page, "config")
+    let backup = field_value(&page, "uc.config")
         .filter(|b| !b.is_empty())
         .ok_or_else(|| Fail::new("no backup text"))?;
     let parsed: Value =
@@ -5950,23 +5950,23 @@ pub async fn backup_restore(ctx: &mut Ctx) -> Check {
         "backup has another device"
     );
     // The backup page changes nothing.
-    ctx.client.answer(json!({ "config": backup })).await?;
+    ctx.client.answer(json!({ "uc.config": backup })).await?;
     ctx.client.setup_done(10).await?;
     let page = menu_action(ctx, "restore", 10).await?;
     ensure!(
-        field_ids(&page).contains(&"config".to_owned()),
+        field_ids(&page).contains(&"uc.config".to_owned()),
         "restore page: {page}"
     );
     // A wrong text keeps the page.
     ctx.client
-        .answer(json!({ "config": "not a backup" }))
+        .answer(json!({ "uc.config": "not a backup" }))
         .await?;
     let again = ctx.client.next_page(10).await?;
     ensure!(
-        field_ids(&again).contains(&"config".to_owned()),
+        field_ids(&again).contains(&"uc.config".to_owned()),
         "no restore page after a wrong text: {again}"
     );
-    ctx.client.answer(json!({ "config": backup })).await?;
+    ctx.client.answer(json!({ "uc.config": backup })).await?;
     ctx.client.setup_done(20).await?;
     let after = entity_ids(ctx).await?;
     ensure!(after == ids, "entities differ after the restore");

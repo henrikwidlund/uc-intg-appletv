@@ -33,7 +33,7 @@
         }
       },
       {
-        "id": "expert",
+        "id": "uc.expert",
         "label": {
           "en": "Advanced setup"
         },

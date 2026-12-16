@@ -113,6 +113,7 @@ pub fn driver_metadata() -> Result<DriverMetadata, ucr_integration::Error> {
 mod tests {
     use super::*;
     use ucr_integration::i18n::Catalog;
+    use ucr_integration::setup::field_ids;
 
     #[test]
     fn clean_name_drops_control_characters() {
@@ -185,12 +186,19 @@ mod tests {
             .expect("list");
         let expert = settings
             .iter()
-            .find(|s| s["id"] == "expert")
+            .find(|s| s["id"] == field_ids::EXPERT)
             .expect("the advanced setup");
         assert_eq!(false, expert["field"]["checkbox"]["value"]);
         let label = Catalog::library().text("setup.devices.advanced.label");
         assert_eq!(label.get("en"), expert["label"]["en"].as_str());
         assert_eq!(1, expert["label"].as_object().expect("label").len());
+        // The other fields of the page are own: their ids have no library prefix.
+        assert!(
+            settings
+                .iter()
+                .filter(|s| s["id"] != field_ids::EXPERT)
+                .all(|s| !s["id"].as_str().expect("id").starts_with(field_ids::PREFIX))
+        );
         // A release build sets the date of `UC_RELEASE_DATE`.
         if let Some(date) = built_info::RELEASE_DATE {
             let driver = serde_json::to_value(&driver).expect("json");

@@ -360,9 +360,10 @@ fn configure_links_the_chosen_device_and_sets_the_options() {
     }
 }
 
-/// The values that the running driver found stay where the own action did not change them.
+/// The values that the running driver found stay where the setup did not change them. The
+/// device before the setup tells a new pairing or link from a change of the running driver.
 #[test]
-fn merged_keeps_found_values_that_the_action_did_not_change() {
+fn merged_keeps_found_values_that_the_setup_did_not_change() {
     let base = device();
     let found_address = Some(IpAddr::from([192, 0, 2, 77]));
     let stored = DeviceConfig {
@@ -384,7 +385,10 @@ fn merged_keeps_found_values_that_the_action_did_not_change() {
         siri_mode: SiriMode::Mrp,
         ..base.clone()
     };
-    assert_eq!(learned(&edited), merged(&stored, edited.clone()));
+    assert_eq!(
+        learned(&edited),
+        merged(Some(&base), &stored, edited.clone())
+    );
 
     // An entered address.
     let typed = Some(IpAddr::from([192, 0, 2, 50]));
@@ -397,7 +401,7 @@ fn merged_keeps_found_values_that_the_action_did_not_change() {
         address: typed,
         ..learned(&edited)
     };
-    assert_eq!(expected, merged(&stored, edited));
+    assert_eq!(expected, merged(Some(&base), &stored, edited));
 
     // A link to another Apple TV.
     let edited = DeviceConfig {
@@ -409,9 +413,9 @@ fn merged_keeps_found_values_that_the_action_did_not_change() {
         name: stored.name.clone(),
         ..edited.clone()
     };
-    assert_eq!(expected, merged(&stored, edited));
+    assert_eq!(expected, merged(Some(&base), &stored, edited));
 
-    // The action ended the manual address: its address stays.
+    // The setup ended the manual address: its address stays.
     let stored_manual = DeviceConfig {
         manual_address: true,
         ..stored.clone()
@@ -425,24 +429,56 @@ fn merged_keeps_found_values_that_the_action_did_not_change() {
         address: edited.address,
         ..learned(&edited)
     };
-    assert_eq!(expected, merged(&stored_manual, edited));
+    assert_eq!(expected, merged(Some(&base), &stored_manual, edited));
 
     // A new pairing.
     let edited = DeviceConfig {
         credentials: new_credentials(),
         known_ids: found_again().known_ids,
         address: found_again().address,
-        ..base
+        ..base.clone()
     };
     let expected = DeviceConfig {
         name: stored.name.clone(),
         ..edited.clone()
     };
-    assert_eq!(expected, merged(&stored, edited));
+    assert_eq!(expected, merged(Some(&base), &stored, edited));
+
+    // The running driver stored other identifiers that do not match those of the device
+    // before: no link, the stored identifiers stay.
+    let moved_ids = DeviceConfig {
+        known_ids: vec!["TVOS-UPDATE".into()],
+        ..stored.clone()
+    };
+    let edited = DeviceConfig {
+        global_volume: false,
+        ..base.clone()
+    };
+    let expected = DeviceConfig {
+        name: moved_ids.name.clone(),
+        known_ids: moved_ids.known_ids.clone(),
+        address: moved_ids.address,
+        ..edited.clone()
+    };
+    assert_eq!(expected, merged(Some(&base), &moved_ids, edited));
+
+    // A device stored only after the setup took its copy: the setup gives all but the name,
+    // also with the credentials and ids of the stored device.
+    let edited = DeviceConfig {
+        known_ids: stored.known_ids.clone(),
+        address: Some(IpAddr::from([192, 0, 2, 51])),
+        global_volume: false,
+        ..base.clone()
+    };
+    let expected = DeviceConfig {
+        name: stored.name.clone(),
+        ..edited.clone()
+    };
+    assert_eq!(expected, merged(None, &stored, edited));
 
     // Another device.
     let edited = other();
-    assert_eq!(edited, merged(&stored, edited.clone()));
+    assert_eq!(edited, merged(Some(&base), &stored, edited.clone()));
 }
 
 #[test]
@@ -510,6 +546,28 @@ fn configure_links_only_another_apple_tv() {
     assert_eq!(new_found().known_ids, changed.known_ids);
     assert_eq!(typed, changed.address);
     assert!(changed.manual_address);
+}
+
+/// No field of the own pages has an id with the prefix of the library fields, so an own id never
+/// clashes with one. The ids are read from the debug text of each form, which has no other
+/// getter.
+#[test]
+fn own_field_ids_have_no_library_prefix() {
+    use ucr_integration::setup::field_ids::PREFIX;
+    let cfg = device();
+    let forms = [
+        pages::pin("Living Room"),
+        pages::device(&cfg, true),
+        pages::configure(&cfg, &[new_found()], true),
+        pages::settings(DriverSettings::default()),
+    ];
+    let library = format!("id: \"{PREFIX}");
+    for form in forms {
+        let text = format!("{form:?}");
+        // The debug text shows the field ids as `id: "<id>"`.
+        assert!(text.contains("id: \""), "{text}");
+        assert!(!text.contains(&library), "{text}");
+    }
 }
 
 #[test]
@@ -789,7 +847,7 @@ async fn start(remote: &mut RemoteSimulator, reconfigure: bool) -> SetupSession<
 /// Starts a setup with "Advanced setup" ticked on the intro page.
 async fn start_expert(remote: &mut RemoteSimulator, reconfigure: bool) -> SetupSession<'_> {
     remote
-        .start_setup(reconfigure, json!({ "expert": "true" }))
+        .start_setup(reconfigure, json!({ "uc.expert": "true" }))
         .await
         .expect("a setup")
 }
@@ -824,20 +882,23 @@ fn field_value<'a>(page: &'a SetupPage, id: &str) -> &'a Value {
 /// A first setup up to the PIN page of the found Apple TV with the key `key`.
 async fn to_pin_page(setup: &mut SetupSession<'_>, key: &str) {
     let choice = page(setup, CHOICE).await;
-    assert!(choice.items("choice").contains(&key), "{choice:?}");
-    assert_eq!("Apple TV", field_label(&choice, "choice"));
-    answer(setup, json!({ "choice": key }), PIN).await;
+    assert!(choice.items("uc.choice").contains(&key), "{choice:?}");
+    assert_eq!("Apple TV", field_label(&choice, "uc.choice"));
+    answer(setup, json!({ "uc.choice": key }), PIN).await;
 }
 
 /// An advanced first setup up to the address page.
 async fn to_address_page(setup: &mut SetupSession<'_>) -> SetupPage {
     let advanced = page(setup, ADVANCED).await;
-    assert_eq!(vec!["search", "address", "restore"], advanced.items("mode"));
-    let address = answer(setup, json!({ "mode": "address" }), ADDRESS).await;
-    assert_eq!("IP address", field_label(&address, "address"));
+    assert_eq!(
+        vec!["search", "address", "restore"],
+        advanced.items("uc.mode")
+    );
+    let address = answer(setup, json!({ "uc.mode": "address" }), ADDRESS).await;
+    assert_eq!("IP address", field_label(&address, "uc.address"));
     assert_eq!(
         "Enter the IP address of the Apple TV, for example when it is on another network.",
-        field_value(&address, "info")["en"]
+        field_value(&address, "uc.info")["en"]
     );
     address
 }
@@ -923,22 +984,22 @@ async fn invalid_input_shows_the_page_again() {
         to_address_page(&mut session).await;
 
         // Another Remote cannot send input.
-        let data = json!({ "input_values": { "address": "" } });
+        let data = json!({ "input_values": { "uc.address": "" } });
         let other = b.request("set_driver_user_data", Some(data)).await;
         assert_eq!(400, other.expect("an answer")["code"]);
 
         for text in ["no-ip", "also-no-ip"] {
-            let again = answer(&mut session, json!({ "address": text }), ADDRESS).await;
+            let again = answer(&mut session, json!({ "uc.address": text }), ADDRESS).await;
             assert_eq!(Some("INVALID_INPUT"), again.error(), "{again:?}");
             assert_eq!(Some("Invalid IP address"), again.error_message());
         }
-        let again = answer(&mut session, json!({ "address": "" }), ADDRESS).await;
+        let again = answer(&mut session, json!({ "uc.address": "" }), ADDRESS).await;
         assert_eq!(
             Some("Enter the IP address of the Apple TV."),
             again.error_message()
         );
         // Nothing found: the address page again.
-        let again = answer(&mut session, json!({ "address": "192.0.2.8" }), ADDRESS).await;
+        let again = answer(&mut session, json!({ "uc.address": "192.0.2.8" }), ADDRESS).await;
         assert_eq!(Some("No device was found."), again.error_message());
     })
     .await;
@@ -999,7 +1060,7 @@ async fn a_typed_address_is_entered_for_the_device() {
         let mut remote = setup.remote().await;
         let mut session = start_expert(&mut remote, false).await;
         to_address_page(&mut session).await;
-        answer(&mut session, json!({ "address": " 192.0.2.8 " }), PIN).await;
+        answer(&mut session, json!({ "uc.address": " 192.0.2.8 " }), PIN).await;
         let options = answer(&mut session, json!({ "pin": "1234" }), DEVICE).await;
         assert_eq!(
             ["address", "global_volume", "siri_mode"],
@@ -1045,10 +1106,10 @@ async fn first_setup_and_reset_keep_the_devices_until_a_device_is_paired() {
         let menu = page(&mut session, MENU).await;
         assert_eq!(
             ["add", "remove", "reset", CONFIGURE_DEVICE],
-            menu.items("action").as_slice()
+            menu.items("uc.action").as_slice()
         );
-        assert_eq!("add", field_value(&menu, "action"));
-        answer(&mut session, json!({ "action": "reset" }), CHOICE).await;
+        assert_eq!("add", field_value(&menu, "uc.action"));
+        answer(&mut session, json!({ "uc.action": "reset" }), CHOICE).await;
         session.abort().await.expect("abort");
 
         // The advanced menu adds backup, restore and the advanced own actions.
@@ -1065,7 +1126,7 @@ async fn first_setup_and_reset_keep_the_devices_until_a_device_is_paired() {
                 PAIR,
                 DRIVER_SETTINGS
             ],
-            menu.items("action").as_slice()
+            menu.items("uc.action").as_slice()
         );
         session.abort().await.expect("abort");
 
@@ -1100,6 +1161,55 @@ async fn a_first_setup_of_a_configured_apple_tv_keeps_its_key() {
             ..cfg
         };
         assert_eq!(vec![expected], setup.stored());
+    })
+    .await;
+}
+
+/// A first setup and a reset of a configured Apple TV keep a name that the running driver
+/// stores while the device page is shown. The pairing gives the identifiers and the address.
+#[tokio::test]
+async fn pairing_a_configured_apple_tv_again_keeps_a_found_name() {
+    local(async {
+        let cfg = device();
+        for reset in [false, true] {
+            let name = if reset {
+                "reset-renamed"
+            } else {
+                "first-again-renamed"
+            };
+            let setup = Setup::start(name, &[&cfg], vec![found_again()]).await;
+            let mut remote = setup.remote().await;
+            let mut session = start(&mut remote, reset).await;
+            if reset {
+                page(&mut session, MENU).await;
+                answer(&mut session, json!({ "uc.action": "reset" }), CHOICE).await;
+                answer(&mut session, json!({ "uc.choice": cfg.key }), PIN).await;
+            } else {
+                to_pin_page(&mut session, &cfg.key).await;
+            }
+            answer(&mut session, json!({ "pin": "1234" }), DEVICE).await;
+            setup
+                .running
+                .devices
+                .update(&cfg.key, |c| {
+                    c.name = "Renamed".into();
+                    c.known_ids = vec!["TVOS-UPDATE".into()];
+                    c.address = Some(IpAddr::from([192, 0, 2, 77]));
+                })
+                .await
+                .expect("stored");
+            let values = json!({ "global_volume": "false" });
+            assert_eq!(SetupResult::Completed, last(&mut session, values).await);
+            let expected = DeviceConfig {
+                name: "Renamed".into(),
+                known_ids: found_again().known_ids,
+                address: found_again().address,
+                credentials: new_credentials(),
+                global_volume: false,
+                ..cfg.clone()
+            };
+            assert_eq!(vec![expected], setup.stored(), "{name}");
+        }
     })
     .await;
 }
@@ -1153,7 +1263,7 @@ async fn pairing_again_keeps_a_name_found_during_the_pin_page() {
         let mut remote = setup.remote().await;
         let mut session = start_expert(&mut remote, true).await;
         page(&mut session, MENU).await;
-        answer(&mut session, json!({ "action": PAIR }), PIN).await;
+        answer(&mut session, json!({ "uc.action": PAIR }), PIN).await;
         setup
             .running
             .devices
@@ -1188,7 +1298,7 @@ async fn pairing_again_keeps_the_key_and_name() {
         let mut session = start_expert(&mut remote, true).await;
         page(&mut session, MENU).await;
         // One device: no device page.
-        let pin = answer(&mut session, json!({ "action": PAIR }), PIN).await;
+        let pin = answer(&mut session, json!({ "uc.action": PAIR }), PIN).await;
         let label = &pin.field("pin").expect("pin")["label"]["en"];
         assert_eq!("Enter the PIN shown on Living Room", label);
         assert_eq!(
@@ -1216,7 +1326,7 @@ async fn pairing_again_keeps_the_key_and_name() {
         *setup.network.again.lock().expect("lock") = None;
         let mut session = start_expert(&mut remote, true).await;
         page(&mut session, MENU).await;
-        let result = last(&mut session, json!({ "action": PAIR })).await;
+        let result = last(&mut session, json!({ "uc.action": PAIR })).await;
         assert_eq!(SetupResult::Failed("NOT_FOUND".into()), result);
     })
     .await;
@@ -1236,7 +1346,7 @@ async fn a_typed_address_replaces_the_entered_address() {
         let mut remote = setup.remote().await;
         let mut session = start_expert(&mut remote, false).await;
         to_address_page(&mut session).await;
-        answer(&mut session, json!({ "address": "192.0.2.9" }), PIN).await;
+        answer(&mut session, json!({ "uc.address": "192.0.2.9" }), PIN).await;
         answer(&mut session, json!({ "pin": "1234" }), DEVICE).await;
         assert_eq!(SetupResult::Completed, last(&mut session, json!({})).await);
         let stored = setup.running.devices.get(&cfg.key).expect("stored");
@@ -1291,9 +1401,9 @@ async fn a_typed_address_is_entered_only_for_its_apple_tv() {
             let mut session = start_expert(&mut remote, false).await;
             to_address_page(&mut session).await;
             let key = device_key(&chosen.id);
-            answer(&mut session, json!({ "address": typed }), next).await;
+            answer(&mut session, json!({ "uc.address": typed }), next).await;
             if next == CHOICE {
-                answer(&mut session, json!({ "choice": key }), PIN).await;
+                answer(&mut session, json!({ "uc.choice": key }), PIN).await;
             }
             answer(&mut session, json!({ "pin": "1234" }), DEVICE).await;
             assert_eq!(SetupResult::Completed, last(&mut session, json!({})).await);
@@ -1324,7 +1434,7 @@ async fn pairing_again_keeps_an_entered_address_of_the_device() {
         let mut remote = setup.remote().await;
         let mut session = start_expert(&mut remote, true).await;
         page(&mut session, MENU).await;
-        answer(&mut session, json!({ "action": PAIR }), PIN).await;
+        answer(&mut session, json!({ "uc.action": PAIR }), PIN).await;
         let result = last(&mut session, json!({ "pin": "1234" })).await;
         assert_eq!(SetupResult::Completed, result);
         let stored = setup.running.devices.get(&cfg.key).expect("stored");
@@ -1348,7 +1458,12 @@ async fn configure_link_without_advanced_setup_ends_the_entered_address() {
         let mut remote = setup.remote().await;
         let mut session = start(&mut remote, true).await;
         page(&mut session, MENU).await;
-        let options = answer(&mut session, json!({ "action": CONFIGURE_DEVICE }), OPTIONS).await;
+        let options = answer(
+            &mut session,
+            json!({ "uc.action": CONFIGURE_DEVICE }),
+            OPTIONS,
+        )
+        .await;
         assert!(options.field("address").is_none(), "{options:?}");
         let values = json!({ "device": new_found().id });
         assert_eq!(SetupResult::Completed, last(&mut session, values).await);
@@ -1379,8 +1494,8 @@ async fn an_advanced_search_shows_the_kept_address() {
         let mut remote = setup.remote().await;
         let mut session = start_expert(&mut remote, false).await;
         page(&mut session, ADVANCED).await;
-        answer(&mut session, json!({ "mode": "search" }), CHOICE).await;
-        answer(&mut session, json!({ "choice": cfg.key }), PIN).await;
+        answer(&mut session, json!({ "uc.mode": "search" }), CHOICE).await;
+        answer(&mut session, json!({ "uc.choice": cfg.key }), PIN).await;
         let options = answer(&mut session, json!({ "pin": "1234" }), DEVICE).await;
         assert_eq!("192.0.2.7", field_value(&options, "address"));
         let values = json!({ "address": "" });
@@ -1393,8 +1508,8 @@ async fn an_advanced_search_shows_the_kept_address() {
 }
 
 /// A change of the stored device while the options page is shown stays: the page changes
-/// only its options. The Apple TV of the device itself keeps the stored ids; the address that
-/// the running driver stored stays (merge).
+/// only its options. The Apple TV of the device itself keeps the stored ids; the ids and the
+/// address that the running driver stored stay (merge).
 #[tokio::test]
 async fn configure_keeps_device_changes_from_during_the_page() {
     local(async {
@@ -1403,7 +1518,12 @@ async fn configure_keeps_device_changes_from_during_the_page() {
         let mut remote = setup.remote().await;
         let mut session = start_expert(&mut remote, true).await;
         page(&mut session, MENU).await;
-        let options = answer(&mut session, json!({ "action": CONFIGURE_DEVICE }), OPTIONS).await;
+        let options = answer(
+            &mut session,
+            json!({ "uc.action": CONFIGURE_DEVICE }),
+            OPTIONS,
+        )
+        .await;
         // The device itself is found: no item that keeps the identifiers.
         assert_eq!(vec!["UUID-1"], options.items("device"));
         assert_eq!("UUID-1", field_value(&options, "device"));
@@ -1412,11 +1532,18 @@ async fn configure_keeps_device_changes_from_during_the_page() {
             field_label(&options, "address")
         );
         let moved = Some(IpAddr::from([192, 0, 2, 77]));
+        let learned_ids: Vec<String> = cfg
+            .known_ids
+            .iter()
+            .cloned()
+            .chain(["NEW-ID".to_owned()])
+            .collect();
         setup
             .running
             .devices
             .update(&cfg.key, |c| {
                 c.name = "Renamed".into();
+                c.known_ids.clone_from(&learned_ids);
                 c.address = moved;
             })
             .await
@@ -1433,6 +1560,7 @@ async fn configure_keeps_device_changes_from_during_the_page() {
         assert_eq!(SetupResult::Completed, last(&mut session, values).await);
         let expected = DeviceConfig {
             name: "Renamed".into(),
+            known_ids: learned_ids,
             address: moved,
             global_volume: false,
             siri_mode: SiriMode::Mrp,
@@ -1462,7 +1590,12 @@ async fn configure_without_advanced_setup_keeps_the_address_and_siri_mode() {
         let mut remote = setup.remote().await;
         let mut session = start(&mut remote, true).await;
         page(&mut session, MENU).await;
-        let options = answer(&mut session, json!({ "action": CONFIGURE_DEVICE }), OPTIONS).await;
+        let options = answer(
+            &mut session,
+            json!({ "uc.action": CONFIGURE_DEVICE }),
+            OPTIONS,
+        )
+        .await;
         assert_eq!(["device", "global_volume"], options.field_ids().as_slice());
         let values = json!({ "device": "UUID-1", "global_volume": "false" });
         assert_eq!(SetupResult::Completed, last(&mut session, values).await);
@@ -1476,7 +1609,8 @@ async fn configure_without_advanced_setup_keeps_the_address_and_siri_mode() {
 }
 
 /// The options page offers the device itself and the Apple TVs that are not configured. A
-/// chosen Apple TV links the device to its ids. The options change only that device.
+/// chosen Apple TV links the device to its ids and address. A name that the running driver
+/// stores during the page stays. The options change only that device.
 #[tokio::test]
 async fn options_page_hides_apple_tvs_of_other_devices() {
     local(async {
@@ -1493,20 +1627,30 @@ async fn options_page_hides_apple_tvs_of_other_devices() {
         page(&mut session, MENU).await;
         let devices = answer(
             &mut session,
-            json!({ "action": CONFIGURE_DEVICE }),
+            json!({ "uc.action": CONFIGURE_DEVICE }),
             "Configure a device",
         )
         .await;
         assert_eq!(
             vec![cfg.key.as_str(), den.key.as_str()],
-            devices.items("device")
+            devices.items("uc.device")
         );
-        assert_eq!("Choose an Apple TV", field_label(&devices, "device"));
-        let options = answer(&mut session, json!({ "device": cfg.key }), OPTIONS).await;
+        assert_eq!("Choose an Apple TV", field_label(&devices, "uc.device"));
+        let options = answer(&mut session, json!({ "uc.device": cfg.key }), OPTIONS).await;
         assert_eq!(vec!["UUID-1", "02:00:00:00:00:02"], options.items("device"));
+        setup
+            .running
+            .devices
+            .update(&cfg.key, |c| {
+                c.name = "Renamed".into();
+                c.address = Some(IpAddr::from([192, 0, 2, 77]));
+            })
+            .await
+            .expect("stored");
         let values = json!({ "device": "02:00:00:00:00:02", "address": "", "siri_mode": "mrp" });
         assert_eq!(SetupResult::Completed, last(&mut session, values).await);
         let stored = setup.running.devices.get(&cfg.key).expect("stored");
+        assert_eq!("Renamed", stored.name);
         assert_eq!(new_found().known_ids, stored.known_ids);
         assert_eq!(new_found().address, stored.address);
         assert_eq!(SiriMode::Mrp, stored.siri_mode);
@@ -1525,7 +1669,12 @@ async fn options_page_keeps_the_ids_of_a_device_that_is_not_found() {
         let mut remote = setup.remote().await;
         let mut session = start(&mut remote, true).await;
         page(&mut session, MENU).await;
-        let options = answer(&mut session, json!({ "action": CONFIGURE_DEVICE }), OPTIONS).await;
+        let options = answer(
+            &mut session,
+            json!({ "uc.action": CONFIGURE_DEVICE }),
+            OPTIONS,
+        )
+        .await;
         assert_eq!(vec!["02:00:00:00:00:02", ""], options.items("device"));
         assert_eq!("", field_value(&options, "device"));
         assert_eq!("Apple TV on the network", field_label(&options, "device"));
@@ -1552,7 +1701,12 @@ async fn options_page_without_found_apple_tvs_has_no_list() {
         let mut remote = setup.remote().await;
         let mut session = start_expert(&mut remote, true).await;
         page(&mut session, MENU).await;
-        let options = answer(&mut session, json!({ "action": CONFIGURE_DEVICE }), OPTIONS).await;
+        let options = answer(
+            &mut session,
+            json!({ "uc.action": CONFIGURE_DEVICE }),
+            OPTIONS,
+        )
+        .await;
         assert_eq!(
             ["address", "global_volume", "siri_mode"],
             options.field_ids().as_slice()
@@ -1586,11 +1740,11 @@ async fn options_page_without_apple_tvs_to_link_has_no_list() {
         page(&mut session, MENU).await;
         answer(
             &mut session,
-            json!({ "action": CONFIGURE_DEVICE }),
+            json!({ "uc.action": CONFIGURE_DEVICE }),
             "Configure a device",
         )
         .await;
-        let options = answer(&mut session, json!({ "device": cfg.key }), OPTIONS).await;
+        let options = answer(&mut session, json!({ "uc.device": cfg.key }), OPTIONS).await;
         assert_eq!(["global_volume"], options.field_ids().as_slice());
         session.abort().await.expect("abort");
     })
@@ -1608,7 +1762,7 @@ async fn abort_stops_the_pairing() {
         page(&mut session, CHOICE).await;
         let key = device_key(&new_found().id);
         session
-            .answer(json!({ "choice": key }))
+            .answer(json!({ "uc.choice": key }))
             .await
             .expect("sent");
         until("the start of the pairing", || {
@@ -1679,11 +1833,11 @@ async fn settings_action_changes_the_settings() {
         let menu = page(&mut session, MENU).await;
         assert_eq!(
             ["add", "restore", DRIVER_SETTINGS],
-            menu.items("action").as_slice()
+            menu.items("uc.action").as_slice()
         );
         let page = answer(
             &mut session,
-            json!({ "action": DRIVER_SETTINGS }),
+            json!({ "uc.action": DRIVER_SETTINGS }),
             "Driver settings",
         )
         .await;
@@ -1709,15 +1863,15 @@ async fn add_shows_only_devices_that_are_not_configured() {
         let mut remote = setup.remote().await;
         let mut session = start(&mut remote, true).await;
         page(&mut session, MENU).await;
-        let choice = answer(&mut session, json!({ "action": "add" }), CHOICE).await;
-        assert_eq!(vec![device_key(&new_found().id)], choice.items("choice"));
+        let choice = answer(&mut session, json!({ "uc.action": "add" }), CHOICE).await;
+        assert_eq!(vec![device_key(&new_found().id)], choice.items("uc.choice"));
         session.abort().await.expect("abort");
 
         // Only the configured one.
         *setup.network.found.lock().expect("lock") = vec![found_again()];
         let mut session = start(&mut remote, true).await;
         page(&mut session, MENU).await;
-        let again = answer(&mut session, json!({ "action": "add" }), ONLY_CONFIGURED).await;
+        let again = answer(&mut session, json!({ "uc.action": "add" }), ONLY_CONFIGURED).await;
         assert_eq!(
             Some("Living Room is already set up."),
             again.error_message()
@@ -1743,7 +1897,7 @@ async fn failed_steps_end_the_setup_with_their_error() {
         setup.set_pairing(Pairing::Fail);
         let mut session = start(&mut remote, false).await;
         page(&mut session, CHOICE).await;
-        let result = last(&mut session, json!({ "choice": key })).await;
+        let result = last(&mut session, json!({ "uc.choice": key })).await;
         assert_eq!(SetupResult::Failed("TIMEOUT".into()), result);
         setup.set_pairing(Pairing::Ok);
 
@@ -1770,14 +1924,14 @@ async fn backup_page_has_the_devices() {
         let mut remote = setup.remote().await;
         let mut session = start_expert(&mut remote, true).await;
         page(&mut session, MENU).await;
-        let backup = answer(&mut session, json!({ "action": "backup" }), "Backup").await;
+        let backup = answer(&mut session, json!({ "uc.action": "backup" }), "Backup").await;
         assert_eq!(
             "To back up, copy the text in the field below and keep it safe: it holds the \
              pairing keys.",
-            field_value(&backup, "info")["en"]
+            field_value(&backup, "uc.info")["en"]
         );
-        assert_eq!("Backup", field_label(&backup, "config"));
-        let text = field_value(&backup, "config")
+        assert_eq!("Backup", field_label(&backup, "uc.config"));
+        let text = field_value(&backup, "uc.config")
             .as_str()
             .expect("text")
             .to_owned();
@@ -1785,7 +1939,7 @@ async fn backup_page_has_the_devices() {
         assert_eq!(cfg.key, list[0]["key"]);
         assert_eq!(cfg.pairing_id, list[0]["id"]);
         assert_eq!("mrp", list[0]["siri_mode"]);
-        let result = last(&mut session, json!({ "config": "x" })).await;
+        let result = last(&mut session, json!({ "uc.config": "x" })).await;
         assert_eq!(SetupResult::Completed, result);
         assert_eq!(vec![cfg], setup.stored());
     })
@@ -1807,29 +1961,29 @@ async fn restore_page_restores_the_devices() {
         let mut session = start_expert(&mut remote, true).await;
         page(&mut session, MENU).await;
         let title = "Restore a backup";
-        let restore = answer(&mut session, json!({ "action": "restore" }), title).await;
+        let restore = answer(&mut session, json!({ "uc.action": "restore" }), title).await;
         assert_eq!(
             "Paste the text of a backup of this integration into the field below and continue. \
              It replaces all configured Apple TVs.",
-            field_value(&restore, "info")["en"]
+            field_value(&restore, "uc.info")["en"]
         );
-        assert_eq!("Backup", field_label(&restore, "config"));
-        assert_eq!("", field_value(&restore, "config"));
+        assert_eq!("Backup", field_label(&restore, "uc.config"));
+        assert_eq!("", field_value(&restore, "uc.config"));
 
-        let again = answer(&mut session, json!({ "config": "x" }), title).await;
+        let again = answer(&mut session, json!({ "uc.config": "x" }), title).await;
         assert_eq!(
             Some("This is not a backup of this integration (line 1, column 1)."),
             again.error_message()
         );
         let mut bad = list.clone();
         bad[0]["key"] = "000000000000".into();
-        let again = answer(&mut session, json!({ "config": bad.to_string() }), title).await;
+        let again = answer(&mut session, json!({ "uc.config": bad.to_string() }), title).await;
         assert!(again.error_message().is_some(), "{again:?}");
         // An unknown Siri mode is restored as Auto.
         let mut renamed = list;
         renamed[0]["name"] = "Bedroom".into();
         renamed[0]["siri_mode"] = "fast".into();
-        let result = last(&mut session, json!({ "config": renamed.to_string() })).await;
+        let result = last(&mut session, json!({ "uc.config": renamed.to_string() })).await;
         assert_eq!(SetupResult::Completed, result);
         let expected = DeviceConfig {
             name: "Bedroom".into(),
@@ -1855,12 +2009,12 @@ async fn a_first_setup_restores_a_backup() {
         page(&mut session, ADVANCED).await;
         answer(
             &mut session,
-            json!({ "mode": "restore" }),
+            json!({ "uc.mode": "restore" }),
             "Restore a backup",
         )
         .await;
         let list = serde_json::to_string(&[device()]).expect("json");
-        let result = last(&mut session, json!({ "config": list })).await;
+        let result = last(&mut session, json!({ "uc.config": list })).await;
         assert_eq!(SetupResult::Completed, result);
         assert_eq!(vec![device()], setup.stored());
         until("the device", || setup.actors.borrow().len() == 1).await;
@@ -1879,12 +2033,12 @@ async fn remove_removes_the_device() {
         // The device page also with one device.
         let devices = answer(
             &mut session,
-            json!({ "action": "remove" }),
+            json!({ "uc.action": "remove" }),
             "Remove a device",
         )
         .await;
-        assert_eq!(vec![cfg.key.as_str()], devices.items("device"));
-        let result = last(&mut session, json!({ "device": cfg.key })).await;
+        assert_eq!(vec![cfg.key.as_str()], devices.items("uc.device"));
+        let result = last(&mut session, json!({ "uc.device": cfg.key })).await;
         assert_eq!(SetupResult::Completed, result);
         assert_eq!(Vec::<String>::new(), setup.keys());
         until("the stop of the actor", || {

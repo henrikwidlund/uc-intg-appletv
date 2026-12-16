@@ -61,9 +61,11 @@ flowchart LR
   finds on the network (`ConfigChanged`): name, ids and address. It waits for the write, so the
   store has them before it reads the next change. It stores a value only where the stored device
   still has the value from before, so a setup change stays. A setup write that has the stored values
-  from before keeps the found values in memory, for example after a failed write. A found value that
-  is stored between the read of a setup and its write is undone until the device finds it again. It
-  gives the entities the new name when the device gets a new name.
+  from before keeps the found values in memory, for example after a failed write. A setup keeps
+  the values that an actor found and stored while the setup ran, where the setup did not change
+  them (`DeviceSetup::merge`, see below); a restore does not merge and undoes them until the
+  device finds them again. The manager gives the entities the new name when the device gets a
+  new name.
 - The link (`driver/link.rs`) connects one actor to its device in the library. It turns the
   `Wanted` value of the library into `Connect` and `Disconnect`, the status of the actor into the
   connection of the device, and the changes of the actor into entity updates. See
@@ -112,7 +114,7 @@ removes a device, and it stores the devices in the `DeviceStore`. The Remote sho
 page, from `resources/driver.json`.
 
 The normal setup searches the network and has no address field. The checkbox _Advanced setup_
-(`expert`) on the intro page chooses the advanced setup: in a first setup, a reset or an add, a
+(`uc.expert`) on the intro page chooses the advanced setup: in a first setup, a reset or an add, a
 page to search, to enter the IP address, or to restore a backup (restore not for add); in the
 menu, backup, restore and the own actions `pair` and `driver_settings`. The device page and the
 options page show the IP address and the Siri protocol only in the advanced setup.
@@ -157,8 +159,10 @@ stateDiagram-v2
     Done --> [*]
 ```
 
-- The intro page is in `resources/driver.json`, with the checkbox `expert`. Its label is in
-  English, like the rest of the page.
+- The intro page is in `resources/driver.json`, with the checkbox `uc.expert`. Its label is in
+  English, like the rest of the page. The ids of the library fields start with `uc.`; the ids of
+  the own fields (`info` on the intro page, `pin`, `device`, `address`, `global_volume`,
+  `siri_mode`, `debug_log`) do not.
 - `locales/en_US.json` gives own English texts for some library pages, with the keys of the
   library. Other languages keep the library texts.
 - The PIN page is shown only when pairing could start. A pairing error ends the setup with an
@@ -185,12 +189,9 @@ stateDiagram-v2
   that can be linked, the page has no list; the other options are saved in each case. The Apple
   TV of the device itself keeps the stored ids; another Apple TV gives its ids. The address
   follows the address rule.
-- The library stores the device of the own actions `pair` and `configure_device` through
-  `DeviceSetup::merge`, in the same change of the store: the name, ids and address that an
-  actor stored during the setup stay where the action did not change them. A new pairing or a
-  new link gives the ids and the address. The address of the action also stays when the device
-  has a manual address before or after the action. Without a manual address, the address of the
-  actor wins. A device of a first setup, a reset or an add is stored as the setup made it.
+- `DeviceSetup::merge` keeps what an actor found and stored while a setup ran, where the setup
+  did not change it, when the library stores a device in place of the stored device with its id.
+  A restore does not merge. The rules are in the doc of `merged` in `src/setup/mod.rs`.
 - The library runs one setup at a time, and aborts the setup when its Remote sends
   `abort_driver_setup` or disconnects, and when the setup takes longer than `UC_SETUP_TIMEOUT`
   (no limit by default, `0` turns it off). An abort drops a running scan or pairing. Nothing is
