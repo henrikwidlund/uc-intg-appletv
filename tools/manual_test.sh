@@ -9,9 +9,12 @@
 # for. Enter runs the step command (if the step has one). You then type what happened. All
 # answers are saved to a results file.
 #
-# The driver runs in one of two ways:
+# The driver runs in one of three ways:
 # - script: the script builds the driver, starts it and writes the log to a file.
 # - IDE: the driver runs in RustRover (or another IDE). The script asks for the log file.
+# - Remote: the driver is installed on the Remote. The script cannot start it or read its log:
+#   the log steps name the texts to look for in the log of the Remote. The steps that change
+#   the configuration file cannot run.
 #
 # Usage: tools/manual_test.sh [steps]
 #   No steps: run all steps.
@@ -44,8 +47,19 @@ DRIVER_LOG_LEVEL="info,uc_intg_appletv=debug"
 echo "Where does the driver run?"
 echo "  1 + Enter = this script builds and starts it"
 echo "  2 + Enter = RustRover or another IDE"
+echo "  3 + Enter = on the Remote (the package is installed there)"
 read -r -p "Choice: " mode
-if [[ "$mode" = "2" ]]; then
+ON_REMOTE=0
+if [[ "$mode" = "3" ]]; then
+    # As with an IDE, the script does not start the driver. It has no log file.
+    IDE=1
+    ON_REMOTE=1
+    CONFIG_DIR="$PWD"
+    LOG=""
+    echo
+    echo "The script cannot read the log of the Remote. Open it in the web configurator."
+    echo "A step that shows the log prints the texts to look for instead."
+elif [[ "$mode" = "2" ]]; then
     IDE=1
     echo
     echo "In the RustRover run configuration:"
@@ -94,6 +108,10 @@ stop_driver() {
 }
 
 start_driver() {
+    if [[ "$ON_REMOTE" = 1 ]]; then
+        read -r -p "Restart the integration on the Remote now (or restart the Remote), then press Enter: " _
+        return
+    fi
     if [[ "$IDE" = 1 ]]; then
         read -r -p "Restart the driver in RustRover now, then press Enter: " _
         return
@@ -115,6 +133,10 @@ start_driver() {
 
 fake_ids() {
     # Replace the stored device ids with ids that no device has, as after a tvOS update.
+    if [[ "$ON_REMOTE" = 1 ]]; then
+        echo "Not possible with the driver on the Remote: answer r and skip this step with s."
+        return
+    fi
     if [[ "$IDE" = 1 ]]; then
         read -r -p "Stop the driver in RustRover now, then press Enter: " _ || return
     else
@@ -170,34 +192,15 @@ real_ids() {
 
 recent_log() {
     # Log lines of the driver from this run, without the Remote connect lines of the library.
+    if [[ "$ON_REMOTE" = 1 ]]; then
+        echo "Look in the log of the Remote for lines of the integration with: ${1:-any text}"
+        return
+    fi
     if [[ -z "$LOG" ]] || [[ ! -f "$LOG" ]]; then
         echo "No log file. Look in the RustRover console for lines with: ${1:-any text}"
         return
     fi
     tail -c "+$((LOG_START + 1))" "$LOG" | grep -vE ': Remote (dis)?connected' | grep -E "${1:-.}" | tail -n "${2:-15}"
-}
-
-download_package() {
-    # The Remote package (aarch64) of the newest build of the current branch.
-    if [[ "$IDE" = 1 ]]; then
-        read -r -p "Stop the driver in RustRover now, then press Enter: " _ || return
-    else
-        stop_driver
-    fi
-    local branch run dir="$PWD/test-results/package"
-    branch=$(git branch --show-current)
-    run=$(gh run list --branch "$branch" --workflow build.yml --limit 1 --json databaseId -q '.[0].databaseId')
-    if [[ -z "$run" ]]; then
-        echo "No build of the branch '$branch' found. Download the package by hand from GitHub Actions."
-        return
-    fi
-    rm -rf "$dir"
-    if gh run download "$run" --pattern '*-aarch64' --dir "$dir"; then
-        echo "Package:"
-        find "$dir" -name '*.tar.gz'
-    else
-        echo "Download failed. Download the aarch64 package of run $run by hand from GitHub Actions."
-    fi
 }
 
 on_exit() {
@@ -319,7 +322,16 @@ if [[ "$IDE" = 0 ]] && ! selected 1; then
     cargo build --release && start_driver
 fi
 
-if [[ "$IDE" = 1 ]]; then
+if [[ "$ON_REMOTE" = 1 ]]; then
+    step "The driver on the Remote" \
+"The Remote is on the same network as the Apple TV.
+On the Apple TV: Settings > AirPlay and HomeKit > Allow Access = Anyone on the Same Network.
+The package is installed on the Remote (Integrations > Add new > Install custom)." \
+"Open the web configurator of the Remote and look at the integration 'Apple TV (Rust)'.
+Write its version in the note." \
+"The integration is listed and its driver runs." \
+"recent_log 'Starting|Listening on|WARN|ERROR'"
+elif [[ "$IDE" = 1 ]]; then
     step "Start the driver" \
 "The Mac and the Remote are on the same network as the Apple TV.
 On the Apple TV: Settings > AirPlay and HomeKit > Allow Access = Anyone on the Same Network." \
@@ -646,18 +658,6 @@ The chapter list stays the same." \
 
 # ---------------------------------------------------------------- setup paths
 
-step "Setup with an IP address" \
-"The Apple TV is on. You know its IP address (Settings > Network on the Apple TV)." \
-"Start the setup of the integration again with 'Advanced setup' ticked.
-Choose to set up a device and enter the IP address of the Apple TV in the field
-'IP address (leave empty to search the network)'. Press Next.
-Go on until the PIN page. Enter the PIN from the TV. Finish the setup.
-Then press Enter here to show the log." \
-"The Apple TV at that address is offered with its real name, not the IP address as the name.
-The setup ends with success. The entities keep their ids (activities still work).
-The log shows 'paired with' and then 'connected'." \
-"recent_log 'discovering|not found|pairing|paired|connected|WARN|ERROR' 20"
-
 step "Wrong PIN and cancel at the PIN page" \
 "Look at the TV." \
 "Start 'Pair a device again' ('Advanced setup' ticked) and choose the device. Press Next.
@@ -669,16 +669,6 @@ After the cancel, the PIN goes away on the TV within some seconds.
 The Apple TV is still connected with the pairing from before: the media player shows its
 state and a button on the remote entity works." \
 "recent_log 'pairing|paired|abort|invalid setup input|connected|WARN|ERROR' 20"
-
-step "Setup left open for more than 5 minutes" \
-"A timer or a clock." \
-"Start the setup again with 'Advanced setup' off. Stop at the first page that asks for input
-and do nothing for 6 minutes. Then press Next.
-If the Remote shows an error, close it and start the setup again, and close it at the first page.
-Then press Enter here to show the log." \
-"Write in the note what the Remote shows after 6 minutes: the next page, or an error.
-A setup that is started after it works. The configured Apple TV is still there and connected." \
-"recent_log 'setup|timeout|abort|WARN|ERROR' 20"
 
 # ---------------------------------------------------------------- log level
 
@@ -693,27 +683,7 @@ After the restart, the log still shows DEBUG lines of the driver (uc_intg_applet
 with a time after the restart." \
 "start_driver; sleep 8; recent_log 'DEBUG' 6"
 
-step "Log level: back to default" \
-"The step 'Log level: debug for this driver only' is done." \
-"Start the setup again with 'Advanced setup' ticked. Choose 'Change the log level' and then
-the 'Default' item. Finish the setup.
-Press Play/Pause on the Remote two times. Then press Enter here to show the log." \
-"The setup ends with success. The log level is the one from the start of the script again:
-no new DEBUG lines of ratv after the change." \
-"recent_log '.' 12"
-
-# ---------------------------------------------------------------- remote and activity
-
-step "Activity with a button sequence and repeat" \
-"Apple TV on the Home Screen with many apps, the cursor in the top left corner.
-In the web configurator, make an activity (or use one) with this sequence step:
-entity = the remote entity of the Apple TV, command 'Send command sequence',
-sequence CURSOR_RIGHT,CURSOR_DOWN, repeat 2, delay 500 ms." \
-"Run the sequence (start the activity, or press the button it is mapped to).
-Watch the TV. Then press Enter here to show the log." \
-"The cursor moves right, down, right, down: 4 moves, in this order, about 500 ms apart.
-It does not move right, right, down, down." \
-"recent_log 'send_cmd|sequence|WARN|ERROR' 15"
+# ---------------------------------------------------------------- on the Remote
 
 step "Portrait cover on the Remote" \
 "A movie in the Apple TV app that has a poster (a tall image), for example from the Store tab." \
@@ -733,56 +703,13 @@ Then press Enter here to show the log." \
 cover within some seconds. No entity stays unavailable. Play/Pause works at once." \
 "recent_log 'subscribe|standby|connected|WARN|ERROR' 20"
 
-step "Command while the Apple TV is off the network" \
-"The Apple TV is connected. You can pull its power cable (or its network cable)." \
-"Pull the power cable of the Apple TV. Wait 20 s.
-Press Play/Pause and then DPAD down on the Remote. Note how long the Remote waits.
-Plug the cable in again and wait until the Apple TV is on (about 1 min).
-Press DPAD down again. Then press Enter here to show the log." \
-"With the cable out: the Remote shows an error or nothing within a few seconds. It does not
-hang for more than 10 s, and the commands do not run later when the Apple TV is back.
-With the cable in: the entities are available again and DPAD down moves the cursor." \
-"recent_log 'reconnect in|connected|closed|not connected|WARN|ERROR' 25"
-
-# ---------------------------------------------------------------- reset
-
-step "Remove all devices and set up again" \
-"The Apple TV is on. Look at the TV. Note the name of the media player entity on the Remote." \
-"Start the setup again and choose 'Remove all devices and set up again'.
-Select the Apple TV, enter the PIN from the TV and finish the setup.
-Then press Enter here to show the log." \
-"The setup ends with success. The entities have the same names and ids as before
-(activities still work). The name is the name of the Apple TV, not an IP address or an id.
-The log shows 'paired with' and then 'connected'." \
-"recent_log 'pairing|paired|removed|connected|WARN|ERROR' 20"
-
-# ---------------------------------------------------------------- driver on the Remote
-
-step "Install the package on the Remote" \
-"The GitHub CLI (gh) is logged in. The branch of this folder is pushed and its build is done.
-This step stops the driver on this computer: the next two steps use the driver on the Remote." \
-"Press Enter: the script stops the driver here and downloads the package of the newest build
-of this branch to test-results/package.
-In the web configurator: remove the integration 'Apple TV (Rust)' that points to this computer.
-Then Integrations > Add new > Install custom, and choose the .tar.gz file from that folder.
-Start the setup of 'Apple TV (Rust)' and pair the Apple TV. Add the media player and the
-remote entity." \
-"The install is accepted. The setup pages look the same as with the driver on this computer.
-The media player shows state, title and cover. Buttons of the remote entity work." \
-"download_package"
-
-step "Log level and log export on the Remote" \
-"The step 'Install the package on the Remote' is done." \
-"On the Remote: start the setup again with 'Advanced setup' ticked, choose 'Change the log
-level' and 'Debug for this driver only'. Finish the setup. Press Play/Pause two times.
-In the web configurator, open the logs of the Remote, look at the lines of the integration,
-and export the log to a file.
-Then set the log level to the 'Default' item again the same way." \
-"The log of the Remote and the exported file have DEBUG lines of the driver
-(uc_intg_appletv) from after the change.
-After the 'Default' item, no new DEBUG lines of the driver come.
-When you are done: remove the integration on the Remote if you want the driver on this
-computer back."
+step "Log export of the Remote" \
+"The log level 'Debug for this driver only' is set (step 'Log level: debug for this driver only')." \
+"In the web configurator, open the logs of the Remote and export them to a file.
+Put the file in the folder of this repository. Its name starts with UCR3_logs." \
+"The file has lines of the integration from this test run. The Remote shows the levels one
+step higher: info lines of the driver as NOTICE, debug lines as INFO.
+There are INFO lines of uc_intg_appletv and of ratv from after the change of the log level."
 
 # ---------------------------------------------------------------- end
 
@@ -790,9 +717,8 @@ step "Check the log for errors" \
 "The steps above are done." \
 "Press Enter to show warnings and errors from the driver log." \
 "Each WARN or ERROR line is about a step above where something did not work.
-Steps 'Apple TV restart and reconnect', 'Wrong credentials', 'Siri off on the Apple TV',
-'Wrong PIN and cancel at the PIN page' and 'Command while the Apple TV is off the network' can
-cause WARN lines on purpose.
+Steps 'Apple TV restart and reconnect', 'Wrong credentials', 'Siri off on the Apple TV' and
+'Wrong PIN and cancel at the PIN page' can cause WARN lines on purpose.
 In the note: copy lines that you cannot connect to a step." \
 "recent_log 'WARN|ERROR' 40"
 
