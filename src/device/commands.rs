@@ -13,7 +13,7 @@ use ratv::mrp::{
     Command, LanguageOption, NowPlaying, RepeatMode, ShuffleMode, SubtitleState, language_index,
     listed, skip_interval, subtitle_state,
 };
-use ratv::{AppleTv, Key, Protocol};
+use ratv::{AppleTv, Key, KeyHold, Protocol};
 use std::ops::Deref;
 use std::time::Duration;
 
@@ -34,6 +34,10 @@ pub enum Call {
     TurnOff,
     Press(Key),
     Hold(Key, Duration),
+    /// Press a key and keep it down, see [`Sender`].
+    KeyDown(Key),
+    /// Release the key of the last [`Call::KeyDown`].
+    KeyUp,
     PlayPause,
     Play,
     Pause,
@@ -103,6 +107,7 @@ impl Planner<'_> {
             }
             Action::Press(k) => Call::Press(*k),
             Action::Hold(k, d) => Call::Hold(*k, *d),
+            Action::KeyDown(k) => Call::KeyDown(*k),
             // ratv wakes the device from the screensaver.
             Action::PlayPause => Call::PlayPause,
             Action::PlayPauseKey => Call::Press(Key::PlayPause),
@@ -389,12 +394,14 @@ impl Call {
     /// The call sends one message to the device, so after [`ratv::Error::Closed`] nothing of it
     /// was sent. Presses, holds and calls that try another way after an error send more.
     ///
-    /// Check on each ratv update: the list must match what the ratv calls in [`exec`] send. The
-    /// test helper `sends_one_message` names the ratv call of each entry, and the test
-    /// `one_message_list` checks each kind of call against it.
+    /// Check on each ratv update: the list must match what the ratv calls in [`Sender::exec`]
+    /// send. The test helper `sends_one_message` names the ratv call of each entry, and the
+    /// test `one_message_list` checks each kind of call against it.
     pub const fn one_message(&self) -> bool {
         match self {
-            Self::Seek(_)
+            Self::KeyDown(_)
+            | Self::KeyUp
+            | Self::Seek(_)
             | Self::Mute(_)
             | Self::Repeat(_)
             | Self::Shuffle(_)
@@ -421,12 +428,16 @@ pub struct RunError {
     pub unsent: bool,
 }
 
-/// Run the calls in order. Stops at the first error. On error, `unsent` is `true` only if
-/// the first call failed and sent nothing (see [`not_sent`]).
-pub async fn exec_all(tv: &AppleTv, calls: Vec<Call>) -> Result<(), RunError> {
+/// Run the calls in order, each one with `step`: [`Sender::exec`] for the device. Stops
+/// at the first error. On error, `unsent` is `true` only if the first call failed and sent
+/// nothing (see [`not_sent`]).
+pub async fn exec_all(
+    calls: Vec<Call>,
+    mut step: impl AsyncFnMut(Call) -> Result<(), ratv::Error>,
+) -> Result<(), RunError> {
     for (i, call) in calls.into_iter().enumerate() {
         let one_message = call.one_message();
-        if let Err(error) = exec(tv, call).await {
+        if let Err(error) = step(call).await {
             let unsent = i == 0 && not_sent(&error, one_message);
             return Err(RunError { error, unsent });
         }
@@ -444,67 +455,95 @@ const fn not_sent(e: &ratv::Error, one_message: bool) -> bool {
     }
 }
 
-/// Run one call.
-pub async fn exec(tv: &AppleTv, call: Call) -> Result<(), ratv::Error> {
-    match call {
-        Call::TurnOn => tv.turn_on().await,
-        Call::TurnOff => tv.turn_off().await,
-        Call::Press(k) => tv.press(k).await,
-        Call::Hold(k, d) => tv.hold(k, d).await,
-        Call::PlayPause => tv.play_pause().await,
-        Call::Play => tv.play().await,
-        Call::Pause => tv.pause().await,
-        Call::Stop => tv.stop().await,
-        Call::Next => tv.next().await,
-        Call::Previous => tv.previous().await,
-        Call::BeginFastForward => tv.begin_fast_forward().await,
-        Call::EndFastForward => tv.end_fast_forward().await,
-        Call::BeginRewind => tv.begin_rewind().await,
-        Call::EndRewind => tv.end_rewind().await,
-        Call::Seek(p) => tv.seek(p).await,
-        Call::Skip(sec) => tv.skip(sec).await,
-        Call::AppSwitcher => tv.app_switcher().await,
-        Call::ContextMenu => tv.context_menu().await,
-        Call::ControlCenter => tv.control_center().await,
-        Call::Volume(level, others) => {
-            tv.set_volume(level).await?;
-            if let Some(mrp) = tv.mrp().filter(|m| m.is_connected()) {
-                for uid in &others {
-                    mrp.set_output_volume(uid, level).await?;
-                }
+/// Runs calls on the handle of a device and keeps the key that a call holds down.
+///
+/// When this is dropped with a key down, ratv queues the release of the key.
+pub struct Sender {
+    tv: AppleTv,
+    /// The key of the last [`Call::KeyDown`], until [`Call::KeyUp`] releases it.
+    key: Option<KeyHold>,
+}
+
+impl Sender {
+    pub const fn new(tv: AppleTv) -> Self {
+        Self { tv, key: None }
+    }
+
+    /// Run one call.
+    pub async fn exec(&mut self, call: Call) -> Result<(), ratv::Error> {
+        let tv = &self.tv;
+        match call {
+            Call::KeyDown(k) => {
+                // A key that is still down is released first: its drop queues the release
+                // before the new key down.
+                self.key = None;
+                self.key = Some(tv.key_down(k).await?);
+                Ok(())
             }
-            Ok(())
-        }
-        Call::Mute(m) => tv.set_muted(m).await,
-        Call::Repeat(m) => tv.set_repeat(m).await,
-        Call::Shuffle(m) => tv.set_shuffle(m).await,
-        Call::Swipe(d) => {
-            let (from, to) = match d {
-                Swipe::Left => ((0.8, 0.5), (0.2, 0.5)),
-                Swipe::Right => ((0.2, 0.5), (0.8, 0.5)),
-                Swipe::Up => ((0.5, 0.8), (0.5, 0.2)),
-                Swipe::Down => ((0.5, 0.2), (0.5, 0.8)),
-            };
-            tv.swipe(from, to, SWIPE_TIME).await
-        }
-        Call::LaunchApp(id) => tv.launch_app(&id).await,
-        Call::SetOutputs(uids) => {
-            let mrp = tv.mrp().ok_or(ratv::Error::NotConnected(Protocol::Mrp))?;
-            let uids: Vec<&str> = uids.iter().map(String::as_str).collect();
-            mrp.set_outputs(&uids).await
-        }
-        Call::PlayQueueItem(i) => tv.play_queue_item(i).await,
-        Call::EnableLanguage(o) => tv.enable_language(&o).await,
-        Call::DisableSubtitles => tv.disable_subtitles().await,
-        Call::NextChapter => tv.next_chapter().await,
-        Call::PreviousChapter => tv.previous_chapter().await,
-        Call::Like => tv.set_liked(true).await,
-        Call::Dislike => tv.set_disliked(true).await,
-        Call::SwitchAccount(id) => tv.switch_account(&id).await,
-        Call::PlaybackRate(r) => tv.set_playback_rate(r).await,
-        Call::Sleep(d) => {
-            tokio::time::sleep(d).await;
-            Ok(())
+            // Without a key down there is nothing to release.
+            Call::KeyUp => match self.key.take() {
+                Some(key) => key.release().await,
+                None => Ok(()),
+            },
+            Call::TurnOn => tv.turn_on().await,
+            Call::TurnOff => tv.turn_off().await,
+            Call::Press(k) => tv.press(k).await,
+            Call::Hold(k, d) => tv.hold(k, d).await,
+            Call::PlayPause => tv.play_pause().await,
+            Call::Play => tv.play().await,
+            Call::Pause => tv.pause().await,
+            Call::Stop => tv.stop().await,
+            Call::Next => tv.next().await,
+            Call::Previous => tv.previous().await,
+            Call::BeginFastForward => tv.begin_fast_forward().await,
+            Call::EndFastForward => tv.end_fast_forward().await,
+            Call::BeginRewind => tv.begin_rewind().await,
+            Call::EndRewind => tv.end_rewind().await,
+            Call::Seek(p) => tv.seek(p).await,
+            Call::Skip(sec) => tv.skip(sec).await,
+            Call::AppSwitcher => tv.app_switcher().await,
+            Call::ContextMenu => tv.context_menu().await,
+            Call::ControlCenter => tv.control_center().await,
+            Call::Volume(level, others) => {
+                tv.set_volume(level).await?;
+                if let Some(mrp) = tv.mrp().filter(|m| m.is_connected()) {
+                    for uid in &others {
+                        mrp.set_output_volume(uid, level).await?;
+                    }
+                }
+                Ok(())
+            }
+            Call::Mute(m) => tv.set_muted(m).await,
+            Call::Repeat(m) => tv.set_repeat(m).await,
+            Call::Shuffle(m) => tv.set_shuffle(m).await,
+            Call::Swipe(d) => {
+                let (from, to) = match d {
+                    Swipe::Left => ((0.8, 0.5), (0.2, 0.5)),
+                    Swipe::Right => ((0.2, 0.5), (0.8, 0.5)),
+                    Swipe::Up => ((0.5, 0.8), (0.5, 0.2)),
+                    Swipe::Down => ((0.5, 0.2), (0.5, 0.8)),
+                };
+                tv.swipe(from, to, SWIPE_TIME).await
+            }
+            Call::LaunchApp(id) => tv.launch_app(&id).await,
+            Call::SetOutputs(uids) => {
+                let mrp = tv.mrp().ok_or(ratv::Error::NotConnected(Protocol::Mrp))?;
+                let uids: Vec<&str> = uids.iter().map(String::as_str).collect();
+                mrp.set_outputs(&uids).await
+            }
+            Call::PlayQueueItem(i) => tv.play_queue_item(i).await,
+            Call::EnableLanguage(o) => tv.enable_language(&o).await,
+            Call::DisableSubtitles => tv.disable_subtitles().await,
+            Call::NextChapter => tv.next_chapter().await,
+            Call::PreviousChapter => tv.previous_chapter().await,
+            Call::Like => tv.set_liked(true).await,
+            Call::Dislike => tv.set_disliked(true).await,
+            Call::SwitchAccount(id) => tv.switch_account(&id).await,
+            Call::PlaybackRate(r) => tv.set_playback_rate(r).await,
+            Call::Sleep(d) => {
+                tokio::time::sleep(d).await;
+                Ok(())
+            }
         }
     }
 }
@@ -598,6 +637,7 @@ mod tests {
             assert!(!not_sent(&e, true), "{e}");
         }
         assert!(Call::LaunchApp("app".into()).one_message());
+        assert!(Call::KeyDown(Key::Select).one_message());
         assert!(Call::Volume(0.5, Vec::new()).one_message());
         assert!(!Call::Volume(0.5, vec!["uid".into()]).one_message());
         for call in [
@@ -611,16 +651,20 @@ mod tests {
         }
     }
 
-    /// Check on each ratv update. `true`: the ratv call in [`exec`] sends one message and tries
-    /// no other way after an error. The `match` has no wildcard arm, so each new call needs a
-    /// choice here. Add a new call to `one_message_list` too.
+    /// Check on each ratv update. `true`: the ratv call in [`Sender::exec`] sends one message and
+    /// tries no other way after an error. The `match` has no wildcard arm, so each new call
+    /// needs a choice here. Add a new call to `one_message_list` too.
     fn sends_one_message(call: &Call) -> bool {
         match call {
-            // One call each, in this order: `seek`, `set_muted`, `set_repeat`, `set_shuffle`,
-            // `launch_app`, `mrp::Client::set_outputs`, `play_queue_item`, `enable_language`,
-            // `disable_subtitles`, `set_liked`, `set_disliked`, `switch_account`,
-            // `set_playback_rate`.
-            Call::Seek(_)
+            // One call each, in this order: `key_down`, `KeyHold::release`, `seek`, `set_muted`,
+            // `set_repeat`, `set_shuffle`, `launch_app`, `mrp::Client::set_outputs`,
+            // `play_queue_item`, `enable_language`, `disable_subtitles`, `set_liked`,
+            // `set_disliked`, `switch_account`, `set_playback_rate`.
+            // `key_down` sends the key down over one protocol. `KeyHold::release` sends the key
+            // up over the protocol of the key down.
+            Call::KeyDown(_)
+            | Call::KeyUp
+            | Call::Seek(_)
             | Call::Mute(_)
             | Call::Repeat(_)
             | Call::Shuffle(_)
@@ -668,6 +712,8 @@ mod tests {
             Call::TurnOff,
             Call::Press(Key::Select),
             Call::Hold(Key::Select, Duration::from_secs(1)),
+            Call::KeyDown(Key::Select),
+            Call::KeyUp,
             Call::PlayPause,
             Call::Play,
             Call::Pause,
@@ -705,11 +751,11 @@ mod tests {
         for call in &calls {
             assert_eq!(sends_one_message(call), call.one_message(), "{call:?}");
         }
-        // 36 kinds of calls, and the volume call two times.
+        // 38 kinds of calls, and the volume call two times.
         let kinds: std::collections::HashSet<_> =
             calls.iter().map(std::mem::discriminant).collect();
-        assert_eq!(36, kinds.len());
-        assert_eq!(37, calls.len());
+        assert_eq!(38, kinds.len());
+        assert_eq!(39, calls.len());
     }
 
     #[test]
@@ -774,6 +820,10 @@ mod tests {
         );
         assert_eq!(vec![Call::TurnOn], plan(&s, &mut None, &[Action::Toggle]));
         assert_eq!(
+            vec![Call::TurnOn, Call::KeyDown(Key::Up)],
+            plan(&s, &mut None, &[Action::KeyDown(Key::Up)])
+        );
+        assert_eq!(
             vec![Call::TurnOn, Call::Press(Key::Up)],
             plan(&s, &mut None, &[Action::On, Action::Press(Key::Up)])
         );
@@ -817,6 +867,17 @@ mod tests {
             vec![Call::EndRewind],
             plan(&s, &mut seek, &[Action::RewindEnd])
         );
+        // A held Play/Pause key ends the seek as its tap does. Another held key does not.
+        plan(&s, &mut seek, &[Action::RewindBegin]);
+        assert_eq!(
+            vec![Call::KeyDown(Key::Select)],
+            plan(&s, &mut seek, &[Action::KeyDown(Key::Select)])
+        );
+        assert_eq!(
+            vec![Call::EndRewind, Call::KeyDown(Key::PlayPause)],
+            plan(&s, &mut seek, &[Action::KeyDown(Key::PlayPause)])
+        );
+        assert_eq!(None, seek);
         // The wrong end button still ends the active seek.
         plan(&s, &mut seek, &[Action::FastForwardBegin]);
         assert_eq!(

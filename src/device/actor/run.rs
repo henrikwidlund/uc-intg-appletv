@@ -5,13 +5,15 @@
 
 use super::connect::{JoinWait, connect_ended};
 use super::{AppleTvActor, COMMAND_MAX_WAIT, Ctx, IntoSpan, PAIRING_INVALID, SEND_AGAIN_DELAY};
-use crate::device::commands::{Call, Planner, check_listed, exec_all};
+use crate::device::commands::{Call, Planner, RunError, Sender, check_listed, exec_all};
 use crate::device::state::{Dirty, Power};
-use crate::device::{Command, DeviceStatus};
+use crate::device::{Command, DeviceStatus, HoldCommand};
+use crate::entities::media_player::Action;
+use crate::entities::remote::{HoldKind, PressAndHold};
 use crate::entities::{EntityKind, remote};
 use crate::errors::ServiceError;
 use log::{debug, info, warn};
-use ratv::{AppleTv, Protocol};
+use ratv::{AppleTv, Key, Protocol};
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -63,16 +65,171 @@ impl AppleTvActor {
         msg: Command,
         ctx: &mut Ctx<Self>,
     ) -> Result<(), ServiceError> {
+        self.queue_command(msg, false, ctx).map(drop)
+    }
+
+    /// [`Self::command`], also for the run of a hold that is kept (`hold`): that run gets a
+    /// new hold id, see [`Self::last_hold`]. Gives the start values of the run.
+    fn queue_command(
+        &mut self,
+        msg: Command,
+        hold: bool,
+        ctx: &mut Ctx<Self>,
+    ) -> Result<Start, ServiceError> {
         let Command { kind, name, run } = msg;
         // Unlisted shuffle or repeat is answered before a connect starts.
         self.refuse_unlisted(&run)?;
         self.connect_for_command(ctx);
-        self.start_run(kind, name, run, ctx)
+        // After the start of a connect, which can close an old connection first.
+        let hold = hold.then(|| {
+            self.last_hold += 1;
+            self.last_hold
+        });
+        self.start_run(kind, name, run, hold, ctx)
     }
 
-    /// Stop the long remote runs that run or wait.
+    /// Stop the long remote runs that run or wait, and the repeat or the held key of the run of
+    /// a hold. Each new command does this, and also the release of a repeat hold or a key hold,
+    /// a `Stop` of the Remote and a close of the connection with such a hold kept.
     fn stop_runs(&self) {
         self.stop.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    /// Runs a press-and-hold command of the remote entity.
+    pub(super) fn hold_command(
+        &mut self,
+        msg: HoldCommand,
+        ctx: &mut Ctx<Self>,
+    ) -> Result<(), ServiceError> {
+        let HoldCommand { name, command } = msg;
+        match command {
+            PressAndHold::Hold(action) => self.hold(name, action, ctx),
+            PressAndHold::Release => self.release(name, ctx),
+            PressAndHold::Stop => {
+                self.stop_runs();
+                Ok(())
+            }
+        }
+    }
+
+    /// Start the hold of a button with `action`, see [`HoldKind`]. [`Self::held`] keeps what
+    /// the release must end, if the hold started. A hold that is kept gets an id, and its run
+    /// carries the id: the run is not sent after a close of the connection, see
+    /// [`Self::drop_hold`].
+    fn hold(
+        &mut self,
+        name: &'static str,
+        action: Action,
+        ctx: &mut Ctx<Self>,
+    ) -> Result<(), ServiceError> {
+        // The library sends the release of a hold before the next hold. A hold that is still
+        // kept is ended here, so that it cannot run on.
+        if self.held.is_some()
+            && let Err(e) = self.release(name, ctx)
+        {
+            debug!("[{}] hold before {name} not ended: {e}", self.cfg.name);
+        }
+        let kind = HoldKind::of(&action);
+        match kind {
+            HoldKind::Once => {
+                let run = remote::RemoteRun::once(action);
+                self.command(Command::remote(name, run), ctx)
+            }
+            HoldKind::Key(key) => self.hold_key(name, key, ctx),
+            HoldKind::Seek { end } => {
+                let run = remote::RemoteRun::once(action);
+                self.queue_command(Command::remote(name, run), true, ctx)?;
+                self.held = Some(Held::Seek { end });
+                Ok(())
+            }
+            HoldKind::Repeat { pause } => {
+                let mut run = remote::RemoteRun::once(action);
+                run.repeat_pause = Some(pause);
+                let start = self.queue_command(Command::remote(name, run), true, ctx)?;
+                // The epoch of the repeat of the run itself: the next stop ends the repeat.
+                self.held = start
+                    .until_stop
+                    .map(|UntilStop { epoch, .. }| Held::Repeat { epoch });
+                Ok(())
+            }
+        }
+    }
+
+    /// Start the hold of a key with a long press, see [`HoldKind::Key`]. The run sends the key
+    /// down, waits for the next stop, sends the key up and then frees the command lock, see
+    /// [`Phase::KeyDown`]. The run owns the held key, so [`Self::held`] keeps only its epoch.
+    fn hold_key(
+        &mut self,
+        name: &'static str,
+        key: Key,
+        ctx: &mut Ctx<Self>,
+    ) -> Result<(), ServiceError> {
+        let run = remote::RemoteRun::once(Action::KeyDown(key));
+        let start = self.queue_command(Command::remote(name, run), true, ctx)?;
+        // The epoch of the run itself: the next stop releases the key.
+        self.held = start
+            .until_stop
+            .map(|UntilStop { epoch, .. }| Held::Key { epoch });
+        Ok(())
+    }
+
+    /// End what the hold of a button started, see [`Held`]. Does nothing when nothing is kept:
+    /// the hold ran once, or it did not start.
+    ///
+    /// It starts no connect, and it does not change whether a connection is wanted: the
+    /// release also comes when the Remote is gone.
+    fn release(&mut self, name: &'static str, ctx: &mut Ctx<Self>) -> Result<(), ServiceError> {
+        match self.held.take() {
+            None => Ok(()),
+            Some(Held::Seek { end }) => {
+                // The run of the end waits for the command lock, so the begin has returned
+                // before the end is sent.
+                // The end carries no hold id: it is also sent alone, which changes nothing
+                // on the device.
+                let end = remote::RemoteRun::once(end);
+                self.start_run(EntityKind::Remote, name, end, None, ctx)
+                    .map(drop)
+            }
+            Some(Held::Repeat { epoch } | Held::Key { epoch }) => {
+                self.stop_hold_run(epoch);
+                Ok(())
+            }
+        }
+    }
+
+    /// Stop the repeat or the held key of the run of a hold that started at the stop count
+    /// `epoch`. A run that has not sent its calls once yet still sends them: it then does not
+    /// repeat, or it sends the key up at once after the key down. After a later stop the run
+    /// has left this phase, and another long run can run: it is not stopped.
+    fn stop_hold_run(&self, epoch: u64) {
+        if *self.stop.borrow() == epoch {
+            self.stop_runs();
+        }
+    }
+
+    /// Forget the hold of a button when the connection closes. After a lost connection nothing
+    /// of it can be ended on the device.
+    ///
+    /// The run of each hold up to now is not sent after this, see [`Skip::HoldDropped`]: a run
+    /// that still waits for a connect or for the command before it, and a run that waits to be
+    /// sent again. So no fast forward or rewind begins after its hold was forgotten.
+    ///
+    /// A kept fast forward or rewind is forgotten and its end is not sent: when the connection
+    /// closes before the release, the Apple TV can go on with the fast forward or rewind.
+    ///
+    /// The repeat of a kept run is stopped. That run holds a clone of the handle, which keeps
+    /// the connection open.
+    ///
+    /// The run of a kept key hold is stopped too: it holds the key of ratv, which also keeps
+    /// the connection of its protocol open. The run then sends the key up. After a lost
+    /// connection that fails, and the run ends with one warning in the log. At a close that the
+    /// actor starts itself, the run still has its clone of the handle: the key up is sent on
+    /// that connection, which closes after the run.
+    pub(super) fn drop_hold(&mut self) {
+        self.dropped_holds = self.last_hold;
+        if let Some(Held::Repeat { epoch } | Held::Key { epoch }) = self.held.take() {
+            self.stop_hold_run(epoch);
+        }
     }
 
     /// Refuse shuffle and repeat that the app does not list, see [`check_listed`]. Reads the
@@ -116,13 +273,16 @@ impl AppleTvActor {
 
     /// Run a checked command in the background, after the connect and the command before.
     /// It first stops the long remote runs that run or wait, so it does not wait for them.
+    /// `hold_id`: the id of the hold whose run it is, see [`Start::hold`]. Gives the start
+    /// values of the run.
     fn start_run(
         &mut self,
         kind: EntityKind,
         name: &'static str,
         run: remote::RemoteRun,
+        hold_id: Option<u64>,
         ctx: &mut Ctx<Self>,
-    ) -> Result<(), ServiceError> {
+    ) -> Result<Start, ServiceError> {
         // A command can come right after the Remote wakes up, while the connect still runs.
         let connecting = self.running_connect();
         if self.tv.is_none() && connecting.is_none() {
@@ -137,7 +297,11 @@ impl AppleTvActor {
         // A stop ends only long remote runs, so a single press is never lost. The epoch is read
         // after the stop of this command: the command does not stop itself.
         let epoch = (kind == EntityKind::Remote && run.is_long()).then(|| *self.stop.borrow());
-        let start = Start::queued(epoch, self.disconnect_count());
+        let start = Start {
+            until_stop: UntilStop::of(&run, *self.stop.borrow()),
+            hold: hold_id,
+            ..Start::queued(epoch, self.disconnect_count())
+        };
         // The Remote core waits at most 10 s for the answer, so the command runs in the
         // background. Later errors are only logged.
         // Plan after the command before has ended, so toggles see its result.
@@ -192,13 +356,15 @@ impl AppleTvActor {
                 }
             });
         });
-        Ok(())
+        Ok(start)
     }
 
     /// Why a command is not sent now, if it is not.
     fn skip_reason(&self, start: Start) -> Option<Skip> {
         if start.epoch.is_some_and(|e| *self.stop.borrow() != e) {
             Some(Skip::Stopped)
+        } else if start.hold.is_some_and(|id| id <= self.dropped_holds) {
+            Some(Skip::HoldDropped)
         } else if !start.running && start.disconnects != self.disconnect_count() {
             Some(Skip::Disconnect)
         } else if start.queued.elapsed() > COMMAND_MAX_WAIT {
@@ -232,7 +398,9 @@ impl AppleTvActor {
         // After a stop, `skip_reason` gives `Skip::Stopped`.
         let delay = until_stopped(tokio::time::sleep(SEND_AGAIN_DELAY), stop, start.epoch);
         ctx.spawn(delay, move |_, act, ctx| {
-            if let Some(reason @ (Skip::Stopped | Skip::Disconnect)) = act.skip_reason(start) {
+            if let Some(reason @ (Skip::Stopped | Skip::HoldDropped | Skip::Disconnect)) =
+                act.skip_reason(start)
+            {
                 info!("[{}] {} not sent: {reason}", act.cfg.name, name);
                 return;
             }
@@ -267,8 +435,9 @@ impl AppleTvActor {
             ctx.spawn(wait, move |_, act, ctx| {
                 match act.skip_reason(start) {
                     // The user asked for the stop, the disconnect or the new
-                    // configuration, so it is no failure.
-                    Some(reason @ (Skip::Stopped | Skip::Disconnect)) => {
+                    // configuration, or the connection of the hold closed, so it is no
+                    // failure.
+                    Some(reason @ (Skip::Stopped | Skip::HoldDropped | Skip::Disconnect)) => {
                         info!("[{}] {} not sent: {reason}", act.cfg.name, name);
                         return;
                     }
@@ -305,6 +474,20 @@ impl AppleTvActor {
     }
 }
 
+/// What the hold of a button of the remote entity runs, for its release.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Held {
+    /// Fast forward or rewind. `end` is the action that ends it.
+    Seek { end: Action },
+    /// A run that sends its last call again and again, see
+    /// [`remote::RemoteRun::repeat_pause`]. `epoch` is the stop count at its start: the next
+    /// stop ends its repeat.
+    Repeat { epoch: u64 },
+    /// A run that keeps a key down, see [`Phase::KeyDown`]. `epoch` is the stop count at its
+    /// start: the next stop lets the run send the key up.
+    Key { epoch: u64 },
+}
+
 /// End of a command run.
 struct RunEnd {
     /// Error of a first try of which nothing was sent, if there is time left to send it once
@@ -321,6 +504,9 @@ struct RunEnd {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Skip {
     Stopped,
+    /// The run is the run of a hold, and the connection closed after the hold started: the
+    /// hold is forgotten, see [`AppleTvActor::drop_hold`].
+    HoldDropped,
     /// A [`Disconnect`] or a reconnect for a new configuration came after the command, and the
     /// command is not [`Start::running`].
     ///
@@ -332,7 +518,8 @@ enum Skip {
 impl std::fmt::Display for Skip {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Stopped => "stopped by a new command",
+            Self::Stopped => "stopped",
+            Self::HoldDropped => "the connection closed after the hold of the button",
             Self::Disconnect => "disconnect or new configuration",
             Self::TooLate => "waited too long",
         })
@@ -358,6 +545,12 @@ fn sends_again(unsent: bool, stays_missing: bool, start: Start, waited: Duration
 struct Start {
     queued: Instant,
     epoch: Option<u64>,
+    /// What the run does after its calls, for the run of a repeat hold or a key hold, see
+    /// [`UntilStop::of`].
+    until_stop: Option<UntilStop>,
+    /// The id of the hold that started the run, see [`AppleTvActor::last_hold`]. `None` for a
+    /// run that no hold keeps.
+    hold: Option<u64>,
     disconnects: u64,
     again: bool,
     /// Its run started while connected. A [`Disconnect`] waits for it and does not skip it:
@@ -375,6 +568,8 @@ impl Start {
         Self {
             queued: Instant::now(),
             epoch,
+            until_stop: None,
+            hold: None,
             disconnects,
             again: false,
             running: false,
@@ -408,7 +603,9 @@ pub(super) fn not_connected(status: DeviceStatus) -> ServiceError {
     }
 }
 
-/// Resolves when a stop (a new command) came after `epoch`. Without `epoch` it never resolves.
+/// Resolves when a stop came after `epoch`: a new command, the release of a repeat hold or a
+/// key hold, a `Stop` of the Remote or a close of the connection with such a hold kept, see
+/// [`AppleTvActor::stop_runs`]. Without `epoch` it never resolves.
 async fn stopped(mut rx: watch::Receiver<u64>, epoch: Option<u64>) {
     let Some(epoch) = epoch else {
         return std::future::pending().await;
@@ -435,7 +632,8 @@ async fn until_stopped<T>(
 
 /// The end of [`exec_prepared`].
 struct ExecEnd {
-    /// `Ok(false)` after a stop.
+    /// `Ok(false)` after a stop before all calls ran. A stop of the repeat or of the held key
+    /// of a run is `Ok(true)`, see [`exec_run`].
     result: Result<bool, ServiceError>,
     /// Nothing was sent.
     unsent: bool,
@@ -456,26 +654,128 @@ impl ExecEnd {
     }
 }
 
-/// Run the planned calls of a command until a stop.
+/// Run `step` again and again, with `pause` before each time, until it fails. The next pause
+/// starts when the step has returned. Gives the error of the last step.
+async fn repeat_until_error<E>(mut step: impl AsyncFnMut() -> Result<(), E>, pause: Duration) -> E {
+    loop {
+        tokio::time::sleep(pause).await;
+        if let Err(e) = step().await {
+            return e;
+        }
+    }
+}
+
+/// What a run does after its calls, until a stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    /// The run sends its last call again and again, with `pause` before each time, see
+    /// [`remote::RemoteRun::repeat_pause`]. The stop ends it.
+    Repeat { pause: Duration },
+    /// The last call of the run is a [`Call::KeyDown`]: the run waits and keeps the key down.
+    /// At the stop it sends [`Call::KeyUp`].
+    KeyDown,
+}
+
+/// The phase of a run after its calls, which a stop after `epoch` ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct UntilStop {
+    phase: Phase,
+    /// A stop after this stop count ends the phase.
+    epoch: u64,
+}
+
+impl UntilStop {
+    /// The phase after the calls of `run`, which is queued at the stop count `stops`. `None`
+    /// for a run without a repeat pause that does not end with a key down.
+    fn of(run: &remote::RemoteRun, stops: u64) -> Option<Self> {
+        let phase = match (run.repeat_pause, run.actions.last()) {
+            (Some(pause), _) => Phase::Repeat { pause },
+            (None, Some(Action::KeyDown(_))) => Phase::KeyDown,
+            (None, _) => return None,
+        };
+        Some(Self {
+            phase,
+            epoch: stops,
+        })
+    }
+}
+
+/// Run the calls in order with `send`, see [`exec_all`], until a stop after `epoch`.
+/// `Ok(false)`: stopped before all calls ran.
+///
+/// With `until_stop`, the run then has one more phase, which a stop after [`UntilStop::epoch`]
+/// ends, also a stop that came while the calls ran. The calls have all run then, so the end is
+/// `Ok(true)`. An error in this phase has `unsent: false`.
+/// - [`Phase::Repeat`]: the last call is sent again and again, see [`repeat_until_error`]. The
+///   calls before the last one prepare it, for example a power on, and run once.
+/// - [`Phase::KeyDown`]: the run waits for the stop and then sends [`Call::KeyUp`]. After a
+///   stop that came while the calls ran, the key up follows the key down at once.
+async fn exec_run(
+    calls: Vec<Call>,
+    until_stop: Option<UntilStop>,
+    stop: watch::Receiver<u64>,
+    epoch: Option<u64>,
+    mut send: impl AsyncFnMut(Call) -> Result<(), ratv::Error>,
+) -> Result<bool, RunError> {
+    let later = until_stop.map(|UntilStop { phase, epoch }| {
+        let again = match phase {
+            Phase::Repeat { .. } => calls.last().cloned(),
+            Phase::KeyDown => None,
+        };
+        (phase, epoch, again, stop.clone())
+    });
+    let first = exec_all(calls, async |call| send(call).await);
+    match until_stopped(first, stop, epoch).await {
+        Some(result) => result?,
+        None => return Ok(false),
+    }
+    let Some((phase, epoch, again, stop)) = later else {
+        return Ok(true);
+    };
+    let error = match (phase, again) {
+        (Phase::Repeat { pause }, Some(call)) => {
+            let steps = repeat_until_error(async || send(call.clone()).await, pause);
+            until_stopped(steps, stop, Some(epoch)).await
+        }
+        // No call to send again.
+        (Phase::Repeat { .. }, None) => None,
+        (Phase::KeyDown, _) => {
+            stopped(stop, Some(epoch)).await;
+            send(Call::KeyUp).await.err()
+        }
+    };
+    error.map_or(Ok(true), |error| {
+        Err(RunError {
+            error,
+            unsent: false,
+        })
+    })
+}
+
+/// Run the planned calls of a command until a stop, see [`exec_run`].
 /// `no_tv`: nothing was sent when the calls could not be planned.
 async fn exec_prepared(
     prepared: Result<(AppleTv, Vec<Call>), ServiceError>,
     no_tv: bool,
+    until_stop: Option<UntilStop>,
     stop: watch::Receiver<u64>,
     epoch: Option<u64>,
 ) -> ExecEnd {
     match prepared {
         // Dropping the run releases held keys.
-        Ok((tv, calls)) => match until_stopped(exec_all(&tv, calls), stop, epoch).await {
-            Some(Ok(())) => ExecEnd::of(Ok(true), false),
-            Some(Err(e)) => ExecEnd {
-                missing: matches!(e.error, ratv::Error::NotConnected(_)),
-                timed_out: crate::errors::timed_out(&e.error),
-                unsent: e.unsent,
-                result: Err(ServiceError::from(e.error)),
-            },
-            None => ExecEnd::of(Ok(false), false),
-        },
+        Ok((tv, calls)) => {
+            let mut sender = Sender::new(tv);
+            let send = async |call| sender.exec(call).await;
+            match exec_run(calls, until_stop, stop, epoch, send).await {
+                Ok(done) => ExecEnd::of(Ok(done), false),
+                Err(e) => ExecEnd {
+                    missing: matches!(e.error, ratv::Error::NotConnected(_)),
+                    timed_out: crate::errors::timed_out(&e.error),
+                    unsent: e.unsent,
+                    result: Err(ServiceError::from(e.error)),
+                },
+            }
+        }
         Err(e) => ExecEnd::of(Err(e), no_tv),
     }
 }
@@ -513,7 +813,9 @@ impl Expect {
 impl AppleTvActor {
     /// Plan and run a command, then run `then` with the end of the run. `guard` is held until
     /// the results are applied, and goes to `then`.
-    /// A new command after `start.epoch` stops the run; without it the run cannot be stopped.
+    /// A stop after `start.epoch` stops the run; without it the run cannot be stopped.
+    /// The phase in `start.until_stop` ends at each stop after its own epoch, see
+    /// [`Self::stop_runs`].
     /// Sets [`RunEnd::first_error`] if nothing of a first try was sent (no connection, or see
     /// [`exec_all`]), a new connection can help and there is time left. That error is then
     /// logged at info, not warn.
@@ -555,7 +857,11 @@ impl AppleTvActor {
             }
             Err(_) => Expect::default(),
         };
-        let fut = async move { (exec_prepared(prepared, no_tv, stop, epoch).await, guard) };
+        let until_stop = start.until_stop;
+        let fut = async move {
+            let end = exec_prepared(prepared, no_tv, until_stop, stop, epoch).await;
+            (end, guard)
+        };
         ctx.spawn(fut.into_span(self), move |(exec, guard), act, ctx| {
             let ExecEnd {
                 result,
@@ -624,8 +930,8 @@ impl AppleTvActor {
 mod tests {
     use super::*;
     use crate::device::actor::tests::{
-        LONG, Run, Slot, Step, command, connected_with_running_command, idle_actor, local,
-        status_and_want, step, task,
+        LONG, Run, Slot, Step, command, connected_with_running_command, connecting_actor,
+        idle_actor, local, status_and_want, step, task, waiting_commands,
     };
     use crate::device::{DeviceAddr, DeviceMsg, VoiceStart, VoiceToken};
     use crate::entities::command::EntityCommand;
@@ -690,7 +996,7 @@ mod tests {
                     act.plan(&run).expect("plan")
                 }))
             };
-            let (up, down) = (Call::Press(ratv::Key::Up), Call::Press(ratv::Key::Down));
+            let (up, down) = (Call::Press(Key::Up), Call::Press(Key::Down));
             let order = vec![up.clone(), down.clone(), up, down];
             assert_eq!(order, plan(0).await.expect("send"));
             let sleep = Call::Sleep(Duration::from_millis(100));
@@ -766,6 +1072,8 @@ mod tests {
         let start = Start {
             queued: Instant::now(),
             epoch: None,
+            until_stop: None,
+            hold: None,
             disconnects: 0,
             again: false,
             running: false,
@@ -1370,6 +1678,8 @@ mod tests {
             let waiting = Start {
                 queued: Instant::now(),
                 epoch: None,
+                until_stop: None,
+                hold: None,
                 disconnects: before,
                 again: false,
                 running: false,
@@ -1404,6 +1714,8 @@ mod tests {
                     let start = Start {
                         queued: Instant::now(),
                         epoch: None,
+                        until_stop: None,
+                        hold: None,
                         disconnects: act.disconnect_count(),
                         again: false,
                         running: false,
@@ -1459,5 +1771,865 @@ mod tests {
         assert_eq!(None, late.await, "stopped before the start");
         let short = until_stopped(async { 1 }, tx.subscribe(), None);
         assert_eq!(Some(1), short.await, "a short run is not stopped");
+    }
+
+    /// Sends a press-and-hold command and returns the answer of the actor.
+    async fn press_and_hold(actor: &DeviceAddr, command: PressAndHold) -> Result<(), ServiceError> {
+        let name = "send_cmd";
+        actor
+            .send(HoldCommand { name, command })
+            .await
+            .expect("send")
+    }
+
+    async fn hold(actor: &DeviceAddr, action: Action) -> Result<(), ServiceError> {
+        press_and_hold(actor, PressAndHold::Hold(action)).await
+    }
+
+    /// What the actor keeps for the release, and its stop count.
+    async fn hold_state(actor: &DeviceAddr) -> (Option<Held>, u64) {
+        actor
+            .send(Run(|act: &mut AppleTvActor| {
+                (act.held.clone(), *act.stop.borrow())
+            }))
+            .await
+            .unwrap()
+    }
+
+    /// The queue reaches `state` at once: before a wait of the actor ends.
+    async fn queue_becomes(what: &str, actor: &DeviceAddr, state: (usize, bool)) {
+        until_async_within(
+            what,
+            SEND_AGAIN_DELAY,
+            async || queue(actor).await,
+            |&now| now == state,
+        )
+        .await;
+    }
+
+    /// A hold of a command that runs once runs as a tap: the release has nothing to end, and it
+    /// stops no run. The screensaver key is such a command.
+    #[tokio::test(start_paused = true)]
+    async fn hold_that_runs_once_keeps_nothing_for_the_release() {
+        local(async {
+            for (name, action) in [
+                ("hold-once", Action::Play),
+                ("hold-once-key", Action::Press(Key::Screensaver)),
+            ] {
+                let actor = idle_actor(name);
+                joining(&actor).await;
+                hold(&actor, action).await.expect("accepted");
+                assert_eq!(
+                    (0, false),
+                    queue(&actor).await,
+                    "{name}: the run has the lock"
+                );
+                let (held, stops) = hold_state(&actor).await;
+                assert_eq!(None, held, "{name}");
+                press_and_hold(&actor, PressAndHold::Release)
+                    .await
+                    .expect("ok");
+                // Time for a stop of the run that must not come.
+                tokio::time::sleep(SEND_AGAIN_DELAY / 4).await;
+                assert_eq!((0, false), queue(&actor).await, "{name}: the run goes on");
+                assert_eq!((None, stops), hold_state(&actor).await, "{name}");
+            }
+        })
+        .await;
+    }
+
+    /// A hold of fast forward or rewind keeps the end action. The release runs it after the
+    /// begin: it waits for the command lock.
+    #[tokio::test(start_paused = true)]
+    async fn release_ends_the_seek_of_a_hold() {
+        local(async {
+            for (name, begin, end) in [
+                ("hold-ff", Action::FastForwardBegin, Action::FastForwardEnd),
+                ("hold-rewind", Action::RewindBegin, Action::RewindEnd),
+            ] {
+                let actor = idle_actor(name);
+                joining(&actor).await;
+                hold(&actor, begin).await.expect("accepted");
+                assert_eq!((0, false), queue(&actor).await, "{name}: the begin runs");
+                let (held, _) = hold_state(&actor).await;
+                assert_eq!(Some(Held::Seek { end }), held, "{name}");
+                press_and_hold(&actor, PressAndHold::Release)
+                    .await
+                    .expect("ok");
+                assert_eq!((1, false), queue(&actor).await, "{name}: the end waits");
+                assert_eq!(None, hold_state(&actor).await.0, "{name}");
+                // One release for each hold: a second one runs nothing.
+                press_and_hold(&actor, PressAndHold::Release)
+                    .await
+                    .expect("ok");
+                assert_eq!((1, false), queue(&actor).await, "{name}: no second end");
+            }
+        })
+        .await;
+    }
+
+    /// A hold of a volume step or a skip starts a run that repeats. The release stops the
+    /// repeat with a stop count. A run that has not sent its calls yet goes on, as a tap. A
+    /// second release stops nothing.
+    #[tokio::test(start_paused = true)]
+    async fn release_stops_the_repeat_of_a_hold_and_not_its_first_calls() {
+        local(async {
+            for (name, action) in [
+                ("hold-volume-up", Action::VolumeUp),
+                ("hold-volume-down", Action::VolumeDown),
+                ("hold-skip", Action::Skip(true)),
+            ] {
+                let actor = idle_actor(name);
+                joining(&actor).await;
+                hold(&actor, action).await.expect("accepted");
+                assert_eq!(
+                    (0, false),
+                    queue(&actor).await,
+                    "{name}: the run has the lock"
+                );
+                let (held, epoch) = hold_state(&actor).await;
+                assert_eq!(Some(Held::Repeat { epoch }), held, "{name}");
+                press_and_hold(&actor, PressAndHold::Release)
+                    .await
+                    .expect("ok");
+                assert_eq!((None, epoch + 1), hold_state(&actor).await, "{name}");
+                // Time for a stop of the run that must not come.
+                tokio::time::sleep(SEND_AGAIN_DELAY / 4).await;
+                assert_eq!((0, false), queue(&actor).await, "{name}: the run goes on");
+                press_and_hold(&actor, PressAndHold::Release)
+                    .await
+                    .expect("ok");
+                assert_eq!((None, epoch + 1), hold_state(&actor).await, "{name}");
+            }
+        })
+        .await;
+    }
+
+    /// A hold of a key with a long press keeps the stop count of its run. The release adds one
+    /// stop and keeps nothing. The run, which has not sent its calls yet, goes on. A second
+    /// release adds no stop. That the run sends the key up at a stop is checked in
+    /// `key_up_comes_at_the_stop_after_the_key_down`.
+    #[tokio::test(start_paused = true)]
+    async fn release_stops_the_run_of_a_key_hold() {
+        local(async {
+            for (name, action) in [
+                ("hold-key", Action::Press(Key::Up)),
+                ("hold-key-play-pause", Action::PlayPauseKey),
+            ] {
+                let actor = idle_actor(name);
+                joining(&actor).await;
+                hold(&actor, action).await.expect("accepted");
+                assert_eq!(
+                    (0, false),
+                    queue(&actor).await,
+                    "{name}: the run has the lock"
+                );
+                let (held, epoch) = hold_state(&actor).await;
+                assert_eq!(Some(Held::Key { epoch }), held, "{name}");
+                press_and_hold(&actor, PressAndHold::Release)
+                    .await
+                    .expect("ok");
+                assert_eq!((None, epoch + 1), hold_state(&actor).await, "{name}");
+                // Time for a stop of the run that must not come.
+                tokio::time::sleep(SEND_AGAIN_DELAY / 4).await;
+                assert_eq!((0, false), queue(&actor).await, "{name}: the run goes on");
+                press_and_hold(&actor, PressAndHold::Release)
+                    .await
+                    .expect("ok");
+                assert_eq!((None, epoch + 1), hold_state(&actor).await, "{name}");
+            }
+        })
+        .await;
+    }
+
+    /// A new command while a key is held adds one stop and waits for the command lock, which
+    /// the run of the hold still has. The release that comes later adds no stop. That the run
+    /// sends the key up at a stop is checked in `key_up_comes_at_the_stop_after_the_key_down`.
+    #[tokio::test(start_paused = true)]
+    async fn new_command_ends_a_key_hold() {
+        local(async {
+            let actor = idle_actor("hold-key-then-command");
+            joining(&actor).await;
+            hold(&actor, Action::Press(Key::Select))
+                .await
+                .expect("accepted");
+            let (held, epoch) = hold_state(&actor).await;
+            assert_eq!(Some(Held::Key { epoch }), held);
+            actor.send(key()).await.unwrap().expect("accepted");
+            assert_eq!((1, false), queue(&actor).await, "the new command waits");
+            assert_eq!((held, epoch + 1), hold_state(&actor).await);
+            press_and_hold(&actor, PressAndHold::Release)
+                .await
+                .expect("ok");
+            assert_eq!((None, epoch + 1), hold_state(&actor).await);
+        })
+        .await;
+    }
+
+    /// A key hold while another key is held: the first hold is ended with one stop, and the
+    /// new run adds its own stop. The new hold keeps the stop count after both, and its run
+    /// waits for the command lock, which the run of the first hold still has.
+    #[tokio::test(start_paused = true)]
+    async fn key_hold_after_a_key_hold_ends_the_first_one() {
+        local(async {
+            let actor = idle_actor("hold-key-twice");
+            joining(&actor).await;
+            hold(&actor, Action::Press(Key::Up))
+                .await
+                .expect("accepted");
+            let (held, epoch) = hold_state(&actor).await;
+            assert_eq!(Some(Held::Key { epoch }), held);
+            assert_eq!(
+                (0, false),
+                queue(&actor).await,
+                "the first run has the lock"
+            );
+            hold(&actor, Action::Press(Key::Down))
+                .await
+                .expect("accepted");
+            let epoch = epoch + 2;
+            assert_eq!((Some(Held::Key { epoch }), epoch), hold_state(&actor).await);
+            assert_eq!((1, false), queue(&actor).await, "the second run waits");
+        })
+        .await;
+    }
+
+    /// The release of a repeat hold whose repeat was stopped by a new command does not stop
+    /// the long run that came by then.
+    #[tokio::test(start_paused = true)]
+    async fn release_does_not_stop_a_later_long_run() {
+        local(async {
+            let actor = idle_actor("hold-then-sequence");
+            joining(&actor).await;
+            hold(&actor, Action::VolumeUp).await.expect("accepted");
+            actor.send(sequence()).await.unwrap().expect("accepted");
+            // The run of the hold has not sent its calls: it keeps the lock.
+            assert_eq!((1, false), queue(&actor).await, "the sequence waits");
+            let (_, stops) = hold_state(&actor).await;
+            press_and_hold(&actor, PressAndHold::Release)
+                .await
+                .expect("ok");
+            // Time for a stop of the sequence that must not come.
+            tokio::time::sleep(SEND_AGAIN_DELAY / 4).await;
+            assert_eq!((1, false), queue(&actor).await, "the sequence still waits");
+            assert_eq!((None, stops), hold_state(&actor).await);
+        })
+        .await;
+    }
+
+    /// A hold that fails keeps nothing: its release is answered OK and runs nothing.
+    #[tokio::test]
+    async fn release_after_a_failed_hold_runs_nothing() {
+        local(async {
+            let actor = idle_actor("hold-failed");
+            // Looks connected, without a handle: a command fails at once.
+            actor
+                .send(Run(|act: &mut AppleTvActor| {
+                    act.want = true;
+                    act.set_status(DeviceStatus::Connected);
+                }))
+                .await
+                .unwrap();
+            for action in [
+                Action::FastForwardBegin,
+                Action::VolumeUp,
+                Action::Press(Key::Up),
+                Action::Play,
+            ] {
+                let what = format!("{action:?}");
+                assert_eq!(
+                    Err(ServiceError::NotConnected),
+                    hold(&actor, action).await,
+                    "{what}"
+                );
+                let state = hold_state(&actor).await;
+                assert_eq!(None, state.0, "{what}");
+                assert_eq!(
+                    Ok(()),
+                    press_and_hold(&actor, PressAndHold::Release).await,
+                    "{what}"
+                );
+                assert_eq!((0, true), queue(&actor).await, "{what}");
+                assert_eq!(state, hold_state(&actor).await, "{what}");
+            }
+        })
+        .await;
+    }
+
+    /// A new hold while a hold is kept ends the kept one first.
+    #[tokio::test(start_paused = true)]
+    async fn new_hold_ends_the_hold_before() {
+        local(async {
+            let actor = idle_actor("hold-twice");
+            joining(&actor).await;
+            hold(&actor, Action::FastForwardBegin)
+                .await
+                .expect("accepted");
+            hold(&actor, Action::VolumeUp).await.expect("accepted");
+            // The begin has the lock. The end and the volume run wait.
+            assert_eq!((2, false), queue(&actor).await);
+            let (held, epoch) = hold_state(&actor).await;
+            assert_eq!(Some(Held::Repeat { epoch }), held);
+        })
+        .await;
+    }
+
+    /// When the connection closes, the hold is forgotten, and its repeat or its held key is
+    /// stopped.
+    #[tokio::test(start_paused = true)]
+    async fn close_drops_the_hold_and_stops_its_repeat_or_key() {
+        local(async {
+            let actor = idle_actor("hold-close");
+            for action in [Action::VolumeUp, Action::Press(Key::Up)] {
+                joining(&actor).await;
+                let what = format!("{action:?}");
+                hold(&actor, action).await.expect("accepted");
+                let (_, epoch) = hold_state(&actor).await;
+                step(&actor, Step::Close).await;
+                assert_eq!((None, epoch + 1), hold_state(&actor).await, "{what}");
+            }
+
+            joining(&actor).await;
+            hold(&actor, Action::RewindBegin).await.expect("accepted");
+            step(&actor, Step::Close).await;
+            assert_eq!(None, hold_state(&actor).await.0);
+        })
+        .await;
+    }
+
+    /// The queue a short time after now: a run that was skipped has freed the command lock, and
+    /// a run that waits to be sent again still holds it.
+    async fn queue_soon(actor: &DeviceAddr) -> (usize, bool) {
+        // Part of the time check: a run that is sent again holds the lock for
+        // `SEND_AGAIN_DELAY` at least.
+        tokio::time::sleep(SEND_AGAIN_DELAY / 4).await;
+        queue(actor).await
+    }
+
+    /// A hold while a connect runs, and the connect fails: the hold is forgotten, and its run is
+    /// not sent on a later connection. The release then has nothing to end.
+    #[tokio::test(start_paused = true)]
+    async fn run_of_a_hold_is_not_sent_after_a_failed_connect() {
+        local(async {
+            for (name, action) in [
+                ("hold-connect-failed-seek", Action::FastForwardBegin),
+                ("hold-connect-failed-repeat", Action::VolumeUp),
+                ("hold-connect-failed-key", Action::Press(Key::Up)),
+            ] {
+                let actor = connecting_actor(name).await;
+                hold(&actor, action).await.expect("accepted");
+                assert_eq!(1, waiting_commands(&actor).await, "{name}: waits");
+                assert!(hold_state(&actor).await.0.is_some(), "{name}");
+                step(&actor, Step::ConnectFailed).await;
+                assert_eq!(None, hold_state(&actor).await.0, "{name}");
+                assert_eq!(
+                    (0, true),
+                    queue_soon(&actor).await,
+                    "{name}: not sent again"
+                );
+                let release = press_and_hold(&actor, PressAndHold::Release).await;
+                assert_eq!(Ok(()), release, "{name}");
+                assert_eq!((0, true), queue(&actor).await, "{name}: no end");
+            }
+        })
+        .await;
+    }
+
+    /// A tap while a connect runs, and the connect fails: it waits to be sent again. This is
+    /// the difference to the run of a hold.
+    #[tokio::test(start_paused = true)]
+    async fn tap_is_sent_again_after_a_failed_connect() {
+        local(async {
+            let actor = connecting_actor("tap-connect-failed").await;
+            actor.send(key()).await.unwrap().expect("accepted");
+            step(&actor, Step::ConnectFailed).await;
+            assert_eq!(
+                (0, false),
+                queue_soon(&actor).await,
+                "waits to be sent again"
+            );
+        })
+        .await;
+    }
+
+    /// The run of a hold waits behind another command, and the connection closes meanwhile:
+    /// the run is not sent when it gets the lock.
+    #[tokio::test(start_paused = true)]
+    async fn run_of_a_hold_is_not_sent_after_a_close_while_it_waited() {
+        local(async {
+            let actor = idle_actor("hold-close-waiting");
+            let guard = connected_with_running_command(&actor).await;
+            joining(&actor).await;
+            hold(&actor, Action::RewindBegin).await.expect("accepted");
+            step(&actor, Step::Close).await;
+            assert_eq!(None, hold_state(&actor).await.0);
+            assert_eq!((1, false), queue(&actor).await, "waits for the lock");
+            drop(guard);
+            assert_eq!((0, true), queue_soon(&actor).await, "not sent again");
+
+            // A hold after the close has a new id: its run is not skipped.
+            joining(&actor).await;
+            hold(&actor, Action::RewindBegin).await.expect("accepted");
+            actor
+                .send(Run(|act: &mut AppleTvActor| act.end_mrp_join()))
+                .await
+                .unwrap();
+            assert_eq!(
+                (0, false),
+                queue_soon(&actor).await,
+                "waits to be sent again"
+            );
+        })
+        .await;
+    }
+
+    /// The run of a hold failed with nothing sent and waits [`SEND_AGAIN_DELAY`] to be sent
+    /// again. The hold is dropped in that wait: the run is not sent again and frees the command
+    /// lock, also while an MRP join runs. The run of a tap waits for that join.
+    ///
+    /// This reaches only the check after [`SEND_AGAIN_DELAY`]. The check after the wait for the
+    /// connect is not reached: without a handle, a tap and the run of a hold free the lock
+    /// there in the same way.
+    #[tokio::test(start_paused = true)]
+    async fn run_of_a_hold_is_not_sent_again_after_its_hold_was_dropped() {
+        local(async {
+            for (name, of_hold) in [("hold-dropped-send-again", true), ("tap-send-again", false)] {
+                let actor = idle_actor(name);
+                joining(&actor).await;
+                if of_hold {
+                    hold(&actor, Action::Press(Key::Up))
+                        .await
+                        .expect("accepted");
+                } else {
+                    actor.send(key()).await.unwrap().expect("accepted");
+                }
+                actor
+                    .send(Run(|act: &mut AppleTvActor| act.end_mrp_join()))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    (0, false),
+                    queue_soon(&actor).await,
+                    "{name}: waits to be sent again"
+                );
+                // A new join: a run that is sent again waits for it.
+                joining(&actor).await;
+                actor
+                    .send(Run(|act: &mut AppleTvActor| act.drop_hold()))
+                    .await
+                    .unwrap();
+                // Part of the time check: the wait to be sent again is over.
+                tokio::time::sleep(SEND_AGAIN_DELAY).await;
+                assert_eq!((0, of_hold), queue(&actor).await, "{name}");
+            }
+        })
+        .await;
+    }
+
+    /// A release while the begin of a seek hold still waits: the begin is still sent, and the
+    /// end waits behind it. A close then drops only the begin, which carries the hold id.
+    #[tokio::test(start_paused = true)]
+    async fn release_before_the_begin_keeps_the_order_begin_then_end() {
+        local(async {
+            let actor = idle_actor("hold-release-waiting");
+            let guard = connected_with_running_command(&actor).await;
+            joining(&actor).await;
+            hold(&actor, Action::FastForwardBegin)
+                .await
+                .expect("accepted");
+            press_and_hold(&actor, PressAndHold::Release)
+                .await
+                .expect("ok");
+            assert_eq!((2, false), queue(&actor).await, "begin and end wait");
+            let skipped = actor
+                .send(Run(|act: &mut AppleTvActor| {
+                    let begin = Start {
+                        hold: Some(act.last_hold),
+                        ..Start::queued(None, act.disconnect_count())
+                    };
+                    let end = Start::queued(None, act.disconnect_count());
+                    let released = (act.skip_reason(begin), act.skip_reason(end));
+                    act.drop_hold();
+                    (released, act.skip_reason(begin), act.skip_reason(end))
+                }))
+                .await
+                .unwrap();
+            assert_eq!(((None, None), Some(Skip::HoldDropped), None), skipped);
+            drop(guard);
+        })
+        .await;
+    }
+
+    /// A run with a repeat pause gets a repeat phase with the pause and the stop count. A run
+    /// that ends with a key down gets a key phase. Another run has no phase after its calls.
+    #[test]
+    fn phase_after_the_calls_of_a_run() {
+        let pause = Duration::from_millis(300);
+        let mut run = remote::RemoteRun::once(Action::VolumeUp);
+        assert_eq!(None, UntilStop::of(&run, 7));
+        run.repeat_pause = Some(pause);
+        let phase = Phase::Repeat { pause };
+        assert_eq!(Some(UntilStop { phase, epoch: 7 }), UntilStop::of(&run, 7));
+
+        let run = remote::RemoteRun::once(Action::KeyDown(Key::Select));
+        let phase = Phase::KeyDown;
+        assert_eq!(Some(UntilStop { phase, epoch: 7 }), UntilStop::of(&run, 7));
+        let run = remote::RemoteRun::once(Action::Press(Key::Select));
+        assert_eq!(None, UntilStop::of(&run, 7));
+    }
+
+    /// A stop ends a long run that runs. It is answered OK also when nothing runs, and it does
+    /// not end a single command.
+    #[tokio::test(start_paused = true)]
+    async fn stop_ends_a_long_run_only() {
+        local(async {
+            let actor = idle_actor("stop-send");
+            let stop = || press_and_hold(&actor, PressAndHold::Stop);
+            assert_eq!(Ok(()), stop().await, "nothing runs, not connected");
+            assert_eq!((0, true), queue(&actor).await);
+
+            joining(&actor).await;
+            actor.send(sequence()).await.unwrap().expect("accepted");
+            assert_eq!((0, false), queue(&actor).await, "the sequence has the lock");
+            assert_eq!(Ok(()), stop().await);
+            queue_becomes("the end of the sequence", &actor, (0, true)).await;
+
+            actor.send(key()).await.unwrap().expect("accepted");
+            assert_eq!(Ok(()), stop().await);
+            // Time for a stop of the key that must not come.
+            tokio::time::sleep(SEND_AGAIN_DELAY / 4).await;
+            assert_eq!((0, false), queue(&actor).await, "the key goes on");
+        })
+        .await;
+    }
+
+    /// The pause starts when the step has returned, and the first step comes after a pause. A
+    /// failed step ends the repeat.
+    #[tokio::test(start_paused = true)]
+    async fn repeat_pauses_after_each_step_and_ends_at_a_failed_step() {
+        let pause = Duration::from_millis(300);
+        let work = Duration::from_millis(100);
+        let start = Instant::now();
+        let mut times = Vec::new();
+        let step = async || {
+            times.push(start.elapsed().as_millis());
+            // Fake delay: the time of one step.
+            tokio::time::sleep(work).await;
+            if times.len() == 3 {
+                Err("failed")
+            } else {
+                Ok(())
+            }
+        };
+        assert_eq!("failed", repeat_until_error(step, pause).await);
+        assert_eq!(vec![300, 700, 1100], times);
+        assert_eq!(
+            1200,
+            start.elapsed().as_millis(),
+            "no pause after the error"
+        );
+    }
+
+    /// The calls of a run, recorded by the fake step of [`exec_run`].
+    type Calls = std::cell::RefCell<Vec<Call>>;
+
+    /// The calls of a hold of a volume key while the Apple TV is off.
+    fn on_and_press() -> Vec<Call> {
+        vec![Call::TurnOn, Call::Press(Key::VolumeUp)]
+    }
+
+    const REPEAT: Option<UntilStop> = Some(UntilStop {
+        phase: Phase::Repeat {
+            pause: Duration::from_millis(300),
+        },
+        epoch: 0,
+    });
+
+    /// The calls of a hold of the Select key while the Apple TV is off.
+    fn on_and_key_down() -> Vec<Call> {
+        vec![Call::TurnOn, Call::KeyDown(Key::Select)]
+    }
+
+    /// The calls of [`on_and_key_down`] and the key up.
+    fn on_key_down_and_up() -> Vec<Call> {
+        vec![Call::TurnOn, Call::KeyDown(Key::Select), Call::KeyUp]
+    }
+
+    const KEY_DOWN: Option<UntilStop> = Some(UntilStop {
+        phase: Phase::KeyDown,
+        epoch: 0,
+    });
+
+    /// All calls run once, in order, and the key down is the last one. Then the run waits. At
+    /// a stop it sends the key up and ends as done.
+    #[tokio::test(start_paused = true)]
+    async fn key_up_comes_at_the_stop_after_the_key_down() {
+        let tx = watch::Sender::new(0u64);
+        let calls = Calls::default();
+        let step = async |call| {
+            // Fake delay: the time of one call.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            calls.borrow_mut().push(call);
+            Ok(())
+        };
+        let mut run = std::pin::pin!(exec_run(
+            on_and_key_down(),
+            KEY_DOWN,
+            tx.subscribe(),
+            None,
+            step
+        ));
+        // Own limit: a time after the calls, in which the run must not end.
+        let early = tokio::time::timeout(Duration::from_secs(60), &mut run);
+        assert!(early.await.is_err(), "the key stays down");
+        assert_eq!(on_and_key_down(), *calls.borrow());
+        tx.send_modify(|n| *n += 1);
+        let start = Instant::now();
+        assert!(matches!(run.await, Ok(true)), "the end of a key hold is ok");
+        assert_eq!(on_key_down_and_up(), *calls.borrow());
+        assert_eq!(
+            Duration::from_millis(100),
+            start.elapsed(),
+            "the run ends after the key up"
+        );
+    }
+
+    /// A stop while the calls of a key hold run for the first time does not end them: the key
+    /// down is sent, and the key up follows at once.
+    #[tokio::test(start_paused = true)]
+    async fn stop_before_the_key_down_gives_key_down_and_then_key_up() {
+        let tx = watch::Sender::new(0u64);
+        let calls = Calls::default();
+        let step = async |call| {
+            // Fake delay: the time of one call.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            calls.borrow_mut().push(call);
+            Ok(())
+        };
+        let release = async {
+            // Only orders the steps: the stop comes while the first call runs.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            tx.send_modify(|n| *n += 1);
+        };
+        let start = Instant::now();
+        let run = exec_run(on_and_key_down(), KEY_DOWN, tx.subscribe(), None, step);
+        let (end, ()) = tokio::join!(run, release);
+        assert!(matches!(end, Ok(true)), "{end:?}");
+        assert_eq!(on_key_down_and_up(), *calls.borrow());
+        assert_eq!(Duration::from_millis(300), start.elapsed(), "no wait");
+
+        // A stop from before the run: the same.
+        calls.borrow_mut().clear();
+        let step = async |call| {
+            calls.borrow_mut().push(call);
+            Ok(())
+        };
+        let end = exec_run(on_and_key_down(), KEY_DOWN, tx.subscribe(), None, step).await;
+        assert!(matches!(end, Ok(true)), "{end:?}");
+        assert_eq!(on_key_down_and_up(), *calls.borrow());
+    }
+
+    /// A failed key down ends the run: no key up is sent. A failed key up ends the run as an
+    /// error of which something was sent, so the run is not sent again.
+    #[tokio::test(start_paused = true)]
+    async fn failed_key_down_or_key_up_ends_the_run() {
+        // The stop has come, so the run does not wait after the key down.
+        let tx = watch::Sender::new(1u64);
+        let calls = Calls::default();
+        let fails = |failing: Call| {
+            let calls = &calls;
+            async move |call: Call| {
+                calls.borrow_mut().push(call.clone());
+                if call == failing {
+                    Err(ratv::Error::Closed)
+                } else {
+                    Ok(())
+                }
+            }
+        };
+        let step = fails(Call::KeyDown(Key::Select));
+        let end = exec_run(on_and_key_down(), KEY_DOWN, tx.subscribe(), None, step).await;
+        let error = end.expect_err("the key down fails");
+        assert!(!error.unsent, "the power on was sent");
+        assert_eq!(on_and_key_down(), *calls.borrow());
+
+        // The key down is the first call: nothing was sent.
+        calls.borrow_mut().clear();
+        let step = fails(Call::KeyDown(Key::Select));
+        let only_key = vec![Call::KeyDown(Key::Select)];
+        let end = exec_run(only_key.clone(), KEY_DOWN, tx.subscribe(), None, step).await;
+        assert!(end.expect_err("the key down fails").unsent);
+        assert_eq!(only_key, *calls.borrow());
+
+        calls.borrow_mut().clear();
+        let step = fails(Call::KeyUp);
+        let end = exec_run(only_key, KEY_DOWN, tx.subscribe(), None, step).await;
+        let error = end.expect_err("the key up fails");
+        assert!(!error.unsent, "the key down was sent");
+        assert!(matches!(error.error, ratv::Error::Closed));
+        assert_eq!(
+            vec![Call::KeyDown(Key::Select), Call::KeyUp],
+            *calls.borrow()
+        );
+    }
+
+    /// All calls run once, in order. Then only the last call repeats, until a stop: the run
+    /// ends as done.
+    #[tokio::test(start_paused = true)]
+    async fn repeat_sends_all_calls_once_and_then_the_last_call() {
+        let tx = watch::Sender::new(0u64);
+        let calls = Calls::default();
+        let step = async |call| {
+            calls.borrow_mut().push(call);
+            Ok(())
+        };
+        let mut run = std::pin::pin!(exec_run(on_and_press(), REPEAT, tx.subscribe(), None, step));
+        // Own limit: the time of two steps of the repeat, in which the run must not end.
+        let early = tokio::time::timeout(Duration::from_millis(700), &mut run);
+        assert!(early.await.is_err(), "the repeat goes on");
+        let press = Call::Press(Key::VolumeUp);
+        assert_eq!(
+            vec![Call::TurnOn, press.clone(), press.clone(), press],
+            *calls.borrow()
+        );
+        tx.send_modify(|n| *n += 1);
+        assert!(matches!(run.await, Ok(true)), "a stop of the repeat is ok");
+        assert_eq!(4, calls.borrow().len());
+    }
+
+    /// A stop while the calls of a hold run for the first time does not end them: all calls
+    /// run, nothing repeats, and the run ends as done.
+    #[tokio::test(start_paused = true)]
+    async fn stop_before_the_repeat_does_not_end_the_first_calls() {
+        let tx = watch::Sender::new(0u64);
+        let calls = Calls::default();
+        let step = async |call| {
+            // Fake delay: the time of one call.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            calls.borrow_mut().push(call);
+            Ok(())
+        };
+        let release = async {
+            // Only orders the steps: the stop comes while the first call runs.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            tx.send_modify(|n| *n += 1);
+        };
+        let run = exec_run(on_and_press(), REPEAT, tx.subscribe(), None, step);
+        let (end, ()) = tokio::join!(run, release);
+        assert!(matches!(end, Ok(true)), "{end:?}");
+        assert_eq!(on_and_press(), *calls.borrow());
+
+        // A stop from before the run: the same.
+        calls.borrow_mut().clear();
+        let step = async |call| {
+            calls.borrow_mut().push(call);
+            Ok(())
+        };
+        let end = exec_run(on_and_press(), REPEAT, tx.subscribe(), None, step).await;
+        assert!(matches!(end, Ok(true)), "{end:?}");
+        assert_eq!(on_and_press(), *calls.borrow());
+    }
+
+    /// A long run without a repeat ends at a stop before all calls ran, as not done.
+    #[tokio::test(start_paused = true)]
+    async fn stop_ends_the_calls_of_a_long_run() {
+        let tx = watch::Sender::new(1u64);
+        let calls = Calls::default();
+        let step = async |call| {
+            calls.borrow_mut().push(call);
+            Ok(())
+        };
+        let end = exec_run(on_and_press(), None, tx.subscribe(), Some(0), step).await;
+        assert!(matches!(end, Ok(false)), "{end:?}");
+        assert!(calls.borrow().is_empty());
+    }
+
+    /// An error in the repeat ends the run. Something was sent, so it is not sent again.
+    #[tokio::test(start_paused = true)]
+    async fn error_in_the_repeat_ends_the_run() {
+        let tx = watch::Sender::new(0u64);
+        let calls = Calls::default();
+        let step = async |call| {
+            calls.borrow_mut().push(call);
+            if calls.borrow().len() == 4 {
+                Err(ratv::Error::NotConnected(Protocol::Mrp))
+            } else {
+                Ok(())
+            }
+        };
+        let end = exec_run(on_and_press(), REPEAT, tx.subscribe(), None, step).await;
+        let error = end.expect_err("the fourth call fails");
+        assert!(!error.unsent);
+        assert!(matches!(error.error, ratv::Error::NotConnected(_)));
+        assert_eq!(4, calls.borrow().len());
+
+        // The same error at the first call: nothing was sent.
+        let step = async |_| Err(ratv::Error::NotConnected(Protocol::Mrp));
+        let end = exec_run(on_and_press(), REPEAT, tx.subscribe(), None, step).await;
+        assert!(end.expect_err("the first call fails").unsent);
+    }
+
+    /// A run without calls ends at once, also with a repeat.
+    #[tokio::test(start_paused = true)]
+    async fn repeat_without_calls_ends_at_once() {
+        let tx = watch::Sender::new(0u64);
+        let step =
+            async |call: Call| -> Result<(), ratv::Error> { panic!("no call to run: {call:?}") };
+        let start = Instant::now();
+        let end = exec_run(Vec::new(), REPEAT, tx.subscribe(), None, step).await;
+        assert!(matches!(end, Ok(true)), "{end:?}");
+        assert_eq!(Duration::ZERO, start.elapsed());
+    }
+
+    /// A stop ends a repeat, in a pause or in a step, and no step runs after it.
+    #[tokio::test(start_paused = true)]
+    async fn stop_ends_a_repeat() {
+        let pause = Duration::from_millis(300);
+        let tx = watch::Sender::new(0u64);
+        let steps = std::cell::Cell::new(0u32);
+        let step = async || {
+            steps.set(steps.get() + 1);
+            Ok::<(), ()>(())
+        };
+        let mut run = std::pin::pin!(until_stopped(
+            repeat_until_error(step, pause),
+            tx.subscribe(),
+            Some(0)
+        ));
+        // Own limit: the time of two steps, in which the repeat must not end. The third pause
+        // runs at its end.
+        let early = tokio::time::timeout(Duration::from_millis(700), &mut run);
+        assert!(early.await.is_err(), "the repeat goes on");
+        assert_eq!(2, steps.get());
+        tx.send_modify(|n| *n += 1);
+        assert_eq!(None, run.await, "stopped in the pause");
+        // Time for a step that must not come.
+        tokio::time::sleep(pause * 3).await;
+        assert_eq!(2, steps.get());
+
+        // A stop in a step: the step is dropped before its end.
+        let (started, ended) = (std::cell::Cell::new(0u32), std::cell::Cell::new(0u32));
+        let slow = async || {
+            started.set(started.get() + 1);
+            // Fake delay: the time of one step.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            ended.set(ended.get() + 1);
+            Ok::<(), ()>(())
+        };
+        let mut run = std::pin::pin!(until_stopped(
+            repeat_until_error(slow, pause),
+            tx.subscribe(),
+            Some(1)
+        ));
+        // Own limit: the first pause and half of the first step, in which the repeat must not
+        // end.
+        let early = tokio::time::timeout(Duration::from_millis(350), &mut run);
+        assert!(early.await.is_err(), "the step runs");
+        assert_eq!((1, 0), (started.get(), ended.get()));
+        tx.send_modify(|n| *n += 1);
+        assert_eq!(None, run.await, "stopped in the step");
+        // Time for the end of the step or a new step that must not come.
+        tokio::time::sleep(pause * 3).await;
+        assert_eq!((1, 0), (started.get(), ended.get()));
     }
 }

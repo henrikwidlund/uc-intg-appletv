@@ -1516,9 +1516,10 @@ pub async fn power(ctx: &mut Ctx) -> Check {
 
 // ---------------------------------------------------------------- commands
 
-/// Driver log line when a new command stops a running `send_cmd`.
-// Not "not sent: stopped by a new command": that is a waiting command, not the running one.
-const SEND_STOPPED: &str = "send_cmd stopped by a new command";
+/// Driver log line when a running `send_cmd` is stopped: by a new command, or by `stop_send`
+/// with press-and-hold.
+// Not "not sent: stopped": that is a waiting command, not the running one.
+const SEND_STOPPED: &str = "send_cmd stopped";
 
 pub async fn remote_commands(ctx: &mut Ctx) -> Check {
     turn_on(ctx).await?;
@@ -1544,19 +1545,32 @@ pub async fn remote_commands(ctx: &mut Ctx) -> Check {
     );
     // A new command ends a run, so each run gets time to end.
     ctx.client.listen_ms(800).await?;
-    // A long run stops at the next command. `stop_send` is not offered.
-    let mark = ctx.driver.log_len();
+    // A long run stops at the next command. `stop_send` stops it only with press-and-hold:
+    // without it, `stop_send` is not offered.
+    let held = press_and_hold(ctx).await?;
+    let long = json!({ "command": "CURSOR_LEFT", "repeat": 20, "delay": 500 });
+    let mut mark = ctx.driver.log_len();
     ctx.client
-        .command_ok(
-            "remote",
-            &remote,
-            "send_cmd",
-            json!({ "command": "CURSOR_LEFT", "repeat": 20, "delay": 500 }),
-        )
+        .command_ok("remote", &remote, "send_cmd", long.clone())
         .await?;
     ctx.client.listen_ms(1500).await?;
     let code = command_code(ctx, "remote", &remote, "stop_send", json!({})).await?;
-    ensure!(code == 501, "stop_send: code {code}");
+    let stop_send = if held {
+        ensure!(code == 200, "stop_send with press-and-hold: code {code}");
+        wait_log(ctx, mark, SEND_STOPPED, 3).await?;
+        held_key(ctx).await?;
+        // A new long run for the stop by a new command.
+        mark = ctx.driver.log_len();
+        ctx.client
+            .command_ok("remote", &remote, "send_cmd", long.clone())
+            .await?;
+        ctx.client.listen_ms(1500).await?;
+        "stop_send stops a run, a held key is planned as one key down and the next command \
+         runs after stop_send"
+    } else {
+        ensure!(code == 501, "stop_send: code {code}");
+        "stop_send gives 501"
+    };
     press(ctx, "CURSOR_RIGHT").await?;
     wait_log(ctx, mark, SEND_STOPPED, 3).await?;
     ctx.client
@@ -1640,10 +1654,61 @@ pub async fn remote_commands(ctx: &mut Ctx) -> Check {
     };
     press(ctx, "HOME").await?;
     Ok(format!(
-        "repeat 3 answered after {repeat} ms, stop_send gives 501, a new command stops a run, \
+        "repeat 3 answered after {repeat} ms, {stop_send}, a new command stops a run, \
          unknown command gives 501, a sequence with repeat 2 and repeat 4 run as planned, \
          PLAY_PAUSE_HOLD gives 200, {toggle}"
     ))
+}
+
+/// The driver has press-and-hold on (`UC_PRESS_AND_HOLD`): the remote entity has the feature
+/// `stop_send`.
+async fn press_and_hold(ctx: &mut Ctx) -> Result<bool, Fail> {
+    let remote = ctx.remote();
+    let list = entity_list(ctx).await?;
+    let entity = list.iter().find(|e| e["entity_id"] == remote.as_str());
+    let entity = entity.ok_or_else(|| Fail::new("no remote entity"))?;
+    Ok(strings(&entity["features"])
+        .iter()
+        .any(|f| f == "stop_send"))
+}
+
+/// With press-and-hold: a held key is planned as one key down, and the next command is planned
+/// after `stop_send`. No `send_cmd` fails. The key up has no log line, so it is not checked.
+async fn held_key(ctx: &mut Ctx) -> Result<(), Fail> {
+    let remote = ctx.remote();
+    let mark = ctx.driver.log_len();
+    // The Remote sends a held button again and again, with less than 300 ms between two.
+    for _ in 0..5 {
+        ctx.client
+            .command_ok(
+                "remote",
+                &remote,
+                "send_cmd",
+                json!({ "command": "CURSOR_DOWN", "repeat": 4, "press": true }),
+            )
+            .await?;
+        ctx.client.listen_ms(150).await?;
+    }
+    ctx.client
+        .command_ok("remote", &remote, "stop_send", json!({}))
+        .await?;
+    // Nothing is held: this `stop_send` is a stop, which is answered OK.
+    ctx.client
+        .command_ok("remote", &remote, "stop_send", json!({}))
+        .await?;
+    press(ctx, "CURSOR_UP").await?;
+    let tap = format!("] send_cmd{PLAN_START}Press(Up)]");
+    wait_log(ctx, mark, &tap, 3).await?;
+    let log = driver_log(&ctx.driver, mark);
+    let downs = log.lines_with(&["KeyDown(Down)"]).len();
+    ensure!(downs == 1, "held CURSOR_DOWN: {downs} key downs planned");
+    let failed = log.lines_with(&["send_cmd failed"]);
+    ensure!(
+        failed.is_empty(),
+        "held CURSOR_DOWN: {}",
+        failed.join(" | ")
+    );
+    Ok(())
 }
 
 /// Start of the run plan in the driver debug line `[<device>] <command> -> [<calls>]`, after the

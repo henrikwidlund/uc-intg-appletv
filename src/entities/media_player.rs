@@ -420,6 +420,9 @@ pub enum Action {
     Toggle,
     Press(Key),
     Hold(Key, Duration),
+    /// Press a key and keep it down. The run of the action releases the key at its end, see
+    /// [`HoldKind::Key`](crate::entities::remote::HoldKind::Key).
+    KeyDown(Key),
     PlayPause,
     PlayPauseKey,
     Play,
@@ -470,6 +473,7 @@ impl Action {
             self,
             Self::PlayPause
                 | Self::PlayPauseKey
+                | Self::KeyDown(Key::PlayPause)
                 | Self::Play
                 | Self::Pause
                 | Self::Stop

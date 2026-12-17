@@ -14,7 +14,7 @@ pub(crate) use actor::tests::{TestFn, connecting_actor, local, save_cache_now, w
 pub use actor::{AppleTvActor, DeviceCache};
 
 use crate::config_store::{DeviceConfig, FileStore};
-use crate::entities::remote::RemoteRun;
+use crate::entities::remote::{PressAndHold, RemoteRun};
 use crate::entities::{Change, EntityKind};
 use crate::errors::ServiceError;
 use bytes::Bytes;
@@ -35,6 +35,9 @@ pub struct DeviceContext {
     /// The artwork store of the library. It scales, caches and serves the images that have no
     /// URL. Each device uses its own scope, named by the device key.
     pub artwork: ArtworkStore,
+    /// The remote entities have the press-and-hold feature, see
+    /// [`ENV_PRESS_AND_HOLD`](crate::configuration::ENV_PRESS_AND_HOLD).
+    pub press_and_hold: bool,
 }
 
 /// The pairing does not work with the device at this address: the device rejected the
@@ -117,6 +120,26 @@ pub struct Command {
     pub name: &'static str,
     /// What the media player, remote or select command does.
     pub run: RemoteRun,
+}
+
+impl Command {
+    /// A command of the remote entity.
+    pub(crate) const fn remote(name: &'static str, run: RemoteRun) -> Self {
+        Self {
+            kind: EntityKind::Remote,
+            name,
+            run,
+        }
+    }
+}
+
+/// Press-and-hold command of the remote entity. Answered when it started: the hold of a button
+/// runs later, and a release ends it later.
+#[derive(Debug)]
+pub struct HoldCommand {
+    /// Command name, for the log.
+    pub name: &'static str,
+    pub command: PressAndHold,
 }
 
 /// Id of a voice session, made by the driver. Unique in the driver. A Remote can use a session
@@ -207,6 +230,8 @@ pub enum DeviceMsg {
     /// With the channel for the answer.
     Command(Command, oneshot::Sender<Result<(), ServiceError>>),
     /// With the channel for the answer.
+    Hold(HoldCommand, oneshot::Sender<Result<(), ServiceError>>),
+    /// With the channel for the answer.
     Browse(Browse, oneshot::Sender<Result<BrowseResult, ServiceError>>),
     /// With the channel for the answer.
     VoiceStart(VoiceStart, oneshot::Sender<Result<(), ServiceError>>),
@@ -232,6 +257,14 @@ impl Request for Command {
 
     fn into_msg(self, reply: oneshot::Sender<Self::Reply>) -> DeviceMsg {
         DeviceMsg::Command(self, reply)
+    }
+}
+
+impl Request for HoldCommand {
+    type Reply = Result<(), ServiceError>;
+
+    fn into_msg(self, reply: oneshot::Sender<Self::Reply>) -> DeviceMsg {
+        DeviceMsg::Hold(self, reply)
     }
 }
 

@@ -190,6 +190,7 @@ The driver reads these environment variables:
 | `UC_MDNS_LOCAL_HOSTNAME`   | `appletv-rs.local.`  | Host name in the mDNS announcement.                                         |
 | `UC_SETUP_TIMEOUT`         | none                 | Setup timeout in seconds. `0` or not set: no limit.                         |
 | `UC_CLIENT_NAME`           | host name            | Name shown on the Apple TV for the pairing. Control characters are removed. |
+| `UC_PRESS_AND_HOLD`        | off                  | `1` or `true`: press-and-hold for the remote entity, for tests. See below.  |
 | `UC_API_MSG_TRACING`       | off                  | Log the WebSocket messages at debug level: `all`, `in` or `out`.            |
 | `UC_LOG_LEVEL`             | `info`               | Log level: `trace`, `debug`, `info`, `warn` or `error`.                     |
 | `RUST_LOG`                 | none                 | Log level and levels per target, for example `info,uc_intg_appletv=debug`.  |
@@ -218,6 +219,13 @@ both variables, see [Debug log](#debug-log). mDNS lines below info level are log
 The messages of `UC_API_MSG_TRACING` are debug lines with the target `ucr_integration::msg`. They
 are logged when the log level has them: with a debug level from the setup or from `UC_LOG_LEVEL`,
 or with `RUST_LOG=info,ucr_integration::msg=debug`.
+
+`UC_PRESS_AND_HOLD` is for tests. With `1` or `true`, the remote entity takes a held button as
+one hold. The cursor keys, Select, Back, Home and the Play/Pause key stay down until the button
+is released, as a long press on the Apple TV remote. Fast forward and rewind run until then.
+Volume up, volume down, skip forward and skip backward repeat until then. Each other command
+runs once. It is off by default: the Remote sends a tap at the press of a physical button, before
+the hold.
 
 `config.json` contains the pairing keys. On Linux and macOS, only the owner can read it.
 The folder also holds `log_level.json` (a log level that was chosen in the setup) and the cache
@@ -282,8 +290,9 @@ docker run -d --name uc-intg-appletv --network host \
   of entries in `sequence` times the repeat value that the driver uses. A sequence with more
   presses is refused.
 - A new command for the Apple TV ends a button sequence, a repeat or a hold that still runs. The
-  new command then runs. `stop_send` is not supported. In a macro or an activity, add a delay
-  after a sequence, so that the next command for the same Apple TV does not end it.
+  new command then runs. `stop_send` is not supported without `UC_PRESS_AND_HOLD`. In a macro or
+  an activity, add a delay after a sequence, so that the next command for the same Apple TV does
+  not end it.
 - The audio output list starts with the Apple TV alone. Then come the groups of the Apple TV with
   1, 2, 3 and 4 other devices. A group size is in the list only if all groups of that size fit in
   64 entries in total; the first size that does not fit ends the list. The current group is

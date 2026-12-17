@@ -347,6 +347,7 @@ fn new_actor(name: &str, link: mpsc::UnboundedSender<DeviceEvent>) -> AppleTvAct
         client_name: "test".into(),
         store: FileStore::new(&dir),
         artwork: artwork_store(),
+        press_and_hold: false,
     });
     let cfg = crate::config_store::tests::device();
     AppleTvActor::new(ActorStart {

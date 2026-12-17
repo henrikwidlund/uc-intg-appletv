@@ -9,11 +9,12 @@
 //! connected, is answered OK, see [`ServiceError::answers_ok`]. Other errors are answered with
 //! their [`CommandError`] and logged.
 
-use crate::device::{Browse, Command, DeviceAddr};
-use crate::entities::SelectKind;
+use crate::device::{Browse, Command, DeviceAddr, HoldCommand, Request};
 use crate::entities::command::EntityCommand;
+use crate::entities::{Parsed, SelectKind, remote};
 use crate::errors::ServiceError;
 use crate::logging::RemoteText;
+use futures::future::Either;
 use log::{Level, log};
 use std::borrow::Cow;
 use std::fmt;
@@ -70,6 +71,10 @@ impl MediaBrowser for MediaPlayerHandler {
 /// The command handler of the remote entity.
 pub struct RemoteHandler {
     pub actor: DeviceAddr,
+    /// The entity has the press-and-hold feature: the hold, release and stop commands of the
+    /// library go to the device actor. Without it they are not supported, as each command that
+    /// this driver does not know.
+    pub press_and_hold: bool,
 }
 
 impl CommandHandler<Remote> for RemoteHandler {
@@ -78,7 +83,19 @@ impl CommandHandler<Remote> for RemoteHandler {
         entity: &EntityHandle<Remote>,
         command: RemoteCommand,
     ) -> impl Future<Output = Result<(), CommandError>> + Send {
-        send(&self.actor, entity, EntityCommand::Remote(command))
+        let command = if self.press_and_hold {
+            match remote::parse_held(command) {
+                Ok(parsed) => {
+                    let parsed =
+                        parsed.map(|(name, command)| (name, HoldCommand { name, command }));
+                    return Either::Left(send_parsed(&self.actor, entity, parsed));
+                }
+                Err(command) => command,
+            }
+        } else {
+            command
+        };
+        Either::Right(send(&self.actor, entity, EntityCommand::Remote(command)))
     }
 }
 
@@ -110,11 +127,21 @@ fn send<K: LibKind>(
     command: EntityCommand,
 ) -> impl Future<Output = Result<(), CommandError>> + Send + use<K> {
     let kind = command.kind();
-    let (name, sent) = match command.parse() {
-        Ok((name, run)) => {
-            let sent = actor.send(Command { kind, name, run });
-            (Cow::Borrowed(name), Ok(sent))
-        }
+    let parsed = command
+        .parse()
+        .map(|(name, run)| (name, Command { kind, name, run }));
+    send_parsed(actor, entity, parsed)
+}
+
+/// Send the message of a parsed command to the actor and return its answer. A refused command
+/// is not sent. The message is queued before the returned future runs.
+fn send_parsed<K: LibKind, M: Request<Reply = Result<(), ServiceError>>>(
+    actor: &DeviceAddr,
+    entity: &EntityHandle<K>,
+    parsed: Parsed<M>,
+) -> impl Future<Output = Result<(), CommandError>> + Send + use<K, M> {
+    let (name, sent) = match parsed {
+        Ok((name, msg)) => (Cow::Borrowed(name), Ok(actor.send(msg))),
         Err((name, e)) => (name, Err(e)),
     };
     // For the log. A clone of the handle does not allocate.
@@ -188,7 +215,7 @@ mod tests {
     use crate::config_store::tests::device;
     use crate::device::{DEVICE_STOPPED, DeviceMsg, connecting_actor, local, waiting_commands};
     use crate::entities::media_player::{Action, SelectOp};
-    use crate::entities::remote::RemoteRun;
+    use crate::entities::remote::{PressAndHold, RemoteRun};
     use crate::entities::{EntityKind, media_player, remote, select};
     use crate::test_support::{AT_ONCE, TestDriver, WAIT_LIMIT};
     use serde_json::{Value, json};
@@ -198,8 +225,13 @@ mod tests {
     use ucr_integration_testing::RemoteSimulator;
 
     /// A driver with the media player, the remote and the repeat select of the test device, with
-    /// handlers that send to `actor`, and a Remote.
+    /// handlers that send to `actor`, and a Remote. The remote entity has no press-and-hold.
     async fn driver(actor: DeviceAddr) -> (TestDriver, RemoteSimulator) {
+        driver_with(actor, false).await
+    }
+
+    /// [`driver`], with a remote entity that has press-and-hold if `press_and_hold` is set.
+    async fn driver_with(actor: DeviceAddr, press_and_hold: bool) -> (TestDriver, RemoteSimulator) {
         let driver = TestDriver::start().await;
         let cfg = device();
         let device = driver
@@ -219,9 +251,10 @@ mod tests {
             .expect("media player");
         device
             .add_entity(
-                remote::entity(&cfg),
+                remote::entity(&cfg, press_and_hold),
                 RemoteHandler {
                     actor: actor.clone(),
+                    press_and_hold,
                 },
             )
             .await
@@ -328,6 +361,162 @@ mod tests {
             cmd.run
         );
         assert!(actor.try_recv().is_err());
+        stop(driver, remote).await;
+    }
+
+    /// A message that the actor got from the handlers.
+    #[derive(Debug, PartialEq)]
+    enum Got {
+        /// A press-and-hold command, with its log name.
+        Held(&'static str, PressAndHold),
+        Command(RemoteRun),
+    }
+
+    /// Answers a command for the actor OK and adds it to `got`.
+    fn serve(msg: DeviceMsg, got: &mut Vec<Got>) {
+        match msg {
+            DeviceMsg::Hold(cmd, reply) => {
+                let _ = reply.send(Ok(()));
+                got.push(Got::Held(cmd.name, cmd.command));
+            }
+            DeviceMsg::Command(cmd, reply) => {
+                let _ = reply.send(Ok(()));
+                got.push(Got::Command(cmd.run));
+            }
+            _ => panic!("a command"),
+        }
+    }
+
+    /// Runs `request` and answers the commands that the actor gets until its answer comes.
+    async fn served(
+        actor: &mut mpsc::UnboundedReceiver<DeviceMsg>,
+        got: &mut Vec<Got>,
+        request: impl Future<Output = Value>,
+    ) -> Value {
+        let mut request = std::pin::pin!(request);
+        loop {
+            tokio::select! {
+                answer = &mut request => return answer,
+                Some(msg) = actor.recv() => serve(msg, got),
+            }
+        }
+    }
+
+    /// Answers the commands that the actor gets until it got `last`.
+    async fn served_until(
+        actor: &mut mpsc::UnboundedReceiver<DeviceMsg>,
+        got: &mut Vec<Got>,
+        last: &Got,
+    ) {
+        while got.last() != Some(last) {
+            serve(next(actor).await, got);
+        }
+    }
+
+    /// The request of a held button, as the Remote sends it.
+    fn held(command: &str) -> Value {
+        json!({ "command": command, "repeat": 4, "press": true })
+    }
+
+    /// Without press-and-hold, the request of a held button is a tap, and `stop_send` is not
+    /// supported and does not reach the actor.
+    #[tokio::test]
+    async fn without_press_and_hold_a_held_button_is_a_tap() {
+        let (tx, mut actor) = mpsc::unbounded_channel();
+        let (driver, mut remote) = driver(DeviceAddr::new(tx)).await;
+        for _ in 0..2 {
+            let request = command(
+                &mut remote,
+                EntityKind::Remote,
+                "send_cmd",
+                held("VOLUME_UP"),
+            );
+            let (answer, cmd) = tokio::join!(request, answer_next(&mut actor, Ok(())));
+            assert_eq!(200, answer["code"], "{answer}");
+            assert_eq!((EntityKind::Remote, "send_cmd"), (cmd.kind, cmd.name));
+            assert_eq!(RemoteRun::once(Action::VolumeUp), cmd.run);
+        }
+        let answer = command(&mut remote, EntityKind::Remote, "stop_send", json!({})).await;
+        assert_eq!(501, answer["code"], "{answer}");
+        assert!(actor.try_recv().is_err());
+        stop(driver, remote).await;
+    }
+
+    /// With press-and-hold, a held button reaches the actor as one hold and one release, a
+    /// `stop_send` while nothing is held as a stop, and a tap as a command.
+    ///
+    /// The library ends a hold itself 300 ms after the last request of the button. The actor
+    /// then got the release before the `stop_send`, which is a stop: the test takes both
+    /// orders.
+    #[tokio::test]
+    async fn press_and_hold_commands_go_to_the_actor() {
+        let (tx, mut actor) = mpsc::unbounded_channel();
+        let (driver, mut remote) = driver_with(DeviceAddr::new(tx), true).await;
+        let kind = EntityKind::Remote;
+        let mut got = Vec::new();
+        let hold = Got::Held("send_cmd", PressAndHold::Hold(Action::VolumeUp));
+        let release = Got::Held("stop_send", PressAndHold::Release);
+        let stop_send = Got::Held("stop_send", PressAndHold::Stop);
+
+        let request = command(&mut remote, kind, "send_cmd", held("VOLUME_UP"));
+        let answer = served(&mut actor, &mut got, request).await;
+        assert_eq!(200, answer["code"], "{answer}");
+        let request = command(&mut remote, kind, "stop_send", json!({}));
+        let answer = served(&mut actor, &mut got, request).await;
+        assert_eq!(200, answer["code"], "{answer}");
+        // The release comes after the answer of the `stop_send` that ends the hold.
+        if got.len() < 2 {
+            served_until(&mut actor, &mut got, &release).await;
+        }
+        assert_eq!([&hold, &release], [&got[0], &got[1]], "{got:?}");
+        // Only when the library ended the hold: the `stop_send` was a stop.
+        assert!(got[2..].iter().all(|g| *g == stop_send), "{got:?}");
+
+        // Nothing is held now.
+        got.clear();
+        let request = command(&mut remote, kind, "stop_send", json!({}));
+        let answer = served(&mut actor, &mut got, request).await;
+        assert_eq!(200, answer["code"], "{answer}");
+        assert_eq!(vec![stop_send], got);
+
+        got.clear();
+        let tap = json!({ "command": "VOLUME_UP" });
+        let request = command(&mut remote, kind, "send_cmd", tap);
+        let answer = served(&mut actor, &mut got, request).await;
+        assert_eq!(200, answer["code"], "{answer}");
+        assert_eq!(vec![Got::Command(RemoteRun::once(Action::VolumeUp))], got);
+        assert!(actor.try_recv().is_err());
+        stop(driver, remote).await;
+    }
+
+    /// A hold of an unknown command is refused as its tap and does not reach the actor. The
+    /// release that the library sends for it does: at the `stop_send`, or before it when the
+    /// library ended the hold itself.
+    #[tokio::test]
+    async fn a_refused_hold_is_not_sent_and_its_release_is() {
+        let (tx, mut actor) = mpsc::unbounded_channel();
+        let (driver, mut remote) = driver_with(DeviceAddr::new(tx), true).await;
+        let kind = EntityKind::Remote;
+        let mut got = Vec::new();
+        let release = Got::Held("stop_send", PressAndHold::Release);
+        let stop_send = Got::Held("stop_send", PressAndHold::Stop);
+
+        let tap = json!({ "command": "NOT_OURS" });
+        let request = command(&mut remote, kind, "send_cmd", tap);
+        let tap = served(&mut actor, &mut got, request).await;
+        let request = command(&mut remote, kind, "send_cmd", held("NOT_OURS"));
+        let hold = served(&mut actor, &mut got, request).await;
+        assert_eq!(501, hold["code"], "{hold}");
+        assert_eq!(tap["msg_data"], hold["msg_data"]);
+        let request = command(&mut remote, kind, "stop_send", json!({}));
+        let answer = served(&mut actor, &mut got, request).await;
+        assert_eq!(200, answer["code"], "{answer}");
+        if got.is_empty() {
+            served_until(&mut actor, &mut got, &release).await;
+        }
+        assert_eq!(release, got[0], "{got:?}");
+        // Only when the library ended the hold: the `stop_send` was a stop.
+        assert!(got[1..].iter().all(|g| *g == stop_send), "{got:?}");
         stop(driver, remote).await;
     }
 

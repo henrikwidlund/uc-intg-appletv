@@ -285,6 +285,10 @@ could not start the run.
 `RUST_LOG=ratv::mrp=trace`. The checks read debug lines of the driver, so a `RUST_LOG` must keep
 `uc_intg_appletv` at debug or trace. Only `debug_log` starts the driver without `RUST_LOG`.
 
+The driver gets the environment of the tool. With `UC_PRESS_AND_HOLD=1`, the driver has
+press-and-hold on: `remote_commands` then expects that `stop_send` stops a run, and it also holds
+a key.
+
 The driver log is in the folder that the run prints. Checks read only the log lines after the last
 driver start or after a point in their step. They look for texts only in lines of the driver itself,
 not in lines of ratv. `debug_log` also counts the debug lines of ratv. The `log` step reads the

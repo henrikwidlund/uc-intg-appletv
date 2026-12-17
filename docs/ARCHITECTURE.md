@@ -415,8 +415,9 @@ sequenceDiagram
   is needed, a value out of its range, an empty `sequence` and a `cycle` that is not a bool give
   `BAD_REQUEST`. A whole number such as `3.0` is accepted. An unknown entity gives `NOT_FOUND`.
   For the remote and the selects, an unknown command id gives `NOT_IMPLEMENTED` before the
-  handler. For the remote this includes `stop_send`. The media player gets an unknown command id
-  as a simple command.
+  handler. The media player gets an unknown command id as a simple command.
+- The handler of the remote gets `stop_send` from the library. Without `UC_PRESS_AND_HOLD` it
+  answers `NOT_IMPLEMENTED`. With it, see the press-and-hold points below.
 - The handler answers `NOT_IMPLEMENTED` for a command that the driver does not have: a media
   player command or simple command that it does not support, or an unknown button name in
   `send_cmd` or `send_cmd_sequence`. A name with the prefix `remote.`, a name of a command that
@@ -437,6 +438,33 @@ sequenceDiagram
   run.
 - A command that the library or the handler refuses is answered at once, before a connect
   starts, and does not end a run.
+- Press-and-hold is off by default. `UC_PRESS_AND_HOLD` (`1` or `true`), read once at the start,
+  turns it on: the remote entity then has the feature `stop_send`, and the library sends a held
+  button as one hold and, when the hold ends for any reason, one release. A `stop_send` while
+  nothing is held is a stop. The handler sends the three to the device actor.
+- The hold kind comes from the action of the command. Fast forward and rewind begin at the hold,
+  and the release sends the end after the begin. Volume up, volume down and the skips repeat
+  until the release. The cursor keys, Select, Back, Home and the Play/Pause key go down at the
+  hold and up at the release. Each other command runs once, as a tap, and its release does
+  nothing.
+- The run of a key hold sends its calls once: the key down is the last one (`key_down` of
+  ratv). A stop does not end these calls. Then the run waits and keeps the command lock and the
+  held key. The release, a new command for the device, a stop and a close of the connection end
+  the wait (`stop_runs`): the run sends the key up over the protocol of the key down and then
+  frees the command lock, so the next command runs after the key up. After a release that came
+  before the key down was sent, the key up follows the key down at once. A failed key up ends
+  the run as an error. When the run is dropped, ratv sends the key up.
+- The run of a repeat hold first sends its calls once. This first pass runs like a tap: a stop
+  does not end it. Then the run sends its last call again and again, with a pause before each
+  time, and keeps the command lock. The release, a new command for the device, a stop and a
+  close of the connection end this repeat phase (`stop_runs`). A failed call ends it too.
+- A stop ends the long runs that run or wait, and is answered OK also when nothing runs.
+- When the connection closes, the actor forgets the hold. A run of a hold that was not sent by
+  then is not sent on a later connection, and the end of a fast forward or rewind is not sent.
+  The run of a held key is stopped and sends the key up. After a lost connection the key up
+  fails, which gives one warning in the log. At a close that the driver asks for (a disconnect
+  or a new configuration), the run still has the old connection: the key up is sent on it, and
+  the connection closes after the run.
 - Each device has one command lock (`cmd_lock`). A command takes it at once when the device is
   connected, no other command waits and no command runs. Else it waits for the connect and then
   for the lock, in the order of the commands. A long run holds the lock to its end. A new

@@ -33,6 +33,7 @@ use playing::HomeClear;
 use ratv::companion::{AttentionState, Event};
 use ratv::mrp::{NowPlaying, Volume};
 use ratv::{AppleTv, Endpoints, Protocol};
+use run::Held;
 use serde::{Deserialize, Serialize};
 use siri::{SiriDrop, SiriFlags, SiriSession, siri_available};
 use std::collections::VecDeque;
@@ -284,6 +285,14 @@ pub struct AppleTvActor {
     np: Option<watch::Receiver<NowPlaying>>,
     volume: Option<watch::Receiver<Volume>>,
     seek: Option<Seek>,
+    /// What the hold of a button of the remote entity runs. Its release ends it.
+    held: Option<Held>,
+    /// The id given to the last hold that is kept: a seek, a repeat or a key hold. Its run
+    /// carries the id, see `run::Start::hold`. The first id is 1.
+    last_hold: u64,
+    /// The value of [`Self::last_hold`] at the last close of the connection. The run of a hold
+    /// with an id up to this one is not sent.
+    dropped_holds: u64,
     siri: Option<SiriSession>,
     /// Flags of each Siri session whose future runs, also after the actor let go of it. A
     /// [`DeviceMsg::VoiceAbort`] finds its session here.
@@ -294,8 +303,8 @@ pub struct AppleTvActor {
     cmd_lock: Arc<tokio::sync::Mutex<()>>,
     /// Commands without the lock that wait for the connect or for `cmd_lock`.
     waiting_cmds: usize,
-    /// Counter of stops: each new command that starts a run adds one. A change stops the long
-    /// remote runs that run or wait.
+    /// Counter of stops, see `Self::stop_runs` for what adds one. A change stops the long
+    /// remote runs that run or wait, and the repeat or the held key of the run of a hold.
     stop: watch::Sender<u64>,
     timers: Timers,
     apps_fetched: Option<Instant>,
@@ -389,6 +398,9 @@ impl AppleTvActor {
             np: None,
             volume: None,
             seek: None,
+            held: None,
+            last_hold: 0,
+            dropped_holds: 0,
             siri: None,
             siri_running: Vec::new(),
             siri_lock: Arc::default(),
@@ -521,6 +533,7 @@ impl AppleTvActor {
         self.np = None;
         self.volume = None;
         self.seek = None;
+        self.drop_hold();
         self.drop_siri(SiriDrop::Done);
         if self.home.take().is_some() {
             debug!(
@@ -671,6 +684,9 @@ impl AppleTvActor {
             DeviceMsg::UpdateConfig(cfg) => self.update_config(cfg, ctx),
             DeviceMsg::Command(msg, reply) => {
                 let _ = reply.send(self.command(msg, ctx));
+            }
+            DeviceMsg::Hold(msg, reply) => {
+                let _ = reply.send(self.hold_command(msg, ctx));
             }
             DeviceMsg::Browse(msg, reply) => {
                 let result = browse::browse(&self.s, msg.media_id.as_deref(), msg.paging);

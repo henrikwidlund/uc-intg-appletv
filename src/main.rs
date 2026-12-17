@@ -64,6 +64,12 @@ async fn run() -> io::Result<()> {
             settings.client_name
         );
     }
+    if settings.press_and_hold {
+        info!(
+            "Press-and-hold of the remote entity is on ({})",
+            configuration::ENV_PRESS_AND_HOLD
+        );
+    }
     let metadata = configuration::driver_metadata()
         .inspect_err(|e| error!("Cannot read the driver metadata: {e}"))
         .map_err(io::Error::other)?;
@@ -96,6 +102,7 @@ async fn run() -> io::Result<()> {
         client_name: settings.client_name,
         store: store.clone(),
         artwork: integration.handle().artwork(),
+        press_and_hold: settings.press_and_hold,
     });
     let manager = Manager::new(
         integration.handle(),

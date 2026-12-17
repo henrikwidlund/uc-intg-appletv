@@ -9,6 +9,7 @@ use crate::entities::media_player::{self, Action, SimpleCommand};
 use crate::entities::{EntityKind, Parsed, entity_name, not_supported};
 use crate::errors::ServiceError;
 use crate::logging::RemoteText;
+use ratv::Key;
 use std::borrow::Cow;
 use std::time::Duration;
 use ucr_integration::entity as lib;
@@ -22,6 +23,10 @@ const MAX_REPEAT: u64 = 20;
 const MAX_PRESSES: u64 = 200;
 /// Longest pause between commands.
 const MAX_DELAY: Duration = Duration::from_secs(5);
+/// Pause after each volume step while a volume button is held.
+const HOLD_VOLUME_PAUSE: Duration = Duration::from_millis(300);
+/// Pause after each skip while a skip button is held.
+const HOLD_SKIP_PAUSE: Duration = Duration::from_millis(300);
 
 /// Media player commands offered as simple commands of the remote.
 const MEDIA_PLAYER_COMMANDS: &[&str] = &[
@@ -58,10 +63,11 @@ fn simple_commands() -> impl Iterator<Item = &'static str> {
         .chain(SimpleCommand::VARIANTS.iter().map(AsRef::as_ref))
 }
 
-/// The remote entity of a device.
-pub fn entity(cfg: &DeviceConfig) -> lib::Entity<lib::Remote> {
+/// The remote entity of a device. With `press_and_hold`, it has the press-and-hold feature of
+/// the library: a held button comes as one hold and one release, see [`parse_held`].
+pub fn entity(cfg: &DeviceConfig, press_and_hold: bool) -> lib::Entity<lib::Remote> {
     let kind = EntityKind::Remote;
-    lib::Remote::entity(kind.entity_id(&cfg.key), entity_name(&cfg.name, kind))
+    let entity = lib::Remote::entity(kind.entity_id(&cfg.key), entity_name(&cfg.name, kind))
         .with_features([
             lib::RemoteFeature::SendCmd,
             lib::RemoteFeature::OnOff,
@@ -69,7 +75,12 @@ pub fn entity(cfg: &DeviceConfig) -> lib::Entity<lib::Remote> {
         ])
         .with_simple_commands(simple_commands())
         .with_button_mapping(button_mapping())
-        .with_user_interface(lib::ui::UserInterface::new().page(main_page()))
+        .with_user_interface(lib::ui::UserInterface::new().page(main_page()));
+    if press_and_hold {
+        entity.with_press_and_hold()
+    } else {
+        entity
+    }
 }
 
 /// Entity state of the remote.
@@ -134,6 +145,11 @@ pub struct RemoteRun {
     pub repeat: u64,
     /// Pause between commands.
     pub delay: Duration,
+    /// With a pause, the run has a repeat after its actions: the last call of the run is sent
+    /// again and again, with this pause before each time, until the repeat is stopped or a call
+    /// fails. For the run of a held button, see [`HoldKind::Repeat`]. A stop ends only the
+    /// repeat: the actions before it run as without a pause.
+    pub repeat_pause: Option<Duration>,
 }
 
 impl RemoteRun {
@@ -143,17 +159,101 @@ impl RemoteRun {
             actions: vec![action],
             repeat: 1,
             delay: Duration::ZERO,
+            repeat_pause: None,
         }
     }
 
-    /// A run that takes time: more than one command, a repeat or a held key. The delay is only
-    /// used between commands, so it alone does not make a run long.
-    /// A new command for the device stops only such runs.
+    /// A run that takes time: more than one command, a repeat count above 1 or a key that is
+    /// held for a set time ([`Action::Hold`]). The delay is only used between commands, so it
+    /// alone does not make a run long.
+    /// A new command for the device or a `Stop` of the Remote stops only such runs, the repeat
+    /// of a run with a [`Self::repeat_pause`], and the held key of a run with an
+    /// [`Action::KeyDown`].
     pub fn is_long(&self) -> bool {
         self.actions.len() > 1
             || self.repeat > 1
             || self.actions.iter().any(|a| matches!(a, Action::Hold(..)))
     }
+}
+
+/// What a held button does with the action of its command.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HoldKind {
+    /// The action runs once at the hold, as a tap. The release does nothing.
+    Once,
+    /// A key of the Apple TV remote that has a long press: the cursor keys, Select, Back, Home
+    /// and the Play/Pause key. The key goes down at the hold and up at the release.
+    Key(Key),
+    /// Fast forward or rewind begins at the hold. The release runs `end`.
+    Seek { end: Action },
+    /// The action runs at the hold and then again and again until the release, with `pause`
+    /// after each time: a volume step or a skip.
+    Repeat { pause: Duration },
+}
+
+impl HoldKind {
+    /// The kind of hold for `action`.
+    pub const fn of(action: &Action) -> Self {
+        match action {
+            Action::Press(
+                key @ (Key::Up
+                | Key::Down
+                | Key::Left
+                | Key::Right
+                | Key::Select
+                | Key::Menu
+                | Key::Home),
+            ) => Self::Key(*key),
+            Action::PlayPauseKey => Self::Key(Key::PlayPause),
+            Action::FastForwardBegin => Self::Seek {
+                end: Action::FastForwardEnd,
+            },
+            Action::RewindBegin => Self::Seek {
+                end: Action::RewindEnd,
+            },
+            Action::VolumeUp | Action::VolumeDown => Self::Repeat {
+                pause: HOLD_VOLUME_PAUSE,
+            },
+            Action::Skip(_) => Self::Repeat {
+                pause: HOLD_SKIP_PAUSE,
+            },
+            _ => Self::Once,
+        }
+    }
+}
+
+/// A command of the remote entity that the library sends only to an entity with the
+/// press-and-hold feature.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PressAndHold {
+    /// A button is held, with the action of its command. One [`Self::Release`] follows.
+    Hold(Action),
+    /// The hold ended, for any reason: end what the hold started.
+    Release,
+    /// The Remote asks to stop sending while no button is held: end the long run of the entity
+    /// that runs or waits.
+    Stop,
+}
+
+/// Map a press-and-hold command of the library to its name for the log and its
+/// [`PressAndHold`]. Another command is given back in `Err`: [`parse`] maps it.
+///
+/// The command name of a hold is mapped as the name of `send_cmd`, with the same error for an
+/// unknown name. The release and the stop do not use their command name: the device actor knows
+/// what runs.
+pub fn parse_held(cmd: lib::RemoteCommand) -> Result<Parsed<PressAndHold>, lib::RemoteCommand> {
+    use lib::RemoteCommand as C;
+    let name = cmd.name();
+    let held = match cmd {
+        C::Hold { command, .. } => match map_command(&command) {
+            Ok(action) => PressAndHold::Hold(action),
+            Err(e) => return Ok(Err((Cow::Borrowed(name), e))),
+        },
+        C::Release { .. } => PressAndHold::Release,
+        C::Stop { .. } => PressAndHold::Stop,
+        cmd => return Err(cmd),
+    };
+    Ok(Ok((name, held)))
 }
 
 /// Map a remote command of the library to its name for the log and its run. The library has
@@ -203,6 +303,7 @@ fn send(
         actions: vec![with_hold(map_command(command)?, hold)],
         repeat: limit_repeat(u64::from(repeat)),
         delay: delay.unwrap_or_default().min(MAX_DELAY),
+        repeat_pause: None,
     })
 }
 
@@ -228,6 +329,7 @@ fn send_sequence(
         actions,
         repeat,
         delay: delay.unwrap_or_default().min(MAX_DELAY),
+        repeat_pause: None,
     })
 }
 
@@ -266,7 +368,6 @@ fn with_hold(action: Action, hold: Duration) -> Action {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ratv::Key;
     use serde_json::{Map, Value, json};
 
     fn params(v: Value) -> Map<String, Value> {
@@ -392,6 +493,183 @@ mod tests {
         assert_eq!(expected.as_slice(), buttons.as_slice());
     }
 
+    /// The press-and-hold commands as the library gives them to a handler.
+    fn held_commands() -> [lib::RemoteCommand; 3] {
+        use lib::EntityKind as _;
+        let held = |release| lib::Remote::held("VOLUME_UP".into(), release).expect("a command");
+        [
+            held(None),
+            held(Some(lib::ReleaseReason::Released)),
+            library("stop_send", json!({})).expect("stop_send"),
+        ]
+    }
+
+    /// The entity has the press-and-hold feature only when it is asked for. The rest of the
+    /// definition is the same.
+    #[test]
+    fn press_and_hold_feature_follows_the_switch() {
+        let cfg = crate::config_store::tests::device();
+        let mut off = entity(&cfg, false).definition();
+        let mut on = entity(&cfg, true).definition();
+        assert_eq!(json!(["send_cmd", "on_off", "toggle"]), off["features"]);
+        assert_eq!(
+            json!(["send_cmd", "on_off", "toggle", "stop_send"]),
+            on["features"]
+        );
+        off["features"].take();
+        on["features"].take();
+        assert_eq!(off, on);
+    }
+
+    /// Without the press-and-hold feature, the handler gives each command to [`parse`]: the
+    /// press-and-hold commands are not supported.
+    #[test]
+    fn parse_does_not_support_press_and_hold() {
+        for cmd in held_commands() {
+            let name = cmd.name();
+            assert_eq!(Err(not_supported(name)), parse(cmd), "{name}");
+        }
+    }
+
+    #[test]
+    fn parse_held_maps_hold_release_and_stop() {
+        use lib::EntityKind as _;
+        use lib::ReleaseReason as R;
+        let [hold, release, stop] = held_commands();
+        assert_eq!(
+            Ok(Ok(("send_cmd", PressAndHold::Hold(Action::VolumeUp)))),
+            parse_held(hold)
+        );
+        assert_eq!(
+            Ok(Ok(("stop_send", PressAndHold::Release))),
+            parse_held(release)
+        );
+        assert_eq!(Ok(Ok(("stop_send", PressAndHold::Stop))), parse_held(stop));
+        // Each reason of a release is a release.
+        for reason in [
+            R::KeepAliveTimeout,
+            R::RemoteGone,
+            R::Replaced,
+            R::Removed,
+            R::Shutdown,
+        ] {
+            let cmd = lib::Remote::held("HOME".into(), Some(reason)).expect("a command");
+            assert_eq!(
+                Ok(Ok(("stop_send", PressAndHold::Release))),
+                parse_held(cmd),
+                "{reason:?}"
+            );
+        }
+    }
+
+    /// A command that is no press-and-hold command comes back as it is.
+    #[test]
+    fn parse_held_gives_other_commands_back() {
+        for (cmd_id, params) in [
+            ("on", json!({})),
+            ("send_cmd", json!({ "command": "HOME", "repeat": 4 })),
+            ("send_cmd_sequence", json!({ "sequence": ["HOME"] })),
+        ] {
+            let cmd = library(cmd_id, params).expect("the library takes the command");
+            assert_eq!(Err(cmd.clone()), parse_held(cmd), "{cmd_id}");
+        }
+    }
+
+    /// A hold of an unknown command name has the error of a tap of it.
+    #[test]
+    fn hold_of_an_unknown_command_fails_as_its_tap() {
+        use lib::EntityKind as _;
+        for name in ["NOT_A_COMMAND", "remote.on"] {
+            let tap = typed("send_cmd", json!({ "command": name })).expect_err("unknown");
+            let hold = lib::Remote::held(name.into(), None).expect("a command");
+            assert_eq!(
+                Ok(Err((Cow::Borrowed("send_cmd"), tap))),
+                parse_held(hold),
+                "{name}"
+            );
+        }
+    }
+
+    /// What a held button does, for each command name that is not a tap.
+    #[test]
+    fn hold_kinds_by_command_name() {
+        let kind = |name: &str| HoldKind::of(&map_command(name).expect(name));
+        for (name, key) in [
+            ("CURSOR_UP", Key::Up),
+            ("CURSOR_DOWN", Key::Down),
+            ("CURSOR_LEFT", Key::Left),
+            ("CURSOR_RIGHT", Key::Right),
+            ("CURSOR_ENTER", Key::Select),
+            ("BACK", Key::Menu),
+            ("HOME", Key::Home),
+            ("PLAY_PAUSE_KEY", Key::PlayPause),
+        ] {
+            assert_eq!(HoldKind::Key(key), kind(name), "{name}");
+        }
+        // The device does not answer the key down of the screensaver key, so it runs as a tap.
+        assert_eq!(HoldKind::Once, kind("SCREENSAVER"));
+        let (forward, rewind) = (Action::FastForwardEnd, Action::RewindEnd);
+        for (name, end) in [
+            ("FAST_FORWARD", &forward),
+            ("FAST_FORWARD_BEGIN", &forward),
+            ("REWIND", &rewind),
+            ("REWIND_BEGIN", &rewind),
+        ] {
+            assert_eq!(HoldKind::Seek { end: end.clone() }, kind(name), "{name}");
+        }
+        let pause = Duration::from_millis(300);
+        for name in ["VOLUME_UP", "VOLUME_DOWN", "SKIP_FORWARD", "SKIP_BACKWARD"] {
+            assert_eq!(HoldKind::Repeat { pause }, kind(name), "{name}");
+        }
+    }
+
+    /// Each other advertised command runs once when its button is held.
+    #[test]
+    fn other_commands_run_once_when_held() {
+        const NOT_ONCE: &[&str] = &[
+            "CURSOR_UP",
+            "CURSOR_DOWN",
+            "CURSOR_LEFT",
+            "CURSOR_RIGHT",
+            "CURSOR_ENTER",
+            "BACK",
+            "HOME",
+            "PLAY_PAUSE_KEY",
+            "FAST_FORWARD_BEGIN",
+            "REWIND_BEGIN",
+            "VOLUME_UP",
+            "VOLUME_DOWN",
+            "SKIP_FORWARD",
+            "SKIP_BACKWARD",
+        ];
+        let more = [
+            "ON",
+            "OFF",
+            "TOGGLE",
+            "PLAY_PAUSE",
+            "AUDIO_TRACK",
+            "SUBTITLE",
+        ];
+        for name in simple_commands().chain(more) {
+            let once = HoldKind::of(&map_command(name).expect(name)) == HoldKind::Once;
+            assert_eq!(!NOT_ONCE.contains(&name), once, "{name}");
+        }
+    }
+
+    /// A repeat pause does not make a run long: a stop ends only its repeat.
+    #[test]
+    fn run_with_a_repeat_pause_is_not_long() {
+        let mut run = RemoteRun::once(Action::VolumeUp);
+        run.repeat_pause = Some(Duration::from_millis(300));
+        assert!(!run.is_long());
+    }
+
+    /// A key down does not make a run long: a stop ends only the hold of the key.
+    #[test]
+    fn run_with_a_key_down_is_not_long() {
+        assert!(!RemoteRun::once(Action::KeyDown(Key::Select)).is_long());
+    }
+
     #[test]
     fn command_names_are_the_command_ids() {
         for (cmd_id, params) in [
@@ -421,6 +699,7 @@ mod tests {
                 actions: vec![action],
                 repeat: 1,
                 delay: Duration::ZERO,
+                repeat_pause: None,
             };
             assert_eq!(Ok(expected), typed(cmd_id, json!({})), "{cmd_id}");
         }
@@ -634,7 +913,7 @@ mod tests {
     // The `#[proptest]` macro writes paths that the lint finds too long.
     #[allow(unused_qualifications)]
     mod props {
-        use super::super::{MAX_DELAY, MAX_REPEAT, parse};
+        use super::super::{MAX_DELAY, MAX_REPEAT, PressAndHold, parse, parse_held};
         use super::{library, params};
         use crate::entities::media_player::SimpleCommand;
         use proptest::prelude::*;
@@ -702,6 +981,26 @@ mod tests {
                 prop_assert!((1..=MAX_REPEAT).contains(&run.repeat));
                 prop_assert!(run.delay <= MAX_DELAY);
             }
+        }
+
+        /// A hold of any command name gives the action of its tap, or the error of its tap.
+        /// A name that the library refuses for a tap gives no panic.
+        #[proptest]
+        fn hold_maps_the_name_as_its_tap(#[strategy(name())] name: String) {
+            use ucr_integration::entity::{EntityKind as _, Remote};
+            let hold = Remote::held(name.clone(), None).expect("a hold");
+            let hold = parse_held(hold);
+            let Ok(tap) = library("send_cmd", json!({ "command": name })) else {
+                return Ok(());
+            };
+            let expected = match parse(tap) {
+                Ok((_, mut run)) => {
+                    prop_assert_eq!(1, run.actions.len());
+                    Ok(("send_cmd", PressAndHold::Hold(run.actions.remove(0))))
+                }
+                Err((_, e)) => Err((std::borrow::Cow::Borrowed("send_cmd"), e)),
+            };
+            prop_assert_eq!(Ok(expected), hold);
         }
 
         /// A sequence of simple commands gives one action for each command.

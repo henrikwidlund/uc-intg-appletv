@@ -397,7 +397,7 @@ impl Manager {
             self.store_learned(&key, &stored).await;
         }
         if renamed && let Some(device) = self.devices.get(key.as_str()) {
-            redefine(&device.entities, &device.cfg).await?;
+            redefine(&device.entities, &device.cfg, self.ctx.press_and_hold).await?;
         }
         Ok(())
     }
@@ -414,7 +414,7 @@ impl Manager {
         let wanted = handle.wanted();
         let key: Arc<str> = cfg.key.as_str().into();
         let (addr, events) = self.start(key.clone(), cfg.clone(), cache);
-        let entities = match add_entities(&handle, &cfg, &addr).await {
+        let entities = match add_entities(&handle, &cfg, &addr, self.ctx.press_and_hold).await {
             Ok(entities) => entities,
             Err(e) => {
                 addr.do_send(DeviceMsg::Stop {
@@ -510,7 +510,7 @@ impl Manager {
         }
         device.cfg = learned;
         let result = if renamed {
-            redefine(&device.entities, &device.cfg).await
+            redefine(&device.entities, &device.cfg, self.ctx.press_and_hold).await
         } else {
             Ok(())
         };
@@ -545,11 +545,12 @@ fn spawn_link(
 }
 
 /// Add the entities of the device of `cfg`, one of each [`EntityKind`], with handlers that
-/// send to `actor`.
+/// send to `actor`. `press_and_hold`: the remote entity has the press-and-hold feature.
 async fn add_entities(
     device: &DeviceHandle,
     cfg: &DeviceConfig,
     actor: &DeviceAddr,
+    press_and_hold: bool,
 ) -> Result<Entities, Error> {
     let addr = || actor.clone();
     let media_player = device
@@ -562,7 +563,13 @@ async fn add_entities(
         )
         .await?;
     let remote = device
-        .add_entity(remote::entity(cfg), RemoteHandler { actor: addr() })
+        .add_entity(
+            remote::entity(cfg, press_and_hold),
+            RemoteHandler {
+                actor: addr(),
+                press_and_hold,
+            },
+        )
         .await?;
     let voice = device
         .add_voice_assistant(voice::entity(cfg), SiriVoice::new(addr()))
@@ -599,12 +606,20 @@ async fn add_entities(
 }
 
 /// Give the entities the names of `cfg`. The library keeps their attributes and subscriptions.
-async fn redefine(entities: &Entities, cfg: &DeviceConfig) -> Result<(), Error> {
+/// `press_and_hold`: the remote entity has the press-and-hold feature, as in [`add_entities`].
+async fn redefine(
+    entities: &Entities,
+    cfg: &DeviceConfig,
+    press_and_hold: bool,
+) -> Result<(), Error> {
     entities
         .media_player
         .redefine(media_player::entity(cfg))
         .await?;
-    entities.remote.redefine(remote::entity(cfg)).await?;
+    entities
+        .remote
+        .redefine(remote::entity(cfg, press_and_hold))
+        .await?;
     entities.voice.redefine(voice::entity(cfg)).await?;
     for (entity, &kind) in entities.selects.iter().zip(SelectKind::VARIANTS) {
         entity.redefine(select::entity(cfg, kind)).await?;
@@ -785,13 +800,15 @@ pub(crate) mod tests {
                 files,
                 start,
                 network,
+                false,
                 async |_| {},
             ))
             .await
         }
 
         /// [`Self::start_with`] that runs `hook` after the manager loaded the devices and
-        /// before it runs.
+        /// before it runs. `press_and_hold`: the value of the switch, see
+        /// [`DeviceContext::press_and_hold`].
         #[allow(clippy::future_not_send)]
         async fn start_hooked(
             name: &str,
@@ -799,6 +816,7 @@ pub(crate) mod tests {
             files: &[(&str, &str)],
             start: StartActor,
             network: impl Network,
+            press_and_hold: bool,
             hook: impl AsyncFnOnce(&DeviceStore<DeviceConfig>),
         ) -> Self {
             let dir = test_dir(name);
@@ -817,6 +835,7 @@ pub(crate) mod tests {
                 client_name: "test".into(),
                 store: files.clone(),
                 artwork: driver.handle().artwork(),
+                press_and_hold,
             });
             let manager = Manager::new(
                 driver.handle().clone(),
@@ -985,6 +1004,72 @@ pub(crate) mod tests {
             assert_eq!(player, event["msg_data"]["entity_id"]);
             assert_eq!("Song", event["msg_data"]["attributes"]["media_title"]);
             running.stop([remote]).await;
+        })
+        .await;
+    }
+
+    /// The English name and the features of the entity `id`.
+    async fn name_and_features(remote: &mut RemoteSimulator, id: &str) -> (Value, Value) {
+        let data = request(remote, "get_available_entities", None).await;
+        let entities = data["available_entities"].as_array().expect("list");
+        let entity = entities
+            .iter()
+            .find(|e| e["entity_id"] == id)
+            .expect("the entity");
+        (entity["name"]["en"].clone(), entity["features"].clone())
+    }
+
+    /// The remote entity has the press-and-hold feature only with the switch on. A new name of
+    /// the device keeps it.
+    #[tokio::test]
+    async fn a_new_name_keeps_the_press_and_hold_feature() {
+        local(async {
+            let tap = json!(["send_cmd", "on_off", "toggle"]);
+            let held = json!(["send_cmd", "on_off", "toggle", "stop_send"]);
+            for (name, press_and_hold, features) in
+                [("hold-on", true, held), ("hold-off", false, tap)]
+            {
+                let (_actors, start) = fake_actors();
+                let cfg = device();
+                let network = Ratv {
+                    client_name: "test".into(),
+                };
+                let name = format!("manager-{name}");
+                let running = Box::pin(Running::start_hooked(
+                    &name,
+                    &[&cfg],
+                    &[],
+                    start,
+                    network,
+                    press_and_hold,
+                    async |_| {},
+                ))
+                .await;
+                let mut remote = running.driver.remote().await;
+                let id = EntityKind::Remote.entity_id(&cfg.key);
+                let first = name_and_features(&mut remote, &id).await;
+                assert_eq!(features, first.1, "{name}");
+
+                let renamed = DeviceConfig {
+                    name: "Bedroom".into(),
+                    ..cfg.clone()
+                };
+                let new_name = json!(entity_name(&renamed.name, EntityKind::Remote));
+                assert_ne!(new_name, first.0, "{name}");
+                running
+                    .devices
+                    .replace(vec![renamed])
+                    .await
+                    .expect("restored");
+                let (_, after) = until_async(
+                    "the new name",
+                    async || name_and_features(&mut remote, &id).await,
+                    |(now, _)| *now == new_name,
+                )
+                .await;
+                assert_eq!(features, after, "{name}");
+                running.stop([remote]).await;
+            }
         })
         .await;
     }
@@ -1679,7 +1764,8 @@ pub(crate) mod tests {
                 store.remove(&b.key).await.expect("removed");
             };
             let name = "manager-removed-early";
-            let running = Running::start_hooked(name, &[&a, &b], &[], start, network, remove).await;
+            let running =
+                Running::start_hooked(name, &[&a, &b], &[], start, network, false, remove).await;
             until_async(
                 "the removal",
                 async || running.host.devices().await.len(),

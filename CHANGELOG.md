@@ -12,6 +12,11 @@ their notes only on GitHub.
 
 ## [Unreleased]
 
+### Added
+
+- Press-and-hold for the buttons of the remote entity, for tests. `UC_PRESS_AND_HOLD` turns it
+  on.
+
 ### Changed
 
 - Clearer texts on the setup pages.
@@ -32,7 +37,7 @@ their notes only on GitHub.
 - Command parameters are checked more strictly. A value of the wrong type or out of its range
   gives an error. A `repeat`, `hold` or `delay` of a remote command above its limit is lowered to
   the limit.
-- `stop_send` is not supported.
+- `stop_send` is not supported without `UC_PRESS_AND_HOLD`.
 - An unknown button name in `send_cmd` or `send_cmd_sequence` is answered as not
   supported.
 - The power button of the Remote sends the toggle command of the remote entity.
