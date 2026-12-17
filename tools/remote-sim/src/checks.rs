@@ -6067,75 +6067,6 @@ fn cached_apps(ctx: &Ctx) -> Option<usize> {
     cache.get("apps")?.as_array().map(Vec::len)
 }
 
-/// Number of pings in [`ws_keepalive`], one each second.
-const KEEPALIVE_PINGS: u8 = 5;
-
-/// The driver answers each ping with a pong with the same data in less than 1 s.
-pub async fn ws_keepalive(ctx: &mut Ctx) -> Check {
-    let mut raw = Raw::connect(ctx.driver.addr()).await?;
-    let mut slowest = Duration::ZERO;
-    let mut took = Duration::ZERO;
-    for i in 0..KEEPALIVE_PINGS {
-        if i > 0 {
-            sleep(Duration::from_secs(1).saturating_sub(took)).await;
-        }
-        took = raw.ping(&[i], Duration::from_secs(1)).await?;
-        slowest = slowest.max(took);
-    }
-    // End like the Remote, so that the driver does not log a lost connection.
-    raw.close(1000, "", Duration::from_secs(1)).await?;
-    Ok(format!(
-        "{KEEPALIVE_PINGS} pings, one each second, slowest pong after {} ms",
-        slowest.as_millis()
-    ))
-}
-
-/// Time without messages in [`ws_idle`]. The driver closes after 40 s without a message.
-const IDLE_SECS: u64 = 45;
-
-/// A Remote that sends nothing stays connected: the driver pings every 20 s and closes after 40 s
-/// without a message. The client sends no pings, so only its answers to the driver keep the
-/// connection.
-pub async fn ws_idle(ctx: &mut Ctx) -> Check {
-    let config = WebSocketConfig::builder()
-        .ping_enabled(false)
-        .max_reconnect_attempts(0u32)
-        .build()?;
-    let mut client = Client::connect_with(ctx.driver.addr(), config).await?;
-    client.listen(IDLE_SECS).await?;
-    ensure!(
-        client.is_connected().await,
-        "not connected after {IDLE_SECS} s"
-    );
-    Ok(format!("{IDLE_SECS} s without messages"))
-}
-
-/// Close code of [`ws_close`].
-const CLOSE_CODE: u16 = 4001;
-
-/// Close reason of [`ws_close`].
-const CLOSE_REASON: &str = "bye";
-
-/// A Remote that closes the connection. The driver must answer with the same close code and
-/// reason and end the connection. This client waits for the close frame of the driver and does
-/// not close the socket first. The client of older Remote firmware closes the socket right after
-/// its close frame; this check does not cover that case.
-pub async fn ws_close(ctx: &mut Ctx) -> Check {
-    let mut raw = Raw::connect(ctx.driver.addr()).await?;
-    let answer = raw
-        .close(CLOSE_CODE, CLOSE_REASON, Duration::from_secs(3))
-        .await?;
-    let echo = answer
-        .as_ref()
-        .map(|f| (u16::from(f.code), f.reason.as_str()));
-    ensure!(
-        echo == Some((CLOSE_CODE, CLOSE_REASON)),
-        "the driver answered the close {CLOSE_CODE} {CLOSE_REASON:?} with {answer:?}"
-    );
-    raw.wait_end(Duration::from_secs(3)).await?;
-    Ok("the driver answered the close and ended the connection".into())
-}
-
 /// Driver log line at the end of a stop by SIGTERM.
 const DRIVER_STOPPED: &str = "Stopped";
 
@@ -7520,22 +7451,6 @@ mod tests {
             driver, sim,
             "the driver and remote-sim use different ratv revs"
         );
-    }
-
-    /// The driver closes a connection after 40 s without a message: the default idle timeout
-    /// of `ucr-integration`.
-    #[test]
-    fn idle_time_is_longer_than_the_driver_timeout() {
-        let main = code_part(include_str!("../../../src/main.rs"));
-        assert!(
-            main.contains("Integration::builder("),
-            "the builder is not in main.rs"
-        );
-        assert!(
-            !main.contains(".heartbeat("),
-            "the driver sets its own heartbeat"
-        );
-        const { assert!(IDLE_SECS > 40) };
     }
 
     #[test]

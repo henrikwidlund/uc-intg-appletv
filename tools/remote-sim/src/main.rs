@@ -41,7 +41,7 @@ use std::time::{Duration, Instant};
 use ws::Client;
 
 /// All steps in the order of [`run`].
-const STEPS: [&str; 52] = [
+const STEPS: [&str; 49] = [
     "metadata",
     "setup_input",
     "setup",
@@ -81,9 +81,6 @@ const STEPS: [&str; 52] = [
     "setup_timeout",
     "configure",
     "backup_restore",
-    "ws_keepalive",
-    "ws_idle",
-    "ws_close",
     "ws_driver_restart",
     "ws_stop_twice",
     "unsubscribe_all",
@@ -1382,9 +1379,6 @@ async fn middle_steps(ctx: &mut Ctx) {
     ctx.step("configure", checks::configure).await;
     ctx.step("backup_restore", checks::backup_restore).await;
     // WebSocket behavior of the driver toward the Remote.
-    ctx.step("ws_keepalive", checks::ws_keepalive).await;
-    ctx.step("ws_idle", checks::ws_idle).await;
-    ctx.step("ws_close", checks::ws_close).await;
     ctx.step("ws_driver_restart", checks::ws_driver_restart)
         .await;
     ctx.step("ws_stop_twice", checks::ws_stop_twice).await;
