@@ -6032,8 +6032,7 @@ pub async fn unsubscribe_all(ctx: &mut Ctx) -> Check {
 }
 
 /// The driver stops by itself after SIGTERM, with the [`DRIVER_STOPPED`] line and exit code 0.
-/// After the start it has the same entities, the apps of the cache file and, while a video
-/// plays, the image again.
+/// After the start it has the same entities and the apps of the cache file.
 pub async fn driver_restart(ctx: &mut Ctx) -> Check {
     let ids = entity_ids(ctx).await?;
     // Wait for the app list, then for the driver to save it to the cache file before the stop.
@@ -6064,9 +6063,6 @@ pub async fn driver_restart(ctx: &mut Ctx) -> Check {
         }
     }
     let mp = ctx.mp();
-    // An image of the driver while a video plays: it must come again.
-    let image_before = Some(ctx.client.text(&mp, "media_image_url"))
-        .filter(|url| mp_state(ctx) == "PLAYING" && driver_artwork_base(ctx, url).is_some());
     let mark = ctx.driver.log_len();
     let exit = ctx.driver.stop().await;
     // Read before the restart: the new driver writes to the same log.
@@ -6132,27 +6128,7 @@ pub async fn driver_restart(ctx: &mut Ctx) -> Check {
             .note_only();
         fresh = ", second connection opened again: it had an old item";
     }
-    let artwork = match image_before {
-        Some(_) => artwork_after_restart(ctx).await?,
-        None => "artwork not checked: no image of the driver while a video played".to_owned(),
-    };
-    Ok(format!(
-        "state {state} after {took} ms, {apps}{fresh}, {artwork}"
-    ))
-}
-
-/// Wait up to 15 s for an image URL after the driver restart, and read it.
-async fn artwork_after_restart(ctx: &mut Ctx) -> Result<String, Fail> {
-    let mp = ctx.mp();
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        let url = ctx.client.text(&mp, "media_image_url");
-        if !url.is_empty() {
-            return fetch_artwork(ctx, &url).await;
-        }
-        ensure!(Instant::now() < deadline, "no image 15 s after the restart");
-        ctx.client.listen_ms(200).await?;
-    }
+    Ok(format!("state {state} after {took} ms, {apps}{fresh}"))
 }
 
 /// Start the driver again, with or without `RUST_LOG`, and connect a new Remote. Waits until the

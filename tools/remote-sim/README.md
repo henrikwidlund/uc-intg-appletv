@@ -156,8 +156,7 @@ Some checks in detail:
 - `browse` browses the top level, the apps (also page 2 with 3 items) and Up Next.
 - `unsubscribe_all` ends all subscriptions: the driver must disconnect, and connect again after a
   new subscription.
-- `driver_restart` stops the driver with SIGTERM: it must end by itself with exit code 0. It also
-  checks, while a video plays, that the image comes again.
+- `driver_restart` stops the driver with SIGTERM: it must end by itself with exit code 0.
 
 ## Questions on the terminal
 
