@@ -1,20 +1,30 @@
 // Copyright (c) 2026 Henrik Widlund
 // SPDX-License-Identifier: MPL-2.0
 
-//! The wait helpers of the tests, see [`WAIT_LIMIT`].
+//! The wait helpers of the tests, see [`WAIT_LIMIT`], and [`TestDriver`], a driver of
+//! `ucr-integration` for tests that talk to it as a Remote.
 
+use crate::configuration;
 use std::fmt::Debug;
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+use ucr_integration::artwork::{Artwork, ArtworkConfig, ArtworkSource, ArtworkStore};
+use ucr_integration::setup::SetupScript;
+use ucr_integration::{Integration, IntegrationBuilder, IntegrationHandle};
+use ucr_integration_testing::RemoteSimulator;
 
 /// Time limit of the wait-until loops of the tests: [`until`], [`until_with`], [`until_async`]
 /// and [`until_async_within`]. Also for `timeout(WAIT_LIMIT, ..)` and
-/// `set_read_timeout(Some(WAIT_LIMIT))` where no loop is needed, and as a `Duration` limit in real
-/// time given to the code under test that the test does not expect it to reach. A loaded CI
-/// machine with coverage can be many times slower than a local run. A deadline, a limit in paused
-/// time and any other limit in a `timeout`, a read timeout or an `elapsed() >` check outside an
-/// `assert` (a limit that the test checks, a time given to the code under test, or a limit of a
-/// fake) has its own value and a `// Own limit: <reason>` comment, see `wait_limit_tests.rs`. A
-/// time check in an `assert` needs no comment.
+/// `set_read_timeout(Some(WAIT_LIMIT))` where no loop is needed, for each wait for a message of the
+/// Remote simulator of [`TestDriver::remote`], and as a `Duration` limit in real time given to the
+/// code under test that the test does not expect it to reach. A loaded CI machine with coverage
+/// can be many times slower than a local run. A deadline, a limit in paused time and any other
+/// limit in a `timeout`, a read timeout or an `elapsed() >` check outside an `assert` (a limit that
+/// the test checks, a time given to the code under test, or a limit of a fake) has its own value
+/// and a `// Own limit: <reason>` comment, see `wait_limit_tests.rs`. A time check in an `assert`
+/// needs no comment.
 ///
 /// The helpers measure this limit in real time, so they also end with paused tokio time. With
 /// paused time, each poll moves the clock by [`POLL`], so timers of the code under test can fire
@@ -23,6 +33,29 @@ use std::time::{Duration, Instant};
 /// other helpers fail when paused time moved faster than real time in the wait. This check
 /// misses a wrong use when a poll takes more than [`POLL`] of real time.
 pub const WAIT_LIMIT: Duration = Duration::from_secs(15);
+
+/// Limit for an answer that must come at once, without a wait for a device: a test checks it in
+/// an `assert`. A fake device that the code waits for never answers, so that wait ends only at
+/// [`WAIT_LIMIT`].
+pub const AT_ONCE: Duration = Duration::from_secs(5);
+
+/// A PNG image of 1 x 1 pixel.
+pub const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\
+    \x90\x77\x53\xde\x00\x00\x00\x0cIDAT\x78\xda\x63\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00\xf7\x03\x41\x43\
+    \x00\x00\x00\x00IEND\xae\x42\x60\x82";
+
+/// An artwork store that keeps its images in memory: the store of a handle without a running
+/// driver. Each call gives a new store.
+pub fn artwork_store() -> ArtworkStore {
+    SetupScript::new().context().integration().artwork()
+}
+
+/// The artwork of [`PNG`] with the key `key`, from a new [`artwork_store`]. Two keys give two
+/// values that are not equal.
+pub async fn artwork(key: &str) -> Artwork {
+    let source = ArtworkSource::from(PNG).with_key(key);
+    artwork_store().load(source).await.expect("a PNG image")
+}
 
 /// How often the wait helpers check their condition.
 const POLL: Duration = Duration::from_millis(20);
@@ -143,6 +176,84 @@ async fn wait<T: Debug>(
         );
         // Poll step: the wait checks its condition again after this time.
         tokio::time::sleep(POLL).await;
+    }
+}
+
+/// A driver of `ucr-integration` that runs in the background on a free local port, with the
+/// metadata of `resources/driver.json`. It is not advertised with mDNS.
+///
+/// Tests with it run in real time: the waits of the Remote simulator and of the library use tokio
+/// time, so with paused time they can end while real socket IO is still under way.
+pub struct TestDriver {
+    addr: SocketAddr,
+    handle: IntegrationHandle,
+    stop: oneshot::Sender<()>,
+    run: JoinHandle<Result<(), ucr_integration::Error>>,
+}
+
+impl TestDriver {
+    /// Starts the driver with the default settings of [`Self::start_with`].
+    pub async fn start() -> Self {
+        Self::start_with(|builder| builder).await
+    }
+
+    /// Starts the driver. `configure` sets a setup flow or other settings of the builder.
+    ///
+    /// A setup has no time limit, and `configure` can set one. A valid `UC_SETUP_TIMEOUT`
+    /// overrides it, so a test run must not set it. Each wait of the Remote ends after
+    /// [`WAIT_LIMIT`].
+    ///
+    /// The library reads its environment variables at the start: an invalid
+    /// `UC_INTEGRATION_HTTP_PORT`, `UC_INTEGRATION_INTERFACE` or `UC_SETUP_TIMEOUT` makes the start
+    /// fail, and a valid `UC_API_MSG_TRACING` is used.
+    pub async fn start_with(
+        configure: impl FnOnce(IntegrationBuilder) -> IntegrationBuilder,
+    ) -> Self {
+        let metadata = configuration::driver_metadata().expect("valid driver.json");
+        let builder = Integration::builder(metadata)
+            .listen(([127, 0, 0, 1], 0))
+            .mdns(false)
+            // No image files of a test in the data directory.
+            .artwork(ArtworkConfig::new().cache_size_mb(0))
+            .setup_timeout(Duration::ZERO);
+        let integration = configure(builder).bind().await.expect("bind the driver");
+        let addr = integration.local_addr();
+        let handle = integration.handle();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let run = tokio::spawn(integration.run_until(async {
+            let _ = stopped.await;
+        }));
+        Self {
+            addr,
+            handle,
+            stop,
+            run,
+        }
+    }
+
+    /// The handle of the driver, to add devices and entities.
+    pub const fn handle(&self) -> &IntegrationHandle {
+        &self.handle
+    }
+
+    /// A Remote that is connected and authenticated. Each of its waits for a message ends after
+    /// [`WAIT_LIMIT`]. Only this helper builds a [`RemoteSimulator`], see `wait_limit_tests.rs`.
+    pub async fn remote(&self) -> RemoteSimulator {
+        RemoteSimulator::builder(self.addr)
+            .timeout(WAIT_LIMIT)
+            .connect()
+            .await
+            .expect("connect to the driver")
+    }
+
+    /// Stops the driver and returns the result of its run. Close the Remotes first: the driver
+    /// waits up to 5 s for a Remote that is still connected.
+    pub async fn stop(self) -> Result<(), ucr_integration::Error> {
+        let _ = self.stop.send(());
+        tokio::time::timeout(WAIT_LIMIT, self.run)
+            .await
+            .expect("the driver stops in time")
+            .expect("the driver does not panic")
     }
 }
 

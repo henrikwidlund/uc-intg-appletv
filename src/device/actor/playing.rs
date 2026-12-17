@@ -4,16 +4,15 @@
 //! Device state: power, now playing, Home Screen, volume, chapters, polls, the AirPlay scan and
 //! the list cache.
 
-use super::{AppleTvActor, IntoSpan};
+use super::{AppleTvActor, Ctx, DeviceCache, IntoSpan};
 use crate::device::state::{AccountInfo, AppInfo, Dirty};
 use crate::device::{DeviceStatus, discovery, now};
-use actix::prelude::*;
 use log::{Level, debug, log_enabled, warn};
 use ratv::companion::AttentionState;
 use ratv::mrp::{LanguageOption, NowPlaying, PlaybackState, next_chapter_start, same_rate};
 use ratv::{AppleTv, Protocol};
-use serde::Serialize;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 /// Interval for the app, account and AirPlay polls.
 pub(super) const POLL_INTERVAL: Duration = Duration::from_secs(300);
@@ -79,13 +78,14 @@ fn title_key(title: Option<&str>) -> u64 {
 impl AppleTvActor {
     /// Ask for the power state. `attempt` counts the tries, see [`NOT_READY_RETRY`]. With
     /// `then_poll`, the apps and accounts are fetched after it.
-    fn query_power(&self, ctx: &mut Context<Self>, attempt: usize, then_poll: bool) {
+    fn query_power(&self, ctx: &mut Ctx<Self>, attempt: usize, then_poll: bool) {
         let Some(tv) = self.tv.clone() else { return };
         if !tv.is_open(Protocol::Companion) {
             return;
         }
         let companion_gen = self.companion_gen;
-        ctx.spawn(async move { tv.power_state().await }.into_span(self).map(
+        ctx.spawn(
+            async move { tv.power_state().await }.into_span(self),
             move |result, act, ctx| {
                 if act.companion_gen != companion_gen {
                     return;
@@ -113,12 +113,12 @@ impl AppleTvActor {
                     act.poll_companion(ctx, 0);
                 }
             },
-        ));
+        );
     }
 
     /// Read the power state that ratv keeps from the connect and from events. Ask the device only
     /// if it is not known. With `then_poll`, the apps and accounts are fetched after it.
-    pub(super) fn read_power(&mut self, ctx: &mut Context<Self>, then_poll: bool) {
+    pub(super) fn read_power(&mut self, ctx: &mut Ctx<Self>, then_poll: bool) {
         let Some(tv) = self
             .tv
             .as_ref()
@@ -137,8 +137,20 @@ impl AppleTvActor {
         }
     }
 
-    pub(super) fn set_attention(&mut self, ctx: &mut Context<Self>, state: AttentionState) {
+    pub(super) fn set_attention(&mut self, ctx: &mut Ctx<Self>, state: AttentionState) {
         self.expected_power = None;
+        // A state of an older connection counts as unknown.
+        let last = self
+            .attention
+            .filter(|&(g, _)| g == self.companion_gen)
+            .map_or(AttentionState::Unknown, |(_, s)| s);
+        if state != last {
+            debug!(
+                "[{}] attention state: {state:?} (was {last:?})",
+                self.cfg.name
+            );
+        }
+        self.attention = Some((self.companion_gen, state));
         // Only a sleep seen on this connection counts. After a reconnect the old state is not
         // known.
         let woke = self.asleep_gen == Some(self.companion_gen) && state.is_on();
@@ -168,7 +180,7 @@ impl AppleTvActor {
     /// Ask the Apple TV for now playing and the media control flags again. The answers come as
     /// watch changes and events. One request runs at a time. For the result, see
     /// [`Self::refresh_done`].
-    pub(super) fn refresh(&mut self, ctx: &mut Context<Self>, why: &str) {
+    pub(super) fn refresh(&mut self, ctx: &mut Ctx<Self>, why: &str) {
         if self.refreshing.is_some() || self.status != DeviceStatus::Connected {
             return;
         }
@@ -177,9 +189,8 @@ impl AppleTvActor {
         let generation = self.generation;
         self.refreshing = Some(generation);
         ctx.spawn(
-            async move { tv.refresh().await }
-                .into_span(self)
-                .map(move |result, act, ctx| act.refresh_done(ctx, generation, result)),
+            async move { tv.refresh().await }.into_span(self),
+            move |result, act, ctx| act.refresh_done(ctx, generation, result),
         );
     }
 
@@ -188,7 +199,7 @@ impl AppleTvActor {
     /// a closed protocol can hide a timeout of the other one.
     fn refresh_done(
         &mut self,
-        ctx: &mut Context<Self>,
+        ctx: &mut Ctx<Self>,
         generation: u64,
         result: Result<(), ratv::Error>,
     ) {
@@ -206,7 +217,7 @@ impl AppleTvActor {
         }
     }
 
-    pub(super) fn update_now_playing(&mut self, ctx: &mut Context<Self>) -> Dirty {
+    pub(super) fn update_now_playing(&mut self, ctx: &mut Ctx<Self>) -> Dirty {
         if let Some(since) = self
             .home
             .map(|h| h.since)
@@ -288,7 +299,7 @@ impl AppleTvActor {
         }
     }
 
-    fn apply_now_playing(&mut self, dirty: Dirty, ctx: &mut Context<Self>) -> Dirty {
+    fn apply_now_playing(&mut self, dirty: Dirty, ctx: &mut Ctx<Self>) -> Dirty {
         // A fast forward or rewind ended on the device, for example at the end of the item.
         if self.seek.is_some()
             && dirty.any(Dirty::RATE)
@@ -313,6 +324,8 @@ impl AppleTvActor {
             // `dirty` already has the flag that `update_artwork` returns.
             self.update_artwork(ctx);
         }
+        // An item that waits for the first MRP value gets its fetch when the value is used.
+        let dirty = dirty | self.fetch_artwork_if_wanted(ctx);
         if dirty.any(Dirty::CHAPTERS | Dirty::POSITION | Dirty::PLAYBACK) {
             self.schedule_chapter(ctx);
         }
@@ -322,9 +335,9 @@ impl AppleTvActor {
     /// The screen changed, or a new connection reports no player. If nothing plays and
     /// no app has media controls, the Home Screen (or an app without media) shows: clear now
     /// playing.
-    pub(super) fn screen_changed(&mut self, ctx: &mut Context<Self>) {
+    pub(super) fn screen_changed(&mut self, ctx: &mut Ctx<Self>) {
         if let Some(handle) = self.timers.screen.take() {
-            ctx.cancel_future(handle);
+            ctx.cancel(handle);
         }
         // Screen events come from Companion, so an MRP join does not stop the timer.
         let companion_gen = self.companion_gen;
@@ -361,7 +374,7 @@ impl AppleTvActor {
     /// Clear now playing as on the Home Screen. An update that ends the clear shows now playing
     /// again, see [`Self::update_now_playing`]. `item` is [`HomeClear::item`], read before the
     /// clear. Callers log the reason.
-    fn clear_for_home(&mut self, ctx: &mut Context<Self>, item: Option<u64>) -> Dirty {
+    fn clear_for_home(&mut self, ctx: &mut Ctx<Self>, item: Option<u64>) -> Dirty {
         self.home = Some(HomeClear {
             since: Instant::now(),
             flags: self.tv.as_ref().and_then(AppleTv::media_controls),
@@ -376,7 +389,7 @@ impl AppleTvActor {
     /// If no app shows a player, run the Home Screen check: now playing can still hold an old
     /// paused item. Called for each new handle. Each one adds Companion or MRP, and a new MRP
     /// connection sends now playing again.
-    pub(super) fn check_no_player(&mut self, ctx: &mut Context<Self>) {
+    pub(super) fn check_no_player(&mut self, ctx: &mut Ctx<Self>) {
         let flags = self.log_media_flags("at the connect");
         if flags.is_some_and(ratv::companion::MediaControlFlags::is_empty) {
             debug!(
@@ -410,7 +423,7 @@ impl AppleTvActor {
     }
 
     /// The media control flags came: show now playing if they end the clear.
-    pub(super) fn leave_home(&mut self, ctx: &mut Context<Self>) {
+    pub(super) fn leave_home(&mut self, ctx: &mut Ctx<Self>) {
         if self
             .home
             .is_some_and(|h| h.ended_by(self.tv.as_ref().and_then(AppleTv::media_controls)))
@@ -465,7 +478,7 @@ impl AppleTvActor {
     }
 
     /// Update the chapter select when the next chapter starts.
-    fn schedule_chapter(&mut self, ctx: &mut Context<Self>) {
+    fn schedule_chapter(&mut self, ctx: &mut Ctx<Self>) {
         let delay = self.next_chapter_delay();
         // Most updates do not move the next chapter start: keep the timer.
         if let (Some(delay), Some(due), Some(_)) = (delay, self.chapter_due, &self.timers.chapter) {
@@ -476,7 +489,7 @@ impl AppleTvActor {
             }
         }
         if let Some(handle) = self.timers.chapter.take() {
-            ctx.cancel_future(handle);
+            ctx.cancel(handle);
         }
         self.chapter_due = None;
         let Some(delay) = delay else { return };
@@ -501,13 +514,13 @@ impl AppleTvActor {
     }
 
     /// Fetch the apps, accounts and AirPlay devices.
-    pub(super) fn poll(&mut self, ctx: &mut Context<Self>) {
+    pub(super) fn poll(&mut self, ctx: &mut Ctx<Self>) {
         self.poll_companion(ctx, 0);
         self.scan_outputs(ctx);
     }
 
     /// Fetch the apps and accounts. `attempt` counts the tries, see [`NOT_READY_RETRY`].
-    fn poll_companion(&self, ctx: &mut Context<Self>, attempt: usize) {
+    fn poll_companion(&self, ctx: &mut Ctx<Self>, attempt: usize) {
         let Some(tv) = self.tv.clone().filter(|tv| tv.is_open(Protocol::Companion)) else {
             return;
         };
@@ -522,7 +535,7 @@ impl AppleTvActor {
             };
             (apps, tv.accounts().await)
         };
-        ctx.spawn(fut.into_span(self).map(move |(apps, accounts), act, ctx| {
+        ctx.spawn(fut.into_span(self), move |(apps, accounts), act, ctx| {
             if act.companion_gen != companion_gen {
                 return;
             }
@@ -565,11 +578,11 @@ impl AppleTvActor {
             if let Some(e) = accounts_error {
                 warn!("[{}] account list failed: {e}", act.cfg.name);
             }
-        }));
+        });
     }
 
     /// Find the AirPlay devices that can join the group, if the last scan is too old.
-    pub(super) fn scan_outputs(&mut self, ctx: &mut Context<Self>) {
+    pub(super) fn scan_outputs(&mut self, ctx: &mut Ctx<Self>) {
         let Some(tv) = self.tv.as_ref() else { return };
         if self.timers.scan.is_some() || !poll_due(self.outputs_scanned) {
             return;
@@ -580,22 +593,22 @@ impl AppleTvActor {
             self.timers.scan = Some(
                 ctx.spawn(
                     async move { discovery::scan_airplay_outputs(own_uid.as_deref()).await }
-                        .into_span(self)
-                        .map(move |result, act, _| {
-                            act.timers.scan = None;
-                            match result {
-                                Ok(devices) if act.generation == generation => {
-                                    act.outputs_scanned = Some(Instant::now());
-                                    let dirty = act.s.set_airplay_devices(devices);
-                                    if !dirty.is_empty() {
-                                        act.save_cache();
-                                        act.emit(dirty);
-                                    }
+                        .into_span(self),
+                    move |result, act, _| {
+                        act.timers.scan = None;
+                        match result {
+                            Ok(devices) if act.generation == generation => {
+                                act.outputs_scanned = Some(Instant::now());
+                                let dirty = act.s.set_airplay_devices(devices);
+                                if !dirty.is_empty() {
+                                    act.save_cache();
+                                    act.emit(dirty);
                                 }
-                                Ok(_) => {}
-                                Err(e) => warn!("[{}] AirPlay scan failed: {e}", act.cfg.name),
                             }
-                        }),
+                            Ok(_) => {}
+                            Err(e) => warn!("[{}] AirPlay scan failed: {e}", act.cfg.name),
+                        }
+                    },
                 ),
             );
         }
@@ -629,18 +642,11 @@ impl AppleTvActor {
     }
 
     fn save_cache(&self) {
-        #[derive(Serialize)]
-        struct CacheRef<'a> {
-            apps: &'a [AppInfo],
-            airplay_devices: &'a [(String, String)],
-        }
-        let cache = CacheRef {
-            apps: &self.s.apps,
-            airplay_devices: &self.s.airplay_devices,
+        let cache = DeviceCache {
+            apps: self.s.apps.clone(),
+            airplay_devices: self.s.airplay_devices.clone(),
         };
-        if let Err(e) = self.ctx.store.save_cache(&self.key, &cache) {
-            warn!("[{}] cache save failed: {e}", self.cfg.name);
-        }
+        self.ctx.store.save_cache(self.key.clone(), cache);
     }
 }
 
@@ -654,19 +660,16 @@ fn chapter_delay(distance: f64, rate: f64) -> Option<Duration> {
     Duration::try_from_secs_f64((distance / rate).max(0.5)).ok()
 }
 
+/// A message that saves the cache file now.
 #[cfg(test)]
-impl Handler<crate::device::SaveCacheNow> for AppleTvActor {
-    type Result = ();
-
-    fn handle(&mut self, _: crate::device::SaveCacheNow, _: &mut Self::Context) {
-        self.save_cache();
-    }
+pub(crate) fn save_cache_now() -> crate::device::DeviceMsg {
+    crate::device::DeviceMsg::Run(Box::new(|act, _| act.save_cache()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::actor::tests::{RunCtx, idle_actor};
+    use crate::device::actor::tests::{RunCtx, idle_actor, local};
     use crate::device::state::Power;
     use tokio::sync::watch;
 
@@ -714,178 +717,195 @@ mod tests {
     }
 
     /// tvOS wakes to the Home Screen: a wake from sleep clears an item that does not play.
-    #[actix::test]
+    #[tokio::test]
     async fn wake_from_sleep_clears_an_item_that_does_not_play() {
-        use AttentionState::{Asleep, Awake, Idle, Screensaver};
-        let (paused, stopped, playing) = (
-            Some(PlaybackState::Paused),
-            Some(PlaybackState::Stopped),
-            Some(PlaybackState::Playing),
-        );
-        // Asleep on this connection, playback state, a clear is active, new attention state,
-        // cleared.
-        let rows = [
-            (true, paused, false, Awake, true),
-            (true, paused, false, Screensaver, true),
-            (true, paused, false, Idle, true),
-            (true, stopped, false, Awake, true),
-            (true, playing, false, Awake, false),
-            (true, None, false, Awake, false),
-            (true, paused, true, Awake, false),
-            (true, paused, false, Asleep, false),
-            (true, paused, false, AttentionState::Unknown, false),
-            (false, paused, false, Awake, false),
-        ];
-        let actor = idle_actor("wake-clear", None);
-        actor
-            .send(RunCtx(
-                move |act: &mut AppleTvActor, ctx: &mut Context<AppleTvActor>| {
-                    let earlier = HomeClear {
-                        since: Instant::now(),
-                        flags: None,
-                        item: None,
-                    };
-                    for (i, (asleep, state, home, to, cleared)) in rows.into_iter().enumerate() {
-                        act.home = home.then_some(earlier);
-                        act.asleep_gen = asleep.then_some(act.companion_gen);
-                        act.s.state = state;
-                        act.s.title = Some("old".into());
-                        act.set_attention(ctx, to);
-                        let changed = act.home.map(|h| h.since) != home.then_some(earlier.since);
-                        let got = (act.s.title.as_deref(), act.s.state, act.s.power, changed);
-                        let want = if cleared {
-                            (None, None, Power::On, true)
-                        } else {
-                            (Some("old"), state, Power::from(to), false)
+        local(async {
+            use AttentionState::{Asleep, Awake, Idle, Screensaver};
+            let (paused, stopped, playing) = (
+                Some(PlaybackState::Paused),
+                Some(PlaybackState::Stopped),
+                Some(PlaybackState::Playing),
+            );
+            // Asleep on this connection, playback state, a clear is active, new attention state,
+            // cleared.
+            let rows = [
+                (true, paused, false, Awake, true),
+                (true, paused, false, Screensaver, true),
+                (true, paused, false, Idle, true),
+                (true, stopped, false, Awake, true),
+                (true, playing, false, Awake, false),
+                (true, None, false, Awake, false),
+                (true, paused, true, Awake, false),
+                (true, paused, false, Asleep, false),
+                (true, paused, false, AttentionState::Unknown, false),
+                (false, paused, false, Awake, false),
+            ];
+            let actor = idle_actor("wake-clear");
+            actor
+                .send(RunCtx(
+                    move |act: &mut AppleTvActor, ctx: &mut Ctx<AppleTvActor>| {
+                        let earlier = HomeClear {
+                            since: Instant::now(),
+                            flags: None,
+                            item: None,
                         };
-                        assert_eq!(want, got, "row {i}");
-                    }
-                    // A sleep seen on an older connection is not a wake.
-                    act.home = None;
-                    act.asleep_gen = Some(act.companion_gen.wrapping_sub(1));
-                    act.s.state = paused;
-                    act.s.title = Some("old".into());
-                    act.set_attention(ctx, Awake);
-                    assert_eq!(Some("old"), act.s.title.as_deref(), "older connection");
-                },
-            ))
-            .await
-            .expect("send");
+                        for (i, (asleep, state, home, to, cleared)) in rows.into_iter().enumerate()
+                        {
+                            act.home = home.then_some(earlier);
+                            act.asleep_gen = asleep.then_some(act.companion_gen);
+                            act.s.state = state;
+                            act.s.title = Some("old".into());
+                            act.set_attention(ctx, to);
+                            let changed =
+                                act.home.map(|h| h.since) != home.then_some(earlier.since);
+                            let got = (act.s.title.as_deref(), act.s.state, act.s.power, changed);
+                            let want = if cleared {
+                                (None, None, Power::On, true)
+                            } else {
+                                (Some("old"), state, Power::from(to), false)
+                            };
+                            assert_eq!(want, got, "row {i}");
+                        }
+                        // A sleep seen on an older connection is not a wake.
+                        act.home = None;
+                        act.asleep_gen = Some(act.companion_gen.wrapping_sub(1));
+                        act.s.state = paused;
+                        act.s.title = Some("old".into());
+                        act.set_attention(ctx, Awake);
+                        assert_eq!(Some("old"), act.s.title.as_deref(), "older connection");
+                    },
+                ))
+                .await
+                .expect("send");
+        })
+        .await;
     }
 
     /// Without a connection nothing is asked. A close resets the flag of a running request.
-    #[actix::test]
+    #[tokio::test]
     async fn refresh_needs_a_connection_and_close_resets_it() {
-        let actor = idle_actor("refresh", None);
-        actor
-            .send(RunCtx(
-                |act: &mut AppleTvActor, ctx: &mut Context<AppleTvActor>| {
-                    act.refresh(ctx, "test");
-                    assert_eq!(None, act.refreshing, "not connected");
-                    act.refreshing = Some(act.generation);
-                    act.close(ctx);
-                    assert_eq!(None, act.refreshing, "closed");
-                },
-            ))
-            .await
-            .expect("send");
+        local(async {
+            let actor = idle_actor("refresh");
+            actor
+                .send(RunCtx(
+                    |act: &mut AppleTvActor, ctx: &mut Ctx<AppleTvActor>| {
+                        act.refresh(ctx, "test");
+                        assert_eq!(None, act.refreshing, "not connected");
+                        act.refreshing = Some(act.generation);
+                        act.close(ctx);
+                        assert_eq!(None, act.refreshing, "closed");
+                    },
+                ))
+                .await
+                .expect("send");
+        })
+        .await;
     }
 
     /// Only the result of the running request counts, and a timeout only on the same handle.
-    #[actix::test]
+    #[tokio::test]
     async fn refresh_result_counts_a_timeout_only_on_the_same_handle() {
-        let actor = idle_actor("refresh-done", None);
-        actor
-            .send(RunCtx(
-                |act: &mut AppleTvActor, ctx: &mut Context<AppleTvActor>| {
-                    let no_answer = || Err(ratv::Error::NoAnswer("x"));
-                    let generation = act.generation;
-                    let state = |act: &AppleTvActor| (act.refreshing, act.command_timeouts.len());
+        local(async {
+            let actor = idle_actor("refresh-done");
+            actor
+                .send(RunCtx(
+                    |act: &mut AppleTvActor, ctx: &mut Ctx<AppleTvActor>| {
+                        let no_answer = || Err(ratv::Error::NoAnswer("x"));
+                        let generation = act.generation;
+                        let state =
+                            |act: &AppleTvActor| (act.refreshing, act.command_timeouts.len());
 
-                    // A result from before a close, with a newer request running.
-                    act.refreshing = Some(generation + 1);
-                    act.refresh_done(ctx, generation, no_answer());
-                    assert_eq!((Some(generation + 1), 0), state(act), "old result");
+                        // A result from before a close, with a newer request running.
+                        act.refreshing = Some(generation + 1);
+                        act.refresh_done(ctx, generation, no_answer());
+                        assert_eq!((Some(generation + 1), 0), state(act), "old result");
 
-                    act.refreshing = Some(generation);
-                    act.refresh_done(ctx, generation, Ok(()));
-                    assert_eq!((None, 0), state(act), "answer");
+                        act.refreshing = Some(generation);
+                        act.refresh_done(ctx, generation, Ok(()));
+                        assert_eq!((None, 0), state(act), "answer");
 
-                    act.refreshing = Some(generation);
-                    act.refresh_done(ctx, generation, Err(ratv::Error::Closed));
-                    assert_eq!((None, 0), state(act), "closed protocol");
+                        act.refreshing = Some(generation);
+                        act.refresh_done(ctx, generation, Err(ratv::Error::Closed));
+                        assert_eq!((None, 0), state(act), "closed protocol");
 
-                    act.refreshing = Some(generation);
-                    act.refresh_done(ctx, generation, no_answer());
-                    assert_eq!((None, 1), state(act), "no answer");
+                        act.refreshing = Some(generation);
+                        act.refresh_done(ctx, generation, no_answer());
+                        assert_eq!((None, 1), state(act), "no answer");
 
-                    // A new handle came while the request ran.
-                    act.refreshing = Some(generation);
-                    act.generation += 1;
-                    act.refresh_done(ctx, generation, no_answer());
-                    assert_eq!((None, 1), state(act), "new handle");
-                },
-            ))
-            .await
-            .expect("send");
+                        // A new handle came while the request ran.
+                        act.refreshing = Some(generation);
+                        act.generation += 1;
+                        act.refresh_done(ctx, generation, no_answer());
+                        assert_eq!((None, 1), state(act), "new handle");
+                    },
+                ))
+                .await
+                .expect("send");
+        })
+        .await;
     }
 
     /// The attention events in order: only the first on state after a sleep is a wake.
-    #[actix::test]
+    #[tokio::test]
     async fn wake_needs_a_sleep_before_it() {
-        use AttentionState::{Asleep, Awake, Unknown};
-        let actor = idle_actor("wake-order", None);
-        actor
-            .send(RunCtx(
-                |act: &mut AppleTvActor, ctx: &mut Context<AppleTvActor>| {
-                    let mut run = |act: &mut AppleTvActor, events: &[AttentionState]| {
+        local(async {
+            use AttentionState::{Asleep, Awake, Unknown};
+            let actor = idle_actor("wake-order");
+            actor
+                .send(RunCtx(
+                    |act: &mut AppleTvActor, ctx: &mut Ctx<AppleTvActor>| {
+                        let mut run = |act: &mut AppleTvActor, events: &[AttentionState]| {
+                            act.home = None;
+                            act.asleep_gen = None;
+                            act.s.state = Some(PlaybackState::Paused);
+                            act.s.title = Some("old".into());
+                            for &e in events {
+                                act.set_attention(ctx, e);
+                            }
+                            act.s.title.is_none()
+                        };
+                        assert!(run(act, &[Asleep, Awake]), "sleep, wake");
+                        assert!(run(act, &[Asleep, Asleep, Awake]), "sleep twice");
+                        assert!(run(act, &[Asleep, Unknown, Awake]), "unknown between");
+                        assert!(!run(act, &[Awake]), "no sleep");
+                        // After a wake, a new paused item and one more on state: not a wake.
+                        assert!(run(act, &[Asleep, Awake]));
                         act.home = None;
-                        act.asleep_gen = None;
                         act.s.state = Some(PlaybackState::Paused);
-                        act.s.title = Some("old".into());
-                        for &e in events {
-                            act.set_attention(ctx, e);
-                        }
-                        act.s.title.is_none()
-                    };
-                    assert!(run(act, &[Asleep, Awake]), "sleep, wake");
-                    assert!(run(act, &[Asleep, Asleep, Awake]), "sleep twice");
-                    assert!(run(act, &[Asleep, Unknown, Awake]), "unknown between");
-                    assert!(!run(act, &[Awake]), "no sleep");
-                    // After a wake, a new paused item and one more on state: not a wake.
-                    assert!(run(act, &[Asleep, Awake]));
-                    act.home = None;
-                    act.s.state = Some(PlaybackState::Paused);
-                    act.s.title = Some("new".into());
-                    act.set_attention(ctx, Awake);
-                    assert_eq!(Some("new"), act.s.title.as_deref(), "second on state");
-                },
-            ))
-            .await
-            .expect("send");
+                        act.s.title = Some("new".into());
+                        act.set_attention(ctx, Awake);
+                        assert_eq!(Some("new"), act.s.title.as_deref(), "second on state");
+                    },
+                ))
+                .await
+                .expect("send");
+        })
+        .await;
     }
 
     /// After a wake clear, the same paused item sent again keeps the clear, also as Companion
     /// data without the artist. A new item or play ends it. A Home Screen clear ends on any
     /// update.
-    #[actix::test]
+    #[tokio::test]
     async fn wake_clear_holds_until_the_item_changes_or_plays() {
-        let actor = idle_actor("wake-hold", None);
-        actor
-            .send(RunCtx(
-                |act: &mut AppleTvActor, ctx: &mut Context<AppleTvActor>| {
-                    let item = |title: &str, state| {
-                        let mut np = NowPlaying::default();
-                        np.title = Some(title.into());
-                        np.state = Some(state);
-                        np
-                    };
-                    let mut with_artist = item("old", PlaybackState::Paused);
-                    with_artist.artist = Some("band".into());
-                    let (tx, rx) = watch::channel(with_artist);
-                    act.np = Some(rx);
-                    let clear =
-                        |act: &mut AppleTvActor, ctx: &mut Context<AppleTvActor>, wake: bool| {
+        local(async {
+            let actor = idle_actor("wake-hold");
+            actor
+                .send(RunCtx(
+                    |act: &mut AppleTvActor, ctx: &mut Ctx<AppleTvActor>| {
+                        let item = |title: &str, state| {
+                            let mut np = NowPlaying::default();
+                            np.title = Some(title.into());
+                            np.state = Some(state);
+                            np
+                        };
+                        let mut with_artist = item("old", PlaybackState::Paused);
+                        with_artist.artist = Some("band".into());
+                        let (tx, rx) = watch::channel(with_artist);
+                        act.np = Some(rx);
+                        let clear = |act: &mut AppleTvActor,
+                                     ctx: &mut Ctx<AppleTvActor>,
+                                     wake: bool| {
                             act.home = None;
                             act.s.update_now_playing(&tx.borrow());
                             if wake {
@@ -900,112 +920,120 @@ mod tests {
                             let since = Instant::now().checked_sub(HOME_GRACE * 2).expect("time");
                             act.home = act.home.map(|h| HomeClear { since, ..h });
                         };
-                    let send = |act: &mut AppleTvActor, ctx: &mut Context<AppleTvActor>, np| {
-                        tx.send_replace(np);
-                        act.update_now_playing(ctx);
-                        (act.s.title.clone(), act.home.is_some())
-                    };
+                        let send = |act: &mut AppleTvActor, ctx: &mut Ctx<AppleTvActor>, np| {
+                            tx.send_replace(np);
+                            act.update_now_playing(ctx);
+                            (act.s.title.clone(), act.home.is_some())
+                        };
 
-                    clear(act, ctx, true);
-                    let same = send(act, ctx, item("old", PlaybackState::Paused));
-                    assert_eq!((None, true), same, "same paused item");
-                    let new = send(act, ctx, item("new", PlaybackState::Paused));
-                    assert_eq!((Some("new".into()), false), new, "new item");
+                        clear(act, ctx, true);
+                        let same = send(act, ctx, item("old", PlaybackState::Paused));
+                        assert_eq!((None, true), same, "same paused item");
+                        let new = send(act, ctx, item("new", PlaybackState::Paused));
+                        assert_eq!((Some("new".into()), false), new, "new item");
 
-                    tx.send_replace(item("old", PlaybackState::Paused));
-                    clear(act, ctx, true);
-                    let plays = send(act, ctx, item("old", PlaybackState::Playing));
-                    assert_eq!((Some("old".into()), false), plays, "same item plays");
+                        tx.send_replace(item("old", PlaybackState::Paused));
+                        clear(act, ctx, true);
+                        let plays = send(act, ctx, item("old", PlaybackState::Playing));
+                        assert_eq!((Some("old".into()), false), plays, "same item plays");
 
-                    tx.send_replace(item("old", PlaybackState::Paused));
-                    clear(act, ctx, false);
-                    let home = send(act, ctx, item("old", PlaybackState::Paused));
-                    assert_eq!((Some("old".into()), false), home, "Home Screen clear");
-                },
-            ))
-            .await
-            .expect("send");
+                        tx.send_replace(item("old", PlaybackState::Paused));
+                        clear(act, ctx, false);
+                        let home = send(act, ctx, item("old", PlaybackState::Paused));
+                        assert_eq!((Some("old".into()), false), home, "Home Screen clear");
+                    },
+                ))
+                .await
+                .expect("send");
+        })
+        .await;
     }
 
     /// While MRP joins, a Companion value with no title and no state keeps the item. A value
     /// with data is used. After the join, the empty value clears the item.
-    #[actix::test]
+    #[tokio::test]
     async fn empty_companion_value_keeps_the_item_while_mrp_joins() {
-        let actor = idle_actor("join-empty", None);
-        actor
-            .send(RunCtx(
-                |act: &mut AppleTvActor, ctx: &mut Context<AppleTvActor>| {
-                    let mut old = NowPlaying::default();
-                    old.title = Some("old".into());
-                    old.artist = Some("band".into());
-                    old.state = Some(PlaybackState::Playing);
-                    let (tx, rx) = watch::channel(old);
-                    act.np = Some(rx);
-                    act.update_now_playing(ctx);
-                    assert_eq!(Some("old"), act.s.title.as_deref());
+        local(async {
+            let actor = idle_actor("join-empty");
+            actor
+                .send(RunCtx(
+                    |act: &mut AppleTvActor, ctx: &mut Ctx<AppleTvActor>| {
+                        let mut old = NowPlaying::default();
+                        old.title = Some("old".into());
+                        old.artist = Some("band".into());
+                        old.state = Some(PlaybackState::Playing);
+                        let (tx, rx) = watch::channel(old);
+                        act.np = Some(rx);
+                        act.update_now_playing(ctx);
+                        assert_eq!(Some("old"), act.s.title.as_deref());
 
-                    act.mrp_join.send_replace(Some(tokio::time::Instant::now()));
-                    tx.send_replace(NowPlaying::default());
-                    assert_eq!(Dirty::NONE, act.update_now_playing(ctx), "empty value");
-                    assert_eq!(Some("old"), act.s.title.as_deref());
-                    assert_eq!(Some(PlaybackState::Playing), act.s.state);
+                        act.mrp_join.send_replace(Some(Instant::now()));
+                        tx.send_replace(NowPlaying::default());
+                        assert_eq!(Dirty::NONE, act.update_now_playing(ctx), "empty value");
+                        assert_eq!(Some("old"), act.s.title.as_deref());
+                        assert_eq!(Some(PlaybackState::Playing), act.s.state);
 
-                    let mut paused = NowPlaying::default();
-                    paused.state = Some(PlaybackState::Paused);
-                    tx.send_replace(paused);
-                    assert!(act.update_now_playing(ctx).any(Dirty::PLAYBACK));
-                    assert_eq!(Some("old"), act.s.title.as_deref(), "state only");
-                    assert_eq!(Some("band"), act.s.artist.as_deref());
+                        let mut paused = NowPlaying::default();
+                        paused.state = Some(PlaybackState::Paused);
+                        tx.send_replace(paused);
+                        assert!(act.update_now_playing(ctx).any(Dirty::PLAYBACK));
+                        assert_eq!(Some("old"), act.s.title.as_deref(), "state only");
+                        assert_eq!(Some("band"), act.s.artist.as_deref());
 
-                    act.end_mrp_join();
-                    tx.send_replace(NowPlaying::default());
-                    assert!(act.update_now_playing(ctx).any(Dirty::METADATA));
-                    assert_eq!(None, act.s.title, "after the join");
-                },
-            ))
-            .await
-            .expect("send");
+                        act.end_mrp_join();
+                        tx.send_replace(NowPlaying::default());
+                        assert!(act.update_now_playing(ctx).any(Dirty::METADATA));
+                        assert_eq!(None, act.s.title, "after the join");
+                    },
+                ))
+                .await
+                .expect("send");
+        })
+        .await;
     }
 
     /// Before the first MRP value, a Companion value for the same title keeps the MRP fields, and
     /// a value with no title and no state keeps the item. After it, the same values replace them.
-    #[actix::test]
+    #[tokio::test]
     async fn companion_value_keeps_the_mrp_fields_before_the_first_mrp_value() {
-        let actor = idle_actor("first-mrp", None);
-        actor
-            .send(RunCtx(
-                |act: &mut AppleTvActor, ctx: &mut Context<AppleTvActor>| {
-                    let mut old = NowPlaying::default();
-                    old.title = Some("old".into());
-                    old.artist = Some("band".into());
-                    old.state = Some(PlaybackState::Playing);
-                    let (tx, rx) = watch::channel(old);
-                    act.np = Some(rx);
-                    act.update_now_playing(ctx);
-                    assert_eq!(Some("band"), act.s.artist.as_deref());
+        local(async {
+            let actor = idle_actor("first-mrp");
+            actor
+                .send(RunCtx(
+                    |act: &mut AppleTvActor, ctx: &mut Ctx<AppleTvActor>| {
+                        let mut old = NowPlaying::default();
+                        old.title = Some("old".into());
+                        old.artist = Some("band".into());
+                        old.state = Some(PlaybackState::Playing);
+                        let (tx, rx) = watch::channel(old);
+                        act.np = Some(rx);
+                        act.update_now_playing(ctx);
+                        assert_eq!(Some("band"), act.s.artist.as_deref());
 
-                    let mut companion = NowPlaying::default();
-                    companion.title = Some("old".into());
-                    companion.state = Some(PlaybackState::Playing);
+                        let mut companion = NowPlaying::default();
+                        companion.title = Some("old".into());
+                        companion.state = Some(PlaybackState::Playing);
 
-                    act.mrp_first = true;
-                    tx.send_replace(companion.clone());
-                    assert_eq!(Dirty::NONE, act.update_now_playing(ctx), "same title");
-                    assert_eq!(Some("band"), act.s.artist.as_deref());
-                    tx.send_replace(NowPlaying::default());
-                    assert_eq!(Dirty::NONE, act.update_now_playing(ctx), "empty value");
-                    assert_eq!(Some("old"), act.s.title.as_deref());
-                    assert!(act.mrp_first, "no handle that knows now playing");
+                        act.mrp_first = true;
+                        tx.send_replace(companion.clone());
+                        assert_eq!(Dirty::NONE, act.update_now_playing(ctx), "same title");
+                        assert_eq!(Some("band"), act.s.artist.as_deref());
+                        tx.send_replace(NowPlaying::default());
+                        assert_eq!(Dirty::NONE, act.update_now_playing(ctx), "empty value");
+                        assert_eq!(Some("old"), act.s.title.as_deref());
+                        assert!(act.mrp_first, "no handle that knows now playing");
 
-                    act.mrp_first = false;
-                    tx.send_replace(companion);
-                    assert!(act.update_now_playing(ctx).any(Dirty::METADATA));
-                    assert_eq!(None, act.s.artist, "after the first MRP value");
-                    assert_eq!(Some("old"), act.s.title.as_deref());
-                },
-            ))
-            .await
-            .expect("send");
+                        act.mrp_first = false;
+                        tx.send_replace(companion);
+                        assert!(act.update_now_playing(ctx).any(Dirty::METADATA));
+                        assert_eq!(None, act.s.artist, "after the first MRP value");
+                        assert_eq!(Some("old"), act.s.title.as_deref());
+                    },
+                ))
+                .await
+                .expect("send");
+        })
+        .await;
     }
 
     #[test]

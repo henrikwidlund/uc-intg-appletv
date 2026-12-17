@@ -2,16 +2,16 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! Reading the driver log. Only this module reads the log file. Checks read the lines of the
-//! driver itself with [`driver_log`]. [`RawLog`] has the lines of all crates, for the `log` step
-//! and for the debug lines of ratv.
+//! driver itself with [`driver_log`]. [`RawLog`] has the lines of all crates, for the `log` step,
+//! the debug lines of ratv and the log lines of `ucr-integration`.
 
 use super::{Driver, LogMark};
-use crate::Fail;
 
 /// Target of the driver lines. The modules of the driver add `::<module>`.
 const DRIVER_TARGET: &str = "uc_intg_appletv";
 
-/// One log line: `[<time> <level> <target>] <message>`.
+/// One log line: `<time> <level> <spans>: <target>: <message>`. Only a line with spans has the
+/// `<spans>: ` part.
 pub struct LogLine<'a> {
     /// The whole line.
     pub line: &'a str,
@@ -27,20 +27,89 @@ impl LogLine<'_> {
     }
 }
 
-/// The parts of a log line. `None` for a line without the `[<time> <level> <target>]` start, for
+/// The parts of a log line. `None` for a line without the `<time> <level> <target>:` start, for
 /// example the second line of a message.
 fn parse_line(line: &str) -> Option<LogLine<'_>> {
-    let (head, message) = line.strip_prefix('[')?.split_once(']')?;
-    // The level name is padded to 5 characters, so more than one space can come after it.
-    let mut words = head.split(' ').filter(|w| !w.is_empty());
-    let (_time, level, target) = (words.next()?, words.next()?, words.next()?);
-    let known = ["ERROR", "WARN", "INFO", "DEBUG", "TRACE"].contains(&level);
-    (known && words.next().is_none()).then(|| LogLine {
+    let (_time, rest) = line.split_once(' ')?;
+    // The level name is padded to 5 characters, so more than one space can come before it.
+    let (level, rest) = rest.trim_start_matches(' ').split_once(' ')?;
+    if !["ERROR", "WARN", "INFO", "DEBUG", "TRACE"].contains(&level) {
+        return None;
+    }
+    let (target, message) = split_target(after_spans(rest))?;
+    Some(LogLine {
         line,
         level,
         target,
-        message: message.strip_prefix(' ').unwrap_or(message),
+        message,
     })
+}
+
+/// The target and the message of `<target>: <message>`. `None` if `text` does not start with a
+/// target.
+fn split_target(text: &str) -> Option<(&str, &str)> {
+    let end = text
+        .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':'))
+        .unwrap_or(text.len());
+    let target = text[..end].strip_suffix(':')?;
+    let message = match &text[end..] {
+        "" => "",
+        rest => rest.strip_prefix(' ')?,
+    };
+    (!target.is_empty() && !target.ends_with(':')).then_some((target, message))
+}
+
+/// `text` without the spans at its start: `<name>{<fields>}` or `<name>`, joined with `:`, then
+/// `: `. Returns `text` if it starts with no spans. Spans without fields look like a target: they
+/// count as spans only when a target with `::`, or the driver target, comes after them.
+fn after_spans(text: &str) -> &str {
+    let mut rest = text;
+    let mut fields = false;
+    loop {
+        let name = rest
+            .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len());
+        if name == 0 {
+            return text;
+        }
+        rest = &rest[name..];
+        if rest.starts_with('{') {
+            let Some(end) = fields_end(rest) else {
+                return text;
+            };
+            rest = &rest[end..];
+            fields = true;
+        }
+        let Some(next) = rest.strip_prefix(':') else {
+            return text;
+        };
+        if let Some(after) = next.strip_prefix(' ') {
+            let target =
+                || split_target(after).is_some_and(|(t, _)| t.contains("::") || t == DRIVER_TARGET);
+            return if fields || target() { after } else { text };
+        }
+        // `::` is part of a target.
+        if next.starts_with(':') {
+            return text;
+        }
+        rest = next;
+    }
+}
+
+/// The length of the `{<fields>}` at the start of `text`. A `}` in a quoted value does not end
+/// the fields.
+fn fields_end(text: &str) -> Option<usize> {
+    let (mut quoted, mut escaped) = (false, false);
+    for (at, c) in text.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            '}' if !quoted => return Some(at + 1),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// True for the target of the driver or of one of its modules.
@@ -76,7 +145,7 @@ fn read_since(driver: &Driver, mark: LogMark) -> String {
 }
 
 /// The lines of the driver itself in a part of the driver log. Lines of ratv and other crates,
-/// and lines without the `[<time> <level> <target>]` start, are left out. Methods that search
+/// and lines without the `<time> <level> <target>:` start, are left out. Methods that search
 /// match only the message part of a line.
 pub struct DriverLog {
     /// The kept lines, each with a new line at the end.
@@ -270,8 +339,8 @@ impl LogTail {
     }
 }
 
-/// A part of the driver log with the lines of all crates. Only for the `log` step and for the
-/// debug lines of ratv. Other checks use [`DriverLog`].
+/// A part of the driver log with the lines of all crates. For the `log` step, the debug lines of
+/// ratv and the log lines of `ucr-integration`. Other checks use [`DriverLog`].
 pub struct RawLog(String);
 
 impl RawLog {
@@ -286,13 +355,13 @@ impl RawLog {
     }
 
     /// True if `text` is anywhere in the log, also in a line of another crate or in a line
-    /// without a start. For secrets.
+    /// without a start. For secrets and for lines of other crates.
     pub fn contains_anywhere(&self, text: &str) -> bool {
         self.0.contains(text)
     }
 
     /// The panic line and the line after it, which holds the panic message. A panic line has no
-    /// `[<time> <level> <target>]` start, so the raw text is read. Panic text in the message of a
+    /// `<time> <level> <target>:` start, so the raw text is read. Panic text in the message of a
     /// log line does not count.
     pub fn panic_line(&self) -> Option<String> {
         let mut lines = self.0.lines();
@@ -312,7 +381,7 @@ impl RawLog {
     }
 
     /// Numbers of debug lines of the driver and of ratv. A line starts with
-    /// `[<time> <level> <target>]`, so a text in a message does not count.
+    /// `<time> <level> <target>:`, so a text in a message does not count.
     pub fn debug_lines(&self) -> (usize, usize) {
         let (mut driver, mut ratv) = (0, 0);
         for line in self.0.lines().filter_map(parse_line) {
@@ -331,27 +400,10 @@ impl RawLog {
     }
 }
 
-/// The driver log from the first driver line after `mark` whose message has `pattern`. The
-/// lines of ratv stay in it.
-pub fn log_after(driver: &Driver, mark: LogMark, pattern: &str) -> Result<RawLog, Fail> {
-    let mut log = read_since(driver, mark);
-    let mut at = 0;
-    for line in log.split_inclusive('\n') {
-        if driver_line(line).is_some_and(|l| l.message.contains(pattern)) {
-            log.drain(..at);
-            return Ok(RawLog(log));
-        }
-        at += line.len();
-    }
-    Err(Fail::new(format!(
-        "no driver line with '{pattern}' after the mark"
-    )))
-}
-
 /// A driver log line with `message` and the driver target, with a new line at the end.
 #[cfg(test)]
 pub fn test_line(message: &str) -> String {
-    format!("[2026-11-28T10:00:00.000Z INFO  uc_intg_appletv::device::actor] {message}\n")
+    format!("2026-11-28T10:00:00.000000Z  INFO uc_intg_appletv::device::actor: {message}\n")
 }
 
 /// The part of `src` before the first inline test module: a `#[cfg(test)]` line with a
@@ -412,7 +464,7 @@ mod tests {
 
     #[test]
     fn only_driver_lines_count() {
-        let parsed = parse_line("[2026-11-28T10:00:00.000Z WARN  uc_intg_appletv] [A] x y")
+        let parsed = parse_line("2026-11-28T10:00:00.000Z  WARN uc_intg_appletv: [A] x y")
             .expect("a log line");
         assert_eq!(
             ("WARN", "uc_intg_appletv", "[A] x y"),
@@ -423,17 +475,14 @@ mod tests {
             "no level and target"
         );
         assert!(
-            parse_line("[t NOTE uc_intg_appletv] x").is_none(),
+            parse_line("t  NOTE uc_intg_appletv: x").is_none(),
             "unknown level"
         );
-        assert!(
-            parse_line("[t INFO a b] x").is_none(),
-            "more than one target"
-        );
+        assert!(parse_line("t  INFO a b: x").is_none(), "no target");
         // A message that holds text like a driver line start.
-        let ratv = "[t DEBUG ratv::mrp] got [t INFO  uc_intg_appletv] [A] connection closed\n\
-                    [t DEBUG ratv::apple_tv] connection failed protocol=mrp\n\
-                    trace [t INFO  uc_intg_appletv] [A] connection closed\n";
+        let ratv = "t DEBUG ratv::mrp: got t  INFO uc_intg_appletv: [A] connection closed\n\
+                    t DEBUG ratv::apple_tv: connection failed protocol=mrp\n\
+                    trace t  INFO uc_intg_appletv: [A] connection closed\n";
         let closed = ["connection closed"];
         assert_eq!(0, log_of(ratv).count(&closed), "ratv lines");
         assert_eq!(0, log_of(ratv).count(&["connection failed"]), "ratv lines");
@@ -448,38 +497,58 @@ mod tests {
 
     #[test]
     fn real_lines_are_parsed() {
-        let real = "[2026-11-26T22:04:31.442Z DEBUG ratv::mrp] connected \
-                    addr=192.168.1.20:49152 session{protocol=\"mrp\" id=3}";
+        let real = "2026-11-26T22:04:31.442817Z DEBUG device{name=\"A: \\\"b}\"}:\
+                    session{protocol=\"mrp\" id=3 addr=192.168.1.20:49152}: ratv::mrp: connected \
+                    addr=192.168.1.20:49152";
         let parsed = parse_line(real).expect("a log line");
         assert_eq!(real, parsed.line);
         assert_eq!(
-            (
-                "DEBUG",
-                "ratv::mrp",
-                "connected addr=192.168.1.20:49152 session{protocol=\"mrp\" id=3}"
-            ),
+            ("DEBUG", "ratv::mrp", "connected addr=192.168.1.20:49152"),
             (parsed.level, parsed.target, parsed.message)
         );
-        let error = parse_line("[2026-11-26T22:04:31.442Z ERROR uc_intg_appletv] broken")
+        // A span without fields comes before a target, not before a message.
+        for (line, target, message) in [
+            (
+                "t DEBUG setup: uc_intg_appletv::setup: scan",
+                "uc_intg_appletv::setup",
+                "scan",
+            ),
+            ("t DEBUG a:b: uc_intg_appletv: x", "uc_intg_appletv", "x"),
+            ("t  INFO conn{id=1}:setup: ratv: x", "ratv", "x"),
+            (
+                "t  INFO uc_intg_appletv: Listening on: 127.0.0.1:9090",
+                "uc_intg_appletv",
+                "Listening on: 127.0.0.1:9090",
+            ),
+            ("t  INFO ratv: note: x", "ratv", "note: x"),
+        ] {
+            let parsed = parse_line(line).expect(line);
+            assert_eq!((target, message), (parsed.target, parsed.message), "{line}");
+        }
+        assert!(
+            parse_line("t  INFO conn{id=1: ratv: x").is_none(),
+            "open fields"
+        );
+        let error = parse_line("2026-11-26T22:04:31.442Z ERROR uc_intg_appletv: broken")
             .expect("ERROR line");
         assert_eq!(("ERROR", "broken"), (error.level, error.message));
-        let trace = parse_line("[t TRACE uc_intg_appletv::device] x").expect("TRACE line");
+        let trace = parse_line("t TRACE uc_intg_appletv::device: x").expect("TRACE line");
         assert_eq!("TRACE", trace.level);
-        let empty = parse_line("[t INFO  uc_intg_appletv]").expect("empty message");
+        let empty = parse_line("t  INFO uc_intg_appletv:").expect("empty message");
         assert_eq!("", empty.message);
-        assert!(driver_line("[t INFO  uc_intg_appletv] x").is_some());
-        assert!(driver_line("[t INFO  uc_intg_appletv::device::actor] x").is_some());
+        assert!(driver_line("t  INFO uc_intg_appletv: x").is_some());
+        assert!(driver_line("t  INFO uc_intg_appletv::device::actor: x").is_some());
         assert!(
-            driver_line("[t INFO  uc_intg_appletv_x] x").is_none(),
+            driver_line("t  INFO uc_intg_appletv_x: x").is_none(),
             "another crate"
         );
-        assert!(driver_line("[t INFO  uc_intg_appletvx::a] x").is_none());
+        assert!(driver_line("t  INFO uc_intg_appletvx::a: x").is_none());
     }
 
     #[test]
     fn driver_log_keeps_only_driver_lines() {
         let raw = format!(
-            "{}[t DEBUG ratv::mrp] [A] b\n  continuation of a message\n{}{}",
+            "{}t DEBUG ratv::mrp: [A] b\n  continuation of a message\n{}{}",
             line("[A] a"),
             line("[A] c"),
             line("[A] a")
@@ -535,7 +604,7 @@ mod tests {
         let mut tail = LogTail::new(driver.log_len());
         assert_eq!("", tail.read(&driver).text, "nothing after the mark");
         let a = line("[A] a");
-        driver.append_test_log(&format!("{a}[t DEBUG ratv::mrp] x\n"));
+        driver.append_test_log(&format!("{a}t DEBUG ratv::mrp: x\n"));
         assert_eq!(a, tail.read(&driver).text);
         assert_eq!(driver.log_len().0, tail.offset);
         // A read without new bytes keeps the lines.
@@ -545,7 +614,7 @@ mod tests {
         let changed = line("[A] b");
         assert_eq!(a.len(), changed.len());
         let mut bytes = std::fs::read(&driver.log).expect("read");
-        let at = bytes.len() - "[t DEBUG ratv::mrp] x\n".len() - a.len();
+        let at = bytes.len() - "t DEBUG ratv::mrp: x\n".len() - a.len();
         bytes[at..at + a.len()].copy_from_slice(changed.as_bytes());
         // Written in place, so the file is the same file with the same length.
         {
@@ -586,11 +655,11 @@ mod tests {
         driver.append_test_log(end);
         assert_eq!(format!("{a}{b}"), tail.read(&driver).text);
         // A line end that is cut from its `\r`.
-        driver.append_test_log("[t INFO  uc_intg_appletv] c\r");
+        driver.append_test_log("t  INFO uc_intg_appletv: c\r");
         assert_eq!(format!("{a}{b}"), tail.read(&driver).text);
         driver.append_test_log("\n");
         assert_eq!(
-            format!("{a}{b}[t INFO  uc_intg_appletv] c\n"),
+            format!("{a}{b}t  INFO uc_intg_appletv: c\n"),
             tail.read(&driver).text
         );
         let _ = std::fs::remove_dir_all(&driver.dir);
@@ -637,15 +706,15 @@ mod tests {
     #[test]
     fn log_levels_come_from_the_line_start() {
         let log = RawLog(
-            "[t ERROR uc_intg_appletv] a\n\
-             [t INFO  uc_intg_appletv] text with ERROR and WARN in it\n\
-             [t WARN  ratv::mrp] b\n\
+            "t ERROR uc_intg_appletv: a\n\
+             t  INFO uc_intg_appletv: text with ERROR and WARN in it\n\
+             t  WARN ratv::mrp: b\n\
              ERROR at the start\n"
                 .to_owned(),
         );
         let lines = |level| log.level_lines(level).map(|l| l.line).collect::<Vec<_>>();
-        assert_eq!(vec!["[t ERROR uc_intg_appletv] a"], lines("ERROR"));
-        assert_eq!(vec!["[t WARN  ratv::mrp] b"], lines("WARN"));
+        assert_eq!(vec!["t ERROR uc_intg_appletv: a"], lines("ERROR"));
+        assert_eq!(vec!["t  WARN ratv::mrp: b"], lines("WARN"));
         assert!(log.contains_anywhere("ERROR at the start"));
         let driver = |level| {
             log.level_lines(level)
@@ -683,35 +752,6 @@ mod tests {
             )),
             "no message line"
         );
-    }
-
-    #[test]
-    fn log_after_starts_at_the_pattern() {
-        let driver = test_driver("after");
-        std::fs::write(&driver.log, line("[w] debug log on")).expect("write");
-        let mark = driver.log_len();
-        let ratv = "[t DEBUG ratv::mrp] x] debug log on\n";
-        let on = line("[w] debug log on");
-        let mut log = std::fs::read_to_string(&driver.log).expect("read");
-        log.push_str(&format!("{ratv}{on}{ratv}"));
-        std::fs::write(&driver.log, log).expect("write");
-        let Ok(after) = log_after(&driver, mark, "] debug log on") else {
-            panic!("no line after the mark");
-        };
-        assert_eq!(
-            format!("{on}{ratv}"),
-            after.0,
-            "from the driver line, with ratv lines"
-        );
-        assert_eq!((0, 1), after.debug_lines());
-        let Err(e) = log_after(&driver, mark, "] debug log off") else {
-            panic!("no off line");
-        };
-        assert_eq!(
-            "no driver line with '] debug log off' after the mark",
-            e.msg
-        );
-        let _ = std::fs::remove_dir_all(&driver.dir);
     }
 
     #[test]
@@ -756,19 +796,8 @@ mod tests {
             ("INFO", "uc_intg_appletv::device::actor", "x"),
             (parsed.level, parsed.target, parsed.message)
         );
-        assert!(line.starts_with("[2026-11-28T10:00:00.000Z INFO  "));
-        let src = code_part(include_str!("../../../../src/logging.rs"));
-        assert!(
-            src.contains(r#""[{now:.3} {} {target}] ", level_name(level)"#),
-            "line start"
-        );
-        for level in ["ERROR", "WARN ", "INFO ", "DEBUG", "TRACE"] {
-            let name = level.trim_end();
-            assert!(
-                src.contains(&format!("Level::{name} => \"{level}\",")),
-                "padded level {name}"
-            );
-        }
+        // The layout of the log output of `ucr-integration` for a file.
+        assert!(line.starts_with("2026-11-28T10:00:00.000000Z  INFO "));
         let cargo = include_str!("../../../../Cargo.toml");
         let package = DRIVER_TARGET.replace('_', "-");
         assert!(
@@ -784,14 +813,14 @@ mod tests {
     #[test]
     fn debug_lines_count_only_the_level_and_target() {
         let log = RawLog(
-            "[2026-11-28T10:00:00.123Z DEBUG uc_intg_appletv::device::actor] [A] x\n\
-             [2026-11-28T10:00:00.124Z INFO  uc_intg_appletv] title: A DEBUG song\n\
+            "2026-11-28T10:00:00.123Z DEBUG uc_intg_appletv::device::actor: [A] x\n\
+             2026-11-28T10:00:00.124Z  INFO uc_intg_appletv: title: A DEBUG song\n\
              DEBUG at the start\n\
-             [2026-11-28T10:00:00.125Z DEBUG ratv::apple_tv] connected\n\
-             [2026-11-28T10:00:00.126Z DEBUG ratv] other\n\
-             [2026-11-28T10:00:00.127Z DEBUG actix_web] other crate\n\
-             [2026-11-28T10:00:00.128Z TRACE uc_intg_appletv] trace\n\
-             [2026-11-28T10:00:00.129Z TRACE ratv::mrp] trace\n"
+             2026-11-28T10:00:00.125Z DEBUG ratv::apple_tv: connected\n\
+             2026-11-28T10:00:00.126Z DEBUG ratv: other\n\
+             2026-11-28T10:00:00.127Z DEBUG ucr_integration::transport: other crate\n\
+             2026-11-28T10:00:00.128Z TRACE uc_intg_appletv: trace\n\
+             2026-11-28T10:00:00.129Z TRACE ratv::mrp: trace\n"
                 .to_owned(),
         );
         assert_eq!((1, 2), log.debug_lines());

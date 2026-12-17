@@ -3,38 +3,17 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! Driver settings from environment variables and the compiled-in driver metadata.
+//!
+//! `ucr-integration` reads the variables of the Integration API itself: the IP address and port
+//! to listen on, message tracing, mDNS, the setup timeout and the artwork settings.
 
 use crate::{APP_VERSION, built_info};
-use serde::de::value::{self, StrDeserializer};
 use std::env;
-use std::io;
 use std::path::PathBuf;
-use std::time::Duration;
-use uc_api::intg::IntegrationDriverUpdate;
+use ucr_integration::DriverMetadata;
 
-/// Environment variable for the driver setup flow timeout in seconds. `0` disables the timeout.
-pub const ENV_SETUP_TIMEOUT: &str = "UC_SETUP_TIMEOUT";
-/// Default driver setup flow timeout in seconds. The Remote aborts a setup itself, so this is
-/// only a fallback.
-pub const DEF_SETUP_TIMEOUT_SEC: u64 = 3600;
-/// Environment variable for the configuration directory. The Remote sets it.
-const ENV_CONFIG_HOME: &str = "UC_CONFIG_HOME";
-/// Environment variable for the network interface to listen on.
-const ENV_INTERFACE: &str = "UC_INTEGRATION_INTERFACE";
-/// Environment variable for the HTTP port to listen on.
-pub const ENV_HTTP_PORT: &str = "UC_INTEGRATION_HTTP_PORT";
-/// Environment variable to disable mDNS service publishing. Not needed on the Remote.
-pub const ENV_DISABLE_MDNS_PUBLISH: &str = "UC_DISABLE_MDNS_PUBLISH";
-/// Environment variable for Integration-API tracing of text messages: `all`, `in` or `out`.
-///
-/// **Attention:** only for debugging. Messages can contain personal data. PINs and backups are
-/// hidden.
-pub const ENV_API_MSG_TRACING: &str = "UC_API_MSG_TRACING";
 /// Environment variable for the client name shown on the Apple TV.
 pub const ENV_CLIENT_NAME: &str = "UC_CLIENT_NAME";
-
-const DEF_INTERFACE: &str = "0.0.0.0";
-pub const DEF_HTTP_PORT: u16 = 9090;
 
 /// Compiled-in driver metadata in JSON format.
 const DRIVER_METADATA: &str = include_str!("../resources/driver.json");
@@ -42,46 +21,19 @@ const DRIVER_METADATA: &str = include_str!("../resources/driver.json");
 /// Driver settings.
 #[derive(Debug, Clone)]
 pub struct Settings {
-    /// Interface address to listen on.
-    pub interface: String,
-    /// HTTP port for the WebSocket server and the artwork route.
-    pub http_port: u16,
-    /// `UC_INTEGRATION_HTTP_PORT` is not a port number, so the default port is used.
-    pub http_port_invalid: bool,
-    /// Directory for the configuration files.
+    /// Directory for the configuration files: `UC_CONFIG_HOME` when set and not empty, or else the
+    /// working directory. The Remote sets the variable.
     pub config_home: PathBuf,
     /// Name shown on the Apple TV for pairing and connections.
     pub client_name: String,
     /// Control characters were removed from `UC_CLIENT_NAME`. White space at the ends does not
     /// count.
     pub client_name_changed: bool,
-    /// WebSocket heartbeat settings.
-    pub heartbeat: HeartbeatSettings,
-}
-
-/// WebSocket heartbeat settings for sending ping frames.
-#[derive(Debug, Clone, Copy)]
-pub struct HeartbeatSettings {
-    /// How often ping frames are sent.
-    pub interval: Duration,
-    /// Time without client activity before the connection is closed.
-    pub timeout: Duration,
-}
-
-impl Default for HeartbeatSettings {
-    fn default() -> Self {
-        Self {
-            interval: Duration::from_secs(20),
-            timeout: Duration::from_secs(40),
-        }
-    }
 }
 
 impl Settings {
     /// Read the settings from the environment.
     pub fn from_env() -> Self {
-        let env_port = env::var(ENV_HTTP_PORT).ok();
-        let (http_port, http_port_invalid) = env_http_port(env_port.as_deref());
         let env_name = env::var(ENV_CLIENT_NAME).ok();
         let (client_name, client_name_changed) = env_client_name(env_name.as_deref());
         let client_name = client_name
@@ -93,29 +45,11 @@ impl Settings {
             .unwrap_or_else(|| "Remote".into());
 
         Self {
-            interface: env::var(ENV_INTERFACE).unwrap_or_else(|_| DEF_INTERFACE.into()),
-            http_port,
-            http_port_invalid,
-            config_home: env::var_os(ENV_CONFIG_HOME)
-                .map_or_else(|| PathBuf::from("."), PathBuf::from),
+            config_home: ucr_integration::config::config_dir(),
             client_name,
             client_name_changed,
-            heartbeat: HeartbeatSettings::default(),
         }
     }
-}
-
-/// The port from the value of `UC_INTEGRATION_HTTP_PORT`, and `true` if the value is not a port
-/// number. Then the port is [`DEF_HTTP_PORT`]. White space at the ends does not count. No value
-/// or an empty value gives the default port and `false`. Port `0` is kept: the system then
-/// chooses a free port.
-fn env_http_port(value: Option<&str>) -> (u16, bool) {
-    let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else {
-        return (DEF_HTTP_PORT, false);
-    };
-    value
-        .parse()
-        .map_or((DEF_HTTP_PORT, true), |port| (port, false))
 }
 
 /// `name` without control characters and without spaces at the ends. `None` if nothing is left.
@@ -141,37 +75,22 @@ fn env_client_name(value: Option<&str>) -> (Option<String>, bool) {
     (name, changed)
 }
 
-/// Get the driver metadata from the compiled-in `driver.json`.
-pub fn get_driver_metadata() -> Result<IntegrationDriverUpdate, io::Error> {
-    let mut driver: IntegrationDriverUpdate =
-        serde_json::from_str(DRIVER_METADATA).map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("Invalid driver.json: {e}"),
-            )
-        })?;
-
-    driver.token = None;
-    driver.version = Some(APP_VERSION.to_string());
+/// The driver metadata from the compiled-in `driver.json`, with the version of this build and the
+/// release date of a release build. The library checks both when the driver starts.
+pub fn driver_metadata() -> Result<DriverMetadata, ucr_integration::Error> {
+    let metadata = DriverMetadata::from_json(DRIVER_METADATA)?.with_version(APP_VERSION);
     // Set by the release build.
-    if let Some(date) = built_info::RELEASE_DATE {
-        // Parsed by the date type of `uc_api`, so the driver does not name it.
-        let date = serde::Deserialize::deserialize(StrDeserializer::<value::Error>::new(date))
-            .map_err(|e| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("Invalid UC_RELEASE_DATE {date}: {e}"),
-                )
-            })?;
-        driver.release_date = Some(date);
-    }
-
-    Ok(driver)
+    Ok(match built_info::RELEASE_DATE {
+        Some(date) => metadata.with_release_date(date),
+        None => metadata,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ucr_integration::i18n::Catalog;
+    use ucr_integration::setup::field_ids;
 
     #[test]
     fn clean_name_drops_control_characters() {
@@ -208,35 +127,41 @@ mod tests {
         }
     }
 
-    #[test]
-    fn env_http_port_flags_invalid_values() {
-        for (value, port, invalid) in [
-            (None, DEF_HTTP_PORT, false),
-            (Some(""), DEF_HTTP_PORT, false),
-            (Some("  "), DEF_HTTP_PORT, false),
-            (Some("8080"), 8080, false),
-            (Some(" 8080\n"), 8080, false),
-            (Some("0"), 0, false),
-            (Some("65535"), 65535, false),
-            (Some("65536"), DEF_HTTP_PORT, true),
-            (Some("-1"), DEF_HTTP_PORT, true),
-            (Some("80 80"), DEF_HTTP_PORT, true),
-            (Some("http"), DEF_HTTP_PORT, true),
-        ] {
-            assert_eq!((port, invalid), env_http_port(value), "{value:?}");
-        }
-    }
-
+    /// The library takes `driver.json`. `TestDriver` binds with this metadata, so each protocol
+    /// test checks that the library accepts it.
     #[test]
     fn driver_metadata_is_valid() {
-        let driver = get_driver_metadata().expect("valid driver.json");
-        assert_eq!(Some("appletv_rs"), driver.driver_id.as_deref());
-        let name = driver.name.as_ref().and_then(|n| n.get("en"));
-        assert_eq!(Some("Apple TV (Rust)"), name.map(String::as_str));
-        assert!(driver.setup_data_schema.is_some());
+        let driver = driver_metadata().expect("valid driver.json");
+        assert_eq!("appletv_rs", driver.driver_id());
+        assert_eq!(APP_VERSION, driver.version());
+        let json: serde_json::Value = serde_json::from_str(DRIVER_METADATA).expect("json");
+        assert_eq!("Apple TV (Rust)", json["name"]["en"]);
+        // The library keeps it without a check. The Remote shows it as the first setup page.
+        assert!(json["setup_data_schema"].is_object());
+        // The checkbox of the advanced setup, which the setup flow of the library reads, with
+        // the English label of the library.
+        let settings = json["setup_data_schema"]["settings"]
+            .as_array()
+            .expect("list");
+        let expert = settings
+            .iter()
+            .find(|s| s["id"] == field_ids::EXPERT)
+            .expect("the advanced setup");
+        assert_eq!(false, expert["field"]["checkbox"]["value"]);
+        let label = Catalog::library().text("setup.devices.advanced.label");
+        assert_eq!(label.get("en"), expert["label"]["en"].as_str());
+        assert_eq!(1, expert["label"].as_object().expect("label").len());
+        // The other fields of the page are own: their ids have no library prefix.
+        assert!(
+            settings
+                .iter()
+                .filter(|s| s["id"] != field_ids::EXPERT)
+                .all(|s| !s["id"].as_str().expect("id").starts_with(field_ids::PREFIX))
+        );
+        // A release build sets the date of `UC_RELEASE_DATE`.
         if let Some(date) = built_info::RELEASE_DATE {
-            let set = driver.release_date.map(|d| d.to_string());
-            assert_eq!(Some(date), set.as_deref());
+            let driver = serde_json::to_value(&driver).expect("json");
+            assert_eq!(date, driver["release_date"]);
         }
     }
 }

@@ -12,6 +12,63 @@ their notes only on GitHub.
 
 ## [Unreleased]
 
+### Changed
+
+- Clearer texts on the setup pages.
+- A log level choice in _Advanced setup_ replaces the _Debug log_ checkbox. A debug log that
+  was on must be chosen again.
+- The log lines have a new layout and go to the standard output. `UC_LOG_LEVEL` sets the log
+  level.
+- `UC_API_MSG_TRACING` shows the messages only with a debug log level.
+- A stop request while the driver starts stops it cleanly after the start.
+- The driver runs on the integration library of Unfolded Circle.
+- Images that the Apple TV sends without a URL are scaled and kept in the folder `artwork`, up
+  to 100 MB. `UC_ARTWORK_CACHE_SIZE_MB` sets another limit. Only JPEG, PNG, WebP and GIF images
+  are shown.
+- The image URLs have the address that the Remote is connected to. `UC_ARTWORK_BASE_URL` sets
+  another start of the URLs.
+- The driver announces itself with mDNS with the host name `appletv-rs.local.`.
+  `UC_MDNS_LOCAL_HOSTNAME` changes it.
+- Command parameters are checked more strictly. A value of the wrong type or out of its range
+  gives an error. A `repeat`, `hold` or `delay` of a remote command above its limit is lowered to
+  the limit.
+- `stop_send` is not supported.
+- An unknown button name in `send_cmd` or `send_cmd_sequence` is answered as not
+  supported.
+- The power button of the Remote sends the toggle command of the remote entity.
+- While the Apple TV is off, the Remote shows no title, artist, album, image, length or position.
+- `UC_SETUP_TIMEOUT` sets a time limit for the setup. There is none by default.
+- The driver does not start when `UC_INTEGRATION_INTERFACE`, `UC_INTEGRATION_HTTP_PORT`,
+  `UC_ARTWORK_CACHE_SIZE_MB`, `UC_ARTWORK_BASE_URL` or `UC_SETUP_TIMEOUT` has a value that cannot
+  be used.
+  `UC_INTEGRATION_INTERFACE` must be an IP address.
+- The setup uses the common pages of the integration library. They are translated; the Apple TV
+  pages are in English.
+- The options of a new Apple TV are on the page after the PIN.
+- The _Siri protocol_ setting is set for each Apple TV, in its options. It starts at _Auto_. A
+  choice of an earlier version is not kept.
+- The setup searches the network without asking for an IP address. When it finds nothing, a
+  page says so, and _Next_ searches again.
+- _Advanced setup_ on the first page of the setup offers more: enter the IP address of the
+  Apple TV, back up, restore, _Pair a device again_, the log level, and the IP address and
+  Siri protocol of each Apple TV.
+- Without _Advanced setup_, an IP address that you entered stays while the Apple TV has it, or
+  while the search does not find the Apple TV. Otherwise the setup uses the address that it
+  found.
+- _Remove a device_ always asks which device.
+- The list of devices in the setup marks an Apple TV that must be paired again.
+- Backup and restore are separate, in a new format. A backup of an earlier version cannot be
+  restored: make a new backup after the update. A restored empty list removes all devices.
+- The devices are listed in the order in which they were added.
+- A configuration file with a device that is not valid is moved aside, and the driver starts
+  without devices.
+
+### Fixed
+
+- A second Siri press right after the first one could fail with "no audio".
+- After the Home Screen, the Remote sometimes showed an app that did not play.
+- The image of the item before could stay with a new item.
+
 ## [0.0.4-pre04] - 2026-12-11
 
 ### Changed

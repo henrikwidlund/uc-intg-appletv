@@ -1,8 +1,9 @@
 // Copyright (c) 2026 Henrik Widlund
 // SPDX-License-Identifier: MPL-2.0
 
-//! Checks that the waits of the tests use [`WAIT_LIMIT`] through the shared helpers, and that
-//! each fixed sleep in the tests has a label.
+//! Checks that the waits of the tests use [`WAIT_LIMIT`] through the shared helpers, that each
+//! fixed sleep in the tests has a label, and that only `test_support.rs` builds a Remote
+//! simulator.
 //!
 //! The check finds a limit only in a `timeout`, a `timeout_at`, a deadline from
 //! `Instant::now() +`, a read timeout or an `elapsed() >` check. A wait-until loop uses
@@ -14,15 +15,20 @@
 //!
 //! Each `sleep(` call has one of the [`SLEEP_LABELS`] as the first words of a comment on its
 //! line or on the 3 lines above it. The check finds only the label: it does not know whether the
-//! sleep is of the class that the label names.
+//! sleep is of the class that the label names. An `expect_silence(` call of the Remote simulator
+//! waits a fixed time too, and needs the [`TIME_FOR`] label.
+//!
+//! Only `test_support.rs` builds a Remote simulator (see [`SIMULATOR_STARTS`]): its helper gives
+//! the simulator `WAIT_LIMIT` for each wait. The default of the simulator is shorter.
 //!
 //! It reads the code as text, so it has limits. Not known: a limit in a variable or given to a
-//! helper, a deadline from a saved `Instant` or from an alias of `Instant` (`use .. as`), a loop
-//! in a `timeout`, strings over lines, raw strings, block comments, a `'"'` char, attributes over
-//! lines between `#[cfg(test)]` and `mod`, a loop on `elapsed() <`, a limit before `elapsed()`
-//! (`x <= t.elapsed()`), `sleep_until(`, a helper that sleeps, other calls with a limit
-//! (`recv_timeout(`, `set_write_timeout(`), and `#[cfg(test)]` items outside a test `mod`. The
-//! kind of a file comes from its name only, and one label can cover two sleeps.
+//! helper, a deadline from a saved `Instant` or from an alias of `Instant` or of `RemoteSimulator`
+//! (`use .. as`), a loop in a `timeout`, strings over lines, raw strings, block comments, a `'"'`
+//! char, attributes over lines between `#[cfg(test)]` and `mod`, a loop on `elapsed() <`, a limit
+//! before `elapsed()` (`x <= t.elapsed()`), `sleep_until(`, a helper that sleeps, other calls with
+//! a limit (`recv_timeout(`, `set_write_timeout(`), `#[cfg(test)]` items outside a test `mod`, and
+//! a long time in `expect_silence(`. The kind of a file comes from its name only, and one label
+//! can cover two sleeps.
 //! Some of these give a wrong hit (the test fails), others a miss.
 //!
 //! [`WAIT_LIMIT`]: crate::test_support::WAIT_LIMIT
@@ -55,7 +61,14 @@ const SHARED_TAKERS: [&str; 2] = ["timeout(", "set_read_timeout(Some("];
 
 /// Calls that sleep a fixed time. They must start a name, as the [`LIMIT_TAKERS`]. A definition
 /// (`fn sleep(`) is no call.
-const SLEEPERS: [&str; 1] = ["sleep("];
+const SLEEPERS: [&str; 2] = ["sleep(", SILENCE];
+
+/// The call of the Remote simulator that waits a fixed time for no message. It needs the
+/// [`TIME_FOR`] label, not any of the [`SLEEP_LABELS`].
+const SILENCE: &str = "expect_silence(";
+
+/// The calls that build a Remote simulator. Outside [`Kind::Helpers`] they are not allowed.
+const SIMULATOR_STARTS: [&str; 2] = ["RemoteSimulator::connect(", "RemoteSimulator::builder("];
 
 /// The label of a sleep that gives time for a check that nothing more comes. Its reason on the
 /// same line must contain [`MUST_NOT_COME`].
@@ -294,21 +307,41 @@ impl<'a> TestCode<'a> {
         found
     }
 
-    /// The [`SLEEPERS`] calls without one of the [`SLEEP_LABELS`] on the line or on the 3 lines
-    /// above it, as `line: text`.
+    /// The [`SLEEPERS`] calls without one of the [`SLEEP_LABELS`] ([`TIME_FOR`] for
+    /// [`SILENCE`]) on the line or on the 3 lines above it, as `line: text`.
     fn sleep_hits(&self) -> Vec<String> {
         let mut found = Vec::new();
         for sleeper in SLEEPERS {
+            let labels: &[&str] = if sleeper == SILENCE {
+                &[TIME_FOR]
+            } else {
+                &SLEEP_LABELS
+            };
             for pos in self.calls(sleeper) {
                 let (line, gap) = self.bytes[pos];
                 let line = line as usize;
                 let is_fn = gap && self.squeezed[..pos].ends_with("fn") && self.bytes[pos - 2].1;
-                if !is_fn && !self.labeled(line, &SLEEP_LABELS) {
+                if !is_fn && !self.labeled(line, labels) {
                     found.push(format!("{}: {}", line + 1, self.lines[line].trim()));
                 }
             }
         }
         found
+    }
+
+    /// Outside [`Kind::Helpers`], the [`SIMULATOR_STARTS`] calls, as `line: text`.
+    fn simulator_hits(&self, kind: Kind) -> Vec<String> {
+        if kind == Kind::Helpers {
+            return Vec::new();
+        }
+        SIMULATOR_STARTS
+            .iter()
+            .flat_map(|start| self.calls(start))
+            .map(|pos| {
+                let line = self.bytes[pos].0 as usize;
+                format!("{}: {}", line + 1, self.lines[line].trim())
+            })
+            .collect()
     }
 }
 
@@ -322,17 +355,28 @@ fn sleep_hits(text: &str, kind: Kind) -> Vec<String> {
     TestCode::new(text, kind).map_or_else(Vec::new, |test_code| test_code.sleep_hits())
 }
 
+/// [`TestCode::simulator_hits`] of `text`.
+fn simulator_hits(text: &str, kind: Kind) -> Vec<String> {
+    TestCode::new(text, kind).map_or_else(Vec::new, |test_code| test_code.simulator_hits(kind))
+}
+
 /// A wait-until in the tests uses the helpers of `test_support.rs`, which use `WAIT_LIMIT`. Other
 /// files use `WAIT_LIMIT` only in the [`SHARED_TAKERS`]. Any other limit of the forms in
 /// [`LIMIT_TAKERS`] has an [`OWN_LIMIT`] comment with the reason. Each fixed sleep has one of the
-/// [`SLEEP_LABELS`].
+/// [`SLEEP_LABELS`]. Only `test_support.rs` builds a Remote simulator.
 #[test]
 fn waits_use_the_wait_limit() {
-    fn visit(dir: &std::path::Path, limits: &mut Vec<String>, sleeps: &mut Vec<String>) {
+    #[derive(Default)]
+    struct Hits {
+        limits: Vec<String>,
+        sleeps: Vec<String>,
+        simulators: Vec<String>,
+    }
+    fn visit(dir: &std::path::Path, hits: &mut Hits) {
         for entry in std::fs::read_dir(dir).expect("read the folder") {
             let path = entry.expect("entry").path();
             if path.is_dir() {
-                visit(&path, limits, sleeps);
+                visit(&path, hits);
                 continue;
             }
             if path.ends_with(file!()) {
@@ -346,7 +390,7 @@ fn waits_use_the_wait_limit() {
             };
             let kind = match stem {
                 "test_support" => Kind::Helpers,
-                "tests" | "test_util" => Kind::Test,
+                "tests" => Kind::Test,
                 _ if stem.ends_with("_tests") => Kind::Test,
                 _ => Kind::Code,
             };
@@ -354,20 +398,25 @@ fn waits_use_the_wait_limit() {
             let Some(test_code) = TestCode::new(&text, kind) else {
                 continue;
             };
-            for limit in test_code.limit_hits(kind) {
-                limits.push(format!("{}:{limit}", path.display()));
-            }
-            for sleep in test_code.sleep_hits() {
-                sleeps.push(format!("{}:{sleep}", path.display()));
-            }
+            let at = |hit: String| format!("{}:{hit}", path.display());
+            hits.limits
+                .extend(test_code.limit_hits(kind).into_iter().map(at));
+            hits.sleeps
+                .extend(test_code.sleep_hits().into_iter().map(at));
+            hits.simulators
+                .extend(test_code.simulator_hits(kind).into_iter().map(at));
         }
     }
-    let (mut limits, mut sleeps) = (Vec::new(), Vec::new());
+    let mut hits = Hits::default();
     visit(
         &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
-        &mut limits,
-        &mut sleeps,
+        &mut hits,
     );
+    let Hits {
+        limits,
+        sleeps,
+        simulators,
+    } = hits;
     assert!(
         limits.is_empty(),
         "time limits in test code: a wait-until uses test_support::until, until_with, \
@@ -383,9 +432,15 @@ fn waits_use_the_wait_limit() {
         "fixed sleeps in test code without a label: a sleep call gets one of these labels \
          with a reason, as the first words of a comment on the line or on the 3 lines \
          above it: `{}`. The reason of `{TIME_FOR}` has the words `{MUST_NOT_COME}` on its \
-         line. A wait for a state uses test_support::until.\n{}",
+         line. A wait for a state uses test_support::until. `{SILENCE}` needs `{TIME_FOR}`.\n{}",
         SLEEP_LABELS.join("`, `"),
         sleeps.join("\n")
+    );
+    assert!(
+        simulators.is_empty(),
+        "a Remote simulator built outside test_support.rs: use TestDriver::remote, which gives \
+         the simulator WAIT_LIMIT for each wait:\n{}",
+        simulators.join("\n")
     );
 }
 
@@ -545,4 +600,50 @@ fn sleep_hits_need_a_label() {
         count("async fn wait() {\n    // Fake delay: a reason.\n    sleep(D).await;\n}")
     );
     assert_eq!(1, count("fn wait() {\n    sleep(D);\n}"));
+}
+
+#[test]
+fn silence_needs_the_time_for_label() {
+    let count = |text: &str| sleep_hits(text, Kind::Test).len();
+    assert_eq!(
+        0,
+        count("// Time for events that must not come.\nremote.expect_silence(D).await;")
+    );
+    assert_eq!(
+        1,
+        count("// Fake delay: a reason.\nremote.expect_silence(D).await;")
+    );
+    assert_eq!(1, count("remote.expect_silence(D).await;"));
+    // The reason needs the words "that must not come"; a definition is no call.
+    assert_eq!(
+        1,
+        count("// Time for a removal.\nremote.expect_silence(D).await;")
+    );
+    assert_eq!(0, count("async fn expect_silence(d: Duration) {}"));
+}
+
+#[test]
+fn simulators_are_built_only_in_the_helpers() {
+    let text = "let r = RemoteSimulator::connect(addr).await;\n\
+                let r = ucr_integration_testing::RemoteSimulator::builder(addr);\n";
+    assert_eq!(
+        vec![
+            "1: let r = RemoteSimulator::connect(addr).await;".to_owned(),
+            "2: let r = ucr_integration_testing::RemoteSimulator::builder(addr);".to_owned(),
+        ],
+        simulator_hits(text, Kind::Test)
+    );
+    assert_eq!(Vec::<String>::new(), simulator_hits(text, Kind::Helpers));
+    // In product code, only the test `mod` is checked.
+    let text = "fn f() { RemoteSimulator::connect(a) }\n#[cfg(test)]\nmod tests {\n    \
+                RemoteSimulator::connect(a);\n}\n";
+    assert_eq!(
+        vec!["4: RemoteSimulator::connect(a);".to_owned()],
+        simulator_hits(text, Kind::Code)
+    );
+    // Other builders are no hits.
+    assert_eq!(
+        Vec::<String>::new(),
+        simulator_hits("Integration::builder(metadata)", Kind::Test)
+    );
 }

@@ -1,21 +1,15 @@
 // Copyright (c) 2024 Unfolded Circle ApS, Markus Zehnder <markus.z@unfoldedcircle.com>
 // SPDX-License-Identifier: MPL-2.0
 
-use const_format::formatcp;
-
-/// Build information like timestamp, git hash, etc.
-#[allow(dead_code, clippy::pedantic)]
+/// Build information: the version and the release date.
 pub mod built_info {
-    include!(concat!(env!("OUT_DIR"), "/built.rs"));
     include!(concat!(env!("OUT_DIR"), "/git_built.rs"));
 }
 
-/// Application version built from git version information.
-pub const APP_VERSION: &str = formatcp!(
-    "{}{}",
-    match built_info::GIT_VERSION {
-        Some(v) => v,
-        None => formatcp!("{}-non-git", built_info::PKG_VERSION),
-    },
-    if built_info::GIT_DIRTY { "-dirty" } else { "" }
-);
+/// Version of the driver, from `build.rs`.
+pub const APP_VERSION: &str = built_info::VERSION;
+
+/// Tests of the version rule of `build.rs`.
+#[cfg(test)]
+#[path = "../build_version.rs"]
+mod build_version;

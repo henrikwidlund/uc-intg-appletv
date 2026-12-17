@@ -34,9 +34,13 @@ Before each run and before `pair-driver`, remote-sim builds the driver with
   warns if the binary may be older than the source.
 - `--driver <path>` starts that binary and does not build. It also wins over `--no-build`.
 - If another process uses the port (19190, or `--port`), remote-sim stops before the build.
+- `--interface <address>` makes the driver listen on that address instead of 127.0.0.1, and the
+  tool connects to it there. For example, to test IPv6:
+  `tools/remote-sim/target/debug/remote-sim 192.168.1.20 --interface ::1`.
 
-Before the run, start a movie with chapters and more than one audio or subtitle language in the
-Apple TV app.
+Before the run, start music with more than one song, for example an album in the Music app. The
+checks up to `item_position` use it. Then the run asks once for a movie with chapters and more
+than one audio or subtitle language in the Apple TV app.
 
 ## Checks
 
@@ -49,7 +53,8 @@ The checks include:
 - Shuffle, repeat and rates that the playing app does not list.
 
 When the second connection shows the Home Screen and nothing plays, the checks accept a cleared
-title and source on the driver. `standby` requires title, image and source cleared.
+title and source on the driver. A cleared source is also accepted when the second connection has
+no title and does not play. `standby` requires title, image and source cleared.
 
 Some checks in detail:
 
@@ -84,6 +89,11 @@ Some checks in detail:
   `media_duration` to 0 while a title shows. The result names the app that played.
 - `wake_home` pauses the video and presses Home. Then it checks that the driver shows no old item
   after a wake onto the Home Screen.
+- `home_source` presses Home while an app plays. Within 10 s the driver must show no source and
+  nothing playing, and the second connection must not keep an app without a title. An app that
+  keeps playing or keeps a paused item with a title on the Home Screen skips the check. Then it
+  opens Music and sends PLAY: the driver must show Music playing within 15 s. If Music does not
+  play, that part is skipped. At the end it pauses and presses Home.
 - `sleep_clear` pauses the video, sends `off` and waits up to 180 s until the second connection
   shows the Apple TV asleep. Then it sends `on`. The driver must log the wake clear and the state
   read after the wake, clear the title and keep it cleared for 3 s. PLAY must bring the title
@@ -102,10 +112,10 @@ Some checks in detail:
   driver must connect once, log no driver line at level WARN or ERROR and no closed connection,
   show the media player as available and agree with the second connection if there is one. A
   failed or partial connect logs at WARN.
-- `debug_log` starts the driver without `RUST_LOG` and turns the _Debug log_ setup option on and
-  off with _Save settings_. It checks that driver and ratv debug lines start and stop. Then it
-  starts the driver with the option on. At the end it sets `settings.json` back, also after a
-  failure, and starts the driver with `RUST_LOG` again.
+- `debug_log` starts the driver without `RUST_LOG`. With _Change the log level_ in the setup it
+  chooses _Debug for this driver only_ and checks that the driver and ratv write debug lines. At
+  the end it sets `log_level.json` back, also after a failure, and starts the driver with
+  `RUST_LOG` again.
 - `unlisted` needs an app that lists commands, but not shuffle or not repeat. The Apple TV app on
   tvOS 27.2.1 is such an app. If the playing app lists both or no commands, it asks you to start a
   video in the Apple TV app. It sends the shuffle and repeat commands that the app does not list.
@@ -115,12 +125,12 @@ Some checks in detail:
   and the rate must not change.
 - If MRP or Companion of the second connection is closed, checks that need content (`playback`,
   `item_position`, `languages`, `artwork`, `wake_command`, `wake_artwork`, `wake_flicker`,
-  `screensaver_play`, `speed`, `unlisted`, `home_playing`, `wake_home`, `sleep_clear`) and
-  `third_party` turn the Apple TV on and open the second connection again. If the new connection
-  fails, `screensaver_play`, `speed`, `unlisted` and `third_party` skip, and the other checks add a
-  note to the result and compare less. Other errors fail the check. `power`, `siri_wake` and
-  `siri_direct` do not open the second connection again: they need its Companion connection,
-  which stays open in standby.
+  `screensaver_play`, `speed`, `unlisted`, `home_playing`, `wake_home`, `sleep_clear`,
+  `home_source`) and `third_party` turn the Apple TV on and open the second connection again. If
+  the new connection fails, `screensaver_play`, `speed`, `unlisted` and `third_party` skip, and
+  the other checks add a note to the result and compare less. Other errors fail the check.
+  `power`, `siri_wake` and `siri_direct` do not open the second connection again: they need its
+  Companion connection, which stays open in standby.
 - While MRP of the second connection is closed, a check does not compare the playback state, the
   rate, now playing and the volume with it. The result then has the note "the second connection
   has no MRP".
@@ -129,21 +139,38 @@ Some checks in detail:
   tested. It skips without a command if the driver shows no volume control or the volume is 0.
 - A full connect of the driver means that Companion and MRP are open. A connect with one
   protocol does not count.
-- `atv_restart` asks you to restart the Apple TV and measures the reconnect. It runs only with
-  `--only atv_restart`.
+- `atv_restart` asks you to restart the Apple TV and measures the reconnect. After the driver
+  logs the closed connection, it presses Home: the answer must be OK and the driver must log that
+  the Apple TV is not connected. It runs only with `--only atv_restart`.
+- `standby` also presses Home while the Remote sleeps: the driver must connect. Then it sends
+  standby again and reports whether the connection closes within 5 s. This part never fails.
+- `quick_wake` also needs the driver line that it disconnects after the last standby of the
+  burst.
+- `wake_flicker` compares the position of the driver (position plus the time since its update)
+  with the position of the second connection while the video plays, after the wake and after a
+  wake with no standby before it. A difference over 1 s fails.
+- `siri_cases` runs Siri sessions that end in unusual ways: a long phrase, the end before the
+  ready event, a second session start, a standby, and a closed Remote connection right after the
+  audio. The audio has 300 ms of silence after the speech, also with `--siri-hold`. Then it asks
+  once whether the TV is left in Siri.
+- `browse` browses the top level, the apps (also page 2 with 3 items) and Up Next.
+- `unsubscribe_all` ends all subscriptions: the driver must disconnect, and connect again after a
+  new subscription.
+- `driver_restart` stops the driver with SIGTERM: it must end by itself with exit code 0.
 
 ## Questions on the terminal
 
 Some checks ask on the terminal:
 
+- To start music with a next item when nothing plays, before the first video check.
 - To start the right video when it is missing.
-- To start music with a next item (`item_position`).
 - To choose a speed on the TV when tvOS does not take it from the second connection.
 - To start a video in the Apple TV app when the playing app lists shuffle and repeat, or no
   commands.
 - Whether Siri answered.
 - To open YouTube and start a video (`third_party`).
 - To restart the Apple TV (`atv_restart`).
+- Whether the TV is left in Siri (`siri_cases`).
 - To choose 1x on the TV when the speed is still not 1x at the end of the `speed`
   check.
 

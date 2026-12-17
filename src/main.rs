@@ -4,17 +4,19 @@
 
 //! Apple TV integration for the Unfolded Circle Remote.
 //!
-//! Implements the Integration-API as a WebSocket server. The Apple TV devices are controlled
-//! with the `ratv` library.
+//! `ucr-integration` serves the Integration-API. The Apple TV devices are controlled with the
+//! `ratv` library.
 
 mod config_store;
 mod configuration;
-mod controller;
 mod device;
+mod driver;
 mod entities;
 mod errors;
 mod logging;
-mod server;
+#[cfg(test)]
+mod send_checks;
+mod setup;
 mod startup;
 #[cfg(test)]
 mod test_support;
@@ -22,31 +24,39 @@ mod util;
 #[cfg(test)]
 mod wait_limit_tests;
 
-use crate::configuration::{ENV_DISABLE_MDNS_PUBLISH, Settings};
-use crate::controller::Controller;
-use crate::server::{ArtworkStore, Shutdown, publish_service};
-use crate::util::bool_from_env;
-use actix::Actor;
-use actix_web::dev::Server;
-use actix_web::{App, HttpServer, web};
+use crate::config_store::FileStore;
+use crate::configuration::Settings;
+use crate::device::DeviceContext;
+use crate::driver::lost_pairing::LostPairings;
+use crate::driver::manager::{self, Manager};
+use crate::setup::Ratv;
 use log::{error, info, warn};
 use startup::{APP_VERSION, built_info};
 use std::io;
-use std::net::TcpListener;
-use std::time::Duration;
-use uc_api::intg::IntegrationDriverUpdate;
-use uc_api::util::text_from_language_map;
+use std::sync::Arc;
+use ucr_integration::{Integration, ShutdownSignal};
 
-#[actix_web::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> io::Result<()> {
+    // The device actors and the device manager are local tasks.
+    tokio::task::LocalSet::new().run_until(run()).await
+}
+
+// Holds the manager, which is not `Send`.
+#[allow(clippy::future_not_send)]
+async fn run() -> io::Result<()> {
+    // The log level page of the setup offers debug and trace for these targets only. A name
+    // matches each target that starts with it, so `ratv` also covers the other ratv crates.
+    let log = ucr_integration::logging::init().with_driver_targets([
+        env!("CARGO_CRATE_NAME"),
+        "ratv",
+        "ucr_integration",
+    ]);
+    // Catches Ctrl-C and SIGTERM from here on, also while the driver starts. After the logger, so
+    // that a failure to listen for a signal is logged.
+    let signal = ShutdownSignal::new();
     let settings = Settings::from_env();
-    let loaded = config_store::load_settings(&settings.config_home);
-    let driver_settings = loaded.as_ref().copied().unwrap_or_default();
-    logging::init(driver_settings.debug_log);
-    info!("Starting {} {APP_VERSION}", built_info::PKG_NAME);
-    if let Err(e) = &loaded {
-        error!("{e}. Using the default settings");
-    }
+    info!("Starting {} {APP_VERSION}", env!("CARGO_PKG_NAME"));
     if settings.client_name_changed {
         warn!(
             "{} is not usable as it is. Using the name {:?}",
@@ -54,186 +64,61 @@ async fn main() -> io::Result<()> {
             settings.client_name
         );
     }
-    if settings.http_port_invalid {
-        warn!(
-            "Invalid {} value, using the default {}",
-            configuration::ENV_HTTP_PORT,
-            configuration::DEF_HTTP_PORT
-        );
-    }
-    if driver_settings.debug_log && !logging::rust_log_sets_filter() {
-        info!("Debug log is on");
-    }
-    let driver_metadata = configuration::get_driver_metadata()
-        .inspect_err(|e| error!("Cannot read the driver metadata: {e}"))?;
-    let signals =
-        StopSignals::new().inspect_err(|e| error!("Cannot listen for stop signals: {e}"))?;
-    let address = format!("{}:{}", settings.interface, settings.http_port);
-    let listener =
-        TcpListener::bind(&address).inspect_err(|e| error!("Cannot listen on {address}: {e}"))?;
-    info!("Listening on: {address}");
+    let metadata = configuration::driver_metadata()
+        .inspect_err(|e| error!("Cannot read the driver metadata: {e}"))
+        .map_err(io::Error::other)?;
 
-    let artwork = ArtworkStore::new(settings.config_home.join("artwork"));
-    let heartbeat = web::Data::new(settings.heartbeat);
-    let authentication = web::Data::new(server::Authentication::new(&driver_metadata));
-    let api_port = settings.http_port;
-    let controller = web::Data::new(
-        Controller::new(
-            settings,
-            driver_settings,
-            driver_metadata.clone(),
-            artwork.clone(),
-        )
-        .start(),
-    );
-    let artwork = web::Data::new(artwork);
-    let shutdown = Shutdown::default();
-    let connections = web::Data::new(shutdown.clone());
-
-    let http_server = HttpServer::new(move || {
-        App::new()
-            .app_data(heartbeat.clone())
-            .app_data(authentication.clone())
-            .app_data(controller.clone())
-            .app_data(artwork.clone())
-            .app_data(connections.clone())
-            .service(server::ws_index)
-            .service(server::artwork_index)
-    })
-    .on_connect(server::save_local_address)
-    .workers(1)
-    // `run_until_signal` stops the server.
-    .disable_signals()
-    .shutdown_timeout(SERVER_STOP_TIMEOUT.as_secs())
-    .listen(listener)
-    .inspect_err(|e| error!("Cannot start the server on {address}: {e}"))?;
-
-    if !bool_from_env(ENV_DISABLE_MDNS_PUBLISH) {
-        publish_mdns(api_port, driver_metadata);
-    }
-
-    let result = run_until_signal(http_server.run(), signals, shutdown)
+    let devices = config_store::open_devices(&settings.config_home)
         .await
-        .inspect_err(|e| error!("Server error: {e}"));
+        .inspect_err(|e| error!("Cannot read the configured devices: {e}"))
+        .map_err(io::Error::other)?;
+    let store = FileStore::new(settings.config_home.clone());
+
+    let network = Ratv {
+        client_name: settings.client_name.clone(),
+    };
+    // The links of the device manager set it, and the setup flow reads it.
+    let lost_pairings = LostPairings::default();
+    // The menu of the advanced setup offers the log level.
+    let flow = setup::apple_tv_flow(network, devices.clone(), lost_pairings.clone())
+        .inspect_err(|e| error!("Cannot read the setup texts: {e}"))
+        .map_err(io::Error::other)?
+        .with_log_level(log);
+    let integration = Integration::builder(metadata)
+        .setup(flow)
+        .bind()
+        .await
+        .inspect_err(|e| error!("Cannot start the driver: {e}"))
+        .map_err(io::Error::other)?;
+    info!("Listening on: {}", integration.local_addr());
+
+    let ctx = Arc::new(DeviceContext {
+        client_name: settings.client_name,
+        store: store.clone(),
+        artwork: integration.handle().artwork(),
+    });
+    let manager = Manager::new(
+        integration.handle(),
+        ctx,
+        devices,
+        Box::new(manager::start_apple_tv),
+        lost_pairings,
+    )
+    .await
+    .inspect_err(|e| error!("Cannot add the devices: {e}"))
+    .map_err(io::Error::other)?;
+    tokio::task::spawn_local(manager.run());
+
+    // Ctrl-C or SIGTERM stops the driver: the library closes each Remote connection with the
+    // close code 1001 and waits up to 5 s for them. A second Ctrl-C or SIGTERM ends the process
+    // at once, also during the flush below.
+    let result = integration
+        .run_until(signal)
+        .await
+        .inspect_err(|e| error!("Server error: {e}"))
+        .map_err(io::Error::other);
+    // The caches that are queued.
+    store.flush().await;
     info!("Stopped");
     result
-}
-
-/// Longest wait for the Remote connections to close when the driver stops.
-const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
-/// Longest wait for the server to end its connections after the Remote connections are closed.
-/// The server checks once each second.
-const SERVER_STOP_TIMEOUT: Duration = Duration::from_secs(3);
-
-/// The signals that stop the driver: SIGTERM, SIGINT and SIGQUIT on Unix, Ctrl-C on other
-/// systems.
-struct StopSignals {
-    #[cfg(unix)]
-    terminate: tokio::signal::unix::Signal,
-    #[cfg(unix)]
-    interrupt: tokio::signal::unix::Signal,
-    #[cfg(unix)]
-    quit: tokio::signal::unix::Signal,
-}
-
-impl StopSignals {
-    #[cfg(unix)]
-    fn new() -> io::Result<Self> {
-        use tokio::signal::unix::{SignalKind, signal};
-        Ok(Self {
-            terminate: signal(SignalKind::terminate())?,
-            interrupt: signal(SignalKind::interrupt())?,
-            quit: signal(SignalKind::quit())?,
-        })
-    }
-
-    #[cfg(not(unix))]
-    #[allow(clippy::unnecessary_wraps)]
-    const fn new() -> io::Result<Self> {
-        Ok(Self {})
-    }
-
-    /// Wait for the next signal. Returns its name.
-    #[cfg(unix)]
-    async fn recv(&mut self) -> &'static str {
-        tokio::select! {
-            _ = self.terminate.recv() => "SIGTERM",
-            _ = self.interrupt.recv() => "SIGINT",
-            _ = self.quit.recv() => "SIGQUIT",
-        }
-    }
-
-    /// Wait for the next signal. Returns its name.
-    #[cfg(not(unix))]
-    #[allow(clippy::unused_self, clippy::needless_pass_by_ref_mut)]
-    async fn recv(&mut self) -> &'static str {
-        if let Err(e) = tokio::signal::ctrl_c().await {
-            error!("Cannot listen for Ctrl-C: {e}");
-            std::future::pending::<()>().await;
-        }
-        "Ctrl-C"
-    }
-}
-
-/// Run the server until it ends or a signal comes. At the first signal: close each Remote
-/// connection with the close code 1001, waiting up to [`CLOSE_TIMEOUT`], then stop the server.
-/// The server lets its connections end for up to [`SERVER_STOP_TIMEOUT`]. A second signal ends
-/// the wait at once.
-async fn run_until_signal(
-    server: Server,
-    mut signals: StopSignals,
-    shutdown: Shutdown,
-) -> io::Result<()> {
-    let handle = server.handle();
-    tokio::pin!(server);
-    let signal = tokio::select! {
-        result = &mut server => return result,
-        signal = signals.recv() => signal,
-    };
-    info!("{signal} received, stopping");
-    let stop = async {
-        if !shutdown.close_connections(CLOSE_TIMEOUT).await {
-            warn!(
-                "Remote connections still open after {} s",
-                CLOSE_TIMEOUT.as_secs()
-            );
-        }
-        // The server handles the stop only while it is polled.
-        let ((), result) = tokio::join!(handle.stop(true), &mut server);
-        result
-    };
-    tokio::select! {
-        result = stop => result,
-        signal = signals.recv() => {
-            warn!("{signal} received again, stopping at once");
-            Ok(())
-        }
-    }
-}
-
-/// Advertise the integration driver with mDNS.
-fn publish_mdns(api_port: u16, drv_metadata: IntegrationDriverUpdate) {
-    let Some(driver_id) = drv_metadata.driver_id else {
-        error!("driver_id missing in driver metadata, mDNS service not published");
-        return;
-    };
-    let txt = vec![
-        format!(
-            "name={}",
-            text_from_language_map(drv_metadata.name.as_ref(), "en").unwrap_or("Apple TV")
-        ),
-        format!(
-            "developer={}",
-            drv_metadata
-                .developer
-                .and_then(|d| d.name)
-                .unwrap_or_default()
-        ),
-        "ws_path=/".into(),
-        format!("pwd={}", drv_metadata.pwd_protected.unwrap_or_default()),
-        format!("ver={APP_VERSION}"),
-    ];
-    if let Err(e) = publish_service(driver_id, "uc-integration", "tcp", api_port, txt) {
-        error!("Error publishing mDNS service: {e}");
-    }
 }

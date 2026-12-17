@@ -1,0 +1,473 @@
+// Copyright (c) 2026 Henrik Widlund
+// SPDX-License-Identifier: MPL-2.0
+
+//! The command handlers of the entities of one Apple TV: each one checks a command of the library
+//! and sends it to the device actor.
+//!
+//! A handler never waits for the end of a run or for a connect: the actor answers a command when
+//! it accepted it. A command that the Remote may send again, because the Apple TV was not
+//! connected, is answered OK, see [`ServiceError::answers_ok`]. Other errors are answered with
+//! their [`CommandError`] and logged.
+
+use crate::device::{Browse, Command, DeviceAddr};
+use crate::entities::SelectKind;
+use crate::entities::command::EntityCommand;
+use crate::errors::ServiceError;
+use crate::logging::RemoteText;
+use log::{Level, log};
+use std::borrow::Cow;
+use std::fmt;
+use ucr_integration::entity::{
+    CommandError, CommandHandler, EntityHandle, EntityKind as LibKind, MediaPlayer,
+    MediaPlayerCommand, Remote, RemoteCommand, Select, SelectCommand,
+};
+use ucr_integration::media::{BrowseRequest, BrowseResult, MediaBrowser};
+
+/// The command handler and media browser of the media player entity.
+pub struct MediaPlayerHandler {
+    pub actor: DeviceAddr,
+    /// For the log of a browse error.
+    pub entity_id: String,
+}
+
+impl CommandHandler<MediaPlayer> for MediaPlayerHandler {
+    fn command(
+        &self,
+        entity: &EntityHandle<MediaPlayer>,
+        command: MediaPlayerCommand,
+    ) -> impl Future<Output = Result<(), CommandError>> + Send {
+        send(&self.actor, entity, EntityCommand::MediaPlayer(command))
+    }
+}
+
+impl MediaBrowser for MediaPlayerHandler {
+    fn browse(
+        &self,
+        request: BrowseRequest,
+    ) -> impl Future<Output = Result<BrowseResult, CommandError>> + Send {
+        let browse = Browse {
+            media_id: request.media_id,
+            paging: request.paging,
+        };
+        // The library runs each browse on a task of its own: no order with the commands.
+        let answer = self.actor.send(browse);
+        async move {
+            answer
+                .await
+                .unwrap_or_else(|e| Err(ServiceError::from_device_stopped(e)))
+                .map_err(|e| {
+                    log!(
+                        error_level(&e),
+                        "browse for {} not done: {e}",
+                        self.entity_id
+                    );
+                    CommandError::from(e)
+                })
+        }
+    }
+}
+
+/// The command handler of the remote entity.
+pub struct RemoteHandler {
+    pub actor: DeviceAddr,
+}
+
+impl CommandHandler<Remote> for RemoteHandler {
+    fn command(
+        &self,
+        entity: &EntityHandle<Remote>,
+        command: RemoteCommand,
+    ) -> impl Future<Output = Result<(), CommandError>> + Send {
+        send(&self.actor, entity, EntityCommand::Remote(command))
+    }
+}
+
+/// The command handler of one select entity.
+pub struct SelectHandler {
+    pub actor: DeviceAddr,
+    pub kind: SelectKind,
+}
+
+impl CommandHandler<Select> for SelectHandler {
+    fn command(
+        &self,
+        entity: &EntityHandle<Select>,
+        command: SelectCommand,
+    ) -> impl Future<Output = Result<(), CommandError>> + Send {
+        send(
+            &self.actor,
+            entity,
+            EntityCommand::Select(self.kind, command),
+        )
+    }
+}
+
+/// Parse `command`, send it to the actor and return its answer. A refused command is not sent.
+/// The command is queued before the returned future runs.
+fn send<K: LibKind>(
+    actor: &DeviceAddr,
+    entity: &EntityHandle<K>,
+    command: EntityCommand,
+) -> impl Future<Output = Result<(), CommandError>> + Send + use<K> {
+    let kind = command.kind();
+    let (name, sent) = match command.parse() {
+        Ok((name, run)) => {
+            let sent = actor.send(Command { kind, name, run });
+            (Cow::Borrowed(name), Ok(sent))
+        }
+        Err((name, e)) => (name, Err(e)),
+    };
+    // For the log. A clone of the handle does not allocate.
+    let entity = entity.clone();
+    async move {
+        let result = match sent {
+            Ok(answer) => answer
+                .await
+                .unwrap_or_else(|e| Err(ServiceError::from_device_stopped(e))),
+            Err(e) => Err(e),
+        };
+        answer(&LogName(&name), entity.id(), result)
+    }
+}
+
+/// The name of a command for a log line: a command id as it is. An owned name is text from the
+/// Remote and is written as a [`RemoteText`].
+struct LogName<'a>(&'a Cow<'static, str>);
+
+impl fmt::Display for LogName<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Cow::Borrowed(id) => f.write_str(id),
+            Cow::Owned(text) => RemoteText(text).fmt(f),
+        }
+    }
+}
+
+/// The answer to the Remote for `result`. An error that [`ServiceError::answers_ok`] is
+/// answered OK and logged: the device actor logs a warning with the command for
+/// [`ServiceError::NotConnected`], so this log is at debug level for it. Other errors are
+/// logged at the level of [`error_level`].
+fn answer(
+    name: &LogName<'_>,
+    entity_id: &str,
+    result: Result<(), ServiceError>,
+) -> Result<(), CommandError> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(e) if e.answers_ok() => {
+            let level = if e == ServiceError::NotConnected {
+                Level::Debug
+            } else {
+                Level::Warn
+            };
+            log!(
+                level,
+                "{name} for {entity_id} not done, the answer is OK: {e}"
+            );
+            Ok(())
+        }
+        Err(e) => {
+            log!(error_level(&e), "{name} for {entity_id} not done: {e}");
+            Err(e.into())
+        }
+    }
+}
+
+/// The log level of an error that the Remote gets, see [`ServiceError::is_refusal`].
+const fn error_level(e: &ServiceError) -> Level {
+    if e.is_refusal() {
+        Level::Info
+    } else {
+        Level::Warn
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config_store::tests::device;
+    use crate::device::{DEVICE_STOPPED, DeviceMsg, connecting_actor, local, waiting_commands};
+    use crate::entities::media_player::{Action, SelectOp};
+    use crate::entities::remote::RemoteRun;
+    use crate::entities::{EntityKind, media_player, remote, select};
+    use crate::test_support::{AT_ONCE, TestDriver, WAIT_LIMIT};
+    use serde_json::{Value, json};
+    use std::time::{Duration, Instant};
+    use tokio::sync::mpsc;
+    use ucr_integration::media::MediaItem;
+    use ucr_integration_testing::RemoteSimulator;
+
+    /// A driver with the media player, the remote and the repeat select of the test device, with
+    /// handlers that send to `actor`, and a Remote.
+    async fn driver(actor: DeviceAddr) -> (TestDriver, RemoteSimulator) {
+        let driver = TestDriver::start().await;
+        let cfg = device();
+        let device = driver
+            .handle()
+            .add_device(cfg.key.clone())
+            .await
+            .expect("add the device");
+        device
+            .add_media_player(
+                media_player::entity(&cfg),
+                MediaPlayerHandler {
+                    actor: actor.clone(),
+                    entity_id: EntityKind::MediaPlayer.entity_id(&cfg.key),
+                },
+            )
+            .await
+            .expect("media player");
+        device
+            .add_entity(
+                remote::entity(&cfg),
+                RemoteHandler {
+                    actor: actor.clone(),
+                },
+            )
+            .await
+            .expect("remote");
+        let kind = SelectKind::Repeat;
+        device
+            .add_entity(select::entity(&cfg, kind), SelectHandler { actor, kind })
+            .await
+            .expect("select");
+        let remote = driver.remote().await;
+        (driver, remote)
+    }
+
+    fn id(kind: EntityKind) -> String {
+        kind.entity_id(&device().key)
+    }
+
+    /// Sends an entity command and returns the answer.
+    async fn command(
+        remote: &mut RemoteSimulator,
+        kind: EntityKind,
+        cmd_id: &str,
+        params: Value,
+    ) -> Value {
+        let data = json!({ "entity_id": id(kind), "cmd_id": cmd_id, "params": params });
+        remote
+            .request("entity_command", Some(data))
+            .await
+            .expect("an answer")
+    }
+
+    /// The next message of the handlers to the actor.
+    async fn next(actor: &mut mpsc::UnboundedReceiver<DeviceMsg>) -> DeviceMsg {
+        tokio::time::timeout(WAIT_LIMIT, actor.recv())
+            .await
+            .expect("a message in time")
+            .expect("the handlers keep the address")
+    }
+
+    /// Reads the next command, answers it with `result` and returns it.
+    async fn answer_next(
+        actor: &mut mpsc::UnboundedReceiver<DeviceMsg>,
+        result: Result<(), ServiceError>,
+    ) -> Command {
+        match next(actor).await {
+            DeviceMsg::Command(cmd, reply) => {
+                let _ = reply.send(result);
+                cmd
+            }
+            _ => panic!("a command with an answer channel"),
+        }
+    }
+
+    async fn stop(driver: TestDriver, remote: RemoteSimulator) {
+        remote.close().await;
+        driver.stop().await.expect("a clean stop");
+    }
+
+    /// A command of each kind reaches the actor with its log name and its checked operation.
+    /// The answer comes as soon as the actor accepted it: a long remote run does not hold the
+    /// next command, which the actor gets in order. The actor ends the run at the next command,
+    /// see `new_command_ends_a_sequence_and_runs` of the actor.
+    #[tokio::test]
+    async fn a_command_reaches_the_actor_and_the_next_one_too() {
+        let (tx, mut actor) = mpsc::unbounded_channel();
+        let (driver, mut remote) = driver(DeviceAddr::new(tx)).await;
+
+        let long = json!({ "command": "CURSOR_UP", "repeat": 20, "delay": 5000 });
+        let (answer, cmd) = tokio::join!(
+            command(&mut remote, EntityKind::Remote, "send_cmd", long),
+            answer_next(&mut actor, Ok(()))
+        );
+        assert_eq!(200, answer["code"], "{answer}");
+        assert_eq!((EntityKind::Remote, "send_cmd"), (cmd.kind, cmd.name));
+        let RemoteRun { repeat, delay, .. } = cmd.run;
+        assert_eq!((20, Duration::from_secs(5)), (repeat, delay));
+
+        let (answer, cmd) = tokio::join!(
+            command(
+                &mut remote,
+                EntityKind::MediaPlayer,
+                "play_pause",
+                json!({})
+            ),
+            answer_next(&mut actor, Ok(()))
+        );
+        assert_eq!(200, answer["code"], "{answer}");
+        assert_eq!(
+            (EntityKind::MediaPlayer, "play_pause"),
+            (cmd.kind, cmd.name)
+        );
+        assert_eq!(RemoteRun::once(Action::PlayPause), cmd.run);
+
+        let select = EntityKind::Select(SelectKind::Repeat);
+        let (answer, cmd) = tokio::join!(
+            command(&mut remote, select, "select_next", json!({})),
+            answer_next(&mut actor, Ok(()))
+        );
+        assert_eq!(200, answer["code"], "{answer}");
+        assert_eq!((select, "select_next"), (cmd.kind, cmd.name));
+        let next = SelectOp::Next { cycle: true };
+        assert_eq!(
+            RemoteRun::once(Action::Select(SelectKind::Repeat, next)),
+            cmd.run
+        );
+        assert!(actor.try_recv().is_err());
+        stop(driver, remote).await;
+    }
+
+    /// A command id is logged as it is. Text from the Remote is logged in quotes and on one line.
+    #[test]
+    fn log_names() {
+        let id = Cow::Borrowed("play_pause");
+        assert_eq!("play_pause", LogName(&id).to_string());
+        let text = Cow::Owned("A\nB".to_owned());
+        assert_eq!(r#""A\nB""#, LogName(&text).to_string());
+    }
+
+    /// A command that the Remote may send again is answered OK when the Apple TV was not
+    /// connected or did not answer in time. Other errors keep their status code. A command for
+    /// a stopped actor is not found.
+    #[tokio::test]
+    async fn an_error_to_send_again_is_answered_ok() {
+        let (tx, mut actor) = mpsc::unbounded_channel();
+        let (driver, mut remote) = driver(DeviceAddr::new(tx)).await;
+        for (error, code) in [
+            (ServiceError::NotConnected, 200),
+            (ServiceError::Timeout, 200),
+            (ServiceError::ServiceUnavailable("pair again".into()), 503),
+            (ServiceError::NotSupported("not here".into()), 501),
+            (ServiceError::BadRequest("bad".into()), 400),
+        ] {
+            let what = format!("{error:?}");
+            let (answer, _) = tokio::join!(
+                command(
+                    &mut remote,
+                    EntityKind::MediaPlayer,
+                    "play_pause",
+                    json!({})
+                ),
+                answer_next(&mut actor, Err(error))
+            );
+            assert_eq!(code, answer["code"], "{what}: {answer}");
+        }
+        drop(actor);
+        let answer = command(
+            &mut remote,
+            EntityKind::MediaPlayer,
+            "play_pause",
+            json!({}),
+        )
+        .await;
+        assert_eq!(404, answer["code"], "{answer}");
+        assert!(answer.to_string().contains(DEVICE_STOPPED), "{answer}");
+        stop(driver, remote).await;
+    }
+
+    /// A command that the parse refuses does not reach the actor: an unknown simple command of
+    /// the media player is not implemented (501), as the library answers an unknown command id.
+    #[tokio::test]
+    async fn a_refused_command_is_not_sent() {
+        let (tx, mut actor) = mpsc::unbounded_channel();
+        let (driver, mut remote) = driver(DeviceAddr::new(tx)).await;
+        let answer = command(&mut remote, EntityKind::MediaPlayer, "NOT_OURS", json!({})).await;
+        assert_eq!(501, answer["code"], "{answer}");
+        // The text of the driver, not the one of the library.
+        assert!(answer.to_string().contains("Unknown command"), "{answer}");
+        assert!(actor.try_recv().is_err());
+        stop(driver, remote).await;
+    }
+
+    /// A browse request reaches the actor with the media id and the paging, and the Remote gets
+    /// the result.
+    #[tokio::test]
+    async fn browse_goes_to_the_actor() {
+        let (tx, mut actor) = mpsc::unbounded_channel();
+        let (driver, mut remote) = driver(DeviceAddr::new(tx)).await;
+        let player = id(EntityKind::MediaPlayer);
+        let data = json!({
+            "entity_id": player,
+            "media_id": "apps",
+            "paging": { "page": 2, "limit": 5 },
+        });
+        let fake = async {
+            let DeviceMsg::Browse(browse, reply) = next(&mut actor).await else {
+                panic!("a browse request");
+            };
+            let item = MediaItem::new("apps", "Apps").items([MediaItem::new("app:x", "X")]);
+            let _ = reply.send(Ok(BrowseResult::new(item).total(6)));
+            browse
+        };
+        let (answer, browse) = tokio::join!(remote.request("browse_media", Some(data)), fake);
+        let answer = answer.expect("an answer");
+        assert_eq!(Some("apps"), browse.media_id.as_deref());
+        assert_eq!((2, 5), (browse.paging.page, browse.paging.limit));
+        assert_eq!(200, answer["code"], "{answer}");
+        assert_eq!("app:x", answer["msg_data"]["media"]["items"][0]["media_id"]);
+
+        // An error of the actor, and an actor that stopped.
+        let data = json!({ "entity_id": player, "media_id": "x" });
+        let fake = async {
+            let DeviceMsg::Browse(_, reply) = next(&mut actor).await else {
+                panic!("a browse request");
+            };
+            let _ = reply.send(Err(ServiceError::NotFound("Unknown media_id: x".into())));
+        };
+        let (answer, ()) = tokio::join!(remote.request("browse_media", Some(data.clone())), fake);
+        let answer = answer.expect("an answer");
+        assert_eq!(404, answer["code"], "{answer}");
+        assert!(
+            answer.to_string().contains("Unknown media_id: x"),
+            "{answer}"
+        );
+        drop(actor);
+        let answer = remote
+            .request("browse_media", Some(data))
+            .await
+            .expect("an answer");
+        assert_eq!(404, answer["code"], "{answer}");
+        assert!(answer.to_string().contains(DEVICE_STOPPED), "{answer}");
+        stop(driver, remote).await;
+    }
+
+    /// All entities of a device share one command lane in the library, so a handler must
+    /// not wait for a connect. A command while the actor connects is answered at once, and
+    /// waits in the actor.
+    #[tokio::test]
+    async fn a_command_during_a_connect_returns_at_once() {
+        local(async {
+            let actor = connecting_actor("handler-connect").await;
+            let (driver, mut remote) = driver(actor.clone()).await;
+            for _ in 0..2 {
+                let start = Instant::now();
+                let answer = command(
+                    &mut remote,
+                    EntityKind::MediaPlayer,
+                    "play_pause",
+                    json!({}),
+                )
+                .await;
+                assert_eq!(200, answer["code"], "{answer}");
+                assert!(start.elapsed() < AT_ONCE, "{:?}", start.elapsed());
+            }
+            assert_eq!(2, waiting_commands(&actor).await);
+            stop(driver, remote).await;
+        })
+        .await;
+    }
+}

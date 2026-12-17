@@ -3,19 +3,17 @@
 
 //! Select entities: option lists, current option and command mapping.
 
+use crate::config_store::DeviceConfig;
 use crate::device::state::{Dirty, Snapshot};
-use crate::entities::SelectKind;
-use crate::entities::media_player::{SelectOp, current_app, param_str};
+use crate::entities::media_player::{SelectOp, current_app};
+use crate::entities::{EntityKind, Parsed, SelectKind, entity_name, not_supported};
 use crate::errors::ServiceError;
-use crate::logging::RemoteText;
 use ratv::mrp::{
     LanguageOption, QueueItem, RepeatMode, ShuffleMode, SubtitleState, language_index, same_rate,
     subtitle_state,
 };
-use serde_json::{Map, Value, json};
 use std::borrow::Cow;
-use std::str::FromStr;
-use uc_api::SelectCommand;
+use ucr_integration::entity as lib;
 
 /// Option name for no subtitles.
 const SUBTITLES_OFF: &str = "Off";
@@ -77,38 +75,38 @@ const fn list_groups(kind: SelectKind) -> Dirty {
     }
 }
 
-/// Insert the attributes of a select if one of its groups is dirty.
-pub fn attributes(
-    s: &Snapshot,
-    kind: SelectKind,
-    dirty: Dirty,
-    now: f64,
-    out: &mut Map<String, Value>,
-) {
-    if dirty.any(Dirty::CONNECTION) {
-        out.insert(
-            "state".into(),
-            if s.connected { "ON" } else { "UNAVAILABLE" }.into(),
-        );
-    }
+/// The attributes of a select whose groups are dirty. `None` if none of them changed.
+pub fn update(s: &Snapshot, kind: SelectKind, dirty: Dirty, now: f64) -> Option<lib::SelectUpdate> {
     if !dirty.any(dirty_groups(kind) | Dirty::CONNECTION) {
-        return;
+        return None;
+    }
+    let mut update = lib::SelectUpdate::new();
+    if dirty.any(Dirty::CONNECTION) {
+        update = update.state(state(s));
     }
     // Only the current option changed. The list is not built.
     if !dirty.any(list_groups(kind) | Dirty::CONNECTION) {
-        out.insert(
-            "current_option".into(),
-            current(s, kind, now).unwrap_or_default().into(),
-        );
-        return;
+        return Some(update.current_option(current(s, kind, now).unwrap_or_default()));
     }
     let options = options(s, kind);
     let current = match kind {
         SelectKind::Chapter => s.current_chapter(now).and_then(|i| options.get(i).cloned()),
         _ => current(s, kind, now),
     };
-    out.insert("current_option".into(), current.unwrap_or_default().into());
-    out.insert("options".into(), json!(options));
+    Some(
+        update
+            .current_option(current.unwrap_or_default())
+            .options(options),
+    )
+}
+
+/// Entity state of a select: ON when connected.
+const fn state(s: &Snapshot) -> lib::SelectState {
+    if s.connected {
+        lib::SelectState::On
+    } else {
+        lib::SelectState::Unavailable
+    }
 }
 
 /// Option names of a select.
@@ -189,28 +187,27 @@ pub fn current(s: &Snapshot, kind: SelectKind, now: f64) -> Option<Cow<'_, str>>
     }
 }
 
-/// Map a select command.
-pub fn command(
-    cmd_id: &str,
-    params: Option<&Map<String, Value>>,
-) -> Result<SelectOp, ServiceError> {
-    let cmd = SelectCommand::from_str(cmd_id).map_err(|_| {
-        ServiceError::BadRequest(format!("Unknown command: {}", RemoteText(cmd_id)))
-    })?;
-    // Optional: `true` if it is absent or has a bad value.
-    let cycle = || {
-        params
-            .and_then(|p| p.get("cycle"))
-            .and_then(Value::as_bool)
-            .unwrap_or(true)
+/// The select entity `kind` of a device.
+pub fn entity(cfg: &DeviceConfig, kind: SelectKind) -> lib::Entity<lib::Select> {
+    let kind = EntityKind::Select(kind);
+    lib::Select::entity(kind.entity_id(&cfg.key), entity_name(&cfg.name, kind))
+}
+
+/// Map a select command of the library to its name for the log and its operation. The library
+/// has checked the parameters. The name is the command id. A command that this driver does not
+/// know is not supported (501).
+pub(super) fn parse(cmd: lib::SelectCommand) -> Parsed<SelectOp> {
+    use lib::SelectCommand as C;
+    let name = cmd.name();
+    let op = match cmd {
+        C::Option(option) => SelectOp::Option(option),
+        C::First => SelectOp::First,
+        C::Last => SelectOp::Last,
+        C::Next { cycle, .. } => SelectOp::Next { cycle },
+        C::Previous { cycle, .. } => SelectOp::Previous { cycle },
+        _ => return Err(not_supported(name)),
     };
-    Ok(match cmd {
-        SelectCommand::SelectOption => SelectOp::Option(param_str(params, "option")?.into()),
-        SelectCommand::SelectFirst => SelectOp::First,
-        SelectCommand::SelectLast => SelectOp::Last,
-        SelectCommand::SelectNext => SelectOp::Next { cycle: cycle() },
-        SelectCommand::SelectPrevious => SelectOp::Previous { cycle: cycle() },
-    })
+    Ok((name, op))
 }
 
 /// Index of the option to select.
@@ -400,6 +397,7 @@ fn nth_unique<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{Value, json};
 
     fn opts(names: &[&'static str]) -> Vec<Cow<'static, str>> {
         names.iter().map(|n| Cow::Borrowed(*n)).collect()
@@ -450,42 +448,13 @@ mod tests {
             opts(&["English", "English (2)", "German", "English (3)"]),
             names
         );
-    }
-
-    #[test]
-    fn nth_unique_name() {
-        let names = ["English", "English", "German", "English"];
-        let all = unique(names.into_iter().map(Cow::Borrowed));
-        for (i, name) in all.iter().enumerate() {
-            assert_eq!(
-                Some(name),
-                nth_unique(names.into_iter().map(Cow::Borrowed), i).as_ref()
-            );
-        }
-        assert_eq!(None, nth_unique(names.into_iter().map(Cow::Borrowed), 4));
         // A name can be equal to a name that `unique` made.
         let names = ["A", "A", "A (2)", "B"];
         let all = unique(names.into_iter().map(Cow::Borrowed));
         assert_eq!(opts(&["A", "A (2)", "A (2) (2)", "B"]), all);
-        for (i, name) in all.iter().enumerate() {
-            assert_eq!(
-                Some(name),
-                nth_unique(names.into_iter().map(Cow::Borrowed), i).as_ref()
-            );
-        }
-    }
-
-    #[test]
-    fn made_name_before_equal_names() {
         let names = ["A (2)", "A", "A"];
         let all = unique(names.into_iter().map(Cow::Borrowed));
         assert_eq!(opts(&["A (2)", "A", "A (3)"]), all);
-        for (i, name) in all.iter().enumerate() {
-            assert_eq!(
-                Some(name),
-                nth_unique(names.into_iter().map(Cow::Borrowed), i).as_ref()
-            );
-        }
     }
 
     // The `#[proptest]` macro writes paths that the lint finds too long.
@@ -621,19 +590,16 @@ mod tests {
             chapters: vec![chapter(0.0), chapter(60.0)],
             ..Snapshot::default()
         };
-        let mut out = Map::new();
-        attributes(&s, SelectKind::Chapter, Dirty::POSITION, 0.0, &mut out);
-        assert!(out.is_empty());
-
-        let mut out = Map::new();
-        attributes(&s, SelectKind::Chapter, Dirty::CHAPTER, 0.0, &mut out);
-        assert_eq!(None, out.get("options"));
-        assert_eq!(Some(&json!("Chapter 2")), out.get("current_option"));
-
-        let mut out = Map::new();
-        attributes(&s, SelectKind::Chapter, Dirty::CHAPTERS, 0.0, &mut out);
-        assert_eq!(Some(&json!(["Chapter 1", "Chapter 2"])), out.get("options"));
-        assert_eq!(Some(&json!("Chapter 2")), out.get("current_option"));
+        let kind = SelectKind::Chapter;
+        assert_eq!(None, update(&s, kind, Dirty::POSITION, 0.0));
+        assert_eq!(
+            Some(lib::SelectUpdate::new().current_option("Chapter 2")),
+            update(&s, kind, Dirty::CHAPTER, 0.0)
+        );
+        let expected = lib::SelectUpdate::new()
+            .current_option("Chapter 2")
+            .options(["Chapter 1", "Chapter 2"]);
+        assert_eq!(Some(expected), update(&s, kind, Dirty::CHAPTERS, 0.0));
     }
 
     #[test]
@@ -643,14 +609,15 @@ mod tests {
             rate: Some(2.0),
             ..Snapshot::default()
         };
-        let mut out = Map::new();
-        attributes(&s, SelectKind::PlaybackSpeed, Dirty::RATE, 0.0, &mut out);
-        assert_eq!(None, out.get("options"));
-        assert!(out.contains_key("current_option"));
-
-        let mut out = Map::new();
-        attributes(&s, SelectKind::PlaybackSpeed, Dirty::RATES, 0.0, &mut out);
-        assert!(out.contains_key("options"));
+        let kind = SelectKind::PlaybackSpeed;
+        assert_eq!(
+            Some(lib::SelectUpdate::new().current_option("2x")),
+            update(&s, kind, Dirty::RATE, 0.0)
+        );
+        let expected = lib::SelectUpdate::new()
+            .current_option("2x")
+            .options(["1x", "2x"]);
+        assert_eq!(Some(expected), update(&s, kind, Dirty::RATES, 0.0));
     }
 
     #[test]
@@ -659,10 +626,11 @@ mod tests {
             rate: Some(1.0),
             ..Snapshot::default()
         };
-        let mut out = Map::new();
-        attributes(&s, SelectKind::PlaybackSpeed, Dirty::RATES, 0.0, &mut out);
-        assert_eq!(Some(&json!([])), out.get("options"));
-        assert_eq!(Some(&json!("")), out.get("current_option"));
+        let expected = lib::SelectUpdate::new()
+            .current_option("")
+            .options(Vec::<String>::new());
+        let kind = SelectKind::PlaybackSpeed;
+        assert_eq!(Some(expected), update(&s, kind, Dirty::RATES, 0.0));
 
         // A live rate near a supported rate gets the name of that option.
         let s = Snapshot {
@@ -670,9 +638,10 @@ mod tests {
             supported_rates: vec![1.0, 2.0],
             ..Snapshot::default()
         };
-        let mut out = Map::new();
-        attributes(&s, SelectKind::PlaybackSpeed, Dirty::RATES, 0.0, &mut out);
-        assert_eq!(Some(&json!("1x")), out.get("current_option"));
+        let expected = lib::SelectUpdate::new()
+            .current_option("1x")
+            .options(["1x", "2x"]);
+        assert_eq!(Some(expected), update(&s, kind, Dirty::RATES, 0.0));
     }
 
     #[test]
@@ -908,60 +877,67 @@ mod tests {
         );
     }
 
-    #[test]
-    fn option_parameter_errors() {
-        let bad = |text: &str| Err(ServiceError::BadRequest(text.into()));
-        assert_eq!(
-            bad("Missing parameter: option"),
-            command("select_option", None)
-        );
-        let p = json!({}).as_object().cloned();
-        assert_eq!(
-            bad("Missing parameter: option"),
-            command("select_option", p.as_ref())
-        );
-        for value in [json!(null), json!(1), json!(["a"])] {
-            let p = json!({ "option": value }).as_object().cloned();
-            assert_eq!(
-                bad("Invalid parameter: option"),
-                command("select_option", p.as_ref()),
-                "{value}"
-            );
-        }
+    /// The command of the library for `cmd_id` and `params`, as the library parses it.
+    fn library(cmd_id: &str, params: Value) -> Result<lib::SelectCommand, lib::CommandError> {
+        use lib::EntityKind as _;
+        lib::Select::parse_command(cmd_id, params.as_object().cloned().unwrap_or_default())
     }
 
-    #[test]
-    fn bad_cycle_parameter_uses_its_default() {
-        for value in [json!("no"), json!(null), json!(0)] {
-            let p = json!({ "cycle": value }).as_object().cloned();
-            assert_eq!(
-                Ok(SelectOp::Next { cycle: true }),
-                command("select_next", p.as_ref()),
-                "{value}"
-            );
-            assert_eq!(
-                Ok(SelectOp::Previous { cycle: true }),
-                command("select_previous", p.as_ref()),
-                "{value}"
-            );
-        }
+    /// The operation of a command that the library takes.
+    fn typed(cmd_id: &str, params: Value) -> Result<SelectOp, ServiceError> {
+        parse(library(cmd_id, params).expect("the library takes the command"))
+            .map(|(_, op)| op)
+            .map_err(|(_, e)| e)
     }
 
     #[test]
     fn select_commands() {
-        let p = json!({ "option": "b" }).as_object().cloned();
         assert_eq!(
-            SelectOp::Option("b".into()),
-            command("select_option", p.as_ref()).expect("ok")
-        );
-        let p = json!({ "cycle": false }).as_object().cloned();
-        assert_eq!(
-            SelectOp::Next { cycle: false },
-            command("select_next", p.as_ref()).expect("ok")
+            Ok(SelectOp::Option("b".into())),
+            typed("select_option", json!({ "option": "b" }))
         );
         assert_eq!(
-            SelectOp::Previous { cycle: true },
-            command("select_previous", None).expect("ok")
+            Ok(SelectOp::Next { cycle: false }),
+            typed("select_next", json!({ "cycle": false }))
         );
+        assert_eq!(
+            Ok(SelectOp::Previous { cycle: true }),
+            typed("select_previous", json!({ "cycle": true }))
+        );
+        assert_eq!(Ok(SelectOp::First), typed("select_first", json!({})));
+        assert_eq!(Ok(SelectOp::Last), typed("select_last", json!({})));
+    }
+
+    /// Each select command of the Integration API is taken, and its name is the command id.
+    #[test]
+    fn each_command_is_taken_with_its_name() {
+        use strum::VariantNames;
+        let params = json!({ "option": "b", "cycle": false });
+        for name in uc_api::SelectCommand::VARIANTS {
+            let cmd = library(name, params.clone()).expect("the library takes the command");
+            let (cmd_name, _) = parse(cmd).expect(name);
+            assert_eq!(*name, cmd_name);
+        }
+    }
+
+    /// The state comes with a connection change, also without a change of the options.
+    #[test]
+    fn state_follows_the_connection() {
+        let mut s = Snapshot::default();
+        let kind = SelectKind::Shuffle;
+        assert_eq!(None, update(&s, kind, Dirty::NONE, 0.0));
+        assert_eq!(None, update(&s, kind, Dirty::POWER, 0.0));
+        let expected = lib::SelectUpdate::new()
+            .state(lib::SelectState::Unavailable)
+            .current_option("")
+            .options(["Off", "Songs", "Albums"]);
+        assert_eq!(Some(expected), update(&s, kind, Dirty::CONNECTION, 0.0));
+        s.connected = true;
+        s.shuffle = Some(ShuffleMode::Songs);
+        let expected = lib::SelectUpdate::new()
+            .state(lib::SelectState::On)
+            .current_option("Songs")
+            .options(["Off", "Songs", "Albums"]);
+        assert_eq!(Some(expected), update(&s, kind, Dirty::CONNECTION, 0.0));
     }
 }

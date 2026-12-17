@@ -8,145 +8,228 @@ How the driver works. The diagrams show the main paths only. The code is the ref
 flowchart LR
     remote["Remote Two/3<br/>(core)"]
     subgraph driver["uc-intg-appletv"]
-        ws["WebSocket server<br/>server/ws"]
-        mdns["mDNS publish<br/>server/mdns.rs"]
-        art["Artwork in memory<br/>server/artwork.rs"]
-        ctrl["Controller actor<br/>controller/*<br/>sessions, operation mode,<br/>setup, entity state cache"]
-        store[("config.json, settings.json,<br/>cache_*.json<br/>config_store.rs")]
+        lib["ucr-integration<br/>WebSocket, mDNS, sessions,<br/>entity states, setup and voice runs,<br/>artwork store"]
+        cmd["Command handlers<br/>driver/handlers.rs"]
+        vh["Voice handler<br/>driver/voice.rs"]
+        flow["Setup flow<br/>setup/"]
+        mgr["Device manager<br/>driver/manager.rs"]
+        lnk["DeviceLink<br/>one per actor<br/>driver/link.rs"]
+        store[("config.json, cache_*.json<br/>config_store.rs")]
         dev["AppleTvActor<br/>one per Apple TV<br/>device/actor/"]
         disc["Discovery<br/>device/discovery.rs"]
     end
     ratv["ratv library<br/>Companion + MRP"]
     atv["Apple TV"]
 
-    mdns -. "driver found" .-> remote
-    remote <-- "WebSocket: requests, responses, events" --> ws
-    remote -- "GET /artwork/{device}/{name}" --> art
-    ws <--> ctrl
-    ctrl <--> store
+    lib -. "driver found" .-> remote
+    remote <-- "WebSocket: requests, responses, events" --> lib
+    remote -- "GET /artwork/{name}/normal" --> lib
+    lib -- "entity commands, browse" --> cmd
+    lib -- "voice sessions" --> vh
+    lib -- "setup pages" --> flow
+    flow <--> store
+    flow -- "scan" --> disc
+    flow -- "pairing" --> ratv
+    store -- "device changes" --> mgr
+    mgr -- "found values" --> store
+    mgr -- "add devices and entities" --> lib
+    mgr -- "start" --> lnk
+    mgr -- "start, Stop, UpdateConfig" --> dev
+    dev -- "ConfigChanged" --> mgr
+    cmd -- "Command, Browse" --> dev
+    vh -- "VoiceStart, VoiceAbort,<br/>audio (queue of the session)" --> dev
+    dev -- "DeviceEvent:<br/>Change, Status" --> lnk
+    lnk -- "Connect, Disconnect" --> dev
+    lnk -- "updates, connection" --> lib
     dev -- "save cache" --> store
-    ctrl -- "Connect, Disconnect,<br/>Command, UpdateConfig" --> dev
-    dev -- "DeviceEvent:<br/>Changes, Status, Config" --> ctrl
-    ctrl -- "setup scan" --> disc
     dev -- "find address" --> disc
-    dev -- "images" --> art
+    dev -- "images" --> lib
     dev <--> ratv
     ratv <--> atv
 ```
 
-- The controller connects a device when an awake Remote uses one of its entities. It
-  disconnects the device when no awake Remote uses it.
-- A command also starts a connect. That connection stays until a Remote goes to standby,
-  sends `disconnect` or leaves.
-- Device actors push changed attributes. The controller compares them with its cache and sends
-  `entity_change` events to the Remotes that subscribed to the entity and are not in standby.
-- `config.json` holds the devices and pairing keys, `settings.json` the setup options. A
-  `cache_<device>.json` file per device holds the app list and the audio outputs.
-- `config_store` writes the files on one background thread, so the actors do not wait for the
-  disk. `logging` turns the debug log on and off from the setup. `RUST_LOG` overrides it.
-- The artwork route serves images that have no URL. They are kept in memory only.
+- `ucr-integration` serves the Integration API: the WebSocket connections, the mDNS announcement,
+  the Remote sessions with standby and subscriptions, the last attributes of each entity, the setup
+  runs and the voice sessions.
+- The device manager (`driver/manager.rs`) is a local task. It adds each device of the `DeviceStore`
+  (`config.json`) with one entity of each kind (`EntityKind`) to the library, and starts the device
+  actor and the link of each device. It follows the changes of the store: the setup flow writes the
+  devices to the store, and the manager adds, changes or removes them. The manager saves the
+  values that an actor finds on the network (`ConfigChanged`): name, ids and address. It waits
+  for the write, so the store has them before it reads the next change. It stores a value only
+  where the stored device still has the value from before, so a setup change stays. A setup write
+  that has the stored values from before keeps the found values in memory, for example after a
+  failed write. A setup keeps the values that an actor found and stored while the setup ran, where
+  the setup did not change them (`DeviceSetup::merge`, see below); a restore does not merge and
+  undoes them until the device finds them again. The manager gives the entities the new name when
+  the device gets a new name.
+- The link (`driver/link.rs`) connects one actor to its device in the library. It turns the
+  `Wanted` value of the library into `Connect` and `Disconnect`, the status of the actor into the
+  connection of the device, and the changes of the actor into entity updates. See
+  [Connection in the library](#connection-in-the-library) and [State changes](#state-changes).
+  While the status is `AuthError` because the device rejected the credentials (`rejected`), it
+  marks the device in `LostPairings` (`driver/lost_pairing.rs`), a set of device keys that the
+  setup flow reads.
+- The command handlers (`driver/handlers.rs`) parse each command of the library and send it to
+  the actor. The voice handler (`driver/voice.rs`) relays a voice session to Siri in the actor.
+  Both hold the address of the actor of their device (`DeviceAddr`): a device has one actor from
+  when it is added until it is removed.
+- The tasks of the driver run on one thread (Tokio `current_thread` and a `LocalSet`). Each device
+  actor is a Tokio task on that thread (`device/actor/ctx.rs`). It handles one message, or the
+  callback of one ended future or timer or of one stream item, at a time. It schedules them as
+  actix 0.13 does: up to 256 queued messages, then one pass over its futures and streams, which runs
+  the callbacks of the ended futures and of each ready stream item. The table in `ctx.rs` lists
+  the rules. A canceled timer never runs its callback. The manager, the link and the handlers send
+  to the actor with `DeviceAddr`.
+- Each actor sends its `DeviceEvent`s on the channel of its link, and its `ConfigChanged` on the
+  channel of the manager.
+- `config.json` holds the devices and pairing keys. A `cache_<device>.json` file per device
+  holds the app list and the audio outputs. The library writes each file (`ConfigStore`).
+- `FileStore` in `config_store` writes the cache files on one task, so the actors do not wait
+  for the disk.
+- The library writes the log (`ucr_integration::logging`). `main` starts it and names the log
+  targets of the driver: the driver itself, ratv and ucr-integration. The log level page of the
+  library setup flow sets the level, and the library keeps it in `log_level.json`.
+  `UC_LOG_LEVEL` and `RUST_LOG` set the level when the page has not set one. `logging` has
+  only helpers that keep texts from the Remote short and on one line.
+- The artwork store of the library (`ucr_integration::artwork`) takes the images that have no
+  URL: it scales them, keeps them in the folder `artwork` of the data directory (100 MB by
+  default) and serves them on the WebSocket port as `GET /artwork/{name}/normal`. Each Remote
+  gets the URL with the address that it is connected to. Each device actor has its own scope
+  of the store (`device/actor/artwork.rs`). The artwork id of the Apple TV names an image, so
+  the same image keeps its URL. The manager removes the images of a removed device.
 - `tools/remote-sim` runs the driver against a simulated Remote for tests.
 
-Stop: at SIGTERM, SIGINT or SIGQUIT (Ctrl-C on Windows), the driver tells each Remote connection
-to close with the WebSocket close code 1001. It waits up to 2 s until each connection has queued
-its close frame and told the controller that it left. Then it stops the server, which waits up to
-3 s for its connections to end. A second signal ends the driver at once.
-
-## Operation mode
-
-The `operation_mode` state machine in `src/controller/mod.rs` (`rust_fsm`). Labels on the arrows
-are the inputs. `[timer start]` and `[timer stop]` are the `SetupFlowTimer` and
-`CancelSetupFlowTimer` outputs.
-
-```mermaid
-stateDiagram-v2
-    [*] --> RequireSetup
-    RequireSetup --> Running: ConfigurationAvailable
-    RequireSetup --> RequireSetup: AbortSetup
-    RequireSetup --> SetupFlow: SetupDriverRequest [timer start]
-    Running --> SetupFlow: SetupDriverRequest [timer start]
-    Running --> RequireSetup: AbortSetup
-    SetupFlow --> WaitSetupUserData: RequestUserInput
-    SetupFlow --> Running: Successful [timer stop]
-    SetupFlow --> SetupError: SetupError [timer stop]
-    SetupFlow --> RequireSetup: AbortSetup [timer stop]
-    WaitSetupUserData --> SetupFlow: SetupUserData
-    WaitSetupUserData --> SetupError: SetupError [timer stop]
-    WaitSetupUserData --> RequireSetup: AbortSetup [timer stop]
-    SetupError --> Running: ConfigurationAvailable
-    SetupError --> RequireSetup: AbortSetup
-    SetupError --> SetupFlow: SetupDriverRequest [timer start]
-    SetupError --> SetupError: SetupError
-```
-
-After an abort or a failed setup, the controller sends `ConfigurationAvailable` again when
-devices are configured, so the mode goes back to `Running`. When the setup timer ends
-(`UC_SETUP_TIMEOUT`, default 3600 s, 0 turns it off), the setup ends with `SetupError`.
+Stop: at Ctrl-C (SIGINT) or, on Unix, SIGTERM, the library closes each Remote connection with the
+WebSocket close code 1001, ends the mDNS announcement and waits up to 5 s for the connections. The
+driver catches the signals from its start on (`ShutdownSignal`): a signal while the driver starts
+stops it when the start is done. A second Ctrl-C or SIGTERM during the stop ends the driver at
+once.
 
 ## Setup pages
 
-`SetupState` in `src/controller/handler/setup.rs` is the page that the setup waits for. Input
-that is not valid shows the same page again with an error.
+The setup runs on `DeviceSetupFlow` of the library. `AppleTvSetup` in `src/setup/mod.rs` gives it
+the Apple TV steps: the search, the pairing with the PIN page, the page with the device options,
+and the own actions of the menu. The library shows the common pages: the advanced setup page,
+the address page, the "No device found" and "No new device found" pages, the choice of the found
+Apple TV, the menu, the choice of a configured device, and the backup, restore and log level
+pages. It removes a device, and it stores the devices in the `DeviceStore`. The Remote shows the
+intro page, from `resources/driver.json`.
+
+The normal setup searches the network and has no address field. The checkbox _Advanced setup_
+(`uc.expert`) on the intro page chooses the advanced setup: in a first setup, a reset or an add, a
+page to search, to enter the IP address, or to restore a backup (restore not for add); in the
+menu, backup, restore, the log level (`log_level`, a library page) and the own action `pair`.
+The device page and the options page show the IP address and the Siri protocol only in the
+advanced setup.
 
 ```mermaid
 stateDiagram-v2
     state "Setup ends: Ok or error" as Done
 
-    [*] --> RestoreChoice: first setup
-    [*] --> ConfigMode: reconfigure
+    [*] --> Scan: first setup
+    [*] --> Advanced: first setup, advanced
+    [*] --> Menu: reconfigure
 
-    RestoreChoice --> Restore: restore from backup
-    RestoreChoice --> Discover: continue
+    Advanced --> Scan: search
+    Advanced --> Address: address
+    Advanced --> Restore: restore
+    Menu --> Scan: add, reset
+    Menu --> Advanced: add, reset (advanced)
+    Menu --> Options: configure_device
+    Menu --> Pin: pair (advanced)
+    Menu --> LogLevel: log_level (advanced)
+    Menu --> Backup: backup (advanced)
+    Menu --> Restore: restore (advanced)
+    Menu --> Remove: remove
 
-    ConfigMode --> Discover: add, reset
-    ConfigMode --> Configure: configure device
-    ConfigMode --> Pin: pair again
-    ConfigMode --> Backup: backup
-    ConfigMode --> Restore: restore
-    ConfigMode --> Done: settings, remove
-
-    Discover --> ChooseDevice: Apple TVs found
-    Discover --> Done: none found, scan failed
-    ChooseDevice --> Pin: pairing started
-    Pin --> Done: PIN checked, config saved
-    Configure --> Done: config saved
-    Restore --> Done: config saved
+    Scan --> NotFound: none found, or only configured ones (add)
+    NotFound --> Scan: next
+    Scan --> Choice: Apple TVs found
+    Scan --> Done: scan failed
+    Address --> Address: empty or invalid address, none found, or only configured ones (add)
+    Address --> Pin: one Apple TV at the address
+    Address --> Choice: Apple TVs found
+    Address --> Done: scan failed
+    Choice --> Pin: pairing started
+    Pin --> Device: PIN checked
+    Device --> Done: stored
+    Pin --> Done: pair, stored
+    Options --> Done: stored
+    LogLevel --> Done: saved
+    Restore --> Done: stored
     Backup --> Done
+    Remove --> Done: removed
     Done --> [*]
 ```
 
-- `Pin` is shown only when pairing could start. A pairing error ends the setup with an error.
-- "Pair again" first scans for the configured device. If it is not found, the setup ends with
-  an error.
-- Every page that changes devices writes `config.json` first. If the write fails, nothing
-  changes and the setup ends with an error.
-- A first setup through discovery and `reset` replace all devices, but only when an Apple TV
-  is paired. Restore always replaces all devices.
-- One Remote at a time runs the setup (`setup_owner`). Input from another Remote is refused. When
-  the Remote of the setup disconnects, the setup is aborted.
-- The first page of a first setup and the `ConfigMode` page also set the debug log and the Siri
-  mode. They are saved in `settings.json` at once. A new Siri mode goes to each actor
-  (`SiriModeChanged`).
+- The intro page is in `resources/driver.json`, with the checkbox `uc.expert`. Its label is in
+  English, like the rest of the page. The ids of the library fields start with `uc.`; the ids of
+  the own fields (`info` on the intro page, `pin`, `device`, `address`, `global_volume`,
+  `siri_mode`) do not.
+- `locales/en_US.json` gives own English texts for some library pages, with the keys of the
+  library. Other languages keep the library texts.
+- The PIN page is shown only when pairing could start. A pairing error ends the setup with an
+  error. The driver refuses an empty PIN or one with a non-digit and shows the page again.
+- The own action `pair` first searches for the configured device (`Network::find`). If it is
+  not found, the setup ends with an error.
+- The choice of a configured device marks a device that rejected the credentials:
+  `! <name> (<key>): Pair again`. An own action (`configure_device`, `pair`) has the first
+  marked device selected. `AppleTvSetup::attention` reads the mark from `LostPairings`, without
+  a wait: the link of the device sets it while the status of the actor is `AuthError` with
+  `rejected` (`ratv::Error::is_auth`), and the manager removes it with the device. `AuthError`
+  because another device answers at the address (`is_other_device`) is not marked: pairing
+  again may not fix it. A device that cannot be reached is not marked. A device is marked only
+  after a connect failed this way since the driver started. With one device, the library shows
+  no choice, so the mark is seen only for `remove`.
+- The device page (`device`) follows the PIN of a new device. It has the `global_volume`
+  option, and in the advanced setup the address and the Siri mode. A field that the page does
+  not show keeps its value; the address follows the address rule below.
+- Address rule (`device_address`), for every setup path: an entered address in a shown field is
+  the manual address. Otherwise the address stays while the own Apple TV of the device still has
+  it, or while the search did not find its Apple TV; else the device takes the address of the
+  found Apple TV, its own or a new link, if it has one. An empty field ends the manual address;
+  without the field, the manual address stays only when the address stays. With an empty or
+  hidden field, a link to another Apple TV always ends the entered address. The address page is
+  the field of a pairing: only the found Apple TV that has the typed address and stores it gets
+  it as the entered address.
+- `configure_device` searches the network and shows the options page: an Apple TV on the
+  network to link the device to (its ids), the `global_volume` option, and in the advanced setup
+  an optional IP address and the Siri mode.
+  The list hides the Apple TVs of other configured devices. When the device itself is not
+  found, the list ends with a selected item that keeps the ids. When the search finds no Apple TV
+  that can be linked, the page has no list; the other options are saved in each case. The Apple
+  TV of the device itself keeps the stored ids; another Apple TV gives its ids. The address
+  follows the address rule.
+- `DeviceSetup::merge` keeps what an actor found and stored while a setup ran, where the setup
+  did not change it, when the library stores a device in place of the stored device with its id.
+  A restore does not merge. The rules are in the doc of `merged` in `src/setup/mod.rs`.
+- The library runs one setup at a time, and aborts the setup when its Remote sends
+  `abort_driver_setup` or disconnects, and when the setup takes longer than `UC_SETUP_TIMEOUT`
+  (no limit by default, `0` turns it off). An abort drops a running scan or pairing. Nothing is
+  stored before the last page.
 - Discovery (`discovery::scan_apple_tvs`) is a multicast mDNS scan of 3 s. With an IP address,
   that host is asked first. If it does not answer, the multicast scan keeps only the devices
-  with that address. The list shows the Apple TVs that are not configured. A first setup
-  and `reset` show all.
-- Pairing (`pair`) calls ratv `pair` with the endpoints of the found Apple TV. The Apple TV then
-  shows a PIN with 4 digits. The driver refuses an empty PIN or one with a non-digit and shows
-  the page again. `PinPrompt::finish` sends the PIN to the Apple TV, which checks it. The
-  result of an aborted setup is not saved.
-- `Configure` links the device to an Apple TV on the network (its ids), and sets an optional IP
-  address and the `global_volume` option.
-- Backup shows the devices as JSON with `version` 1 (`backup_json`). It holds the pairing keys.
-  Restore checks the pasted text strictly (`parse_backup`). Invalid text shows the page again.
-  The text is not logged and not shown in the error.
-- After the write, the controller changes the devices (`apply_after_save`). A new device gets a
-  new actor with empty lists. A device that is paired again or configured keeps its actor and
-  gets the new configuration (`UpdateConfig`). A removed device's actor stops and deletes its
-  cache file. Restore stops all actors and starts new ones with empty lists.
-- Pairing again keeps the key, id and name of the device. A first setup and `reset` keep them
-  for the configured device that matches the paired Apple TV (`matching_config`). The entity ids
-  then stay the same.
+  with that address. Adding a device lists only the Apple TVs that are not configured. A first
+  setup and `reset` list all.
+- A first setup and `reset` replace all devices, but only when an Apple TV is paired. They keep
+  the key, name and options of the configured device that matches the paired Apple TV
+  (`matching_config`, `paired_config`). The entity ids then stay the same. The address follows
+  the address rule.
+- The backup is the device list of `config.json`. It holds the pairing keys. The library checks
+  the pasted list; each device is checked like a device of `config.json` (`DeviceConfig::check`).
+  Invalid text shows the page again. The text is not logged.
+- After a store change, the manager changes the devices. A new device gets a new actor with
+  empty lists. A changed device keeps its actor and its lists and gets the new configuration
+  (`UpdateConfig`). While a connection is wanted, the actor connects again when the pairing
+  id, the credentials, the address or the device ids changed. A removed device's actor stops
+  and deletes its cache file, and the device and its entities are removed from the library.
+  Entities that stay keep their state and their subscriptions.
+- With a manual address, the store keeps the entered address. An address that the actor finds
+  for such a device stays only in memory, until a setup changes the address or the manual
+  address setting, or until the driver stops. A setup write that changes neither keeps the
+  found address in memory, so the actor does not connect again. A setup that ends the manual
+  address and keeps the address stores the found address.
 
 ## Device connection
 
@@ -191,7 +274,59 @@ stateDiagram-v2
 - `AuthError` stays after a `Disconnect`. There is no reconnect until the next `Connect` or a
   new pairing, address or ids. A command in `AuthError` starts no connect and is refused with an
   error.
-- While one device is in `AuthError`, the driver device state is `ERROR`.
+- The driver device state does not show `AuthError`. The entities of the device show as
+  unavailable, and the log says why. The setup marks a device that rejected the credentials,
+  see [Setup pages](#setup-pages).
+
+The actor has its own connect and reconnect logic and does not use the `Supervisor` of the
+library, because the `Supervisor` does not fit how an Apple TV connects:
+
+- The `Supervisor` starts its connect function with `tokio::spawn`, so the function and its
+  future must be `Send`. The actor is not `Send`: it runs with `spawn_local` on the one thread of
+  the driver.
+- The `Supervisor` connects only while a Remote uses the device, and ends a connect when no
+  Remote uses it. The actor also connects for a command that comes while no Remote uses the
+  device (`connect_for_command`).
+- The `Supervisor` knows one connection per device. An Apple TV has two protocols, Companion and
+  MRP. One can close while the other stays open, and the actor connects it again while the status
+  stays `Connected`, see [Missing protocol](#missing-protocol).
+- While the network is not ready, the actor tries again every 50 ms for up to 3 s. The
+  `Supervisor` has one delay rule for all failed tries, and no short retry window only for a
+  network that is not ready.
+- The `Supervisor` sets the library connection to `Connected` when the connect function calls
+  `Link::connected`, and has no wait for the first changes of the device. The link of the driver
+  (`driver/link.rs`) holds `Connected` until the next changes of the actor (`CONNECTED_HOLD`),
+  see below.
+
+### Connection in the library
+
+The link (`driver/link.rs`) sets the connection of the device in the library (`connection`):
+
+| Actor status                        | Library connection | Entities               |
+|-------------------------------------|--------------------|------------------------|
+| `Connected`                         | `Connected`        | shown with their state |
+| `Connecting`                        | no change          | no change              |
+| `Disconnected` after a `Disconnect` | `Disconnected`     | keep their state       |
+| `Disconnected` while wanted         | `Unreachable`      | unavailable            |
+| `AuthError`                         | `Unreachable`      | unavailable            |
+
+- "While wanted" in the table: the `wanted` field of `DeviceEvent::Status` is true. The actor
+  wants a connection: a `Connect` or a command asked for one, and no `Disconnect` came since. This
+  is the case when the connection was lost or could not be made, or when the actor connects again
+  for a changed configuration.
+- `Connected` is held until the next `Change` of the actor, at most 500 ms (`CONNECTED_HOLD`).
+  The link applies those changes, and the events queued with them, first. So the entities show
+  again with the state of the connection, not with the state from before it.
+- The library value `Wanted` is true while a Remote uses one of the entities of the device: the
+  Remote subscribed to it, is not in standby and did not send `disconnect`. This value is not the
+  `wanted` field of the actor. When a Remote starts to use the device (`Wanted::woken`), the link
+  sends `Connect` if `Wanted` is true at that moment. `Connect` connects, or reads the state again
+  when connected. After a pairing error it tries again.
+- When `Wanted` turns false after a `Connect` of the link, the link sends `Disconnect`. A command
+  also connects a device when `Wanted` is false. The link sends no `Disconnect` for that
+  connection: it stays until `Wanted` turns true and then false again.
+- A link sends `Connect` at its start if `Wanted` is true. The manager takes `Wanted` right
+  after it adds the device, before the entities, so no wake is missed.
 
 ## Missing protocol
 
@@ -221,63 +356,91 @@ other stays open (`protocol_lost`). The code is in `src/device/actor/connect.rs`
 `EntityKind::all()`: a media player, a remote, a voice assistant, the selects (`SelectKind`) and
 the sensors (`SensorKind`).
 
-- `mod.rs`: the entity kinds and ids (`<type>.<key>[.<suffix>]`, the key has 12 characters),
-  `definitions` and `attributes`. The controller calls `definitions` for `available_entities`.
-  `AppleTvActor::emit` calls `attributes` for the entities that the `Dirty` flags touch.
-- `media_player.rs`: definition with features and simple commands, `state`, `attributes`, and
-  `command`, which maps a command to an `Action`.
-- `remote.rs`: definition with buttons and UI page, `state`, and `command`, which gives a
-  `RemoteRun` (actions, repeat, delay). The command names use the media player mapping. Limits:
-  repeat 20 (`MAX_REPEAT`), hold 10 s (`MAX_HOLD_MS`), delay 5 s (`MAX_DELAY_MS`), 200 presses in
-  a sequence (`MAX_PRESSES`).
-- `select.rs`: options, current option, and `command`, which gives a `SelectOp`.
+Each kind module has `entity`, which builds the entity for the library.
+
+- `mod.rs`: the entity kinds and ids (`<type>.<key>[.<suffix>]`, the key has 12 characters), and
+  `change`. `AppleTvActor::emit` calls `change` for the entities that the `Dirty` flags touch. It
+  gives a `Change`: an update of the library, or for the media player a `PlayerChange` for the
+  position pre-filter.
+- `media_player.rs`: entity with features, simple commands and stable media ids, `state`,
+  `change`, and `parse`, which maps a command to an `Action`. `change` leaves out an unknown
+  volume or mute: the library has no `null` for them. While the Apple TV is off, `change` clears
+  the media attributes (`PlayerChange::clear_media`): the Remote gets `null` for them. While it
+  is on, a missing text is sent empty.
+- `remote.rs`: entity with buttons and UI page, `state`, and `parse`, which gives a `RemoteRun`
+  (actions, repeat, delay). The actor sends the whole list of actions `repeat` times (`plan` in
+  `device/actor/run.rs`). The command names use the media player mapping: `named` parses a name
+  with `MediaPlayerCommand::from_name` of the library and maps it with `parse`. The power button
+  sends the `toggle` command of the entity. Limits of the driver: repeat 20 (`MAX_REPEAT`), delay 5
+  s (`MAX_DELAY`), 200 presses in a sequence (`MAX_PRESSES`). The driver lowers a higher repeat or
+  delay to its limit. The hold limit of 10 s is the limit of the library, which lowers a higher
+  hold. A repeat of 4 is used as 1: the Remote sends 4 for a held button (`limit_repeat`).
+- `select.rs`: options, current option, `update`, and `parse`, which gives a `SelectOp`.
   `device/commands.rs` uses `options`, `current` and `resolve` to find the option to set.
-- `sensor.rs`: definition (binary for `IsLive` and `VolumeControl`) and `attributes`. Seven
-  sensors show the current option of a select.
-- `voice.rs`: definition with the audio format, and the state: `ON` with Siri, `OFF` when
-  connected without Siri, else `UNAVAILABLE`.
-- `AppleTvActor::parse` (`device/actor/run.rs`) calls the `command` functions. They check the
-  parameters without device state. `Planner` in `device/commands.rs` turns each `Action` into
-  calls with the device state.
+- `sensor.rs`: entity (binary for `IsLive` and `VolumeControl`) and `update`. Seven sensors show
+  the current option of a select.
+- `voice.rs`: entity with the audio format (`siri_audio`), and the state: `ON` with Siri, `OFF`
+  when connected without Siri, else `UNAVAILABLE`.
+- `command/mod.rs`: `EntityCommand::parse`, which the command handlers call. It calls the `parse`
+  functions above and needs no device state. `Planner` in `device/commands.rs` turns each
+  `Action` into calls with the device state.
 
 ## Entity command
 
 ```mermaid
 sequenceDiagram
     participant R as Remote
-    participant C as Controller
+    participant L as ucr-integration
+    participant H as Command handler
     participant D as AppleTvActor
     participant T as Apple TV (ratv)
 
-    R->>C: entity_command
-    C->>D: Command
-    D->>D: check parameters and the command list, connect if needed
-    D-->>C: Ok or error
-    C-->>R: result
+    R->>L: entity_command
+    L->>L: parse the parameters
+    L->>H: command (lane of the device)
+    H->>H: map to a RemoteRun (parse)
+    H->>D: Command
+    D->>D: check the command list, connect if needed
+    D-->>H: Ok or error
+    H-->>L: Ok or CommandError
+    L-->>R: result
     Note over D,T: The command runs in the background,<br/>after the connect and the command before it.
     D->>T: request
     T-->>D: state change (watch channel or event)
-    D->>C: DeviceEvent::Changes
-    C->>R: entity_change (subscribed Remotes not in standby)
+    D->>L: DeviceEvent::Change per entity (through the link)
+    L->>R: entity_change (subscribed Remotes not in standby)
 ```
 
+- The library parses the parameters strictly. A number as text, a fraction where a whole number
+  is needed, a value out of its range, an empty `sequence` and a `cycle` that is not a bool give
+  `BAD_REQUEST`. A whole number such as `3.0` is accepted. An unknown entity gives `NOT_FOUND`.
+  For the remote and the selects, an unknown command id gives `NOT_IMPLEMENTED` before the
+  handler. For the remote this includes `stop_send`. The media player gets an unknown command id
+  as a simple command.
+- The handler answers `NOT_IMPLEMENTED` for a command that the driver does not have: a media
+  player command or simple command that it does not support, or an unknown button name in
+  `send_cmd` or `send_cmd_sequence`. A name with the prefix `remote.`, a name of a command that
+  needs a parameter and a sequence with too many presses give `BAD_REQUEST`.
+- The library runs the commands of the entities of one device one at a time, in their order (the
+  lane of the device). A handler never waits for the end of a run or for a connect: it returns
+  when the actor has accepted the command.
 - The result tells only that the command was accepted. Errors after the result are only logged.
 - Commands run one after the other. A command that waits longer than 10 s for the connect or for
   the command before it is not sent.
-- A command for an Apple TV that is not connected starts a connect and waits for it. If the
-  command still fails at once because there is no connection, it is answered OK and is not
-  sent. The log says why. A pairing that is not valid, a command that is not supported and a
-  voice command keep their error.
+- A command for an Apple TV that is not connected starts a connect, and its run waits for it in
+  the background. If the command still fails at once because there is no connection, it is
+  answered OK and is not sent. The log says why. A pairing that is not valid and a command that
+  is not supported keep their error.
 - A long remote run is a `send_cmd` or a `send_cmd_sequence` with more than one press or a
-  hold. `stop_send` or a new command for the device ends the long runs that run or
-  wait. The new command then runs. A single command always runs to its end. A voice command
-  does not end a run.
-- `stop_send`, a command with invalid parameters and an unknown voice command are answered at
-  once, before a connect starts. A command that is refused there does not end a run.
+  hold. A new command for the device ends the long runs that run or wait (`stop_runs`). The new
+  command then runs. A single command always runs to its end. A voice session does not end a
+  run.
+- A command that the library or the handler refuses is answered at once, before a connect
+  starts, and does not end a run.
 - Each device has one command lock (`cmd_lock`). A command takes it at once when the device is
   connected, no other command waits and no command runs. Else it waits for the connect and then
-  for the lock, in the order of the commands. A long run holds the lock to its end. A stop ends
-  its wait or its run and frees the lock. A stopped run releases held keys.
+  for the lock, in the order of the commands. A long run holds the lock to its end. A new
+  command ends its wait or its run and frees the lock. A stopped run releases held keys.
 - The calls of a command are planned when it has the lock, so a toggle sees the result of the
   command before it.
 - A command that waits is not sent after a `Disconnect` or a reconnect for a new configuration.
@@ -290,126 +453,134 @@ sequenceDiagram
 - Shuffle and repeat that the app does not list are refused before the result, while MRP is open,
   now playing is known and no other command waits or runs. When nothing plays after Home, there
   is no list: the command is accepted and the error is only logged.
-- Voice commands answer through the controller with `DeviceEvent::Accepted`, so the result comes
-  before the assistant events. One exception: when the device is removed before the answer, the
-  error event of the voice session can come first.
 
 ## Siri voice
 
 ```mermaid
 sequenceDiagram
     participant R as Remote
-    participant C as Controller
+    participant L as ucr-integration
+    participant V as Voice handler
     participant D as AppleTvActor
     participant T as Apple TV (ratv)
 
-    R->>C: entity_command voice_start (session_id)
-    C->>D: Command
-    D-->>C: DeviceEvent::Accepted
-    C-->>R: result
+    R->>L: entity_command voice_start (session_id)
+    L-->>R: result
+    L->>V: session (VoiceSession)
+    V->>D: VoiceStart (token, event channel)
+    D-->>V: answer
     D->>T: start Siri
-    D->>C: DeviceEvent::Assistant: Ready
-    C->>R: assistant_event
-    R->>C: binary VoiceData (R2AudioChunkMsg)
-    C->>D: AudioChunk
+    D->>V: Ready with the audio queue (event channel)
+    V->>L: ready()
+    L->>R: assistant_event Ready
+    R->>L: binary VoiceData
+    L->>V: next_chunk()
+    V->>D: chunk (audio queue)
     D->>T: audio
-    Note over R,D: Audio that comes before the start of Siri waits in a queue.
-    R->>C: binary VoiceEnd (empty chunk)
-    C->>D: AudioChunk
+    R->>L: binary VoiceEnd
+    L->>V: end of the audio
+    V->>D: drops the sender of the audio queue
     D->>T: finish
-    D->>C: DeviceEvent::Assistant: Finished or Error
-    C->>R: assistant_event
+    D->>V: End: Ok or error (event channel)
+    V-->>L: Ok or VoiceError
+    L->>R: assistant_event Finished or Error
 ```
 
-- The WebSocket connection decodes the binary protobuf messages (`handle_binary_message`). The
-  audio must be PCM, 16 bit signed, mono, 16 kHz (`VOICE_SAMPLE_RATE`). A `VoiceBegin` with
-  another format ends that session at once. `VoiceEnd` sends an empty chunk, the end marker.
-- The controller keeps the device of each session in `voice_sessions`, by Remote connection and
-  session id. Each Remote counts its own ids. The entry is made at `voice_start`, before the
-  command goes to the actor, so the audio that follows finds the device. Audio of an unknown
-  session is dropped.
-- The entry ends with the last assistant event (`Finished` or `Error`), when the `voice_start`
-  fails, when the Remote disconnects, and when the device is removed or gets a new actor. In the
-  last case the Remote gets an error event (`DEVICE_STOPPED`).
-- Assistant events go only to the Remote that started the session, and not while it is in
-  standby. Siri shows its answer on the TV. No text or speech goes back to the Remote.
-- The actor has one session (`siri`). A new `voice_start` that is accepted replaces it: a
-  replaced session that has not started Siri does not start it. `voice_start` starts a connect
-  if needed. When no connect runs, it needs a connection with the protocol of the Siri mode
-  (`siri_available`), else it fails at once.
-- The Siri mode is a driver setting (`SiriMode`): `Auto` uses ratv `start_siri`, `Mrp` uses MRP
-  only. The session waits for the connect and the MRP join as described in Device connection.
+- The library answers `voice_start` at once and decodes the binary messages. An error of the
+  actor, for example no connection or a pairing that is not valid, comes as an assistant `Error`
+  event.
+- The audio must be PCM, 16 bit signed, mono, 16 kHz (`siri_audio`, `VOICE_SAMPLE_RATE`). The
+  voice handler ends a session with another format with an audio error (`invalid_audio`).
+- Each session has a token (`VoiceToken`), unique in the driver. The actor knows a session only
+  by its token, and sends its events on the channel of the session (`SiriEvent`).
+- The handler calls `ready()` only after the actor says that Siri listens. The Remote sends audio
+  after `Ready`, and the audio queue of the library holds only 64 chunks. An empty chunk from the
+  Remote is skipped.
+- `Ready` (`SiriEvent::Ready`) holds the sender of the audio queue of the session. The handler
+  puts each chunk in the queue and waits while it is full. Dropping the sender ends the audio.
+  The queue closes when the session ends on the actor, and the end event follows.
+- A drop guard (`SiriGuard`) sends `VoiceAbort` when the handler ends before the end event of the
+  actor: at an abort, at an error, and when the library drops the handler (session timeout, or
+  5 s after an abort). So the actor always ends Siri. The library aborts the sessions of a Remote
+  that disconnects.
+- The library runs one session per voice entity. A new session of the same Remote replaces the
+  running one, which is aborted. Another Remote gets an error while a session runs.
+- Siri shows its answer on the TV. No text or speech goes back to the Remote.
+- The actor has one session (`siri`). A new `VoiceStart` that is accepted replaces it: a replaced
+  session that has not started Siri does not start it. The actor keeps the flags of each session
+  whose future runs (`siri_running`), so a `VoiceAbort` also finds a session that it let go of
+  (replaced or closed connection). An aborted session does not start Siri, or it ends
+  Siri with `finish` before the next audio chunk. Each session sends one end event. `VoiceStart`
+  starts a connect if needed. When no connect runs, it needs a connection with the protocol of the
+  Siri mode (`siri_available`), else it fails at once.
+- The Siri mode is a setting of each device (`SiriMode`): `Auto` uses ratv `start_siri`, `Mrp`
+  uses MRP only. A new mode reaches the actor with `UpdateConfig`. The session waits for the
+  connect and the MRP join as described in Device connection.
 - ratv allows one Siri session. A session waits up to 15 s (`SIRI_WAIT`) for the one before to
-  end (`siri_lock`). Up to 256 chunks (`SIRI_QUEUE`) wait while Siri starts. More are dropped.
-- Siri ends at the end marker, when no audio comes for 10 s (`SIRI_AUDIO_TIMEOUT`), when the
-  Apple TV ends Siri, or when the session is replaced. An end marker before any audio gives the
-  error "no audio from the Remote".
+  end (`siri_lock`). Up to 256 chunks (`SIRI_QUEUE`) wait to be sent to Siri. No chunk is
+  dropped: while the queue is full, the handler waits, and the audio queue of the library fills.
+  When that one is full too, the library ends the session with an error.
+- Siri ends at the end of the audio, when no audio comes for 10 s (`SIRI_AUDIO_TIMEOUT`), when
+  the Apple TV ends Siri, or when the session is replaced or aborted. A replaced session first
+  sends the audio in its queue. A session without audio gives the error "no audio from the
+  Remote".
 - A `Disconnect` or a reconnect for a new configuration during the wait before the start gives
   the error `SIRI_CLOSED`. A pairing error gives `PAIRING_INVALID`.
 
 ## Browse
 
-- `browse_media` works only for the media player entity. The actor answers from its `Snapshot`
+- `browse_media` works only for the media player entity. The library runs each browse on a task
+  of its own, so it has no order with the commands. The actor answers from its `Snapshot`
   (`device/browse.rs`), with no request to the Apple TV.
 - The root `Apple TV` has two folders: `Apps` (the app list) and `Up Next` (the queue of now
   playing). Up Next items without an id are left out. Another `media_id` gives `NotFound`.
-- A page below 1 counts as page 1. The page size is kept in 1 to 100 (`MAX_LIMIT`).
+- The library checks the paging: page 0 or a page size of 0 gives an error, and a page size above
+  100 is used as 100.
 - `search_media` is not supported.
 - `play_media` is a media player command and runs in the command queue. `queue:<id>` plays the
   Up Next item at its index (`Call::PlayQueueItem`). `app:<bundle id>`, or a bundle id without
   the prefix, launches the app (`Call::LaunchApp`). The media player says that these ids are
-  stable (`StableIdSupport`).
+  stable (`with_stable_ids` in `entities/media_player.rs`).
 
 ## State changes
 
 - ratv reports changes through watch channels and events. `AppleTvActor` updates its `Snapshot`
-  and marks what changed with `Dirty` flags. `emit` builds the attributes of the entities that the
-  flags touch and sends them as `DeviceEvent::Changes`.
+  and marks what changed with `Dirty` flags. `emit` builds the changes of the entities that the
+  flags touch (`entities::change`) and sends one `DeviceEvent::Change` per entity, in a row.
 - The actor also reads the lists of apps, accounts and AirPlay devices every 5 minutes, and reads
   the state again at a `Connect` while it is connected.
-- The controller compares the attributes with its cache (`diff`), sends only the changed ones as
-  `entity_change` and stores them in the cache (`apply_changes`). The Remote counts on from the
-  last position and `media_position_updated_at` while playing with a length (`media_duration`
-  above 0), also in standby. The actor sends the position in whole seconds, rounded down. While
-  playing, its time is the time at which the Apple TV was at that second, so values in the same
-  second give the same pair. A new item also makes the actor send the position, also when no
-  position field changed. A position without a time that is sent gets the time of now. The
-  controller leaves out a pair equal to the cache. With the same state and length as the cache
-  (or left out), it also leaves out a position that gives the Remote nothing new
-  (`same_position`):
+- The link sends the changes of each entity to the library (`EntityHandle::update`). The changes
+  of the media player first go through the position pre-filter (`PositionFilter::apply` in
+  `driver/position.rs`).
+- The library keeps the last attributes of each entity and sends only the changed ones as
+  `entity_change`, to the Remotes that subscribed to the entity and are not in standby. For a
+  Remote in standby, it keeps which subscribed entities changed, and sends their state when the
+  Remote wakes (`exit_standby`, `connect`, or a request in standby).
+- The library answers `get_entity_states` at once, with the subscribed entities. After the Remote
+  read the entity states once, a new subscription sends the state of each newly subscribed
+  entity. Lists of entities and entity states are in entity id order.
+- The Remote counts on from the last position and `media_position_updated_at` while playing
+  with a length (`media_duration` above 0), also in standby. The actor sends the position in
+  whole seconds, rounded down. While playing, its time is the time at which the Apple TV was at
+  that second, so values in the same second give the same pair. A new item also makes the actor
+  send the position, also when no position field changed.
+- The pre-filter keeps the last pair that was sent, and the last known state and length. A new state
+  or length always sends the pair, so that the Remote counts on from a current time. With the same
+  state and length (or left out), it leaves out a pair equal to the sent pair, and also a position
+  that gives the Remote nothing new (`same_position`):
   - Playing with a length (the Remote counts on): a pair with the same start (time minus
-    position, up to 1 ms apart) as the cached pair.
+    position, up to 1 ms apart) as the sent pair.
   - Not playing, or playing with a length of 0 or no length (live content): the same position,
     with or without a time. While playing, also a pair with the same start.
-- After its wake-up the Remote does not count on from an old time: it shows the old position. So
-  each send from the cache (the answer of `get_entity_states`, a new subscription, the missed
-  states) counts a playing position with a length on to now in whole seconds, and its time by the
-  same seconds, at most to the length. The cache keeps the pair of the actor. The counted pair has
-  the same start, so the next pair of the actor with that start is not sent. A Remote with
-  nothing missed gets the counted pair in the answer to its `get_entity_states` request, which
-  the Remote sends after each `connect` and `exit_standby`.
-- The answer of `get_entity_states` holds the subscribed entities, or all entities when the Remote
-  has no subscriptions. The entities left out of the answer are marked stale.
-- A Remote in standby gets no `entity_change`. After the Remote read the entity states, an entity
-  with a change that the Remote does not get is marked stale: a change in standby, or a change of
-  an entity that it did not subscribe.
-- The Remote wakes at `exit_standby`, `connect`, or any request while it is in standby or after
-  `disconnect`. Then it gets the current state of each stale subscribed entity once. If the
-  request is `get_entity_states`, its answer holds them. The other stale entities are sent when
-  the Remote subscribes them.
-- Each `entity_change` of a select or sensor has its `state`, if the cache has one: the
-  controller adds it from the cache (`add_cached_state`). The first attributes of an entity get
-  no added `state`. The state tells only whether the device is connected. It changes seldom, so
-  a Remote that lost that event gets the state with the next value.
-- A `get_entity_states` request waits while a device that the Remote uses connects
-  (`Controller::answer_states`). The actor sends `DeviceEvent::Settled` when a connect has ended
-  while a connection is wanted, with or without a connection, after the states of that end. It
-  also sends it when a missing protocol connects later. Then the request is answered, or after
-  2 seconds at the latest (`STATES_WAIT`). While its request waits, the Remote gets no
-  `entity_change` event for a change of a device that it waits for: the answer holds the states.
-  A Remote without subscriptions uses no device: its request does not wait. A later request of
-  the same Remote waits behind a held one, so that the answers keep their order. The limits are
-  listed at `Controller::hold_states`.
-- Lists of entity states (the states that the Remote reads, a new subscription and the missed
-  states) go out in this order: media players, then remotes, then the other entities. In each
-  group: devices in list order, then entity id.
+- A clear of the media (`MediaPlayerUpdate::clear_media`) goes first in the update, so the state
+  of the same change is kept. The pre-filter then forgets the sent pair and the length: the next
+  pair is sent, also with the same start.
+- A pair that the pre-filter sends gets the time of now if it has no time: the start check needs
+  a time, and the library adds a time only when the position or the state changed.
+- The pre-filter gives the pair to the library with `MediaPlayerUpdate::position_at`. The library
+  sends the time in UTC with milliseconds, cut off, such as `2026-12-11T10:00:00.250Z`.
+- The library keeps the pair as it was sent and does not count it on. It sends that pair each time
+  it sends the kept state (the answer of `get_entity_states`, a new subscription, the missed
+  changes). After its wake the Remote can show that old pair as the current position. So the link
+  forgets the sent pair at each wake (`Wanted::woken`) and at each `Connected` (`PositionFilter::forget_pair`): the
+  next pair of the actor then reaches the Remotes.

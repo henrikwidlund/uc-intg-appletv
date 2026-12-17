@@ -27,7 +27,9 @@ pub const NO_ORACLE_MRP: &str = "the second connection has no MRP";
 /// decline: a check skips when the owner declined its content or an earlier variant.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Content {
-    /// Something that plays and has a title.
+    /// Something that plays and has a title. Before the first video check, the owner is asked for
+    /// music with a next item, so that the checks up to `item_position` need no other content.
+    /// After it, the owner is asked for a video.
     Playing,
     /// A video with artwork.
     Video,
@@ -41,7 +43,15 @@ impl Content {
         match self {
             Self::Movie => "a movie with chapters and more than one audio or subtitle language",
             Self::Video => "a video with artwork",
-            Self::Playing => "a video",
+            Self::Playing => "music with more than one song, for example an album in the Music app",
+        }
+    }
+
+    /// End of the request to open the content.
+    pub const fn start(self) -> &'static str {
+        match self {
+            Self::Playing => "and wait until it plays.",
+            Self::Video | Self::Movie => "in the Apple TV app, start it and wait until it plays.",
         }
     }
 
@@ -50,7 +60,7 @@ impl Content {
         match self {
             Self::Movie => "Open such a movie",
             Self::Video => "Open such a video",
-            Self::Playing => "Open a video",
+            Self::Playing => "Start such music",
         }
     }
 }
@@ -61,6 +71,16 @@ pub type Modes = (Option<ShuffleMode>, Option<RepeatMode>);
 pub struct Oracle {
     tv: AppleTv,
     pub apps: Vec<App>,
+    /// For [`reopen_mrp`](Self::reopen_mrp).
+    ep: Endpoints,
+    credentials: Credentials,
+}
+
+/// Options of the second connection.
+fn client_options() -> ClientOptions {
+    let mut options = ClientOptions::default();
+    options.name = NAME.into();
+    options
 }
 
 async fn endpoints(address: IpAddr) -> Result<Endpoints, Fail> {
@@ -133,9 +153,7 @@ impl Oracle {
             .parse()
             .map_err(|_| Fail::new(format!("invalid pairing in {}", file.display())))?;
         let ep = endpoints(address).await?;
-        let mut options = ClientOptions::default();
-        options.name = NAME.into();
-        let tv = AppleTv::connect(&ep, &credentials, &options)
+        let tv = AppleTv::connect(&ep, &credentials, &client_options())
             .await
             .map_err(|e| {
                 if e.is_auth() {
@@ -150,7 +168,29 @@ impl Oracle {
             })?;
         ensure_protocols(&tv)?;
         let apps = tv.apps().await?;
-        Ok(Self { tv, apps })
+        Ok(Self {
+            tv,
+            apps,
+            ep,
+            credentials,
+        })
+    }
+
+    /// Open MRP again after the Apple TV closed it, and Companion if it is closed. The open
+    /// protocols stay. Fails if MRP is still closed after this.
+    pub async fn reopen_mrp(&mut self) -> Result<(), Fail> {
+        let new = self
+            .tv
+            .connect_missing(&self.ep, &self.credentials, &client_options())
+            .await?;
+        if let Some(tv) = new {
+            self.tv = tv;
+        }
+        if self.has_mrp() {
+            Ok(())
+        } else {
+            Err(Fail::new(NO_ORACLE_MRP))
+        }
     }
 
     pub async fn close(&self) {

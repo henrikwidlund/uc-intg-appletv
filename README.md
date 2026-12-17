@@ -65,13 +65,14 @@ One pairing with one PIN covers all features.
   5 minutes. The built-in integration also asks the Apple TV every 10 seconds what plays.
 - Entities keep their state while the Remote sleeps. They do not show as unavailable when it wakes
   up.
-- Backup and restore of the configuration, and _Pair selected device again_ in the setup.
-- _Debug log_ and _Siri protocol_ settings in the setup.
+- _Pair a device again_ in the setup (_Advanced setup_).
+- _Siri protocol_ setting for each Apple TV and a log level choice in the setup (_Advanced setup_).
 
 The built-in integration has some things that this driver does not have:
 
 - It comes with the Remote firmware and is updated with it.
-- The setup is in more languages. The setup of this driver is in English only.
+- The setup is in more languages. In the setup of this driver, the common pages are translated,
+  the Apple TV pages are in English only.
 - A Top Menu command.
 
 The driver id and the entity ids are different, so activities must be set up again after a change
@@ -97,16 +98,23 @@ from one integration to the other.
    `uc-intg-appletv-rs-v1.2.3-aarch64.tar.gz`, from the
    [releases](https://github.com/henrikwidlund/uc-intg-appletv/releases).
 2. Web configurator: Integrations > Add new > Install custom. Choose the file.
-3. Start the setup of _Apple TV (Rust)_. On the _Restore_ page, leave _Restore from backup_ off.
-4. Leave the IP address empty to search the network.
+3. Start the setup of _Apple TV (Rust)_. On the first page, leave _Advanced setup_ off.
+4. The setup searches the network. When it finds nothing, a page says so: check the
+   [requirements](#requirements) and choose _Next_ to search again.
 5. Choose the Apple TV and enter the PIN that the TV shows.
+6. Set the options of the Apple TV. See [Setup options](#setup-options).
 
-Start the setup again to add, delete or configure a device, to pair it again, or to reset the
-configuration. _Reset configuration and reconfigure_ starts a new setup. When an Apple TV is
-paired in it, all other devices are removed.
+Start the setup again to add, remove or configure a device, or to reset the configuration.
+Tick _Advanced setup_ on the first page for more: enter the IP address of the Apple TV, back up,
+restore, pair a device again, or change the log level. _Remove all devices and set up
+again_ starts a new setup. When an Apple TV is paired in it, all other devices are removed.
 
-A first setup replaces the configured devices when it pairs an Apple TV or restores a backup. The
-_Restore_ page says how many devices are configured. A setup that is canceled keeps them.
+When an Apple TV rejects the pairing of the driver, the list of devices in the setup shows it
+with `!` and _Pair again_. Pair it with _Pair a device again_: tick _Advanced setup_ on the first
+page to see it.
+
+A first setup replaces the configured devices when it pairs an Apple TV or restores a backup. A
+setup that is canceled keeps them. The devices are listed in the order in which they were added.
 
 ### Update
 
@@ -119,26 +127,35 @@ simple commands. The Remote keeps the lists that it got when the entity was adde
 
 ## Setup options
 
-For each Apple TV, on the page where you choose it and in _Configure selected device_:
+For each Apple TV, on the page after the PIN and in _Configure a device_:
 
 - _Change volume on all connected devices_ is on by default. The volume slider then changes all
   AirPlay outputs that play with the Apple TV, and the volume shows their average. Turn it off to
   change only the Apple TV.
 
-_Configure selected device_ has two more fields:
+With _Advanced setup_ ticked on the first page, the page also has:
 
-- _Apple TV on the network_ links the configured device to an Apple TV that the search found.
-- _IP address (optional)_: leave it empty to find the Apple TV by search.
-
-For the driver, on the _Restore_ page of a new setup, or when you run the setup again:
-
-- _Debug log_ writes more lines to the log. See [Debug log](#debug-log).
+- _IP address (leave empty to search the network)_: leave it empty to find the Apple TV by
+  search.
 - _Siri protocol_: keep it at _Auto_. Siri then uses Companion, the protocol of the iPhone remote,
   and MRP only when Companion is not connected. _MRP only_ is only for finding errors. See
   [Network and wake-up](#network-and-wake-up) for the protocols.
 
-When you run the setup again, these two settings are saved with each action. Choose
-_Save settings_ to change only the settings.
+Without _Advanced setup_, the Siri protocol keeps its value. An IP address that you entered stays
+while the Apple TV still has it, or while the search does not find the Apple TV. When the Apple TV
+has another address, or when you choose another Apple TV in _Apple TV on the network_, the driver
+uses the address that the search found. A link to another Apple TV always ends the entered address.
+
+_Configure a device_ has one more field:
+
+- _Apple TV on the network_ links the configured device to an Apple TV that the search found.
+  _Not in the list: no change_ keeps the link. It is shown when the Apple TV of the device is
+  not in the list. After a tvOS update, choose the Apple TV in the list.
+  When the search finds no Apple TV that can be linked, the field is not shown.
+
+For the driver, with _Change the log level_ when you run the setup again with _Advanced setup_:
+
+- _Log level_ sets how much the driver writes to the log. See [Debug log](#debug-log).
 
 ## Run on a computer
 
@@ -161,34 +178,61 @@ After the driver starts, add it on the Remote:
 
 The driver reads these environment variables:
 
-| Variable                   | Default             | Description                                                                |
-|----------------------------|---------------------|----------------------------------------------------------------------------|
-| `UC_CONFIG_HOME`           | working directory   | Folder for the configuration and cache files.                              |
-| `UC_INTEGRATION_INTERFACE` | `0.0.0.0`           | Network interface to listen on.                                            |
-| `UC_INTEGRATION_HTTP_PORT` | `9090`              | WebSocket and artwork port.                                                |
-| `UC_DISABLE_MDNS_PUBLISH`  | `false`             | Do not announce the driver with mDNS.                                      |
-| `UC_SETUP_TIMEOUT`         | `3600`              | Setup timeout in seconds. `0` disables it.                                 |
-| `UC_CLIENT_NAME`           | host name           | Name shown on the Apple TV for the pairing. Control characters are removed. |
-| `UC_API_MSG_TRACING`       | off                 | Log WebSocket text messages: `all`, `in` or `out`. Needs debug log level.  |
-| `RUST_LOG`                 | `info`              | Log level, for example `info,uc_intg_appletv=debug`.                       |
+| Variable                   | Default              | Description                                                                 |
+|----------------------------|----------------------|-----------------------------------------------------------------------------|
+| `UC_CONFIG_HOME`           | working directory    | Folder for the configuration and cache files.                               |
+| `UC_DATA_HOME`             | `UC_CONFIG_HOME`     | Folder for the image cache, in its folder `artwork`.                        |
+| `UC_INTEGRATION_INTERFACE` | all IPv4 addresses   | IP address to listen on.                                                    |
+| `UC_INTEGRATION_HTTP_PORT` | `9090`               | WebSocket port. Also the port of the images, see below.                     |
+| `UC_ARTWORK_CACHE_SIZE_MB` | `100`                | Size limit of the image cache in MB. `0`: at most 8 MiB, in memory only.    |
+| `UC_ARTWORK_BASE_URL`      | none                 | Start of the image URLs, see below.                                         |
+| `UC_DISABLE_MDNS_PUBLISH`  | `false`              | `true` or `1`: do not announce the driver with mDNS.                        |
+| `UC_MDNS_LOCAL_HOSTNAME`   | `appletv-rs.local.`  | Host name in the mDNS announcement.                                         |
+| `UC_SETUP_TIMEOUT`         | none                 | Setup timeout in seconds. `0` or not set: no limit.                         |
+| `UC_CLIENT_NAME`           | host name            | Name shown on the Apple TV for the pairing. Control characters are removed. |
+| `UC_API_MSG_TRACING`       | off                  | Log the WebSocket messages at debug level: `all`, `in` or `out`.            |
+| `UC_LOG_LEVEL`             | `info`               | Log level: `trace`, `debug`, `info`, `warn` or `error`.                     |
+| `RUST_LOG`                 | none                 | Log level and levels per target, for example `info,uc_intg_appletv=debug`.  |
 
-Without `UC_CLIENT_NAME` and without a usable host name, the name is `Remote`. A
-`UC_INTEGRATION_HTTP_PORT` value that is not a port number writes a warning to the log at start.
-An empty value gives the default with no warning. A `UC_SETUP_TIMEOUT` value that is not a number
-of seconds, also an empty value, writes a warning when a setup starts. In both cases the default
-value is used.
+An empty variable counts as not set. Without `UC_CLIENT_NAME` and without a usable host name, the
+name is `Remote`.
+
+When `UC_INTEGRATION_INTERFACE`, `UC_INTEGRATION_HTTP_PORT`, `UC_ARTWORK_CACHE_SIZE_MB`,
+`UC_ARTWORK_BASE_URL` or `UC_SETUP_TIMEOUT` has a value that cannot be used, the driver does not
+start and logs an error.
+Except for `UC_ARTWORK_BASE_URL`, a value with spaces cannot be used. `UC_INTEGRATION_INTERFACE`
+must be an IP address, for example `192.168.1.20` or `::`, without brackets. A host name or an
+interface name does not work.
+
+The driver serves the images that the Apple TV sends without a URL on the WebSocket port. JPEG,
+PNG, WebP and GIF images are shown. The image URLs have the address that the Remote is connected
+to. Set `UC_ARTWORK_BASE_URL` when a proxy is between the Remote and the driver, for example
+`https://nas.example:8443/driver`: each image URL then starts with it. An image that cannot be
+kept in the cache is sent in the message, and is not shown when it is too large for that.
+
+The level in `RUST_LOG` is used before `UC_LOG_LEVEL`. A `RUST_LOG` with a part that is not
+valid is ignored with a warning in the log. A log level that was chosen in the setup overrides
+both variables, see [Debug log](#debug-log). mDNS lines below info level are logged only when
+`RUST_LOG` has a level for `mdns_sd`.
+
+The messages of `UC_API_MSG_TRACING` are debug lines with the target `ucr_integration::msg`. They
+are logged when the log level has them: with a debug level from the setup or from `UC_LOG_LEVEL`,
+or with `RUST_LOG=info,ucr_integration::msg=debug`.
 
 `config.json` contains the pairing keys. On Linux and macOS, only the owner can read it.
-The folder also holds `settings.json` (debug log and Siri protocol) and the cache files. Artwork
-is kept in memory only. A `config.json` that cannot be read is moved to `config.json.bad-<time>`.
-A device in `config.json` whose key does not belong to its identifier, or whose key an earlier
-device has, is skipped with an error in the log; the file is not changed.
-A `settings.json` that cannot be read gives the default settings; the next save writes a new file
-over it, if it can.
+The folder also holds `log_level.json` (a log level that was chosen in the setup) and the cache
+files. The images are kept in the folder `artwork` of `UC_DATA_HOME`. The images that were not
+used for the longest time are removed at the size limit. A `config.json` that cannot be read, or
+that has a device that is not valid (for example a key that does not belong to its identifier),
+is moved to `config.json.bad-<time>` with an error in the log. The driver then starts without
+devices. A device whose key an earlier device has is skipped. An unknown _Siri protocol_ value
+of a device, for example from a newer version, loads as _Auto_ with a warning in the log.
+A `log_level.json` that cannot be read is ignored with a warning in the log. A `settings.json`
+from an earlier version is not used and can be deleted.
 
-The driver does not check who connects. Each client that can reach the port can send commands, run
-the setup and read the backup with the pairing keys. Run the driver only on a network that you
-trust.
+The driver does not check who connects. Each client that can reach the WebSocket port can send
+commands, run the setup and read the backup with the pairing keys. Run the driver only on a
+network that you trust.
 
 ### Docker
 
@@ -202,14 +246,14 @@ docker run -d --name uc-intg-appletv --network host \
 ```
 
 - The configuration is in `/data`. Keep `UC_CONFIG_HOME` at `/data`.
-- The port is 9090. Set `UC_INTEGRATION_HTTP_PORT` to change it.
+- The WebSocket port is 9090. Set `UC_INTEGRATION_HTTP_PORT` to change it.
 - The image runs as user `65532`. A named volume works as it is. For a folder on the host, give
   that user write access.
 - `--network host` lets the driver find the Apple TV and announce itself with mDNS. It works on
   Linux only.
-- Without host networking, publish the port with `-p 9090:9090` and add
+- Without host networking, publish the WebSocket port with `-p 9090:9090` and add
   `-e UC_DISABLE_MDNS_PUBLISH=true`. Add the driver to the Remote with the IP address of the
-  computer. Enter the IP address of the Apple TV in the setup.
+  computer. Enter the IP address of the Apple TV in the setup (_Advanced setup_).
 - The image has no shell. To change a setting, use the variables in the table above.
 
 ## Known limits
@@ -229,12 +273,17 @@ docker run -d --name uc-intg-appletv --network host \
 - Fast-forward and rewind depend on the app. In Disney+ they skip forward and back instead.
   HBO Max and Netflix do not support them. Skip works in all three.
 - For remote commands, `repeat` is at most 20, `hold` at most 10 seconds and `delay` at most
-  5 seconds. A higher value is lowered to the limit.
-- A button sequence (`send_cmd_sequence`) can have at most 200 presses: the number of entries in
-  `sequence` times the repeat value that the driver uses. A sequence with more presses is refused.
+  5 seconds. A higher value is lowered to the limit. A `repeat` of 4 runs once: the Remote sends
+  4 for a held button.
+- Command parameters must have the right type and range. For example, a number as text or a
+  volume above 100 gives an error. The remote limits above are lowered, not refused.
+- A button sequence (`send_cmd_sequence`) with a `repeat` value sends the whole sequence that
+  many times: `A B` with a repeat of 2 is `A B A B`. It can have at most 200 presses: the number
+  of entries in `sequence` times the repeat value that the driver uses. A sequence with more
+  presses is refused.
 - A new command for the Apple TV ends a button sequence, a repeat or a hold that still runs. The
-  new command then runs. In a macro or an activity, add a delay after a sequence, so that the
-  next command for the same Apple TV does not end it.
+  new command then runs. `stop_send` is not supported. In a macro or an activity, add a delay
+  after a sequence, so that the next command for the same Apple TV does not end it.
 - The audio output list starts with the Apple TV alone. Then come the groups of the Apple TV with
   1, 2, 3 and 4 other devices. A group size is in the list only if all groups of that size fit in
   64 entries in total; the first size that does not fit ends the list. The current group is
@@ -242,16 +291,19 @@ docker run -d --name uc-intg-appletv --network host \
 
 ## Troubleshooting
 
-- **The Apple TV is not in the setup list**: check that mDNS is not blocked between the Apple TV
-  and the Remote, or enter the IP address of the Apple TV in the setup. Only Apple TV HD and
+- **The Apple TV is not in the setup list**: the search finds Apple TV devices on the same
+  network as the Remote (or the computer that runs the driver), or through an mDNS reflector.
+  Check that mDNS is not blocked between the Apple TV and the Remote, or tick _Advanced setup_ on
+  the first page of the setup and enter the IP address of the Apple TV. Only Apple TV HD and
   Apple TV 4K are shown. See [Requirements](#requirements). When you run the setup again, an Apple
   TV that is already configured is not shown.
 - **The pairing does not work**: in the AirPlay settings of the Apple TV, set _Allow Access_ to
   _Anyone on the Same Network_.
-- **The Apple TV is not found after a tvOS update**: run the setup again, use _Configure selected
-  device_ and choose it in _Apple TV on the network_. The entity ids stay the same.
+- **The Apple TV is not found after a tvOS update**: run the setup again, use
+  _Configure a device_ and choose it in _Apple TV on the network_. The entity ids stay the same.
 - **Siri does nothing**: Siri must be on in Settings > General > Siri on the Apple TV. Keep
-  _Siri protocol_ at _Auto_.
+  _Siri protocol_ of the Apple TV at _Auto_ (_Configure a device_ in the setup, with
+  _Advanced setup_).
 - **Volume does nothing**: the Apple TV must control the TV or receiver with HDMI CEC. See
   [Known limits](#known-limits).
 - **Other errors**: turn on the [debug log](#debug-log) and add the log to a
@@ -259,24 +311,29 @@ docker run -d --name uc-intg-appletv --network host \
 
 ## Debug log
 
-For an error report, turn on the debug log. Either:
+For an error report, turn on the debug log: run the setup again, tick _Advanced setup_ on the
+first page, choose _Change the log level_ and then _Debug for this driver only_.
 
-- Turn on _Debug log_ on the _Restore_ page of a new setup.
-- Or run the setup again, turn on _Debug log_ and choose _Save settings_.
+The driver, ratv and ucr-integration then write more lines to the log. It takes effect at once and
+stays on after a restart. When you are done, choose the _Default_ item the same way. Debug and
+trace levels make the driver slower.
 
-The driver and ratv then write more lines to the log. It takes effect at once and stays on after a
-restart. Turn it off the same way when you are done. `RUST_LOG` overrides this setting.
+The list also has the levels _error_, _warn_, _info_, _debug_ and _trace_ for the whole log, and
+_Trace for this driver only_. A chosen level overrides `UC_LOG_LEVEL` and `RUST_LOG`. Levels that
+`RUST_LOG` sets for other targets stay.
 
 [Log format](#log-format) explains the log lines.
 
 ## Backup and restore
 
-Run the setup again on the Remote and choose _Backup configuration_. The driver shows the data in a
-text field. Copy it and keep it in a safe place.
+Run the setup again on the Remote, tick _Advanced setup_ on the first page, and choose
+_Back up the configuration_. The driver shows the configured devices in a text field. Copy the
+text and keep it in a safe place.
 
-To restore, choose _Restore configuration from backup_ in the setup, or turn on
-_Restore from backup_ on the _Restore_ page of a new setup. Paste the data. It replaces all
-configured devices.
+To restore, tick _Advanced setup_ on the first page and choose _Restore a backup_, in the menu
+or on the next page of a new setup. Paste the text. It replaces all configured devices. An empty
+list removes all devices. The options of each Apple TV are in the backup, the log level is
+not. A backup of an earlier version cannot be restored: make a new backup after the update.
 
 The backup contains the pairing keys of the Apple TV devices. Do not share it. The driver never
 writes the backup data to the log. With `UC_API_MSG_TRACING`, the backup data and the PIN are
@@ -291,10 +348,12 @@ This part explains how the driver works inside. Most users do not need it.
 The driver uses two protocols of the Apple TV. Companion is the protocol of the iPhone remote.
 MRP (Media Remote Protocol) gives most of the playback data.
 
-- With an IP address in the setup, the driver asks that address directly. This also works when the
-  Apple TV is in another network (VLAN) and only mDNS is forwarded between the networks.
+- With an IP address in the setup (_Advanced setup_), the driver asks that address directly. This
+  also works when the Apple TV is in another network (VLAN) and only mDNS is forwarded between
+  the networks.
 - If the Apple TV gets a new IP address, the driver finds it on the network and saves the new
-  address.
+  address. With an entered IP address, the driver uses the found address until it stops or you
+  change the address in the setup, and keeps the entered address in the configuration.
 - After the Remote wakes up, the driver connects to the last address first. While the network of the
   Remote starts, it tries again every 50 ms for up to 3 seconds. A connect step without an answer in
   0.5 seconds is started again once.
@@ -306,41 +365,49 @@ MRP (Media Remote Protocol) gives most of the playback data.
 
 ### Log format
 
-Log line layout: `[<UTC time> <level> <target>] <message> <fields> <spans>`. Lines in the
+The log goes to the standard output. Log line layout:
+`<UTC time> <level> <spans>: <target>: <message> <fields>`, for example
+`2026-11-26T22:04:31.442817Z  INFO device{name="Living Room"}:
+uc_intg_appletv::device::actor::connect: [Living Room] connected in 80 ms (scan)` (one line). A
+line without spans has no `<spans>: ` part. In a terminal, the lines have colors. Lines in the
 [systemd journal](#systemd-journal) have a shorter layout.
 Nested spans are joined with `:`, for example
 `device{name="Living Room"}:session{protocol="apple tv" id=1}:session{protocol="mrp" id=3
 addr=192.168.1.20:49152}` (one line).
 
 - `device{name=...}`: the Apple TV that the driver works with.
-- `setup{ws=...}`: the setup of the Remote connection with this id. The id is the address of the
-  Remote and the number of the connection, for example `192.168.1.30:51234#7`.
+- `setup`: the search and the pairing in the setup.
+- `conn{id=... peer=...}`: a Remote connection. ucr-integration adds it to the lines of the
+  connection task. `id` is the number of the connection, `peer` the address of the Remote. Other
+  lines of ucr-integration about a connection have the field `conn=<id>`.
 - `session{...}`: the ratv connection, pairing or connect. Each session gets its own `id`, so all
   lines of one connection have the same `id`.
 
-`device` and `setup` spans start only at debug level: with the debug log on, or with `RUST_LOG`
-set to `info,uc_intg_appletv=debug,ratv=debug`. `session` spans are on at every level, so ratv
-warnings show their connection. A `RUST_LOG` without a global level that turns on only ratv
-modules, for example `ratv::mrp=debug`, turns them off: add `ratv=info` to it.
+`device` and `setup` spans start only when the driver logs at debug or trace level: with a debug or
+trace level from the setup or from `UC_LOG_LEVEL`, or with `RUST_LOG` set to
+`info,uc_intg_appletv=debug`. `session` spans are on at every level and `conn` spans when info
+lines are on, so warnings show their connection. A `RUST_LOG` that has levels only for some
+targets, for example `ratv::mrp=debug`, keeps the other targets at the default level, so these
+spans stay.
 
-A connection keeps the spans it got when it connected. After the debug log is turned on or off, or
-after the Apple TV is renamed, its lines show the new spans from the next connect.
+A connection keeps the spans it got when it connected. After the log level changes, or after the
+Apple TV is renamed, its lines show the new spans from the next connect.
 
 ### systemd journal
 
-On Linux, the output can go to the systemd journal (`JOURNAL_STREAM` names the stderr of the
-driver). Then each log entry starts with a priority prefix such as `<4>`:
+On Linux, the output can go to the systemd journal. systemd then sets `JOURNAL_STREAM` for the
+driver. When `JOURNAL_STREAM` is set and not empty, each log line starts with a priority prefix
+such as `<4>`:
 
 - The journal gets the level of each entry, and `journalctl -p warning` shows only warnings and
   errors.
 - The log export of the Remote leaves out the debug priority. So info lines get the notice
   priority, and debug and trace lines get the info priority. `journalctl -p info` shows debug
   lines too.
-- The text of the line has no level name: the priority is the level. Layout:
-  `<N>[<UTC time> <target>] <message> <fields> <spans>`.
-- The time in the line is UTC and has no date, for example `22:04:31.442Z`: the journal has the
-  date (`journalctl --utc` shows it in UTC). The time in the line is when the driver wrote the
-  entry. The time of the journal can be some milliseconds later.
+- The text of the line has no time and no level name: the journal has the time of each entry, and
+  the priority is the level. Layout: `<N><spans>: <target>: <message> <fields>`, for example
+  `<5>device{name="Living Room"}: uc_intg_appletv::device::actor::connect: [Living Room] connected
+  in 80 ms (scan)` (one line).
 - Each line break or NUL character in a message, its fields or its spans becomes a space, so that
   a message stays one entry.
 - The output of a panic gets the default priority of the journal.
@@ -352,6 +419,9 @@ Needs Rust 1.100 or later.
 ```shell
 cargo build --release
 ```
+
+The default feature `mdns` announces the driver with mDNS. A build with `--no-default-features`
+does not announce it.
 
 On an arm64 Linux host, set `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=cc` for a plain
 `cargo build`: `.cargo/config.toml` sets the linker of the Remote toolchain for that target.
@@ -374,20 +444,27 @@ yes pushes `main` and the tag. `--dry-run` shows the change to `CHANGELOG.md` an
 It stops when the version is longer than 15 characters (pre-release) or 14 characters (stable), so
 that dev builds after the tag fit in 20 characters.
 
-The version is `UC_VERSION` when it is set, without a leading `v`. The Docker workflow sets it to
-the image version, and the build of the Remote package sets it on each run. Without
-`UC_VERSION`, the version comes from `git describe` (the last version tag), or it is the commit
-hash if there is no tag. A build without git data has the version `<Cargo.toml version>-non-git`.
-
-The Remote accepts a version of at most 20 characters. On runs that are not tag runs, the build of
-the Remote package sets the version to `<tag>g<hash>` after a pre-release tag (for example
-`0.0.4-pre02g515633c`), or to `<tag>-g<hash>` after a stable tag (for example `0.0.4-g515633c`).
+The `driver.json` of an install archive allows a version of at most 20 characters, and all builds
+use this rule. `build.rs` counts bytes: a version tag is ASCII, so each character is one byte. A
+commit after a tag gets `<tag>g<hash>` after a pre-release tag (for example
+`0.0.4-pre02g515633c`), or `<tag>-g<hash>` after a stable tag (for example `0.0.4-g515633c`).
 The hash is cut to fit. The build fails when fewer than 4 hash characters fit.
 A tagged commit gets the tag. When `git describe` finds no version tag, the version is the commit
-hash. The native binaries keep the `git describe` version.
+hash; `build.rs` cuts it to fit.
+
+The version is `UC_VERSION` when it is set, without a leading `v`. The Docker workflow sets it to
+the image version, and the build of the Remote package sets it on each run with the rule above.
+Without `UC_VERSION`, `build.rs` makes the version from `git describe` with the same rule. A build
+gets `+d` at the end when the build inputs (`src`, `resources`, `locales`, `.cargo`, the Cargo
+files and the build scripts) have changes that are not committed, or files that git does not
+track. Files that git ignores do not count. After a tag, the mark takes the room of hash
+characters and is left out when fewer than 4 hash characters would be left. On a tagged commit, it
+is left out when the version would be longer than 20 bytes. A build without git data has the
+version `<Cargo.toml version>-non-git`. A version that is longer than 20 bytes stops the build.
 
 `UC_RELEASE_DATE` (`YYYY-MM-DD`) sets the release date. The release and Docker workflows set it to
-the build date. Without it, the date of `resources/driver.json` is used.
+the build date. Without it, the date of `resources/driver.json` is used. The driver does not start
+with a date in another form.
 
 ### Development
 
@@ -406,7 +483,7 @@ cargo fmt --all --check --manifest-path tools/remote-sim/Cargo.toml
 cargo clippy --locked --all-targets --manifest-path tools/remote-sim/Cargo.toml -- -D warnings
 cargo test --locked --manifest-path tools/remote-sim/Cargo.toml --no-fail-fast
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --document-private-items --manifest-path tools/remote-sim/Cargo.toml
-cargo llvm-cov --locked --all-features --summary-only --ignore-filename-regex '(test_support|test_util|tests)\.rs' --fail-under-lines 75
+cargo llvm-cov --locked --all-features --summary-only --ignore-filename-regex '(test_support|send_checks|tests)\.rs' --fail-under-lines 75
 cargo deny check
 cargo deny --manifest-path tools/remote-sim/Cargo.toml check
 cargo audit
@@ -474,8 +551,17 @@ its line or on the 3 lines above it: a deadline, a limit in paused time, and any
 `timeout`, a read timeout or an `elapsed() >` check outside an `assert`. Such a limit is one that
 the test checks, a time given to the code under test, or a limit of a fake.
 
-The test `waits_use_the_wait_limit` checks the forms that it can find and the labels of the sleeps
-(not whether the class is right). See `src/wait_limit_tests.rs`.
+Tests that talk to the driver as a Remote use `TestDriver` in `src/test_support.rs` and run in real
+time.
+
+- Only `TestDriver::remote` builds a Remote simulator. It gives the simulator `WAIT_LIMIT` for each
+  wait for a message.
+- `expect_silence` of the simulator waits a fixed time. It needs the label
+  `// Time for ... that must not come`, as a sleep of that class.
+
+The test `waits_use_the_wait_limit` checks the forms that it can find, the labels of the sleeps
+(not whether the class is right), and where a Remote simulator is built. See
+`src/wait_limit_tests.rs`.
 
 ### Device tests
 

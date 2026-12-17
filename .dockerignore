@@ -13,6 +13,7 @@ driver.log
 **/config.json*
 **/*.json.tmp
 settings.json
+log_level.json
 cache_*.json
 .manual-test-setup
 .config-backup-*/

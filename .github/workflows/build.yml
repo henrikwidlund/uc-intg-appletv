@@ -108,10 +108,10 @@ jobs:
 
       - name: Set the version
         # Tag runs use the pushed tag. Other runs fetch all tags and use git describe.
-        # The Remote accepts a version of at most 20 characters. A commit after a tag gets
-        # <tag>g<hash> for a pre-release tag and <tag>-g<hash> for a stable tag, with the
-        # hash cut to fit. A tagged commit gets the tag. When git describe finds no version
-        # tag, the version is the commit hash.
+        # The driver.json of an install archive allows at most 20 characters. A commit after a
+        # tag gets <tag>g<hash> for a pre-release tag and <tag>-g<hash> for a stable tag, with
+        # the hash cut to fit. A tagged commit gets the tag. When git describe finds no version
+        # tag, the version is the commit hash. build_version.rs has the same rule after a tag.
         run: |
           if [ -n "$UC_VERSION" ]; then
             VERSION="$UC_VERSION"

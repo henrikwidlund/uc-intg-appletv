@@ -3,26 +3,30 @@
 
 //! Media player entity.
 
-use crate::device::state::{Dirty, Power, Snapshot};
-use crate::entities::{SelectKind, select};
+use crate::config_store::DeviceConfig;
+use crate::device::state::{Dirty, Power, ShownArtwork, Snapshot};
+use crate::entities::{EntityKind, Parsed, SelectKind, entity_name, not_supported, select};
 use crate::errors::ServiceError;
 use crate::logging::RemoteText;
 use ratv::Key;
 use ratv::mrp::{MediaSubType, MediaType, PlaybackState, RepeatMode, ShuffleMode};
-use serde_json::{Map, Value, json};
 use std::borrow::Cow;
-use std::fmt::Write as _;
 use std::str::FromStr;
 use std::time::Duration;
-use uc_api::intg::AvailableIntgEntity;
-use uc_api::{
-    MediaContentType, MediaPlayerAttribute as Attr, MediaPlayerCommand as Cmd,
-    MediaPlayerDeviceClass, MediaPlayerFeature as F, MediaPlayerOptionField, MediaPlayerRepeatMode,
-};
+use uc_api::MediaContentType;
+use ucr_integration::entity as lib;
 
 /// Additional commands that are not covered by the media player features.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, strum::AsRefStr, strum::EnumString, strum::VariantArray,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    strum::AsRefStr,
+    strum::EnumString,
+    strum::IntoStaticStr,
+    strum::VariantArray,
 )]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
 pub enum SimpleCommand {
@@ -50,199 +54,235 @@ pub enum SimpleCommand {
     PreviousChapter,
 }
 
-const FEATURES: &[F] = &[
-    F::OnOff,
-    F::Toggle,
-    F::PlayPause,
-    F::Stop,
-    F::Next,
-    F::Previous,
-    F::FastForward,
-    F::Rewind,
-    F::Seek,
-    F::Repeat,
-    F::Shuffle,
-    F::MediaDuration,
-    F::MediaPosition,
-    F::MediaTitle,
-    F::MediaArtist,
-    F::MediaAlbum,
-    F::MediaImageUrl,
-    F::MediaType,
-    F::Home,
-    F::Menu,
-    F::ContextMenu,
-    F::Guide,
-    F::DPad,
-    F::ChannelSwitcher,
-    F::SelectSource,
-    F::SelectSoundMode,
-    F::AudioTrack,
-    F::Subtitle,
-    F::PlayMedia,
-    F::BrowseMedia,
-];
+/// The features of the media player, the volume features last.
+const FEATURES: &[lib::MediaPlayerFeature] = {
+    use lib::MediaPlayerFeature as T;
+    &[
+        T::OnOff,
+        T::Toggle,
+        T::PlayPause,
+        T::Stop,
+        T::Next,
+        T::Previous,
+        T::FastForward,
+        T::Rewind,
+        T::Seek,
+        T::Repeat,
+        T::Shuffle,
+        T::MediaDuration,
+        T::MediaPosition,
+        T::MediaTitle,
+        T::MediaArtist,
+        T::MediaAlbum,
+        T::MediaImageUrl,
+        T::MediaType,
+        T::Home,
+        T::Menu,
+        T::ContextMenu,
+        T::Guide,
+        T::DPad,
+        T::ChannelSwitcher,
+        T::SelectSource,
+        T::SelectSoundMode,
+        T::AudioTrack,
+        T::Subtitle,
+        T::PlayMedia,
+        T::BrowseMedia,
+        T::Volume,
+        T::VolumeUpDown,
+        T::MuteToggle,
+        T::Mute,
+        T::Unmute,
+    ]
+};
 
-const VOLUME_FEATURES: &[F] = &[
-    F::Volume,
-    F::VolumeUpDown,
-    F::MuteToggle,
-    F::Mute,
-    F::Unmute,
-];
-
-/// Browse and play media ids are always stable: bit 0.
-const STABLE_ID_SUPPORT: u8 = 1;
-
-pub fn definition(mut entity: AvailableIntgEntity) -> AvailableIntgEntity {
+/// The media player entity of a device.
+pub fn entity(cfg: &DeviceConfig) -> lib::Entity<lib::MediaPlayer> {
     use strum::VariantArray;
 
-    entity.device_class = Some(MediaPlayerDeviceClass::TV.as_ref().into());
-    entity.features = Some(
-        FEATURES
-            .iter()
-            .chain(VOLUME_FEATURES)
-            .map(|f| f.as_ref().to_string())
-            .collect(),
-    );
-    let simple: Vec<&str> = SimpleCommand::VARIANTS.iter().map(AsRef::as_ref).collect();
-    let mut options = Map::new();
-    options.insert(
-        MediaPlayerOptionField::SimpleCommands.as_ref().into(),
-        json!(simple),
-    );
-    options.insert(
-        MediaPlayerOptionField::StableIdSupport.as_ref().into(),
-        json!(STABLE_ID_SUPPORT),
-    );
-    entity.options = Some(options);
-    entity
+    let kind = EntityKind::MediaPlayer;
+    lib::MediaPlayer::entity(kind.entity_id(&cfg.key), entity_name(&cfg.name, kind))
+        .with_device_class(lib::MediaPlayerDeviceClass::Tv)
+        .with_features(FEATURES.iter().copied())
+        .with_simple_commands(SimpleCommand::VARIANTS.iter().map(AsRef::as_ref))
+        // Browse and play media ids are always stable. Search is not offered.
+        .with_stable_ids(lib::StableIds::Always, lib::StableIds::Never)
 }
 
 /// Entity state of the media player.
-pub fn state(s: &Snapshot) -> &'static str {
+pub fn state(s: &Snapshot) -> lib::MediaPlayerState {
+    use lib::MediaPlayerState as S;
     if !s.connected {
-        return "UNAVAILABLE";
+        return S::Unavailable;
     }
     if s.power == Power::Off {
-        return "OFF";
+        return S::Off;
     }
     match s.state {
-        Some(PlaybackState::Playing) => "PLAYING",
-        Some(PlaybackState::Paused | PlaybackState::Interrupted) => "PAUSED",
-        Some(PlaybackState::Seeking) => "BUFFERING",
-        _ => "STANDBY",
+        Some(PlaybackState::Playing) => S::Playing,
+        Some(PlaybackState::Paused | PlaybackState::Interrupted) => S::Paused,
+        Some(PlaybackState::Seeking) => S::Buffering,
+        _ => S::Standby,
     }
 }
 
-/// Insert the attributes of the dirty groups.
-pub fn attributes(s: &Snapshot, dirty: Dirty, now: f64, out: &mut Map<String, Value>) {
-    if dirty.any(Dirty::CONNECTION | Dirty::POWER | Dirty::PLAYBACK) {
-        set(out, Attr::State, state(s).into());
-    }
-    // Media attributes are empty while off. They are kept while disconnected.
-    let off = s.power == Power::Off;
+/// A position pair: the position in whole seconds, and the time at which the Apple TV was at
+/// that position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Position {
+    pub seconds: u32,
+    /// In whole microseconds. `None` without a time: the position pre-filter of the link then
+    /// uses the time of now.
+    pub at: Option<jiff::Timestamp>,
+}
 
-    // Unknown values are sent as null, so the Remote does not keep an old value.
-    if dirty.any(Dirty::VOLUME | Dirty::CONNECTION) {
-        set(
-            out,
-            Attr::Volume,
-            s.volume_percent().map_or(Value::Null, Value::from),
-        );
-        set(out, Attr::Muted, s.muted.map_or(Value::Null, Value::from));
+/// Changed attributes of the media player. The position pre-filter of the link adds the state,
+/// the length and the position to [`Self::update`], see `driver::position`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PlayerChange {
+    /// The other attributes. `None` if none of them changed. It must not hold the state, the
+    /// length or the position: the pre-filter would not see them.
+    pub update: Option<lib::MediaPlayerUpdate>,
+    /// Clear the attributes that describe the media with [`lib::MediaPlayerUpdate::clear_media`]:
+    /// the Remote shows no value for them. Media attributes in [`Self::update`] are cleared as
+    /// well. The state, the length and the position of this change are set after the clear.
+    pub clear_media: bool,
+    pub state: Option<lib::MediaPlayerState>,
+    /// Length in whole seconds. 0 for no length.
+    pub duration: Option<u32>,
+    pub position: Option<Position>,
+}
+
+impl PlayerChange {
+    /// Add attributes to [`Self::update`] with `add`.
+    fn set(&mut self, add: impl FnOnce(lib::MediaPlayerUpdate) -> lib::MediaPlayerUpdate) {
+        self.update = Some(add(self.update.take().unwrap_or_default()));
     }
-    if dirty.any(Dirty::METADATA | Dirty::POWER | Dirty::CONNECTION) {
-        metadata_attributes(s, off, out);
+
+    const fn is_empty(&self) -> bool {
+        self.update.is_none()
+            && !self.clear_media
+            && self.state.is_none()
+            && self.duration.is_none()
+            && self.position.is_none()
+    }
+
+    /// The whole change as one update, without the position pre-filter. A position without a
+    /// time is sent without a time.
+    #[cfg(test)]
+    pub fn into_update(self) -> lib::MediaPlayerUpdate {
+        let mut update = self.update.unwrap_or_default();
+        if self.clear_media {
+            update = update.clear_media();
+        }
+        if let Some(state) = self.state {
+            update = update.state(state);
+        }
+        if let Some(duration) = self.duration {
+            update = update.duration(duration);
+        }
+        if let Some(Position { seconds, at }) = self.position {
+            update = match at {
+                Some(at) => with_position(update, seconds, at),
+                None => update.position(seconds),
+            };
+        }
+        update
+    }
+}
+
+/// The attributes of the dirty groups. `None` if none of them changed.
+pub fn change(s: &Snapshot, dirty: Dirty, now: f64) -> Option<PlayerChange> {
+    let mut change = PlayerChange::default();
+    if dirty.any(Dirty::CONNECTION | Dirty::POWER | Dirty::PLAYBACK) {
+        change.state = Some(state(s));
+    }
+    // Media attributes are cleared while off. They are kept while disconnected.
+    let off = s.power == Power::Off;
+    change.clear_media = off && dirty.any(MEDIA_GROUPS);
+
+    // Unknown volume and mute are left out, so the Remote keeps the last value: the library has
+    // no `null` for them.
+    if dirty.any(Dirty::VOLUME | Dirty::CONNECTION) {
+        if let Some(volume) = s.volume_percent() {
+            change.set(|u| u.volume(volume));
+        }
+        if let Some(muted) = s.muted {
+            change.set(|u| u.muted(muted));
+        }
+    }
+    if !off && dirty.any(METADATA_GROUPS) {
+        change.set(|u| metadata(s, u));
     }
     // With PLAYBACK, so a resume sends a new timestamp.
-    if dirty
-        .any(Dirty::POSITION | Dirty::DURATION | Dirty::PLAYBACK | Dirty::POWER | Dirty::CONNECTION)
-    {
-        position_attributes(s, off, now, dirty, out);
+    if !off && dirty.any(POSITION_GROUPS) {
+        let (seconds, at) = position_pair(s, now);
+        // Without a time, the position pre-filter of the link uses the time of now.
+        let at = at.and_then(cocoa_timestamp);
+        change.position = Some(Position { seconds, at });
+        // Not for a position change only: the duration stays the same.
+        if dirty.any(Dirty::DURATION | Dirty::PLAYBACK | Dirty::POWER | Dirty::CONNECTION) {
+            // `as` gives 0 for a negative length and `u32::MAX` for a longer one.
+            change.duration = Some(s.duration.map_or(0, |d| d.round() as u32));
+        }
     }
-    if dirty.any(Dirty::ARTWORK | Dirty::POWER | Dirty::CONNECTION) {
-        let url = if off || s.state.is_none() {
-            None
-        } else {
-            s.artwork_url.as_deref()
-        };
-        set(out, Attr::MediaImageUrl, url.unwrap_or("").into());
+    if !off && dirty.any(ARTWORK_GROUPS) {
+        // A URL of the Apple TV goes out as it is. The library sends the URL of an image in its
+        // artwork store.
+        match s.shown_artwork() {
+            Some(ShownArtwork::Url(url)) => change.set(|u| u.image_url(url)),
+            Some(ShownArtwork::Image(image)) => change.set(|u| u.artwork(image)),
+            None => change.set(|u| u.image_url("")),
+        }
     }
     if dirty.any(Dirty::APPS | Dirty::CONNECTION) {
-        set(out, Attr::SourceList, json!(select::app_names(s)));
+        change.set(|u| u.source_list(select::app_names(s)));
     }
     if dirty.any(Dirty::APPS | Dirty::APP | Dirty::CONNECTION) {
-        set(out, Attr::Source, current_app(s).unwrap_or_default().into());
+        change.set(|u| u.source(current_app(s).unwrap_or_default()));
     }
     if dirty.any(Dirty::OUTPUTS | Dirty::CONNECTION) {
-        set(out, Attr::SoundModeList, json!(select::output_names(s)));
         let current = select::current_output(s).unwrap_or_default();
-        set(out, Attr::SoundMode, current.into());
+        change.set(|u| {
+            u.sound_mode_list(select::output_names(s))
+                .sound_mode(current)
+        });
     }
     if dirty.any(Dirty::SHUFFLE_REPEAT | Dirty::CONNECTION) {
-        shuffle_repeat_attributes(s, out);
+        change.set(|u| shuffle_repeat(s, u));
     }
+    (!change.is_empty()).then_some(change)
 }
 
-fn set(out: &mut Map<String, Value>, a: Attr, v: Value) {
-    out.insert(a.as_ref().into(), v);
-}
+/// The groups of the title, artist, album and media type.
+const METADATA_GROUPS: Dirty = Dirty::METADATA.or(Dirty::POWER).or(Dirty::CONNECTION);
 
-fn metadata_attributes(s: &Snapshot, off: bool, out: &mut Map<String, Value>) {
-    let text =
-        |v: &Option<String>| -> Value { if off { "" } else { v.as_deref().unwrap_or("") }.into() };
-    let title = if off { "" } else { title(s).unwrap_or("") };
-    set(out, Attr::MediaTitle, title.into());
+/// The groups of the position and the length.
+const POSITION_GROUPS: Dirty = Dirty::POSITION
+    .or(Dirty::DURATION)
+    .or(Dirty::PLAYBACK)
+    .or(Dirty::POWER)
+    .or(Dirty::CONNECTION);
+
+/// The groups of the image.
+const ARTWORK_GROUPS: Dirty = Dirty::ARTWORK.or(Dirty::POWER).or(Dirty::CONNECTION);
+
+/// The groups of the attributes that describe the media.
+const MEDIA_GROUPS: Dirty = METADATA_GROUPS.or(POSITION_GROUPS).or(ARTWORK_GROUPS);
+
+/// A missing text is sent empty: the library cannot clear a single text attribute.
+fn metadata(s: &Snapshot, update: lib::MediaPlayerUpdate) -> lib::MediaPlayerUpdate {
     // TV shows have the series name as artist.
     let artist = if s.artist.is_some() {
         &s.artist
     } else {
         &s.series_name
     };
-    set(out, Attr::MediaArtist, text(artist));
-    set(out, Attr::MediaAlbum, text(&s.album));
-    let media_type = if off { None } else { media_type(s) };
-    set(
-        out,
-        Attr::MediaType,
-        media_type
-            .as_ref()
-            .map_or("", MediaContentType::as_str)
-            .into(),
-    );
-}
-
-fn position_attributes(
-    s: &Snapshot,
-    off: bool,
-    now: f64,
-    dirty: Dirty,
-    out: &mut Map<String, Value>,
-) {
-    let (pos, at) = if off {
-        (0, None)
-    } else {
-        position_pair(s, now)
-    };
-    set(out, Attr::MediaPosition, pos.into());
-    // Not for a position change only: the duration stays the same.
-    if dirty.any(Dirty::DURATION | Dirty::PLAYBACK | Dirty::POWER | Dirty::CONNECTION) {
-        let duration = if off { None } else { s.duration };
-        set(
-            out,
-            Attr::MediaDuration,
-            duration.map_or(0, |d| d.round() as u64).into(),
-        );
-    }
-    // Without a time, the controller sets the time of now when it sends the position, see
-    // [`position_timestamp`].
-    let at = at.and_then(cocoa_timestamp).map(position_text);
-    set(
-        out,
-        Attr::MediaPositionUpdatedAt,
-        at.map_or(Value::Null, Value::from),
-    );
+    update
+        .title(title(s).unwrap_or(""))
+        .artist(artist.as_deref().unwrap_or(""))
+        .album(s.album.as_deref().unwrap_or(""))
+        .media_type(media_type(s).as_ref().map_or("", MediaContentType::as_str))
 }
 
 /// Unix time of the MRP epoch (2001-01-01), see [`ratv::mrp::cocoa_time`].
@@ -261,7 +301,7 @@ const COCOA_EPOCH_SECS: f64 = 978_307_200.0;
 /// - Without a timestamp: no time.
 ///
 /// Without a position, the position is 0 with no time.
-fn position_pair(s: &Snapshot, now: f64) -> (u64, Option<f64>) {
+fn position_pair(s: &Snapshot, now: f64) -> (u32, Option<f64>) {
     let Some(pos) = s.position(now) else {
         return (0, None);
     };
@@ -274,38 +314,39 @@ fn position_pair(s: &Snapshot, now: f64) -> (u64, Option<f64>) {
         _ => None,
     };
     let at = at.filter(|at| at.is_finite()).map(|at| at.min(now));
-    // `position` is finite and never below 0.
-    (secs as u64, at)
+    // `position` is finite and never below 0. `as` gives `u32::MAX` for a larger one.
+    (secs as u32, at)
 }
 
-/// The time of `at` (MRP time), or `None` if it is out of range.
+/// The time of `at` (MRP time) in whole microseconds, or `None` if it is out of range.
 fn cocoa_timestamp(at: f64) -> Option<jiff::Timestamp> {
     let since_epoch = jiff::SignedDuration::try_from_secs_f64(at + COCOA_EPOCH_SECS).ok()?;
-    jiff::Timestamp::from_duration(since_epoch).ok()
+    let time = jiff::Timestamp::from_duration(since_epoch).ok()?;
+    jiff::Timestamp::from_microsecond(time.as_microsecond()).ok()
 }
 
-/// Time for `media_position_updated_at`, like `2026-11-04T15:37:27.106292+00:00`.
-pub fn position_text(time: jiff::Timestamp) -> String {
-    let mut text = String::with_capacity(32);
-    // Writing to a `String` does not fail.
-    let _ = write!(text, "{}", time.strftime("%Y-%m-%dT%H:%M:%S%.6f+00:00"));
-    text
+/// `update` with the position `seconds` at the time `at`. A time that the system clock cannot
+/// hold is left out; the library then adds the time of now only if the position or the state
+/// changed. This does not happen on Unix.
+pub fn with_position(
+    update: lib::MediaPlayerUpdate,
+    seconds: u32,
+    at: jiff::Timestamp,
+) -> lib::MediaPlayerUpdate {
+    match std::time::SystemTime::try_from(at) {
+        Ok(at) => update.position_at(seconds, at),
+        Err(_) => update.position(seconds),
+    }
 }
 
-/// [`position_text`] of now.
-pub fn position_timestamp() -> String {
-    position_text(jiff::Timestamp::now())
-}
-
-fn shuffle_repeat_attributes(s: &Snapshot, out: &mut Map<String, Value>) {
+fn shuffle_repeat(s: &Snapshot, update: lib::MediaPlayerUpdate) -> lib::MediaPlayerUpdate {
     let repeat = match s.repeat {
-        Some(RepeatMode::All) => MediaPlayerRepeatMode::All,
-        Some(RepeatMode::One) => MediaPlayerRepeatMode::One,
-        _ => MediaPlayerRepeatMode::Off,
+        Some(RepeatMode::All) => lib::RepeatMode::All,
+        Some(RepeatMode::One) => lib::RepeatMode::One,
+        _ => lib::RepeatMode::Off,
     };
-    set(out, Attr::Repeat, repeat.as_ref().into());
     let shuffle = matches!(s.shuffle, Some(ShuffleMode::Songs | ShuffleMode::Albums));
-    set(out, Attr::Shuffle, shuffle.into());
+    update.repeat(repeat).shuffle(shuffle)
 }
 
 /// Media title. For a TV episode it is the episode title, and the show is the artist.
@@ -451,83 +492,127 @@ impl Action {
     }
 }
 
-/// Map a media player command to an action.
-pub fn command(cmd_id: &str, params: Option<&Map<String, Value>>) -> Result<Action, ServiceError> {
-    if let Ok(simple) = SimpleCommand::from_str(cmd_id) {
+/// Longest command name that is made lowercase. All media player command ids fit.
+const MAX_COMMAND_LEN: usize = 32;
+
+/// Map the name of a media player command without parameters to an action: a simple command,
+/// or a command id of the Integration API in any case. The library parses the command id, then
+/// [`parse`] maps it, so both entities share one mapping. A command that needs a parameter is a
+/// bad request (400) with the text of the library, an unknown name is not supported (501). The
+/// remote entity sends its commands by name.
+pub fn named(name: &str) -> Result<Action, ServiceError> {
+    if let Ok(simple) = SimpleCommand::from_str(name) {
         return Ok(simple_command(simple));
     }
-    let cmd = Cmd::from_str(cmd_id).map_err(|_| {
-        ServiceError::BadRequest(format!("Unknown command: {}", RemoteText(cmd_id)))
-    })?;
+    // Lowercase on the stack: the library matches command ids case sensitive. A longer name is
+    // not a known command.
+    let mut buf = [0u8; MAX_COMMAND_LEN];
+    let cmd_id = buf.get_mut(..name.len()).map_or(name, |lower| {
+        lower.copy_from_slice(name.as_bytes());
+        lower.make_ascii_lowercase();
+        // Only ASCII letters changed, so the bytes are still UTF-8.
+        std::str::from_utf8(lower).unwrap_or(name)
+    });
+    match lib::MediaPlayerCommand::from_name(cmd_id, serde_json::Map::new()) {
+        Ok(cmd) => match parse(cmd) {
+            Ok((_, action)) => Ok(action),
+            Err((_, e)) => Err(e),
+        },
+        // A command without its parameter. The library gives no other error here.
+        Err(lib::CommandError::BadRequest(text)) => Err(ServiceError::BadRequest(text)),
+        Err(e) => Err(ServiceError::BadRequest(e.to_string())),
+    }
+}
+
+/// Map a media player command of the library to its name for the log and its action. The
+/// library has checked the parameters.
+///
+/// The name is the command id, or the name of a simple command. A simple command that this
+/// driver does not have is refused with its text from the Remote as the name. A command without
+/// an action here is not supported (501), as the library answers an unknown command id.
+pub(super) fn parse(cmd: lib::MediaPlayerCommand) -> Parsed<Action> {
+    use lib::MediaPlayerCommand as C;
+    let cmd = match cmd {
+        C::Simple(name) => {
+            return SimpleCommand::from_str(&name).map_or_else(
+                |_| Err(unknown(name)),
+                |simple| Ok((simple.into(), simple_command(simple))),
+            );
+        }
+        cmd => cmd,
+    };
+    let name = match cmd.name() {
+        Cow::Borrowed(id) => id,
+        // Only a simple command has a name that is not a command id.
+        Cow::Owned(name) => return Err(unknown(name)),
+    };
     let action = match cmd {
-        Cmd::On => Action::On,
-        Cmd::Off => Action::Off,
-        Cmd::Toggle => Action::Toggle,
-        Cmd::PlayPause => Action::PlayPause,
-        Cmd::Stop => Action::Stop,
-        Cmd::Previous => Action::Previous,
-        Cmd::Next => Action::Next,
-        Cmd::FastForward => Action::FastForwardBegin,
-        Cmd::Rewind => Action::RewindBegin,
-        Cmd::Seek => {
-            let position = param_f64(params, "media_position")?;
-            if position < 0.0 {
-                return Err(invalid_param("media_position"));
-            }
-            Action::Seek(position)
+        C::On => Some(Action::On),
+        C::Off => Some(Action::Off),
+        C::Toggle => Some(Action::Toggle),
+        C::PlayPause => Some(Action::PlayPause),
+        C::Stop => Some(Action::Stop),
+        C::Previous => Some(Action::Previous),
+        C::Next => Some(Action::Next),
+        C::FastForward => Some(Action::FastForwardBegin),
+        C::Rewind => Some(Action::RewindBegin),
+        C::Seek { position, .. } => Some(Action::Seek(f64::from(position))),
+        C::Volume(volume) => Some(Action::Volume(volume)),
+        C::VolumeUp => Some(Action::VolumeUp),
+        C::VolumeDown => Some(Action::VolumeDown),
+        C::MuteToggle => Some(Action::MuteToggle),
+        C::Mute => Some(Action::Mute(true)),
+        C::Unmute => Some(Action::Mute(false)),
+        C::Repeat(mode) => {
+            let mode = match mode {
+                lib::RepeatMode::Off => Some(RepeatMode::Off),
+                lib::RepeatMode::All => Some(RepeatMode::All),
+                lib::RepeatMode::One => Some(RepeatMode::One),
+                _ => None,
+            };
+            mode.map(Action::Repeat)
         }
-        Cmd::Volume => {
-            let v = param_f64(params, "volume")?;
-            if !(0.0..=100.0).contains(&v) {
-                return Err(invalid_param("volume"));
-            }
-            Action::Volume(v.round() as u8)
-        }
-        Cmd::VolumeUp => Action::VolumeUp,
-        Cmd::VolumeDown => Action::VolumeDown,
-        Cmd::MuteToggle => Action::MuteToggle,
-        Cmd::Mute => Action::Mute(true),
-        Cmd::Unmute => Action::Mute(false),
-        Cmd::Repeat => {
-            let mode = MediaPlayerRepeatMode::from_str(param_str(params, "repeat")?)
-                .map_err(|_| invalid_param("repeat"))?;
-            Action::Repeat(match mode {
-                MediaPlayerRepeatMode::Off => RepeatMode::Off,
-                MediaPlayerRepeatMode::All => RepeatMode::All,
-                MediaPlayerRepeatMode::One => RepeatMode::One,
-            })
-        }
-        Cmd::Shuffle => {
-            let on = param(params, "shuffle")?
-                .as_bool()
-                .ok_or_else(|| invalid_param("shuffle"))?;
-            Action::Shuffle(if on {
+        C::Shuffle(on) => {
+            let mode = if on {
                 ShuffleMode::Songs
             } else {
                 ShuffleMode::Off
-            })
+            };
+            Some(Action::Shuffle(mode))
         }
-        Cmd::ChannelUp => Action::Press(Key::ChannelUp),
-        Cmd::ChannelDown => Action::Press(Key::ChannelDown),
-        Cmd::CursorUp => Action::Press(Key::Up),
-        Cmd::CursorDown => Action::Press(Key::Down),
-        Cmd::CursorLeft => Action::Press(Key::Left),
-        Cmd::CursorRight => Action::Press(Key::Right),
-        Cmd::CursorEnter => Action::Press(Key::Select),
-        Cmd::Home => Action::Press(Key::Home),
+        C::ChannelUp => Some(Action::Press(Key::ChannelUp)),
+        C::ChannelDown => Some(Action::Press(Key::ChannelDown)),
+        C::CursorUp => Some(Action::Press(Key::Up)),
+        C::CursorDown => Some(Action::Press(Key::Down)),
+        C::CursorLeft => Some(Action::Press(Key::Left)),
+        C::CursorRight => Some(Action::Press(Key::Right)),
+        C::CursorEnter => Some(Action::Press(Key::Select)),
+        C::Home => Some(Action::Press(Key::Home)),
         // The Menu key opens Control Center.
-        Cmd::Menu => Action::ControlCenter,
-        Cmd::ContextMenu => Action::ContextMenu,
-        Cmd::Guide => Action::Press(Key::Guide),
-        Cmd::Back => Action::Press(Key::Menu),
-        Cmd::SelectSource => Action::SelectSource(param_str(params, "source")?.into()),
-        Cmd::SelectSoundMode => Action::SelectSoundMode(param_str(params, "mode")?.into()),
-        Cmd::AudioTrack => Action::CycleAudioTrack,
-        Cmd::Subtitle => Action::CycleSubtitle,
-        Cmd::PlayMedia => Action::PlayMedia(param_str(params, "media_id")?.into()),
-        _ => return Err(ServiceError::NotSupported(cmd_id.into())),
+        C::Menu => Some(Action::ControlCenter),
+        C::ContextMenu => Some(Action::ContextMenu),
+        C::Guide => Some(Action::Press(Key::Guide)),
+        C::Back => Some(Action::Press(Key::Menu)),
+        C::SelectSource(source) => Some(Action::SelectSource(source)),
+        C::SelectSoundMode(mode) => Some(Action::SelectSoundMode(mode)),
+        C::AudioTrack => Some(Action::CycleAudioTrack),
+        C::Subtitle => Some(Action::CycleSubtitle),
+        C::PlayMedia { media_id, .. } => Some(Action::PlayMedia(media_id)),
+        // The digits, the color keys, `info`, `record`, `my_recordings`, `live`, `eject`,
+        // `open_close`, `settings`, `clear_playlist`, and a command that this driver does not
+        // know.
+        _ => None,
     };
-    Ok(action)
+    action
+        .map(|action| (name, action))
+        .ok_or_else(|| not_supported(name))
+}
+
+/// The log name and the error of a simple command that this driver does not have (501). `name`
+/// is its text from the Remote.
+fn unknown(name: String) -> (Cow<'static, str>, ServiceError) {
+    let text = format!("Unknown command: {}", RemoteText(&name));
+    (Cow::Owned(name), ServiceError::NotSupported(text))
 }
 
 const fn simple_command(cmd: SimpleCommand) -> Action {
@@ -556,47 +641,19 @@ const fn simple_command(cmd: SimpleCommand) -> Action {
     }
 }
 
-/// Value of a required parameter. The rule for all required command parameters: a parameter that
-/// is absent gives "Missing parameter: {name}". A parameter that is present with a wrong type or
-/// a bad value gives [`invalid_param`]. JSON `null` is present. An optional parameter with a bad
-/// value uses its default.
-pub fn param<'a>(
-    params: Option<&'a Map<String, Value>>,
-    name: &str,
-) -> Result<&'a Value, ServiceError> {
-    params
-        .and_then(|p| p.get(name))
-        .ok_or_else(|| ServiceError::BadRequest(format!("Missing parameter: {name}")))
-}
-
-/// Error "Invalid parameter: {name}", see [`param`].
-pub fn invalid_param(name: &str) -> ServiceError {
-    ServiceError::BadRequest(format!("Invalid parameter: {name}"))
-}
-
-/// Text parameter, see [`param`].
-pub fn param_str<'a>(
-    params: Option<&'a Map<String, Value>>,
-    name: &str,
-) -> Result<&'a str, ServiceError> {
-    param(params, name)?
-        .as_str()
-        .ok_or_else(|| invalid_param(name))
-}
-
-/// Number parameter, see [`param`]. `NaN` and infinite values are rejected.
-fn param_f64(params: Option<&Map<String, Value>>, name: &str) -> Result<f64, ServiceError> {
-    let value = param(params, name)?;
-    value
-        .as_f64()
-        .or_else(|| value.as_str().and_then(|s| s.trim().parse().ok()))
-        .filter(|v: &f64| v.is_finite())
-        .ok_or_else(|| invalid_param(name))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::device::state::Cover;
+    use lib::EntityKind as _;
+    use serde_json::{Map, Value, json};
+    use uc_api::MediaPlayerCommand as Cmd;
+
+    /// The attributes that the library sends for the change of the dirty groups, without the
+    /// position pre-filter. Empty without a change.
+    fn wire(s: &Snapshot, dirty: Dirty, now: f64) -> Map<String, Value> {
+        change(s, dirty, now).map_or_default(|c| lib::MediaPlayer::attributes(c.into_update()))
+    }
 
     /// Position 10.25 s at MRP time 1000, duration 20 s.
     fn at_10(rate: f32) -> Snapshot {
@@ -639,16 +696,16 @@ mod tests {
     }
 
     #[test]
-    fn position_time_is_utc_text() {
+    fn position_time_is_mrp_time() {
         let at = cocoa_timestamp(0.5).expect("time");
-        assert_eq!("2001-01-01T00:00:00.500000+00:00", position_text(at));
+        assert_eq!(Some(at), "2001-01-01T00:00:00.5Z".parse().ok());
         assert_eq!(None, cocoa_timestamp(f64::NAN));
         assert_eq!(None, cocoa_timestamp(1e300));
     }
 
     #[test]
     fn duration_and_live_sensor_only_when_the_duration_changes() {
-        use crate::entities::{EntityKind, SensorKind, attributes};
+        use crate::entities::{EntityKind, SensorKind, change};
         let mut s = Snapshot {
             power: Power::On,
             state: Some(PlaybackState::Playing),
@@ -659,27 +716,22 @@ mod tests {
         np.duration = Some(200.0);
         np.elapsed = Some(10.0);
         s.update_now_playing(&np);
-        let build = |s: &Snapshot, dirty, kind| {
-            let mut out = Map::new();
-            attributes(s, kind, dirty, 0.0, &mut out);
-            out
-        };
         let live = EntityKind::Sensor(SensorKind::IsLive);
 
         np.elapsed = Some(20.0);
         let dirty = s.update_now_playing(&np);
         assert!(!dirty.any(Dirty::DURATION));
-        let mp = build(&s, dirty, EntityKind::MediaPlayer);
+        let mp = wire(&s, dirty, 0.0);
         assert!(mp.contains_key("media_position"));
         assert!(!mp.contains_key("media_duration"));
-        assert!(build(&s, dirty, live).is_empty());
+        assert_eq!(None, change(&s, live, dirty, 0.0));
 
         np.duration = Some(300.0);
         let dirty = s.update_now_playing(&np);
         assert!(dirty.any(Dirty::DURATION) && dirty.any(Dirty::POSITION));
-        let mp = build(&s, dirty, EntityKind::MediaPlayer);
+        let mp = wire(&s, dirty, 0.0);
         assert_eq!(Some(&Value::from(300)), mp.get("media_duration"));
-        assert!(!build(&s, dirty, live).is_empty());
+        assert!(change(&s, live, dirty, 0.0).is_some());
     }
 
     #[test]
@@ -720,85 +772,139 @@ mod tests {
         assert_eq!(Some("Failure's Contagious"), title(&s));
     }
 
-    fn params(v: Value) -> Map<String, Value> {
-        v.as_object().cloned().expect("object")
+    /// The command of the library for `cmd_id` and `params`, as the library parses it.
+    fn library(cmd_id: &str, params: Value) -> Result<lib::MediaPlayerCommand, lib::CommandError> {
+        use lib::EntityKind as _;
+        lib::MediaPlayer::parse_command(cmd_id, params.as_object().cloned().unwrap_or_default())
     }
 
-    #[test]
-    fn map_commands() {
-        assert_eq!(
-            Action::Press(Key::Up),
-            command("cursor_up", None).expect("ok")
-        );
-        assert_eq!(Action::Press(Key::Menu), command("back", None).expect("ok"));
-        assert_eq!(Action::ControlCenter, command("menu", None).expect("ok"));
-        assert_eq!(
-            Action::ContextMenu,
-            command("context_menu", None).expect("ok")
-        );
-        assert_eq!(
-            Action::Hold(Key::PlayPause, Duration::from_secs(1)),
-            command("PLAY_PAUSE_HOLD", None).expect("ok")
-        );
-        assert!(command("TOP_MENU", None).is_err());
-        assert_eq!(
-            Action::FastForwardBegin,
-            command("fast_forward", None).expect("ok")
-        );
-        assert_eq!(
-            Action::Skip(false),
-            command("SKIP_BACKWARD", None).expect("ok")
-        );
+    /// The action of a command that the library takes.
+    fn typed(cmd_id: &str, params: Value) -> Result<Action, ServiceError> {
+        parse(library(cmd_id, params).expect("the library takes the command"))
+            .map(|(_, action)| action)
+            .map_err(|(_, e)| e)
+    }
+
+    /// Parameters for each media player command that takes one.
+    fn all_params() -> Value {
+        json!({
+            "media_position": 61,
+            "volume": 42,
+            "repeat": "ONE",
+            "shuffle": true,
+            "source": "Music",
+            "mode": "Den",
+            "media_id": "id",
+        })
     }
 
     #[test]
     fn map_commands_with_params() {
-        let p = params(json!({ "volume": 42.4 }));
-        assert_eq!(Action::Volume(42), command("volume", Some(&p)).expect("ok"));
-        let p = params(json!({ "volume": "100" }));
         assert_eq!(
-            Action::Volume(100),
-            command("volume", Some(&p)).expect("ok")
+            Ok(Action::Volume(42)),
+            typed("volume", json!({ "volume": 42 }))
         );
-        let p = params(json!({ "media_position": 61 }));
-        assert_eq!(Action::Seek(61.0), command("seek", Some(&p)).expect("ok"));
-        let p = params(json!({ "repeat": "ONE" }));
         assert_eq!(
-            Action::Repeat(RepeatMode::One),
-            command("repeat", Some(&p)).expect("ok")
+            Ok(Action::Seek(61.0)),
+            typed("seek", json!({ "media_position": 61 }))
         );
-        let p = params(json!({ "shuffle": true }));
         assert_eq!(
-            Action::Shuffle(ShuffleMode::Songs),
-            command("shuffle", Some(&p)).expect("ok")
+            Ok(Action::Seek(0.0)),
+            typed("seek", json!({ "media_position": 0 }))
         );
-        let p = params(json!({ "source": "Music" }));
         assert_eq!(
-            Action::SelectSource("Music".into()),
-            command("select_source", Some(&p)).expect("ok")
+            Ok(Action::Repeat(RepeatMode::One)),
+            typed("repeat", json!({ "repeat": "ONE" }))
+        );
+        assert_eq!(
+            Ok(Action::Shuffle(ShuffleMode::Songs)),
+            typed("shuffle", json!({ "shuffle": true }))
+        );
+        assert_eq!(
+            Ok(Action::Shuffle(ShuffleMode::Off)),
+            typed("shuffle", json!({ "shuffle": false }))
+        );
+        assert_eq!(
+            Ok(Action::SelectSource("Music".into())),
+            typed("select_source", json!({ "source": "Music" }))
+        );
+        assert_eq!(
+            Ok(Action::PlayMedia("id".into())),
+            typed("play_media", json!({ "media_id": "id", "media_type": "x" }))
         );
     }
 
     #[test]
     fn invalid_commands() {
-        assert!(matches!(
-            command("foo", None),
-            Err(ServiceError::BadRequest(_))
-        ));
-        assert!(matches!(
-            command("volume", None),
-            Err(ServiceError::BadRequest(_))
-        ));
-        assert!(matches!(
-            command("eject", None),
-            Err(ServiceError::NotSupported(_))
-        ));
+        // The library gives an unknown command id as a simple command.
+        assert_eq!(
+            Err(ServiceError::NotSupported(
+                "Unknown command: \"foo\"".into()
+            )),
+            typed("foo", json!({}))
+        );
+        assert_eq!(
+            Err(ServiceError::NotSupported("eject".into())),
+            typed("eject", json!({}))
+        );
+        // The library gives the digits 0 to 9 only, and names a digit above 9 `digit_9`.
+        assert_eq!(
+            Err(not_supported("digit_9")),
+            parse(lib::MediaPlayerCommand::Digit(10))
+        );
     }
 
+    /// The name of each command of the library is its command id, or the name of the simple
+    /// command. A refused name that is text from the Remote is owned, a command id is not.
     #[test]
-    fn parameter_error_texts() {
-        let bad = |text: &str| Err(ServiceError::BadRequest(text.into()));
-        // An absent parameter is missing, with and without other parameters.
+    fn command_names_are_the_command_ids() {
+        use strum::{VariantArray, VariantNames};
+        for name in Cmd::VARIANTS {
+            let cmd = library(name, all_params()).expect("the library takes the command");
+            match parse(cmd) {
+                Ok((cmd_name, _)) => assert_eq!(*name, cmd_name),
+                Err((cmd_name, _)) => {
+                    assert!(
+                        matches!(cmd_name, Cow::Borrowed(id) if id == *name),
+                        "{name}"
+                    );
+                }
+            }
+        }
+        for simple in SimpleCommand::VARIANTS {
+            let cmd = library(simple.as_ref(), json!({})).expect("a simple command");
+            assert_eq!(simple.as_ref(), parse(cmd).expect("a simple command").0);
+        }
+        let unknown = library("NOT_OURS", json!({})).expect("a simple command");
+        let (name, error) = parse(unknown).expect_err("not a command of this driver");
+        assert!(
+            matches!(&name, Cow::Owned(text) if text == "NOT_OURS"),
+            "{name}"
+        );
+        assert_eq!(
+            ServiceError::NotSupported(r#"Unknown command: "NOT_OURS""#.into()),
+            error
+        );
+    }
+
+    /// A command name maps to the same action as the command of the library. A command that
+    /// needs a parameter is missing it, an unknown name is not supported. A command id may come
+    /// in any case.
+    #[test]
+    fn named_commands() {
+        use strum::{VariantArray, VariantNames};
+        assert_eq!(Ok(Action::Press(Key::Up)), named("cursor_up"));
+        assert_eq!(Ok(Action::Press(Key::Up)), named("CURSOR_UP"));
+        assert_eq!(Ok(Action::Press(Key::Up)), named("Cursor_Up"));
+        assert_eq!(Ok(Action::Press(Key::Menu)), named("back"));
+        assert_eq!(Ok(Action::ControlCenter), named("menu"));
+        assert_eq!(Ok(Action::ContextMenu), named("context_menu"));
+        assert_eq!(
+            Ok(Action::Hold(Key::PlayPause, Duration::from_secs(1))),
+            named("PLAY_PAUSE_HOLD")
+        );
+        assert_eq!(Ok(Action::FastForwardBegin), named("fast_forward"));
+        assert_eq!(Ok(Action::Skip(false)), named("SKIP_BACKWARD"));
         for (cmd, name) in [
             ("seek", "media_position"),
             ("volume", "volume"),
@@ -808,136 +914,369 @@ mod tests {
             ("select_sound_mode", "mode"),
             ("play_media", "media_id"),
         ] {
-            let missing = bad(&format!("Missing parameter: {name}"));
-            assert_eq!(missing, command(cmd, None), "{cmd}");
-            let p = params(json!({ "other": 1 }));
-            assert_eq!(missing, command(cmd, Some(&p)), "{cmd}");
-            // JSON `null` is present, so it is invalid.
-            let p = params(json!({ name: null }));
             assert_eq!(
-                bad(&format!("Invalid parameter: {name}")),
-                command(cmd, Some(&p)),
+                Err(ServiceError::BadRequest(format!(
+                    "missing parameter: {name}"
+                ))),
+                named(cmd),
                 "{cmd}"
             );
         }
-        // A wrong type or a bad value is invalid.
-        for (cmd, name, value) in [
-            ("seek", "media_position", json!(true)),
-            ("seek", "media_position", json!(-1)),
-            ("volume", "volume", json!("loud")),
-            ("volume", "volume", json!(101)),
-            ("repeat", "repeat", json!(1)),
-            ("repeat", "repeat", json!("SOME")),
-            ("shuffle", "shuffle", json!("true")),
-            ("select_source", "source", json!(1)),
-            ("select_sound_mode", "mode", json!(["a"])),
-            ("play_media", "media_id", json!({})),
-        ] {
-            let p = params(json!({ name: value }));
-            assert_eq!(
-                bad(&format!("Invalid parameter: {name}")),
-                command(cmd, Some(&p)),
-                "{cmd} {value}"
-            );
+        // The text has the name in lowercase.
+        assert_eq!(
+            Err(ServiceError::NotSupported(
+                "Unknown command: \"top_menu\"".into()
+            )),
+            named("TOP_MENU")
+        );
+        assert_eq!(
+            Err(ServiceError::NotSupported("eject".into())),
+            named("eject")
+        );
+        // Each command without parameters gives the action of the library command.
+        let names = Cmd::VARIANTS
+            .iter()
+            .copied()
+            .chain(SimpleCommand::VARIANTS.iter().map(AsRef::as_ref));
+        for name in names {
+            let Ok(action) = named(name) else { continue };
+            assert_eq!(Ok(action), typed(name, json!({})), "{name}");
         }
     }
 
     #[test]
-    fn invalid_numbers() {
-        for (cmd, p) in [
-            ("volume", json!({ "volume": 150 })),
-            ("volume", json!({ "volume": -1 })),
-            ("volume", json!({ "volume": "NaN" })),
-            ("volume", json!({ "volume": "inf" })),
-            ("seek", json!({ "media_position": -5 })),
-            ("seek", json!({ "media_position": "NaN" })),
-            ("seek", json!({ "media_position": "-inf" })),
-        ] {
-            assert!(
-                matches!(
-                    command(cmd, Some(&params(p.clone()))),
-                    Err(ServiceError::BadRequest(_))
-                ),
-                "{cmd} {p}"
-            );
-        }
-        let p = params(json!({ "media_position": 0 }));
-        assert_eq!(Action::Seek(0.0), command("seek", Some(&p)).expect("ok"));
-    }
-
-    #[test]
-    fn simple_command_names_are_valid() {
-        use strum::VariantArray;
-        for c in SimpleCommand::VARIANTS {
-            let name = c.as_ref();
-            assert!(name.len() <= 20, "{name}");
-            assert!(
-                name.chars()
-                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'),
-                "{name}"
-            );
-        }
+    fn command_names_fit_the_lowercase_buffer() {
+        use strum::VariantNames;
+        let longest = Cmd::VARIANTS.iter().map(|n| n.len()).max();
+        assert!(longest.is_some_and(|n| n <= MAX_COMMAND_LEN), "{longest:?}");
+        assert!(named(&"A".repeat(MAX_COMMAND_LEN + 1)).is_err());
+        assert!(named("CURSOR_ÜP").is_err());
     }
 
     #[test]
     fn state_mapping() {
+        use lib::MediaPlayerState as S;
         let mut s = Snapshot::default();
-        assert_eq!("UNAVAILABLE", state(&s));
+        assert_eq!(S::Unavailable, state(&s));
         s.connected = true;
-        assert_eq!("STANDBY", state(&s));
+        assert_eq!(S::Standby, state(&s));
         s.state = Some(PlaybackState::Playing);
-        assert_eq!("PLAYING", state(&s));
+        assert_eq!(S::Playing, state(&s));
+        s.state = Some(PlaybackState::Paused);
+        assert_eq!(S::Paused, state(&s));
         s.state = Some(PlaybackState::Interrupted);
-        assert_eq!("PAUSED", state(&s));
+        assert_eq!(S::Paused, state(&s));
         s.state = Some(PlaybackState::Seeking);
-        assert_eq!("BUFFERING", state(&s));
+        assert_eq!(S::Buffering, state(&s));
         s.power = Power::Off;
-        assert_eq!("OFF", state(&s));
+        assert_eq!(S::Off, state(&s));
     }
 
+    /// Unknown volume and mute are left out: the library has no `null` for them.
     #[test]
-    fn position_timestamp_has_microseconds_and_offset() {
-        let ts = position_timestamp();
-        let ts = ts.as_str();
-        // Same shape as `2026-11-04T15:37:27.106292+00:00`.
-        assert_eq!(32, ts.len(), "{ts}");
-        assert!(ts.ends_with("+00:00"), "{ts}");
-        assert_eq!(Some('.'), ts.chars().nth(19), "{ts}");
-        assert!(ts.parse::<jiff::Timestamp>().is_ok(), "{ts}");
-    }
-
-    #[test]
-    fn media_cleared_when_off() {
-        let s = Snapshot {
-            connected: true,
-            power: Power::Off,
-            title: Some("Song".into()),
-            ..Snapshot::default()
-        };
-        let mut attrs = Map::new();
-        attributes(&s, Dirty::ALL, 0.0, &mut attrs);
-        assert_eq!(Some(&json!("")), attrs.get("media_title"));
-        assert_eq!(Some(&json!("OFF")), attrs.get("state"));
-    }
-
-    #[test]
-    fn unknown_volume_is_null() {
+    fn unknown_volume_is_left_out() {
         let mut s = Snapshot {
             connected: true,
             volume_level: Some(0.5),
             muted: Some(true),
             ..Snapshot::default()
         };
-        let mut attrs = Map::new();
-        attributes(&s, Dirty::VOLUME, 0.0, &mut attrs);
-        assert_eq!(Some(&json!(50)), attrs.get("volume"));
-        assert_eq!(Some(&json!(true)), attrs.get("muted"));
+        let expected = PlayerChange {
+            update: Some(lib::MediaPlayerUpdate::new().volume(50).muted(true)),
+            ..PlayerChange::default()
+        };
+        assert_eq!(Some(expected), change(&s, Dirty::VOLUME, 0.0));
+
+        s.muted = None;
+        let expected = PlayerChange {
+            update: Some(lib::MediaPlayerUpdate::new().volume(50)),
+            ..PlayerChange::default()
+        };
+        assert_eq!(Some(expected), change(&s, Dirty::VOLUME, 0.0));
 
         s.volume_level = None;
-        s.muted = None;
-        attrs.clear();
-        attributes(&s, Dirty::VOLUME, 0.0, &mut attrs);
-        assert_eq!(Some(&Value::Null), attrs.get("volume"));
-        assert_eq!(Some(&Value::Null), attrs.get("muted"));
+        assert_eq!(None, change(&s, Dirty::VOLUME, 0.0));
+        let attrs = wire(&s, Dirty::CONNECTION, 0.0);
+        assert_eq!(Some(&json!("STANDBY")), attrs.get("state"));
+        assert!(!attrs.contains_key("volume") && !attrs.contains_key("muted"));
+    }
+
+    /// Each repeat mode and shuffle mode of the device.
+    #[test]
+    fn repeat_and_shuffle_modes() {
+        let cases = [
+            (None, None, "OFF", false),
+            (Some(RepeatMode::Off), Some(ShuffleMode::Off), "OFF", false),
+            (Some(RepeatMode::All), Some(ShuffleMode::Songs), "ALL", true),
+            (
+                Some(RepeatMode::One),
+                Some(ShuffleMode::Albums),
+                "ONE",
+                true,
+            ),
+            (
+                Some(RepeatMode::Unknown),
+                Some(ShuffleMode::Unknown),
+                "OFF",
+                false,
+            ),
+        ];
+        for (repeat, shuffle, wire_repeat, wire_shuffle) in cases {
+            let s = Snapshot {
+                shuffle,
+                repeat,
+                ..Snapshot::default()
+            };
+            let expected = json!({ "repeat": wire_repeat, "shuffle": wire_shuffle });
+            let attrs = wire(&s, Dirty::SHUFFLE_REPEAT, 0.0);
+            assert_eq!(expected, Value::Object(attrs), "{repeat:?} {shuffle:?}");
+        }
+    }
+
+    /// While off, each group that describes the media clears the media, without values for
+    /// them. Other groups do not clear it.
+    #[test]
+    fn off_clears_the_media() {
+        let s = Snapshot {
+            connected: true,
+            power: Power::Off,
+            title: Some("Song".into()),
+            volume_level: Some(0.5),
+            ..at_10(1.0)
+        };
+        for dirty in [
+            Dirty::METADATA,
+            Dirty::POSITION,
+            Dirty::DURATION,
+            Dirty::PLAYBACK,
+            Dirty::ARTWORK,
+            Dirty::POWER,
+            Dirty::CONNECTION,
+        ] {
+            let change = change(&s, dirty, 1000.5).expect("a change");
+            assert!(change.clear_media, "{dirty:?}");
+            assert_eq!(
+                (None, None),
+                (change.duration, change.position),
+                "{dirty:?}"
+            );
+            let attrs = lib::MediaPlayer::attributes(change.update.unwrap_or_default());
+            assert!(!attrs.keys().any(|k| k.starts_with("media_")), "{attrs:?}");
+        }
+        let volume = change(&s, Dirty::VOLUME, 1000.5).expect("a change");
+        assert!(!volume.clear_media);
+        let attrs = wire(&s, Dirty::ALL, 1000.5);
+        assert_eq!(Some(&json!("OFF")), attrs.get("state"));
+        assert_eq!(Some(&json!(50)), attrs.get("volume"));
+        assert_eq!(Some(&Value::Null), attrs.get("media_title"));
+    }
+
+    /// While on, a missing text is sent empty.
+    #[test]
+    fn missing_texts_are_empty_while_on() {
+        let s = Snapshot {
+            connected: true,
+            ..Snapshot::default()
+        };
+        let expected = lib::MediaPlayerUpdate::new()
+            .title("")
+            .artist("")
+            .album("")
+            .media_type("")
+            .image_url("");
+        let change = change(&s, Dirty::METADATA | Dirty::ARTWORK, 0.0).expect("a change");
+        assert!(!change.clear_media);
+        assert_eq!(Some(expected), change.update);
+    }
+
+    /// An image of the artwork store is sent as artwork of the library, a URL of the Apple TV as
+    /// it is.
+    #[tokio::test]
+    async fn image_of_the_artwork_store_or_url() {
+        let image = crate::test_support::artwork("art").await;
+        let mut s = Snapshot {
+            connected: true,
+            power: Power::On,
+            state: Some(PlaybackState::Playing),
+            cover: Cover::of(image.clone(), 0),
+            ..Snapshot::default()
+        };
+        let update = |s: &Snapshot| change(s, Dirty::ARTWORK, 0.0).expect("a change").update;
+        let expected = lib::MediaPlayerUpdate::new().artwork(&image);
+        assert_eq!(Some(expected), update(&s));
+        s.cover = Cover::of("https://cdn.example/1.jpg", 0);
+        let expected = lib::MediaPlayerUpdate::new().image_url("https://cdn.example/1.jpg");
+        assert_eq!(Some(expected), update(&s));
+        // The image of another item, then nothing plays.
+        for (item, state) in [(1, s.state), (0, None)] {
+            s.item_seq = item;
+            s.state = state;
+            let expected = lib::MediaPlayerUpdate::new().image_url("");
+            assert_eq!(Some(expected), update(&s));
+        }
+    }
+
+    /// The position pair and the length in whole seconds. A length or a position out of the
+    /// range of the library is `u32::MAX`.
+    #[test]
+    fn position_and_length() {
+        let s = Snapshot {
+            connected: true,
+            state: Some(PlaybackState::Paused),
+            ..at_10(0.0)
+        };
+        let expected = PlayerChange {
+            state: Some(lib::MediaPlayerState::Paused),
+            duration: Some(20),
+            position: Some(Position {
+                seconds: 10,
+                at: cocoa_timestamp(1000.0),
+            }),
+            ..PlayerChange::default()
+        };
+        assert_eq!(Some(expected), change(&s, Dirty::PLAYBACK, 1050.0));
+        let only_position = change(&s, Dirty::POSITION, 1050.0).expect("a change");
+        assert_eq!(None, only_position.duration);
+        assert!(only_position.position.is_some());
+
+        let long = Snapshot {
+            duration: Some(1e12),
+            connected: true,
+            state: Some(PlaybackState::Paused),
+            ..at_10(0.0)
+        };
+        let duration = change(&long, Dirty::DURATION, 1050.0).and_then(|c| c.duration);
+        assert_eq!(Some(u32::MAX), duration);
+        // A negative or not a number length is 0.
+        for length in [-5.0, f64::NAN] {
+            let bad = Snapshot {
+                duration: Some(length),
+                connected: true,
+                state: Some(PlaybackState::Paused),
+                ..at_10(0.0)
+            };
+            let duration = change(&bad, Dirty::DURATION, 1050.0).and_then(|c| c.duration);
+            assert_eq!(Some(0), duration, "{length}");
+        }
+
+        // A position out of the range of the library is `u32::MAX`.
+        let far = Snapshot {
+            elapsed: Some(1e12),
+            duration: None,
+            ..s
+        };
+        let position = change(&far, Dirty::POSITION, 1050.0).and_then(|c| c.position);
+        assert_eq!(Some(u32::MAX), position.map(|p| p.seconds));
+    }
+
+    /// [`PlayerChange::update`] never holds the state, the length or the position, also when
+    /// all groups are dirty and all of them have a value: the position pre-filter of the link
+    /// reads them from their own fields.
+    #[test]
+    fn update_has_no_state_length_or_position() {
+        let app = crate::device::state::AppInfo {
+            bundle_id: "music".into(),
+            name: "Music".into(),
+        };
+        for (connected, power) in [(true, Power::On), (true, Power::Off), (false, Power::On)] {
+            let s = Snapshot {
+                connected,
+                power,
+                state: Some(PlaybackState::Playing),
+                title: Some("Song".into()),
+                artist: Some("Artist".into()),
+                album: Some("Album".into()),
+                media_type: Some(MediaType::Audio),
+                shuffle: Some(ShuffleMode::Songs),
+                repeat: Some(RepeatMode::All),
+                cover: Cover::of("http://host/artwork", 0),
+                volume_level: Some(0.5),
+                muted: Some(false),
+                apps: vec![app.clone()],
+                app: Some("music".into()),
+                ..at_10(1.0)
+            };
+            let change = change(&s, Dirty::ALL, 1000.5).expect("a change");
+            assert!(change.state.is_some(), "{connected} {power:?}");
+            if power == Power::On {
+                assert_eq!(Some(20), change.duration, "{connected}");
+                assert!(change.position.is_some(), "{connected}");
+            }
+            let attrs = lib::MediaPlayer::attributes(change.update.expect("other attributes"));
+            assert_eq!(Some(&json!(50)), attrs.get("volume"));
+            for name in [
+                "state",
+                "media_duration",
+                "media_position",
+                "media_position_updated_at",
+            ] {
+                assert!(!attrs.contains_key(name), "{name} {connected} {power:?}");
+            }
+        }
+    }
+
+    /// A position change is the most frequent change. It allocates nothing: the update of the
+    /// library is built in the link, and only when the pair is sent.
+    #[test]
+    fn alloc_position_change() {
+        let s = Snapshot {
+            connected: true,
+            state: Some(PlaybackState::Playing),
+            ..at_10(1.0)
+        };
+        let (change, allocs) =
+            crate::util::alloc_count::measure(|| change(&s, Dirty::POSITION, 1000.5));
+        assert!(change.is_some_and(|c| c.position.is_some() && c.update.is_none()));
+        assert_eq!(0, allocs.blocks, "{allocs:?}");
+    }
+
+    // The `#[proptest]` macro writes paths that the lint finds too long.
+    #[allow(unused_qualifications)]
+    mod props {
+        use super::super::*;
+        use proptest::prelude::*;
+        use test_strategy::proptest;
+
+        /// Any position values give the position of the snapshot rounded down to whole seconds,
+        /// or 0 without a time when there is no position. A time comes only from a timestamp
+        /// and is never after now.
+        #[proptest]
+        fn any_position_values_give_a_pair(
+            elapsed: Option<f64>,
+            elapsed_timestamp: Option<f64>,
+            rate: Option<f32>,
+            duration: Option<f64>,
+            #[strategy(0.0..1.0e9)] now: f64,
+        ) {
+            let s = Snapshot {
+                connected: true,
+                power: Power::On,
+                state: Some(PlaybackState::Playing),
+                elapsed,
+                elapsed_timestamp,
+                rate,
+                duration,
+                ..Snapshot::default()
+            };
+            let change = change(&s, Dirty::POSITION | Dirty::DURATION, now).expect("a change");
+            let position = change.position.expect("a position");
+            match s.position(now) {
+                Some(p) if p < f64::from(u32::MAX) => {
+                    let seconds = f64::from(position.seconds);
+                    prop_assert!(seconds <= p && p < seconds + 1.0, "{p} {seconds}");
+                }
+                Some(_) => prop_assert_eq!(u32::MAX, position.seconds),
+                None => {
+                    prop_assert_eq!(0, position.seconds);
+                    prop_assert_eq!(None, position.at);
+                }
+            }
+            if elapsed_timestamp.is_none() {
+                prop_assert_eq!(None, position.at);
+            }
+            if let (Some(at), Some(limit)) = (position.at, cocoa_timestamp(now)) {
+                prop_assert!(at <= limit, "{at} > {limit}");
+            }
+        }
     }
 }

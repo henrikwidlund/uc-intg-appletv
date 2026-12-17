@@ -10,81 +10,31 @@ pub mod discovery;
 pub mod state;
 
 #[cfg(test)]
-pub(crate) use actor::tests::{hold_connect, holds_siri};
+pub(crate) use actor::tests::{TestFn, connecting_actor, local, save_cache_now, waiting_commands};
 pub use actor::{AppleTvActor, DeviceCache};
 
-use crate::config_store::{ConfigStore, DeviceConfig, SiriMode};
-use crate::entities::EntityKind;
+use crate::config_store::{DeviceConfig, FileStore};
+use crate::entities::remote::RemoteRun;
+use crate::entities::{Change, EntityKind};
 use crate::errors::ServiceError;
-use crate::server::ArtworkStore;
-use actix::Message;
 use bytes::Bytes;
-use serde_json::{Map, Value};
-use std::net::IpAddr;
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
-use uc_api::intg::AssistantEvent;
-use uc_api::intg::ws::BrowseMediaResponseMsgData;
-use uc_api::model::Paging;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::sync::{mpsc, oneshot};
+use ucr_integration::artwork::ArtworkStore;
+use ucr_integration::media::{BrowseResult, Paging};
+use ucr_integration::voice::VoiceError;
 
 /// Shared settings of all device actors.
 #[derive(Debug)]
 pub struct DeviceContext {
     /// Name shown on the Apple TV.
     pub client_name: String,
-    /// Address of the HTTP server for the artwork route. `None` if it listens on all interfaces.
-    pub http_address: Option<IpAddr>,
-    /// The HTTP server listens on `::`, so it can also be reached over IPv6.
-    pub http_ipv6: bool,
-    pub http_port: u16,
-    pub store: ConfigStore,
+    /// The settings and cache files.
+    pub store: FileStore,
+    /// The artwork store of the library. It scales, caches and serves the images that have no
+    /// URL. Each device uses its own scope, named by the device key.
     pub artwork: ArtworkStore,
-    /// [`SiriMode`] as `u8`. The setup can change it.
-    pub siri_mode: AtomicU8,
-    /// Local address of the last Remote connection, for artwork URLs. The Remote can reach the
-    /// driver there.
-    pub(crate) remote_ip: Mutex<Option<IpAddr>>,
-}
-
-impl DeviceContext {
-    pub fn siri_mode(&self) -> SiriMode {
-        SiriMode::from_u8(self.siri_mode.load(Ordering::Relaxed))
-    }
-
-    pub fn set_siri_mode(&self, mode: SiriMode) {
-        self.siri_mode.store(mode as u8, Ordering::Relaxed);
-    }
-
-    pub fn remote_ip(&self) -> Option<IpAddr> {
-        *self
-            .remote_ip
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Store the address of a new Remote connection. A loopback address does not replace an
-    /// address that is not loopback: otherwise a program on the same host would break the
-    /// artwork of a Remote on the network. Returns `true` if the stored address changed.
-    pub fn set_remote_ip(&self, ip: IpAddr) -> bool {
-        // An IPv4 address can come as an IPv6 address on a `::` listener.
-        let ip = ip.to_canonical();
-        let mut stored = self
-            .remote_ip
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let replace = replaces_remote_ip(*stored, ip);
-        if replace {
-            *stored = Some(ip);
-        }
-        replace
-    }
-}
-
-/// A new Remote address `new` replaces `old`, unless it is the same, or it is a loopback address
-/// and `old` is an address that is not loopback. Both are canonical (see
-/// [`IpAddr::to_canonical`]).
-fn replaces_remote_ip(old: Option<IpAddr>, new: IpAddr) -> bool {
-    old != Some(new) && (!new.is_loopback() || old.is_none_or(|o| o.is_loopback()))
 }
 
 /// The pairing does not work with the device at this address: the device rejected the
@@ -92,6 +42,9 @@ fn replaces_remote_ip(old: Option<IpAddr>, new: IpAddr) -> bool {
 pub const fn pairing_not_valid(e: &ratv::Error) -> bool {
     e.is_auth() || e.is_other_device()
 }
+
+/// Text of the error for a request to a device actor that has stopped: the device was removed.
+pub const DEVICE_STOPPED: &str = "The Apple TV was removed.";
 
 /// Current time in MRP time, for playback positions.
 pub fn now() -> f64 {
@@ -109,154 +62,231 @@ pub enum DeviceStatus {
     AuthError,
 }
 
-/// Event from a device actor to the controller.
-#[derive(Debug, Message)]
-#[rtype(result = "()")]
+/// Event from a device actor to the link of its device.
+#[derive(Debug)]
 pub enum DeviceEvent {
-    /// Attributes that might have changed, per entity.
-    Changes {
-        key: Arc<str>,
-        changes: Vec<(EntityKind, Map<String, Value>)>,
-    },
-    /// The configuration changed and must be saved.
-    Config {
-        key: Arc<str>,
-        cfg: DeviceConfig,
-        /// Number of [`UpdateConfig`] messages the actor has handled.
-        version: u64,
-    },
+    /// Attributes of one entity that might have changed. The actor sends the changes of one
+    /// state update in a row, without a wait between them, so the link finds them queued
+    /// together.
+    Change(Change),
+    /// The connection status changed. Also sent when the status stays
+    /// [`DeviceStatus::Disconnected`] and `wanted` changes: a disconnect was asked for after the
+    /// connection was lost.
     Status {
-        key: Arc<str>,
         status: DeviceStatus,
-    },
-    /// For the Remote connection `ws_id`, which started the voice session.
-    Assistant {
-        ws_id: Arc<str>,
-        event: AssistantEvent,
-    },
-    /// A command with a [`Reply`] started. Sent before the events of the command.
-    Accepted(Reply),
-    /// A connect has ended while a connection is wanted, with or without a connection, and the
-    /// states of the connection that the actor has at that time are sent. Also sent when a
-    /// missing protocol connects later. The controller answers held `get_entity_states` requests
-    /// then.
-    Settled {
-        key: Arc<str>,
+        /// A connection is wanted: a Remote or a command asked for it, and no disconnect was asked
+        /// for since. With [`DeviceStatus::Disconnected`], `true` means that the connection was
+        /// lost, could not be made, or is made again for a new configuration.
+        wanted: bool,
+        /// The device rejected the credentials: pairing again fixes it. Only with
+        /// [`DeviceStatus::AuthError`]. `false` when another device has the address.
+        rejected: bool,
     },
 }
 
-/// Connect, and stay connected. If connected, read the state again.
-#[derive(Debug, Message)]
-#[rtype(result = "()")]
-pub struct Connect;
-
-/// Disconnect, and stay disconnected until the next `Connect` or command. When connected, waits
-/// up to 2 s for a command that is running.
-#[derive(Debug, Message)]
-#[rtype(result = "()")]
-pub struct Disconnect;
-
-/// The Siri mode in [`DeviceContext`] changed.
-#[derive(Debug, Message)]
-#[rtype(result = "()")]
-pub struct SiriModeChanged;
-
-/// The Remote address in [`DeviceContext`] changed: build the artwork URL again.
-#[derive(Debug, Message)]
-#[rtype(result = "()")]
-pub struct RemoteAddressChanged;
-
-/// Disconnect and stop the actor.
-#[derive(Debug, Message)]
-#[rtype(result = "()")]
-pub struct Stop {
-    /// Delete the cache file when the actor stops, after its last save.
-    pub remove_cache: bool,
+/// The device found new values on the network: the configuration changed and must be saved.
+/// Sent by a device actor to the device manager.
+#[derive(Debug)]
+pub struct ConfigChanged {
+    /// The key of the actor that sent it.
+    pub key: Arc<str>,
+    /// The configuration with the new values.
+    pub cfg: DeviceConfig,
+    /// Number of [`DeviceMsg::UpdateConfig`] messages the actor has handled.
+    pub version: u64,
 }
 
-/// Save the cache file now.
-#[cfg(test)]
-#[derive(Debug, Message)]
-#[rtype(result = "()")]
-pub struct SaveCacheNow;
+/// What a new device actor gets.
+pub struct ActorStart {
+    /// Shared with the device manager, which uses it to tell this actor from an older one.
+    pub key: Arc<str>,
+    pub cfg: DeviceConfig,
+    pub cache: DeviceCache,
+    pub ctx: Arc<DeviceContext>,
+    /// To the link of the device: changes and status.
+    pub events: mpsc::UnboundedSender<DeviceEvent>,
+    /// To the device manager: configurations to save.
+    pub configs: mpsc::UnboundedSender<ConfigChanged>,
+}
 
-/// New configuration of the device.
-#[derive(Debug, Message)]
-#[rtype(result = "()")]
-pub struct UpdateConfig(pub DeviceConfig);
-
-/// Entity command. Answered after the parameters are checked; the command runs later.
-#[derive(Debug, Message)]
-#[rtype(result = "Result<(), ServiceError>")]
+/// Entity command with checked parameters. Answered when it started; most commands run later.
+#[derive(Debug)]
 pub struct Command {
     pub kind: EntityKind,
-    pub cmd_id: String,
-    pub params: Option<Map<String, Value>>,
-    /// The request to answer with [`DeviceEvent::Accepted`] when the command started. Set for
-    /// voice assistant commands: the answer must come before their assistant events. The
-    /// controller can send an error event first when it stops the device.
-    pub reply: Option<Reply>,
+    /// Command name, for the log.
+    pub name: &'static str,
+    /// What the media player, remote or select command does.
+    pub run: RemoteRun,
 }
 
-/// Remote request of a command.
+/// Id of a voice session, made by the driver. Unique in the driver. A Remote can use a session
+/// id again, and the abort of one session and the start of the next one can reach the actor in
+/// any order: the token tells which session an abort is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct VoiceToken(u64);
+
+impl VoiceToken {
+    /// A new token, unique in the driver.
+    fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// Event of a Siri session, from the device actor to the voice handler.
 #[derive(Debug)]
-pub struct Reply {
-    pub ws_id: Arc<str>,
-    pub req_id: u32,
+pub enum SiriEvent {
+    /// Siri listens. The handler sends the PCM audio of the Remote on this queue and waits while
+    /// it is full. Dropping the sender ends the audio. The queue closes when the session ends on
+    /// the actor: the end event follows.
+    Ready(mpsc::Sender<Bytes>),
+    /// The session has ended on the actor, with this result for the Remote.
+    End(Result<(), VoiceError>),
+}
+
+/// Start a Siri session. Answered when the session started; Siri starts later. The session
+/// sends its events on the receiver that [`Self::new`] returns: [`SiriEvent::Ready`] when Siri
+/// listens, if it starts, then one [`SiriEvent::End`]. After an error answer, no event is sent.
+/// Otherwise the actor closes the channel without an end event only when it stops.
+#[derive(Debug)]
+pub struct VoiceStart {
+    token: VoiceToken,
+    /// Session id of the Remote, for the log.
+    session_id: u32,
+    events: mpsc::UnboundedSender<SiriEvent>,
+}
+
+impl VoiceStart {
+    /// A start for the session `session_id` of the Remote, with a new [`VoiceToken`], and the
+    /// receiver of its events.
+    pub fn new(session_id: u32) -> (Self, mpsc::UnboundedReceiver<SiriEvent>) {
+        let (events, rx) = mpsc::unbounded_channel();
+        let token = VoiceToken::next();
+        let start = Self {
+            token,
+            session_id,
+            events,
+        };
+        (start, rx)
+    }
+
+    /// The token for the [`DeviceMsg::VoiceAbort`] message of the session.
+    pub const fn token(&self) -> VoiceToken {
+        self.token
+    }
+
+    /// The sender of the events, as the actor uses it.
+    #[cfg(test)]
+    pub(crate) const fn events(&self) -> &mpsc::UnboundedSender<SiriEvent> {
+        &self.events
+    }
 }
 
 /// Browse the apps and the Up Next queue.
-#[derive(Debug, Message)]
-#[rtype(result = "Result<BrowseMediaResponseMsgData, ServiceError>")]
+#[derive(Debug)]
 pub struct Browse {
     pub media_id: Option<String>,
+    /// Checked by the library: the page is 1 or more, the limit is 1 to 100.
     pub paging: Paging,
 }
 
-/// PCM audio for a Siri session. Empty data ends the session.
-#[derive(Debug, Message)]
-#[rtype(result = "()")]
-pub struct AudioChunk {
-    /// The Remote connection that sends the audio.
-    pub ws_id: Arc<str>,
-    /// Session id of that Remote.
-    pub session_id: u32,
-    pub data: Bytes,
+/// Message to a device actor. The actor handles one message at a time, in the order they came.
+pub enum DeviceMsg {
+    /// Connect, and stay connected. If connected, read the state again.
+    Connect,
+    /// Disconnect, and stay disconnected until the next `Connect` or command. When connected,
+    /// waits up to 2 s for a command that is running.
+    Disconnect,
+    /// Disconnect and stop the actor.
+    Stop {
+        /// Delete the cache file when the actor stops, after its last save.
+        remove_cache: bool,
+    },
+    /// New configuration of the device.
+    UpdateConfig(DeviceConfig),
+    /// With the channel for the answer.
+    Command(Command, oneshot::Sender<Result<(), ServiceError>>),
+    /// With the channel for the answer.
+    Browse(Browse, oneshot::Sender<Result<BrowseResult, ServiceError>>),
+    /// With the channel for the answer.
+    VoiceStart(VoiceStart, oneshot::Sender<Result<(), ServiceError>>),
+    /// End the voice session with this token, at any stage. Siri does not start, or it ends with
+    /// the audio that was sent. The session still sends its end event. A [`SiriEvent::Ready`]
+    /// can still come before it, when Siri was starting.
+    VoiceAbort(VoiceToken),
+    /// Runs the function on the actor.
+    #[cfg(test)]
+    Run(TestFn),
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// A message with an answer, see [`DeviceAddr::send`].
+pub trait Request {
+    type Reply;
 
-    #[test]
-    fn loopback_does_not_replace_a_network_address() {
-        let lan = IpAddr::from([192, 0, 2, 20]);
-        let other = IpAddr::from([192, 0, 2, 21]);
-        let lo = IpAddr::from([127, 0, 0, 1]);
-        let lo6 = IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
-        assert!(replaces_remote_ip(None, lo), "first address");
-        assert!(replaces_remote_ip(Some(lo), lan));
-        assert!(replaces_remote_ip(Some(lan), other));
-        assert!(replaces_remote_ip(Some(lo), lo6));
-        assert!(!replaces_remote_ip(Some(lan), lan), "same address");
-        assert!(!replaces_remote_ip(Some(lan), lo));
-        assert!(!replaces_remote_ip(Some(lan), lo6));
+    /// The message, with the channel for the answer.
+    fn into_msg(self, reply: oneshot::Sender<Self::Reply>) -> DeviceMsg;
+}
+
+impl Request for Command {
+    type Reply = Result<(), ServiceError>;
+
+    fn into_msg(self, reply: oneshot::Sender<Self::Reply>) -> DeviceMsg {
+        DeviceMsg::Command(self, reply)
+    }
+}
+
+impl Request for VoiceStart {
+    type Reply = Result<(), ServiceError>;
+
+    fn into_msg(self, reply: oneshot::Sender<Self::Reply>) -> DeviceMsg {
+        DeviceMsg::VoiceStart(self, reply)
+    }
+}
+
+impl Request for Browse {
+    type Reply = Result<BrowseResult, ServiceError>;
+
+    fn into_msg(self, reply: oneshot::Sender<Self::Reply>) -> DeviceMsg {
+        DeviceMsg::Browse(self, reply)
+    }
+}
+
+/// The device actor has stopped: a message was not handled, or its answer did not come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceStopped;
+
+/// Address of a device actor. Clones send to the same actor. The channel has no limit, so a
+/// message is queued at once.
+#[derive(Clone)]
+pub struct DeviceAddr {
+    tx: mpsc::UnboundedSender<DeviceMsg>,
+}
+
+impl DeviceAddr {
+    pub(crate) const fn new(tx: mpsc::UnboundedSender<DeviceMsg>) -> Self {
+        Self { tx }
     }
 
-    #[test]
-    fn mapped_loopback_does_not_replace_a_network_address() {
-        let mapped = |ip: std::net::Ipv4Addr| IpAddr::V6(ip.to_ipv6_mapped());
-        let lan = std::net::Ipv4Addr::new(192, 0, 2, 20);
-        let canonical = |ip: IpAddr| ip.to_canonical();
-        assert_eq!(IpAddr::V4(lan), canonical(mapped(lan)));
-        let lo = canonical(mapped(std::net::Ipv4Addr::LOCALHOST));
-        assert!(
-            !replaces_remote_ip(Some(IpAddr::V4(lan)), lo),
-            "mapped loopback"
-        );
-        assert!(!replaces_remote_ip(
-            Some(IpAddr::V4(lan)),
-            canonical(mapped(lan))
-        ));
+    /// Queue a message. It is dropped if the actor has stopped.
+    pub fn do_send(&self, msg: impl Into<DeviceMsg>) {
+        let _ = self.tx.send(msg.into());
+    }
+
+    /// Queue a message now and return its answer. The message is queued before the returned
+    /// future runs, so it keeps its place before later messages.
+    pub fn send<M: Request>(
+        &self,
+        msg: M,
+    ) -> impl Future<Output = Result<M::Reply, DeviceStopped>> + use<M> {
+        let (reply, answer) = oneshot::channel();
+        // A stopped actor drops the message, and with it the reply channel.
+        let _ = self.tx.send(msg.into_msg(reply));
+        async move { answer.await.map_err(|_| DeviceStopped) }
+    }
+
+    /// `false` when the actor has stopped.
+    #[cfg(test)]
+    pub(crate) fn connected(&self) -> bool {
+        !self.tx.is_closed()
     }
 }

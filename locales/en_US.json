@@ -1,0 +1,32 @@
+{
+  "setup": {
+    "devices": {
+      "address": {
+        "label": "IP address",
+        "missing": "Enter the IP address of the Apple TV.",
+        "note": "Enter the IP address of the Apple TV, for example when it is on another network.",
+        "title": "IP address of the Apple TV"
+      },
+      "backup": {
+        "config": "Backup",
+        "note": "To back up, copy the text in the field below and keep it safe: it holds the pairing keys."
+      },
+      "choice": {
+        "label": "Apple TV",
+        "title": "Choose your Apple TV"
+      },
+      "error": {
+        "configured_as": "{name} is already set up.",
+        "not_a_backup": "This is not a backup of this integration (line {line}, column {column})."
+      },
+      "menu": {
+        "devices": "Choose an Apple TV",
+        "reset": "Remove all devices and set up again",
+        "title": "What do you want to do?"
+      },
+      "restore": {
+        "note": "Paste the text of a backup of this integration into the field below and continue. It replaces all configured Apple TVs."
+      }
+    }
+  }
+}

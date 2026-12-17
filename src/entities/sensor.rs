@@ -3,22 +3,23 @@
 
 //! Sensor entities.
 
+use crate::config_store::DeviceConfig;
 use crate::device::state::{Dirty, Power, Snapshot};
-use crate::entities::{SelectKind, SensorKind, select};
+use crate::entities::{EntityKind, SelectKind, SensorKind, entity_name, select};
 use ratv::mrp::{AudioFormat, AudioTier, PlaybackState};
-use serde_json::{Map, Value};
 use std::borrow::Cow;
-use uc_api::SensorDeviceClass;
-use uc_api::intg::AvailableIntgEntity;
+use ucr_integration::entity as lib;
 
-pub fn definition(mut entity: AvailableIntgEntity, kind: SensorKind) -> AvailableIntgEntity {
+/// The sensor entity `kind` of a device.
+pub fn entity(cfg: &DeviceConfig, kind: SensorKind) -> lib::Entity<lib::Sensor> {
     let class = if is_binary(kind) {
-        SensorDeviceClass::Binary
+        lib::SensorDeviceClass::Binary
     } else {
-        SensorDeviceClass::Custom
+        lib::SensorDeviceClass::Custom
     };
-    entity.device_class = Some(class.as_ref().into());
-    entity
+    let kind = EntityKind::Sensor(kind);
+    lib::Sensor::entity(kind.entity_id(&cfg.key), entity_name(&cfg.name, kind))
+        .with_device_class(class)
 }
 
 const fn is_binary(kind: SensorKind) -> bool {
@@ -51,61 +52,68 @@ const fn dirty_groups(kind: SensorKind) -> Dirty {
     }
 }
 
-/// Insert the attributes of a sensor if one of its groups is dirty.
-pub fn attributes(
-    s: &Snapshot,
-    kind: SensorKind,
-    dirty: Dirty,
-    now: f64,
-    out: &mut Map<String, Value>,
-) {
-    if dirty.any(Dirty::CONNECTION) {
-        out.insert(
-            "state".into(),
-            if s.connected { "ON" } else { "UNAVAILABLE" }.into(),
-        );
+/// The attributes of a sensor whose groups are dirty. `None` if none of them changed.
+pub fn update(s: &Snapshot, kind: SensorKind, dirty: Dirty, now: f64) -> Option<lib::SensorUpdate> {
+    if !dirty.any(dirty_groups(kind) | Dirty::CONNECTION | Dirty::POWER) {
+        return None;
     }
-    if dirty.any(dirty_groups(kind) | Dirty::CONNECTION | Dirty::POWER) {
-        out.insert("value".into(), value(s, kind, now));
+    let mut update = lib::SensorUpdate::new();
+    if dirty.any(Dirty::CONNECTION) {
+        update = update.state(state(s));
+    }
+    Some(match value(s, kind, now) {
+        Some(value) => update.value(value),
+        None => update.no_value(),
+    })
+}
+
+/// Entity state of a sensor: ON when connected.
+const fn state(s: &Snapshot) -> lib::SensorState {
+    if s.connected {
+        lib::SensorState::On
+    } else {
+        lib::SensorState::Unavailable
     }
 }
 
-fn value(s: &Snapshot, kind: SensorKind, now: f64) -> Value {
+/// The value of a sensor. `None` for no value.
+fn value(s: &Snapshot, kind: SensorKind, now: f64) -> Option<String> {
     // The option name of the select, or the live rate when the app does not list it.
     if kind == SensorKind::PlaybackSpeed {
-        return select::current(s, SelectKind::PlaybackSpeed, now)
-            .map_or_else(
+        return Some(
+            select::current(s, SelectKind::PlaybackSpeed, now).map_or_else(
                 || {
                     s.rate
                         .filter(|r| *r > 0.0)
                         .map_or_else(String::new, select::rate_name)
                 },
                 Cow::into_owned,
-            )
-            .into();
+            ),
+        );
     }
     if let Some(select) = mirror(kind) {
-        return select::current(s, select, now)
-            .unwrap_or_default()
-            .into_owned()
-            .into();
+        return Some(
+            select::current(s, select, now)
+                .unwrap_or_default()
+                .into_owned(),
+        );
     }
     // Values are kept while disconnected, like the media player attributes.
     let off = s.power == Power::Off;
-    match kind {
+    Some(match kind {
         SensorKind::VolumeControl => match s.volume_available {
             Some(true) => "on".into(),
             Some(false) => "off".into(),
-            None => Value::Null,
+            None => return None,
         },
         SensorKind::IsLive => if !off && is_live(s) { "on" } else { "off" }.into(),
-        _ if off => "".into(),
-        SensorKind::Episode => episode(s).unwrap_or_default().into(),
-        SensorKind::Genre => s.genre.clone().unwrap_or_default().into(),
-        SensorKind::ContentRating => s.content_rating.clone().unwrap_or_default().into(),
-        SensorKind::AudioFormat => s.audio_format.as_ref().map_or_default(audio_format).into(),
-        _ => Value::Null,
-    }
+        _ if off => String::new(),
+        SensorKind::Episode => episode(s).unwrap_or_default(),
+        SensorKind::Genre => s.genre.clone().unwrap_or_default(),
+        SensorKind::ContentRating => s.content_rating.clone().unwrap_or_default(),
+        SensorKind::AudioFormat => s.audio_format.as_ref().map_or_default(audio_format),
+        _ => return None,
+    })
 }
 
 /// Live content. Apps often do not set `is_live`: then content that plays without a duration
@@ -201,14 +209,14 @@ mod tests {
             rate: Some(1.0),
             ..Snapshot::default()
         };
-        assert_eq!(Value::from("1x"), value(&s, SensorKind::PlaybackSpeed, 0.0));
+        assert_eq!(Some("1x".into()), value(&s, SensorKind::PlaybackSpeed, 0.0));
         // Same name as the select option for a rate close to it.
         let s = Snapshot {
             rate: Some(1.006),
             supported_rates: vec![1.0, 2.0],
             ..Snapshot::default()
         };
-        assert_eq!(Value::from("1x"), value(&s, SensorKind::PlaybackSpeed, 0.0));
+        assert_eq!(Some("1x".into()), value(&s, SensorKind::PlaybackSpeed, 0.0));
     }
 
     #[test]
@@ -250,19 +258,40 @@ mod tests {
         assert_eq!(Some("Show".into()), episode(&s));
     }
 
+    /// The state comes with a connection change, always with the value.
+    #[test]
+    fn state_follows_the_connection() {
+        let mut s = Snapshot::default();
+        let kind = SensorKind::Genre;
+        assert_eq!(None, update(&s, kind, Dirty::NONE, 0.0));
+        assert_eq!(None, update(&s, kind, Dirty::VOLUME, 0.0));
+        let expected = lib::SensorUpdate::new()
+            .state(lib::SensorState::Unavailable)
+            .value("");
+        assert_eq!(Some(expected), update(&s, kind, Dirty::CONNECTION, 0.0));
+        s.connected = true;
+        s.genre = Some("Jazz".into());
+        let expected = lib::SensorUpdate::new()
+            .state(lib::SensorState::On)
+            .value("Jazz");
+        assert_eq!(Some(expected), update(&s, kind, Dirty::CONNECTION, 0.0));
+        let expected = lib::SensorUpdate::new().value("Jazz");
+        assert_eq!(Some(expected), update(&s, kind, Dirty::POWER, 0.0));
+    }
+
     #[test]
     fn binary_sensor_values() {
         let mut s = Snapshot {
             connected: true,
             ..Snapshot::default()
         };
-        assert_eq!(Value::Null, value(&s, SensorKind::VolumeControl, 0.0));
+        assert_eq!(None, value(&s, SensorKind::VolumeControl, 0.0));
         s.volume_available = Some(false);
         assert_eq!(
-            Value::from("off"),
+            Some("off".into()),
             value(&s, SensorKind::VolumeControl, 0.0)
         );
         s.is_live = Some(true);
-        assert_eq!(Value::from("on"), value(&s, SensorKind::IsLive, 0.0));
+        assert_eq!(Some("on".into()), value(&s, SensorKind::IsLive, 0.0));
     }
 }
