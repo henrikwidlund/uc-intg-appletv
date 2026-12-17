@@ -5,13 +5,11 @@
 
 use super::ctx::tests::ready_rx;
 use super::*;
-use crate::artwork::ArtworkStore;
 use crate::config_store::{FileStore, SiriMode};
 use crate::device::{Command, Request, SiriEvent};
-use crate::test_support::{WAIT_LIMIT, until, until_async_within};
+use crate::test_support::{WAIT_LIMIT, artwork_store, until, until_async_within};
 use ratv::mrp::PlaybackState;
 use serde_json::Value;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use tokio::sync::oneshot;
@@ -76,7 +74,7 @@ fn cache_with_a_missing_list_loads() {
 async fn alloc_position_emit() {
     local(async {
         let (tx, mut events) = mpsc::unbounded_channel();
-        let actor = idle_actor_with("alloc-emit", None, tx);
+        let actor = idle_actor_with("alloc-emit", tx);
         let allocs = actor
             .send(Run(move |act: &mut AppleTvActor| {
                 act.s.power = Power::On;
@@ -135,7 +133,7 @@ fn take_seen(events: &mut mpsc::UnboundedReceiver<DeviceEvent>) -> Vec<Seen> {
 /// the entities show a connection from before.
 async fn events_of_a_connect_end(name: &str, want: bool, connected: bool, end: Step) -> Vec<Seen> {
     let (tx, mut events) = mpsc::unbounded_channel();
-    let actor = idle_actor_with(name, None, tx);
+    let actor = idle_actor_with(name, tx);
     let connecting = Run(move |act: &mut AppleTvActor| {
         act.want = want;
         act.s.connected = connected;
@@ -156,7 +154,7 @@ async fn status_tells_whether_the_connection_is_wanted() {
     local(async {
         use DeviceStatus::{Connected, Disconnected};
         let (tx, mut events) = mpsc::unbounded_channel();
-        let actor = idle_actor_with("status-wanted", None, tx);
+        let actor = idle_actor_with("status-wanted", tx);
         let connected = Run(|act: &mut AppleTvActor| {
             act.want = true;
             act.set_status(Connected);
@@ -265,14 +263,14 @@ impl SiriEvents {
 }
 
 /// An actor that is not connected. It does not connect until it gets `Connect`.
-pub(super) fn idle_actor(name: &str, artwork_address: Option<IpAddr>) -> DeviceAddr {
-    idle_actor_with(name, artwork_address, no_link())
+pub(super) fn idle_actor(name: &str) -> DeviceAddr {
+    idle_actor_with(name, no_link())
 }
 
 /// An [`idle_actor`] that shows a connect, without a connect that runs: a command waits for it,
 /// up to [`CONNECT_WAIT`](super::CONNECT_WAIT).
 pub(crate) async fn connecting_actor(name: &str) -> DeviceAddr {
-    let actor = idle_actor(name, None);
+    let actor = idle_actor(name);
     let connecting = Run(|act: &mut AppleTvActor| {
         act.want = true;
         act.set_status(DeviceStatus::Connecting);
@@ -288,32 +286,20 @@ pub(crate) async fn waiting_commands(actor: &DeviceAddr) -> usize {
 }
 
 /// [`idle_actor`] that sends its events to `link`. Configurations to save are dropped.
-pub(super) fn idle_actor_with(
-    name: &str,
-    artwork_address: Option<IpAddr>,
-    link: mpsc::UnboundedSender<DeviceEvent>,
-) -> DeviceAddr {
-    new_actor(name, artwork_address, link).start()
+pub(super) fn idle_actor_with(name: &str, link: mpsc::UnboundedSender<DeviceEvent>) -> DeviceAddr {
+    new_actor(name, link).start()
 }
 
 /// An actor that is not started.
-fn new_actor(
-    name: &str,
-    artwork_address: Option<IpAddr>,
-    link: mpsc::UnboundedSender<DeviceEvent>,
-) -> AppleTvActor {
+fn new_actor(name: &str, link: mpsc::UnboundedSender<DeviceEvent>) -> AppleTvActor {
     let dir = std::env::temp_dir().join(format!(
         "uc-intg-appletv-actor-{name}-{}",
         std::process::id()
     ));
     let ctx = Arc::new(DeviceContext {
         client_name: "test".into(),
-        artwork_listen: SocketAddr::new(
-            artwork_address.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
-            0,
-        ),
         store: FileStore::new(&dir),
-        artwork: ArtworkStore::new(dir.join("artwork")),
+        artwork: artwork_store(),
     });
     let cfg = crate::config_store::tests::device();
     AppleTvActor::new(ActorStart {
@@ -466,7 +452,7 @@ pub(super) async fn step(actor: &DeviceAddr, step: Step) -> bool {
 #[tokio::test]
 async fn streams_stop_on_replace_close_and_cancel() {
     local(async {
-        let actor = idle_actor("streams", None);
+        let actor = idle_actor("streams");
         let old = task(&actor, Slot::NowPlaying).await;
         let new = task(&actor, Slot::NowPlaying).await;
         let _ = step(&actor, Step::Nothing).await;
@@ -558,7 +544,7 @@ fn log_msg(
 #[tokio::test]
 async fn loop_runs_a_queued_message_before_a_ready_callback() {
     local(async {
-        let actor = idle_actor("loop-order", None);
+        let actor = idle_actor("loop-order");
         let order = Order::default();
         let (done, ran) = oneshot::channel();
         let (ready, wait) = oneshot::channel::<()>();
@@ -586,7 +572,7 @@ async fn loop_runs_a_queued_message_before_a_ready_callback() {
 #[tokio::test]
 async fn loop_polls_all_entries_before_a_new_message() {
     local(async {
-        let actor = idle_actor("loop-pass", None);
+        let actor = idle_actor("loop-pass");
         let order = Order::default();
         let (log, own) = (Arc::clone(&order), actor.clone());
         let message = log_msg(&order, "message");
@@ -613,7 +599,7 @@ async fn loop_polls_all_entries_before_a_new_message() {
 #[tokio::test]
 async fn loop_polls_a_new_entry_after_the_mailbox() {
     local(async {
-        let actor = idle_actor("loop-new", None);
+        let actor = idle_actor("loop-new");
         let order = Order::default();
         let (log, own) = (Arc::clone(&order), actor.clone());
         let message = log_msg(&order, "message");
@@ -644,7 +630,7 @@ async fn loop_polls_a_new_entry_after_the_mailbox() {
 #[tokio::test]
 async fn loop_yields_after_a_pass_without_start_or_cancel() {
     local(async {
-        let actor = idle_actor("loop-yield", None);
+        let actor = idle_actor("loop-yield");
         let order = Order::default();
         let (wake_task, task_woken) = oneshot::channel::<()>();
         let log = Arc::clone(&order);
@@ -682,7 +668,7 @@ async fn loop_runs_nothing_after_stop() {
     local(async {
         // `Stop` as a message, with a polled entry that gets ready in the same task poll, and a
         // message after it.
-        let actor = idle_actor("loop-stop-msg", None);
+        let actor = idle_actor("loop-stop-msg");
         let order = Order::default();
         let log = Arc::clone(&order);
         let (ready, wait) = oneshot::channel::<()>();
@@ -705,7 +691,7 @@ async fn loop_runs_nothing_after_stop() {
         assert!(order.lock().expect("lock").is_empty());
 
         // `stop` in a callback, with a second ready callback.
-        let actor = idle_actor("loop-stop-callback", None);
+        let actor = idle_actor("loop-stop-callback");
         let log = Arc::clone(&order);
         actor.do_send(RunCtx(move |_: &mut AppleTvActor, ctx: &mut Ctx<_>| {
             ctx.spawn(ready_rx(), |_, _, ctx| ctx.stop());
@@ -723,7 +709,7 @@ async fn loop_runs_nothing_after_stop() {
 async fn loop_ends_when_the_addresses_are_dropped_and_it_is_idle() {
     local(async {
         let (tx, rx) = mpsc::unbounded_channel();
-        let mut task = tokio::task::spawn_local(new_actor("loop-end", None, no_link()).run(rx));
+        let mut task = tokio::task::spawn_local(new_actor("loop-end", no_link()).run(rx));
         let order = Order::default();
         let log = Arc::clone(&order);
         let later = move |_: &mut AppleTvActor, ctx: &mut Ctx<AppleTvActor>| {
@@ -752,7 +738,7 @@ async fn loop_ends_when_the_addresses_are_dropped_and_it_is_idle() {
 #[tokio::test]
 async fn loop_polls_the_futures_after_a_burst_of_messages() {
     local(async {
-        let actor = idle_actor("loop-burst", None);
+        let actor = idle_actor("loop-burst");
         let handled = Arc::new(AtomicUsize::new(0));
         let seen = Arc::new(AtomicUsize::new(usize::MAX));
         let (count, at) = (Arc::clone(&handled), Arc::clone(&seen));
@@ -782,7 +768,7 @@ async fn loop_polls_the_futures_after_a_burst_of_messages() {
 #[tokio::test]
 async fn loop_yields_after_a_burst_of_messages() {
     local(async {
-        let actor = idle_actor("loop-burst-yield", None);
+        let actor = idle_actor("loop-burst-yield");
         actor.send(Step::Nothing).await.expect("send");
         let handled = Arc::new(AtomicUsize::new(0));
         let (wake, woken) = oneshot::channel::<()>();
@@ -812,7 +798,7 @@ async fn loop_yields_after_a_burst_of_messages() {
 #[tokio::test]
 async fn siri_mode_change_without_connection_changes_nothing() {
     local(async {
-        let actor = idle_actor("siri-mode", None);
+        let actor = idle_actor("siri-mode");
         // Without a connection, a new computation would give false.
         let set = actor.send(Run(|act: &mut AppleTvActor| act.s.siri = true));
         set.await.expect("send");
@@ -832,7 +818,7 @@ async fn siri_mode_change_without_connection_changes_nothing() {
 #[tokio::test]
 async fn another_pairing_id_ends_a_pairing_error() {
     local(async {
-        let actor = idle_actor("pairing-id", None);
+        let actor = idle_actor("pairing-id");
         let fail = Run(|act: &mut AppleTvActor| act.set_status(DeviceStatus::AuthError));
         actor.send(fail).await.expect("send");
         let mut cfg = crate::config_store::tests::device();
@@ -884,7 +870,7 @@ pub(super) async fn status_and_want(actor: &DeviceAddr) -> (DeviceStatus, bool) 
 #[tokio::test(start_paused = true)]
 async fn disconnect_waits_for_the_running_command() {
     local(async {
-        let actor = idle_actor("disconnect-wait", None);
+        let actor = idle_actor("disconnect-wait");
         let guard = connected_with_running_command(&actor).await;
         actor.send(DeviceMsg::Disconnect).await.unwrap();
         // Time for a close that must not come while the command runs.
@@ -908,7 +894,7 @@ async fn disconnect_waits_for_the_running_command() {
 #[tokio::test(start_paused = true)]
 async fn disconnect_waits_at_most_disconnect_wait() {
     local(async {
-        let actor = idle_actor("disconnect-limit", None);
+        let actor = idle_actor("disconnect-limit");
         let _guard = connected_with_running_command(&actor).await;
         actor.send(DeviceMsg::Disconnect).await.unwrap();
         // Part of the time check: just before the end of `DISCONNECT_WAIT`.
@@ -925,7 +911,7 @@ async fn disconnect_waits_at_most_disconnect_wait() {
 #[tokio::test(start_paused = true)]
 async fn queued_command_does_not_delay_the_disconnect() {
     local(async {
-        let actor = idle_actor("disconnect-queued", None);
+        let actor = idle_actor("disconnect-queued");
         let guard = connected_with_running_command(&actor).await;
         // A join that has ended its wait lets the command go on to the lock.
         actor
@@ -959,7 +945,7 @@ async fn queued_command_does_not_delay_the_disconnect() {
 #[tokio::test(start_paused = true)]
 async fn loss_during_the_disconnect_wait_keeps_the_state() {
     local(async {
-        let actor = idle_actor("disconnect-loss", None);
+        let actor = idle_actor("disconnect-loss");
         let guard = connected_with_running_command(&actor).await;
         let connected = || {
             actor.send(Run(|act: &mut AppleTvActor| {
@@ -1006,7 +992,7 @@ async fn loss_during_the_disconnect_wait_keeps_the_state() {
 #[tokio::test(start_paused = true)]
 async fn older_disconnect_wait_does_not_close() {
     local(async {
-        let actor = idle_actor("disconnect-twice", None);
+        let actor = idle_actor("disconnect-twice");
         let _guard = connected_with_running_command(&actor).await;
         actor.send(DeviceMsg::Disconnect).await.unwrap();
         // Part of the time check: the second `Disconnect` comes in the wait of the first one.
@@ -1027,7 +1013,7 @@ async fn older_disconnect_wait_does_not_close() {
 #[tokio::test(start_paused = true)]
 async fn connect_during_the_disconnect_wait_keeps_the_connection() {
     local(async {
-        let actor = idle_actor("disconnect-connect", None);
+        let actor = idle_actor("disconnect-connect");
         let guard = connected_with_running_command(&actor).await;
         actor.send(DeviceMsg::Disconnect).await.unwrap();
         actor.send(DeviceMsg::Connect).await.unwrap();
@@ -1045,7 +1031,7 @@ async fn connect_during_the_disconnect_wait_keeps_the_connection() {
 #[tokio::test]
 async fn config_change_during_the_disconnect_wait_reconnects_on_connect() {
     local(async {
-        let actor = idle_actor("disconnect-config", None);
+        let actor = idle_actor("disconnect-config");
         let guard = connected_with_running_command(&actor).await;
         actor.send(DeviceMsg::Disconnect).await.unwrap();
         let mut cfg = crate::config_store::tests::device();
@@ -1076,7 +1062,7 @@ async fn config_change_during_the_disconnect_wait_reconnects_on_connect() {
 #[tokio::test(start_paused = true)]
 async fn config_change_during_the_disconnect_wait_closes_after_it() {
     local(async {
-        let actor = idle_actor("disconnect-config-close", None);
+        let actor = idle_actor("disconnect-config-close");
         let guard = connected_with_running_command(&actor).await;
         actor.send(DeviceMsg::Disconnect).await.unwrap();
         let mut cfg = crate::config_store::tests::device();
@@ -1104,7 +1090,7 @@ async fn config_change_during_the_disconnect_wait_closes_after_it() {
 #[tokio::test(start_paused = true)]
 async fn command_during_the_disconnect_wait_keeps_the_connection() {
     local(async {
-        let actor = idle_actor("disconnect-command", None);
+        let actor = idle_actor("disconnect-command");
         let guard = connected_with_running_command(&actor).await;
         actor.send(DeviceMsg::Disconnect).await.unwrap();
         let cmd = command(

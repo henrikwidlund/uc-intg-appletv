@@ -158,8 +158,7 @@ Some checks in detail:
   The driver must end in less than 1 s.
 - `unsubscribe_all` ends all subscriptions: the driver must disconnect, and connect again after a
   new subscription.
-- `driver_restart` also checks, while a video plays, that the image comes again on a new artwork
-  port.
+- `driver_restart` also checks, while a video plays, that the image comes again.
 - `setup_timeout` starts a setup and waits 305 s for its end by timeout. Then a command must work.
   remote-sim starts the driver with `UC_SETUP_TIMEOUT=300`. It runs only with
   `--only setup_timeout`.

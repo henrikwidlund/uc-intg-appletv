@@ -430,14 +430,20 @@ impl Manager {
         Ok(())
     }
 
-    /// Remove a device: stop its actor, which deletes its cache file, and remove it from the
-    /// library. A key that is not configured changes nothing.
+    /// Remove a device: stop its actor, which deletes its cache file, remove it from the
+    /// library, and remove its images from the artwork store. A key that is not configured
+    /// changes nothing.
     async fn remove(&mut self, key: &str) -> Result<(), Error> {
         let Some(device) = self.devices.remove(key) else {
             return Ok(());
         };
         device.stop();
-        device.handle.remove().await
+        let removed = device.handle.remove().await;
+        // After the entities are removed: no entity reports an image that is removed here.
+        if let Err(e) = self.ctx.artwork.scoped(key).clear().await {
+            warn!("[{}] cannot remove the artwork: {e}", device.cfg.name);
+        }
+        removed
     }
 
     /// Start an actor that starts with `cache`. Returns its address and the receiver of its
@@ -600,7 +606,6 @@ async fn redefine(entities: &Entities, cfg: &DeviceConfig) -> Result<(), Error> 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::artwork::ArtworkStore;
     use crate::config_store::tests::{device, test_dir};
     use crate::config_store::{FileStore, SiriMode, device_key, open_devices};
     use crate::device::{DeviceStatus, SiriEvent, local, save_cache_now};
@@ -608,11 +613,12 @@ pub(crate) mod tests {
     use crate::entities::voice::VOICE_SAMPLE_RATE;
     use crate::entities::{Change, entity_name};
     use crate::setup::{Network, Ratv, apple_tv_flow};
-    use crate::test_support::{TestDriver, WAIT_LIMIT, until, until_async, until_with};
+    use crate::test_support::{PNG, TestDriver, WAIT_LIMIT, until, until_async, until_with};
     use serde_json::{Value, json};
     use std::cell::RefCell;
     use std::path::PathBuf;
     use std::rc::Rc;
+    use ucr_integration::artwork::ArtworkSource;
     use ucr_integration_testing::RemoteSimulator;
 
     /// A fake actor that the manager started.
@@ -777,15 +783,14 @@ pub(crate) mod tests {
             std::fs::write(dir.join("config.json"), list).expect("config");
             let store = open_devices(&dir).await.expect("open");
             let files = FileStore::new(&dir);
-            let ctx = Arc::new(DeviceContext {
-                client_name: "test".into(),
-                artwork_listen: ([0, 0, 0, 0], 0).into(),
-                store: files.clone(),
-                artwork: ArtworkStore::new(dir.join("artwork")),
-            });
             let (host, requests) = host();
             let flow = apple_tv_flow(network, store.clone()).expect("texts");
             let driver = TestDriver::start_with(|builder| builder.setup(flow)).await;
+            let ctx = Arc::new(DeviceContext {
+                client_name: "test".into(),
+                store: files.clone(),
+                artwork: driver.handle().artwork(),
+            });
             let manager = Manager::new(driver.handle().clone(), ctx, store.clone(), start)
                 .await
                 .expect("load the devices");
@@ -1037,6 +1042,33 @@ pub(crate) mod tests {
             )
             .await;
             running.stop([client]).await;
+        })
+        .await;
+    }
+
+    /// A removed device has no images in the artwork store. The images of another device stay.
+    #[tokio::test]
+    async fn removed_device_has_no_artwork() {
+        local(async {
+            let (_actors, start) = fake_actors();
+            let (a, b) = (device(), other());
+            let running = Running::start("remove-artwork", &[&a, &b], &[], start).await;
+            let store = running.driver.handle().artwork();
+            let of = |cfg: &DeviceConfig| store.scoped(cfg.key.as_str());
+            for cfg in [&a, &b] {
+                let source = ArtworkSource::from(PNG).with_key("art");
+                of(cfg).load(source).await.expect("an image");
+            }
+            assert!(of(&a).cached("art").await.is_some());
+            running.devices.remove(&a.key).await.expect("removed");
+            until_async(
+                "the removal of the images",
+                async || of(&a).cached("art").await.is_none(),
+                |gone| *gone,
+            )
+            .await;
+            assert!(of(&b).cached("art").await.is_some());
+            running.stop([]).await;
         })
         .await;
     }

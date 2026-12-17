@@ -185,7 +185,7 @@ pub fn device_key(id: &str) -> String {
 }
 
 /// 64-bit FNV-1a hash. The output never changes between Rust versions.
-pub fn fnv1a(data: &[u8]) -> u64 {
+fn fnv1a(data: &[u8]) -> u64 {
     const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const PRIME: u64 = 0x0100_0000_01b3;
 

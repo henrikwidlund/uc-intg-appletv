@@ -8,13 +8,12 @@ How the driver works. The diagrams show the main paths only. The code is the ref
 flowchart LR
     remote["Remote Two/3<br/>(core)"]
     subgraph driver["uc-intg-appletv"]
-        lib["ucr-integration<br/>WebSocket, mDNS, sessions,<br/>entity states, setup and voice runs"]
+        lib["ucr-integration<br/>WebSocket, mDNS, sessions,<br/>entity states, setup and voice runs,<br/>artwork store"]
         cmd["Command handlers<br/>driver/handlers.rs"]
         vh["Voice handler<br/>driver/voice.rs"]
         flow["Setup flow<br/>setup/"]
         mgr["Device manager<br/>driver/manager.rs"]
         lnk["DeviceLink<br/>one per actor<br/>driver/link.rs"]
-        art["Artwork listener, own port<br/>artwork/"]
         store[("config.json, cache_*.json<br/>config_store.rs")]
         dev["AppleTvActor<br/>one per Apple TV<br/>device/actor/"]
         disc["Discovery<br/>device/discovery.rs"]
@@ -24,7 +23,7 @@ flowchart LR
 
     lib -. "driver found" .-> remote
     remote <-- "WebSocket: requests, responses, events" --> lib
-    remote -- "GET /artwork/{device}/{name}" --> art
+    remote -- "GET /artwork/{name}/normal" --> lib
     lib -- "entity commands, browse" --> cmd
     lib -- "voice sessions" --> vh
     lib -- "setup pages" --> flow
@@ -44,7 +43,7 @@ flowchart LR
     lnk -- "updates, connection" --> lib
     dev -- "save cache" --> store
     dev -- "find address" --> disc
-    dev -- "images" --> art
+    dev -- "images" --> lib
     dev <--> ratv
     ratv <--> atv
 ```
@@ -90,14 +89,12 @@ flowchart LR
   library setup flow sets the level, and the library keeps it in `log_level.json`.
   `UC_LOG_LEVEL` and `RUST_LOG` set the level when the page has not set one. `logging` has
   only helpers that keep texts from the Remote short and on one line.
-- The artwork listener (`artwork/http.rs`) serves the images that have no URL, on its own port:
-  `UC_ARTWORK_PORT`, or else a free port that the system picks at each start. It listens on the
-  address of the library: `UC_INTEGRATION_INTERFACE`, or else all IPv4 addresses. It answers only
-  `GET /artwork/{device}/{name}`, one request per connection, at most 16 connections at a time.
-  The images are kept in memory only (`artwork/store.rs`).
-- The host of an image URL is `UC_INTEGRATION_INTERFACE` if it is a specific address, else the
-  address that this computer uses to reach the Apple TV (`artwork_base` in
-  `device/actor/artwork.rs`).
+- The artwork store of the library (`ucr_integration::artwork`) takes the images that have no
+  URL: it scales them, keeps them in the folder `artwork` of the data directory (100 MB by
+  default) and serves them on the WebSocket port as `GET /artwork/{name}/normal`. Each Remote
+  gets the URL with the address that it is connected to. Each device actor has its own scope
+  of the store (`device/actor/artwork.rs`). The artwork id of the Apple TV names an image, so
+  the same image keeps its URL. The manager removes the images of a removed device.
 - `tools/remote-sim` runs the driver against a simulated Remote for tests.
 
 Stop: at Ctrl-C (SIGINT) or, on Unix, SIGTERM, the library closes each Remote connection with the

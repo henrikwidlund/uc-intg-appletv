@@ -495,7 +495,7 @@ mod tests {
     /// An actor that shows a connect, and a voice start with session id 5 that waits for it.
     /// The connect itself is stopped: the test ends the connect.
     async fn waiting_voice_start(name: &str) -> (DeviceAddr, SiriEvents, VoiceToken) {
-        let actor = idle_actor(name, None);
+        let actor = idle_actor(name);
         let (events, tx) = SiriEvents::new();
         let token = VoiceToken::next();
         let start = VoiceStart {
@@ -659,7 +659,7 @@ mod tests {
     #[tokio::test]
     async fn dropped_siri_session_tells_if_it_may_start() {
         local(async {
-            let actor = idle_actor("siri-drop", None);
+            let actor = idle_actor("siri-drop");
             let reasons = actor
                 .send(Run(|act: &mut AppleTvActor| {
                     let session =
@@ -698,7 +698,7 @@ mod tests {
     #[tokio::test]
     async fn failed_voice_start_keeps_the_running_session() {
         local(async {
-            let actor = idle_actor("siri-failed-start", None);
+            let actor = idle_actor("siri-failed-start");
             let flags = actor
                 .send(Run(|act: &mut AppleTvActor| {
                     // No connect starts in this state, so the start fails. The test sets the state

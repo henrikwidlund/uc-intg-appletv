@@ -19,6 +19,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::{BitOr, BitOrAssign};
 use std::time::Duration;
 use tokio::time::Instant;
+use ucr_integration::artwork::Artwork;
 
 /// Size of the requested artwork.
 pub const ARTWORK_SIZE: u32 = 480;
@@ -138,6 +139,79 @@ pub struct OutputCombo {
     pub uids: Vec<String>,
 }
 
+/// The shown image of an item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShownArtwork {
+    /// A URL from the Apple TV. The Remote reads the image from it.
+    Url(String),
+    /// An image in the artwork store. The library serves it.
+    Image(Artwork),
+}
+
+/// Why the image of an older item shows with the current item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArtworkHold {
+    /// The image of the current item is fetched or loaded. The image before stays until then.
+    Loading,
+    /// The current item has no image, and the item before was short.
+    ShortItem,
+}
+
+/// The last image, the item it belongs to, and the hold of a later item. The fields are
+/// private: [`Snapshot::shown_artwork`] alone tells if the image shows.
+#[derive(Debug, Default)]
+pub struct Cover {
+    image: Option<ShownArtwork>,
+    /// `item_seq` of the item that `image` belongs to.
+    item: u32,
+    /// `item_seq` of a later item that shows `image`, and why. Not valid for any other item.
+    hold: Option<(u32, ArtworkHold)>,
+    /// The image of the current artwork id or image data was asked for and is not bound yet.
+    wanted: bool,
+}
+
+#[cfg(test)]
+impl Cover {
+    /// `image` for the item with the sequence `item`, without a hold.
+    pub(crate) fn of(image: impl Into<ShownArtwork>, item: u32) -> Self {
+        Self {
+            image: Some(image.into()),
+            item,
+            ..Self::default()
+        }
+    }
+
+    /// With a hold for the item with the sequence `item`.
+    pub(crate) fn with_hold(mut self, item: u32, hold: ArtworkHold) -> Self {
+        self.hold = Some((item, hold));
+        self
+    }
+}
+
+#[cfg(test)]
+impl Snapshot {
+    /// The hold that is set for the current item.
+    pub(crate) fn artwork_hold(&self) -> Option<ArtworkHold> {
+        let (item, hold) = self.cover.hold?;
+        (item == self.item_seq).then_some(hold)
+    }
+}
+
+/// A URL.
+#[cfg(test)]
+impl From<&str> for ShownArtwork {
+    fn from(url: &str) -> Self {
+        Self::Url(url.into())
+    }
+}
+
+#[cfg(test)]
+impl From<Artwork> for ShownArtwork {
+    fn from(image: Artwork) -> Self {
+        Self::Image(image)
+    }
+}
+
 /// Last known state of one Apple TV.
 #[derive(Debug, Default)]
 #[allow(clippy::struct_excessive_bools)]
@@ -192,20 +266,15 @@ pub struct Snapshot {
     pub skip_forward_interval: Option<f64>,
     pub skip_backward_interval: Option<f64>,
     pub artwork_id: Option<String>,
-    /// CDN artwork URL, or the URL of the artwork listener.
-    pub artwork_url: Option<String>,
+    /// The last image: a CDN URL, or an image in the artwork store. Read it with
+    /// [`Self::shown_artwork`].
+    pub cover: Cover,
     /// The app gives no artwork URL: the driver fetches the image.
     pub artwork_fetch: bool,
     /// Image of the item from Companion. Saves the fetch over MRP.
     pub artwork_data: Option<Bytes>,
-    /// MIME type of `artwork_data`, from its first bytes. `None` if not known.
-    pub artwork_mime: Option<&'static str>,
     /// Changes when title, artist or album change.
     pub item_seq: u32,
-    /// `item_seq` of the item that `artwork_url` belongs to.
-    pub artwork_item: u32,
-    /// `artwork_url` was kept from the item before.
-    pub artwork_kept: bool,
     /// Start of the current item, or the last image change of it.
     pub item_started: Option<Instant>,
     /// How long the item before lasted, from its last image change.
@@ -247,6 +316,14 @@ macro_rules! update {
 impl Snapshot {
     /// Copy the changed fields of a now playing update.
     pub fn update_now_playing(&mut self, np: &NowPlaying) -> Dirty {
+        let shown = self.shown_artwork().is_some();
+        let d = self.copy_now_playing(np, shown);
+        d | self.artwork_change(shown)
+    }
+
+    /// [`Self::update_now_playing`] without the check of the shown image. `shown` tells if an
+    /// image showed before the update.
+    fn copy_now_playing(&mut self, np: &NowPlaying, shown: bool) -> Dirty {
         let mut d = Dirty::NONE;
         let no_artwork = self.item_has_no_artwork();
         let item_changed =
@@ -337,11 +414,15 @@ impl Snapshot {
         self.skip_forward_interval = np.skip_forward_interval;
         self.skip_backward_interval = np.skip_backward_interval;
 
-        let artwork = self.update_artwork(np, item_changed);
+        let mut artwork = self.update_artwork(np, item_changed);
         if artwork.is_empty() && no_artwork != self.item_has_no_artwork() {
             // For example only the subtitle came or went: fetch the image, or clear it.
             self.set_artwork(np);
-            return d | Dirty::ARTWORK;
+            artwork = Dirty::ARTWORK;
+        }
+        // An item that has no image to fetch gets no hold.
+        if item_changed && self.artwork_fetch && !self.item_has_no_artwork() {
+            self.hold_while_loading(shown);
         }
         d | artwork
     }
@@ -384,6 +465,14 @@ impl Snapshot {
 
     /// [`Self::update_companion_now_playing`] at the MRP time `now`.
     fn update_companion_now_playing_at(&mut self, np: &NowPlaying, now: f64) -> Dirty {
+        let shown = self.shown_artwork().is_some();
+        let d = self.copy_companion_now_playing(np, now, shown);
+        d | self.artwork_change(shown)
+    }
+
+    /// [`Self::update_companion_now_playing_at`] without the check of the shown image. `shown`
+    /// tells if an image showed before the update.
+    fn copy_companion_now_playing(&mut self, np: &NowPlaying, now: f64, shown: bool) -> Dirty {
         let mut d = Dirty::NONE;
         // `None`: the title is not in this update.
         let title = match &np.title {
@@ -457,19 +546,24 @@ impl Snapshot {
             let image = np.artwork_data.as_ref().filter(|_| self.title.is_some());
             self.artwork_id = None;
             self.artwork_data = image.cloned();
-            self.artwork_mime = image.and_then(|_| np.artwork_mime_type());
-            // With an image, it is served from the data. Without one, it is fetched when MRP
+            // With an image, it is shown from the data. Without one, it is fetched when MRP
             // connects.
             self.artwork_fetch = self.title.is_some();
+            self.cover.wanted = self.artwork_fetch;
+            // The image that showed before stays until the actor has loaded the image of this
+            // item.
+            if image.is_some() {
+                self.hold_while_loading(shown);
+            }
             // Also without a change to show: the actor then waits for MRP to fetch it.
-            if self.artwork_url.take().is_some() || self.artwork_fetch {
+            if self.artwork_fetch {
                 d |= Dirty::ARTWORK;
             }
             return d;
         }
-        // A shown image of a known artwork id stays: no new file for the same image. A shown
-        // CDN image stays too.
-        if self.artwork_url.is_some() && (self.artwork_id.is_some() || !self.artwork_fetch) {
+        // An image of this item with a known artwork id stays: the same image is not loaded
+        // again. A CDN image of this item stays too.
+        if self.item_artwork().is_some() && (self.artwork_id.is_some() || !self.artwork_fetch) {
             return d;
         }
         let data_changed = match (&self.artwork_data, &np.artwork_data) {
@@ -477,12 +571,12 @@ impl Snapshot {
             (a, b) => a.is_some() != b.is_some(),
         };
         if data_changed && np.artwork_data.is_some() && self.title.is_some() {
-            // Shown from the data. Without an id, the file name comes from the data, so a file
-            // of the MRP image is not replaced. MRP later sends the id as a change.
+            // Shown from the data. Without an id, the data names the image, so the MRP image
+            // of an artwork id is not replaced. MRP later sends the id as a change.
             self.artwork_data.clone_from(&np.artwork_data);
-            self.artwork_mime = np.artwork_mime_type();
             self.artwork_id = None;
             self.artwork_fetch = true;
+            self.cover.wanted = true;
             d |= Dirty::ARTWORK;
         }
         d
@@ -547,7 +641,17 @@ impl Snapshot {
         };
         if data_changed {
             self.artwork_data.clone_from(&np.artwork_data);
-            self.artwork_mime = np.artwork_mime_type();
+        }
+        // The next item has the same artwork id: the image of the item before is its image
+        // too. Not while an image was asked for and did not come: it is asked for again below.
+        let same_image = item_changed
+            && self.artwork_id.is_some()
+            && self.artwork_id == np.artwork_id
+            && !self.cover.wanted
+            && self.cover.image.is_some()
+            && self.cover.item == self.item_seq.wrapping_sub(1);
+        if same_image {
+            self.cover.item = self.item_seq;
         }
         if self.artwork_id != np.artwork_id {
             self.artwork_id.clone_from(&np.artwork_id);
@@ -560,29 +664,114 @@ impl Snapshot {
             // The URL can arrive after the id.
             self.set_artwork(np);
             Dirty::ARTWORK
-        } else if self.artwork_id.is_none() && item_changed {
+        } else if item_changed && !same_image {
             // Some apps send no artwork id, but the image is there. Ask again for each item.
+            // Also with an artwork id whose image is not bound to the item before.
             self.set_artwork(np);
             Dirty::ARTWORK
         } else if self.artwork_fetch && data_changed && self.artwork_data.is_some() {
             // Companion can send the image after the item.
+            self.cover.wanted = true;
             Dirty::ARTWORK
         } else {
             Dirty::NONE
         }
     }
 
-    /// Use the CDN URL, or mark the image for fetching. The last image stays until the fetch ends.
+    /// Use the CDN URL, or mark the image for fetching. The last image stays until the fetch and
+    /// the load end.
     fn set_artwork(&mut self, np: &NowPlaying) {
-        match np.artwork_url_sized(ARTWORK_SIZE, ARTWORK_SIZE) {
-            Some(url) => {
-                self.artwork_url = Some(url);
-                self.artwork_item = self.item_seq;
-                self.artwork_kept = false;
-                self.artwork_fetch = false;
-            }
-            None => self.artwork_fetch = true,
+        if let Some(url) = np.artwork_url_sized(ARTWORK_SIZE, ARTWORK_SIZE) {
+            self.bind_artwork(ShownArtwork::Url(url));
+            self.artwork_fetch = false;
+        } else {
+            self.artwork_fetch = true;
+            self.cover.wanted = true;
         }
+    }
+
+    /// The image to send to the Remote. Only this method tells if the last image shows. It
+    /// shows while a playback state is known, and only if it belongs to the current item or
+    /// a hold is set for the current item, see [`ArtworkHold`].
+    pub fn shown_artwork(&self) -> Option<&ShownArtwork> {
+        let cover = &self.cover;
+        let valid = cover.item == self.item_seq
+            || cover.hold.is_some_and(|(item, _)| item == self.item_seq);
+        cover
+            .image
+            .as_ref()
+            .filter(|_| valid && self.state.is_some())
+    }
+
+    /// The image that belongs to the current item, also while no playback state is known.
+    pub fn item_artwork(&self) -> Option<&ShownArtwork> {
+        let cover = &self.cover;
+        cover.image.as_ref().filter(|_| cover.item == self.item_seq)
+    }
+
+    /// [`Dirty::ARTWORK`] if an image shows and `shown` is false, or the reverse. `shown` is
+    /// the value from before a change.
+    fn artwork_change(&self, shown: bool) -> Dirty {
+        if shown == self.shown_artwork().is_some() {
+            Dirty::NONE
+        } else {
+            Dirty::ARTWORK
+        }
+    }
+
+    /// Make `image` the image of the current item. A hold ends.
+    fn bind_artwork(&mut self, image: ShownArtwork) {
+        self.cover = Cover {
+            image: Some(image),
+            item: self.item_seq,
+            hold: None,
+            wanted: false,
+        };
+    }
+
+    /// Set the hold [`ArtworkHold::Loading`] for the current item, which has no image yet.
+    /// Only if an image showed before the update (`shown`) and a playback state is still
+    /// known: an image that did not show must not show with this item.
+    const fn hold_while_loading(&mut self, shown: bool) {
+        if shown && self.state.is_some() && self.cover.item != self.item_seq {
+            self.cover.hold = Some((self.item_seq, ArtworkHold::Loading));
+        }
+    }
+
+    /// Show `image` as the image of the current item. Returns [`Dirty::ARTWORK`] if the
+    /// image to send changed.
+    #[must_use]
+    pub fn show_artwork(&mut self, image: ShownArtwork) -> Dirty {
+        let shown = self.shown_artwork();
+        let (was_shown, same) = (shown.is_some(), shown == Some(&image));
+        self.bind_artwork(image);
+        if !same && (was_shown || self.state.is_some()) {
+            Dirty::ARTWORK
+        } else {
+            Dirty::NONE
+        }
+    }
+
+    /// End the hold of the current item: its fetch or load ended without an image, or none
+    /// was started. An image of the current item stays. Returns [`Dirty::ARTWORK`] if an
+    /// image showed.
+    #[must_use]
+    pub fn end_artwork_hold(&mut self) -> Dirty {
+        let shown = self.shown_artwork().is_some();
+        self.cover.hold = None;
+        self.artwork_change(shown)
+    }
+
+    /// The current item has no image: set the hold [`ArtworkHold::ShortItem`] if
+    /// [`Self::keep_artwork`] allows it, else end the hold. An image of the current item
+    /// stays. Returns [`Dirty::ARTWORK`] if an image shows and did not before, or the reverse.
+    #[must_use]
+    pub fn keep_short_item_artwork(&mut self) -> Dirty {
+        let shown = self.shown_artwork().is_some();
+        self.cover.hold = self
+            .keep_artwork()
+            .then_some((self.item_seq, ArtworkHold::ShortItem));
+        self.artwork_change(shown)
     }
 
     /// Copy the changed fields of a volume update.
@@ -764,32 +953,22 @@ impl Snapshot {
             .any(|v| v.as_deref().is_some_and(|t| !t.is_empty()))
     }
 
-    /// Stop showing the image if it belongs to an older item, unless [`Self::keep_artwork`]
-    /// keeps it. Returns [`Dirty::ARTWORK`] if an image was shown.
-    pub fn clear_older_artwork_url(&mut self) -> Dirty {
-        if self.artwork_item == self.item_seq || self.keep_artwork(self.item_seq) {
-            Dirty::NONE
-        } else {
-            self.clear_artwork_url()
-        }
-    }
-
-    /// Stop showing the image. Returns [`Dirty::ARTWORK`] if an image was shown.
-    pub fn clear_artwork_url(&mut self) -> Dirty {
-        if self.artwork_url.take().is_some() {
-            Dirty::ARTWORK
-        } else {
-            Dirty::NONE
-        }
+    /// Forget the last image and its hold. Returns [`Dirty::ARTWORK`] if an image showed.
+    #[must_use]
+    pub fn clear_artwork(&mut self) -> Dirty {
+        let shown = self.shown_artwork().is_some();
+        self.cover.image = None;
+        self.cover.hold = None;
+        self.artwork_change(shown)
     }
 
     /// True if the item without an image may keep the image of the item before. Some apps
     /// (for example Telia) send the channel logo with a short first item, then the program
     /// without an image.
-    pub fn keep_artwork(&self, item: u32) -> bool {
+    pub fn keep_artwork(&self) -> bool {
         const SHORT_ITEM: Duration = Duration::from_secs(2);
-        !self.artwork_kept
-            && self.artwork_item == item.wrapping_sub(1)
+        self.cover.image.is_some()
+            && self.cover.item == self.item_seq.wrapping_sub(1)
             && self.prev_item_lasted.is_some_and(|d| d < SHORT_ITEM)
     }
 
@@ -894,38 +1073,57 @@ fn next_combination(indexes: &mut [usize], n: usize) -> bool {
     true
 }
 
-/// Artwork file per item key, the oldest first. `None` if the item had more than one image.
+/// Image per item key, the oldest first. `None` if the item had more than one image.
 #[derive(Debug, Default)]
-pub struct ItemArtwork(VecDeque<(u64, Option<Box<str>>)>);
+pub struct ItemArtwork(VecDeque<(u64, Option<Artwork>)>);
 
 impl ItemArtwork {
     const KEEP: usize = 32;
 
-    pub fn remember(&mut self, item_key: u64, name: Box<str>) {
+    pub fn remember(&mut self, item_key: u64, image: Artwork) {
         // A title used by many items (for example "No program information") has more than one image.
-        let name = match self.0.iter().position(|(k, _)| *k == item_key) {
+        let image = match self.0.iter().position(|(k, _)| *k == item_key) {
             Some(i) => self
                 .0
                 .remove(i)
                 .and_then(|(_, old)| old)
-                .filter(|old| *old == name),
-            None => Some(name),
+                .filter(|old| *old == image),
+            None => Some(image),
         };
         if self.0.len() >= Self::KEEP {
             self.0.pop_front();
         }
-        self.0.push_back((item_key, name));
+        self.0.push_back((item_key, image));
     }
 
-    /// File seen before for the item.
-    pub fn get(&self, item_key: u64) -> Option<&str> {
-        self.0.iter().find(|(k, _)| *k == item_key)?.1.as_deref()
+    /// Image seen before for the item.
+    pub fn get(&self, item_key: u64) -> Option<&Artwork> {
+        self.0.iter().find(|(k, _)| *k == item_key)?.1.as_ref()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Snapshot {
+        /// The URL of the image of the current item, if it has one.
+        fn artwork_url(&self) -> Option<&str> {
+            url(self.item_artwork())
+        }
+
+        /// The URL of the image to send, if it has one.
+        fn shown_url(&self) -> Option<&str> {
+            url(self.shown_artwork())
+        }
+    }
+
+    fn url(image: Option<&ShownArtwork>) -> Option<&str> {
+        match image? {
+            ShownArtwork::Url(url) => Some(url),
+            ShownArtwork::Image(_) => None,
+        }
+    }
 
     fn output(uid: &str, name: &str, volume: Option<f32>) -> OutputDevice {
         let mut o = OutputDevice::default();
@@ -1096,7 +1294,7 @@ mod tests {
         chapter.start = Some(10.0);
         np.chapters = vec![chapter];
         s.update_now_playing(&np);
-        s.artwork_url = Some("saved".into());
+        s.cover = Cover::of("shown", s.item_seq);
 
         // Companion data as ratv merges it without MRP. Same item: MRP fields and the image of
         // the known artwork id stay.
@@ -1122,7 +1320,7 @@ mod tests {
         assert_eq!(s.chapters.len(), 1);
         assert_eq!(s.skip_forward_interval, Some(15.0));
         assert_eq!(s.artwork_id.as_deref(), Some("id"));
-        assert_eq!(s.artwork_url.as_deref(), Some("saved"));
+        assert_eq!(s.artwork_url(), Some("shown"));
         assert_eq!(s.artwork_data, None);
         assert_eq!(s.duration, Some(200.0));
         assert_eq!(Dirty::NONE, s.update_companion_now_playing(&comp));
@@ -1151,7 +1349,10 @@ mod tests {
         assert_eq!(s.skip_forward_interval, None);
         assert_eq!(s.app.as_deref(), Some("com.app"));
         assert_eq!(s.artwork_id, None);
-        assert_eq!(s.artwork_url, None);
+        // The image of the item before stays until the new image is loaded.
+        assert_eq!(s.shown_url(), Some("shown"));
+        assert_eq!(s.item_artwork(), None);
+        assert_eq!(s.artwork_hold(), Some(ArtworkHold::Loading));
         assert_eq!(s.artwork_data, comp.artwork_data);
         assert!(s.artwork_fetch);
 
@@ -1166,7 +1367,7 @@ mod tests {
 
         // An empty title: nothing plays. No image is kept for it.
         s.artist = Some("Artist".into());
-        s.artwork_url = Some("file".into());
+        s.cover = Cover::of("image", s.item_seq);
         comp.title = Some(String::new());
         comp.state = Some(PlaybackState::Stopped);
         let d = s.update_companion_now_playing(&comp);
@@ -1174,7 +1375,7 @@ mod tests {
         assert!(d.any(Dirty::ARTWORK));
         assert_eq!(s.title, None);
         assert_eq!(s.artist, None);
-        assert_eq!(s.artwork_url, None);
+        assert_eq!(s.shown_artwork(), None);
         assert_eq!(s.artwork_data, None);
         assert!(!s.artwork_fetch);
         assert_eq!(Dirty::NONE, s.update_companion_now_playing(&comp));
@@ -1302,11 +1503,11 @@ mod tests {
         assert_eq!(s.artist.as_deref(), Some("Artist"));
 
         // A shown CDN image is not replaced.
-        s.artwork_url = Some("cdn".into());
+        s.cover = Cover::of("cdn", s.item_seq);
         s.artwork_fetch = false;
         comp.artwork_data = image(b"three");
         assert!(!s.update_companion_now_playing(&comp).any(Dirty::ARTWORK));
-        assert_eq!(s.artwork_url.as_deref(), Some("cdn"));
+        assert_eq!(s.artwork_url(), Some("cdn"));
 
         // A new item without an image, then its image in a later update.
         comp.title = Some("B".into());
@@ -1315,7 +1516,7 @@ mod tests {
         let d = s.update_companion_now_playing(&comp);
         assert!(d.any(Dirty::METADATA));
         assert!(d.any(Dirty::ARTWORK));
-        assert_eq!(s.artwork_url, None);
+        assert_eq!(s.shown_artwork(), None);
         assert_eq!(s.artwork_data, None);
         assert!(s.artwork_fetch, "fetched over MRP after the join");
         assert_eq!(s.duration, Some(50.0), "replaced for the new item");
@@ -1325,7 +1526,7 @@ mod tests {
         assert_eq!(s.artwork_data, comp.artwork_data);
 
         // A new item without an image while no image is shown: the fetch waits for MRP.
-        s.artwork_url = None;
+        s.cover = Cover::default();
         comp.title = Some("D".into());
         comp.artwork_data = None;
         let d = s.update_companion_now_playing(&comp);
@@ -1333,8 +1534,8 @@ mod tests {
         assert!(s.artwork_fetch);
         assert_eq!(s.artwork_data, None);
 
-        // A shown file without an id is replaced by a new image.
-        s.artwork_url = Some("file".into());
+        // A shown image without an id is replaced by a new image.
+        s.cover = Cover::of("image", s.item_seq);
         comp.artwork_data = image(b"b2");
         assert!(s.update_companion_now_playing(&comp).any(Dirty::ARTWORK));
         assert_eq!(s.artwork_data, comp.artwork_data);
@@ -1378,7 +1579,7 @@ mod tests {
         full.state = Some(PlaybackState::Playing);
         full.artwork_id = Some("id".into());
         s.update_now_playing(&full);
-        assert_eq!(s.artwork_url, None);
+        assert_eq!(s.item_artwork(), None);
         comp.title = Some("A".into());
         assert!(s.update_companion_now_playing(&comp).any(Dirty::ARTWORK));
         assert_eq!(s.artwork_data, image);
@@ -1393,13 +1594,13 @@ mod tests {
         np.title = Some("Channel".into());
         np.artwork_id = Some("a".into());
         s.update_now_playing(&np);
-        s.artwork_url = Some("saved".into());
+        s.cover = Cover::of("shown", s.item_seq);
 
         let item = s.item_seq;
         np.artwork_id = None;
         assert!(s.update_now_playing(&np).any(Dirty::ARTWORK));
         assert!(s.artwork_fetch);
-        assert_eq!(Some("saved"), s.artwork_url.as_deref());
+        assert_eq!(Some("shown"), s.artwork_url());
         assert_eq!(item, s.item_seq);
 
         np.title = Some("Other channel".into());
@@ -1450,13 +1651,13 @@ mod tests {
         assert!(!s.item_has_no_artwork());
         assert!(s.artwork_fetch);
         assert_eq!(item, s.item_seq);
-        s.artwork_url = Some("file".into());
+        s.cover = Cover::of("image", s.item_seq);
 
         np.subtitle = None;
         assert!(s.update_now_playing(&np).any(Dirty::ARTWORK));
         assert!(s.item_has_no_artwork());
         assert_eq!(item, s.item_seq);
-        assert_eq!(Dirty::ARTWORK, s.clear_artwork_url());
+        assert_eq!(Dirty::ARTWORK, s.clear_artwork());
 
         np.subtitle = Some("Episode".into());
         assert!(s.update_now_playing(&np).any(Dirty::ARTWORK));
@@ -1475,7 +1676,7 @@ mod tests {
         np.subtitle = Some("Episode".into());
         np.artwork_url = Some("http://cdn/a.jpg".into());
         assert!(s.update_now_playing(&np).any(Dirty::ARTWORK));
-        assert_eq!(Some("http://cdn/a.jpg"), s.artwork_url.as_deref());
+        assert_eq!(Some("http://cdn/a.jpg"), s.artwork_url());
         assert!(!s.artwork_fetch);
 
         // Without the item, the actor clears the image: it is not a CDN image any more.
@@ -1505,16 +1706,16 @@ mod tests {
         np.title = Some("Movie".into());
         np.artwork_id = Some("a".into());
         s.update_now_playing(&np);
-        s.artwork_url = Some("file".into());
-        s.artwork_item = s.item_seq;
+        s.cover = Cover::of("image", s.item_seq);
 
         // The app closed its player: the state stays, the item is gone.
         np.title = None;
         np.artwork_id = None;
         assert!(s.update_now_playing(&np).any(Dirty::ARTWORK));
         assert!(s.item_has_no_artwork());
-        assert_eq!(Dirty::ARTWORK, s.clear_artwork_url());
-        assert_eq!(Dirty::NONE, s.clear_artwork_url());
+        // The image belongs to the item before: it does not show.
+        assert_eq!(None, s.shown_artwork());
+        assert_eq!(Dirty::NONE, s.clear_artwork());
 
         // A new item does not keep an image of the item before and asks for its own.
         np.title = Some("Other".into());
@@ -1522,7 +1723,7 @@ mod tests {
         assert!(s.update_now_playing(&np).any(Dirty::ARTWORK));
         assert!(!s.item_has_no_artwork());
         assert!(s.artwork_fetch);
-        assert!(!s.keep_artwork(s.item_seq));
+        assert!(!s.keep_artwork());
     }
 
     #[test]
@@ -1538,6 +1739,137 @@ mod tests {
         assert!(!s.update_now_playing(&np).any(Dirty::ARTWORK));
     }
 
+    /// A new item from Companion with an image keeps the shown image until the actor has
+    /// loaded the new one. Only if the image showed before the update and a state is known
+    /// after it.
+    #[test]
+    fn companion_new_item_keeps_the_shown_image() {
+        let mut s = Snapshot::default();
+        let mut comp = NowPlaying::default();
+        let next = |s: &mut Snapshot, comp: &mut NowPlaying, title: &str, image: bool| {
+            s.cover = Cover::of("shown", s.item_seq);
+            comp.title = Some(title.into());
+            comp.artwork_data = image.then(|| Bytes::copy_from_slice(title.as_bytes()));
+            s.update_companion_now_playing(comp)
+        };
+        // Nothing plays: the image does not show before and after.
+        comp.title = Some("A".into());
+        s.update_companion_now_playing(&comp);
+        assert_eq!(None, s.state);
+        assert!(next(&mut s, &mut comp, "B", true).any(Dirty::ARTWORK));
+        assert_eq!((None, None), (s.shown_artwork(), s.artwork_hold()));
+
+        comp.state = Some(PlaybackState::Playing);
+        s.update_companion_now_playing(&comp);
+        assert!(next(&mut s, &mut comp, "C", true).any(Dirty::ARTWORK));
+        assert_eq!(Some("shown"), s.shown_url());
+        assert_eq!(Some(ArtworkHold::Loading), s.artwork_hold());
+        // A new item without an image.
+        assert!(next(&mut s, &mut comp, "D", false).any(Dirty::ARTWORK));
+        assert_eq!((None, None), (s.shown_artwork(), s.artwork_hold()));
+
+        // A state before the update, none after it. The image stays hidden when the state
+        // comes again.
+        comp.state = None;
+        assert!(next(&mut s, &mut comp, "E", true).any(Dirty::ARTWORK));
+        assert_eq!((None, None), (s.shown_artwork(), s.artwork_hold()));
+        comp.state = Some(PlaybackState::Playing);
+        s.update_companion_now_playing(&comp);
+        assert_eq!((None, None), (s.shown_artwork(), s.artwork_hold()));
+
+        // The update with the new item and its image also brings the state: the image from
+        // before did not show while nothing played.
+        comp.state = None;
+        s.update_companion_now_playing(&comp);
+        assert_eq!(None, s.state);
+        comp.state = Some(PlaybackState::Playing);
+        assert!(next(&mut s, &mut comp, "F", true).any(Dirty::ARTWORK));
+        assert_eq!((None, None), (s.shown_artwork(), s.artwork_hold()));
+    }
+
+    /// An empty title from Companion while the state stays known: the item changes, so the
+    /// image of the item before does not show and its late load is not used.
+    #[test]
+    fn companion_empty_title_hides_the_image() {
+        let mut s = Snapshot::default();
+        let mut comp = NowPlaying::default();
+        comp.title = Some("A".into());
+        comp.state = Some(PlaybackState::Playing);
+        comp.artwork_data = Some(Bytes::from_static(b"a"));
+        s.update_companion_now_playing(&comp);
+        s.cover = Cover::of("shown", s.item_seq);
+        let item = s.item_seq;
+        comp.title = Some(String::new());
+        comp.artwork_data = None;
+        let d = s.update_companion_now_playing(&comp);
+        assert!(d.any(Dirty::ARTWORK), "the Remote gets the change");
+        assert!(s.state.is_some());
+        assert_ne!(item, s.item_seq);
+        assert_eq!((None, None), (s.shown_artwork(), s.artwork_hold()));
+    }
+
+    /// An MRP item change while nothing plays: the image of the item before does not show
+    /// when playback starts.
+    #[test]
+    fn item_change_while_nothing_plays_hides_the_older_image() {
+        let mut s = Snapshot::default();
+        let mut np = NowPlaying::default();
+        np.title = Some("A".into());
+        np.artwork_id = Some("a".into());
+        np.state = Some(PlaybackState::Playing);
+        s.update_now_playing(&np);
+        s.cover = Cover::of("shown", s.item_seq);
+        np.state = None;
+        assert!(s.update_now_playing(&np).any(Dirty::ARTWORK));
+        np.title = Some("B".into());
+        np.artwork_id = Some("b".into());
+        s.update_now_playing(&np);
+        np.state = Some(PlaybackState::Playing);
+        assert!(s.update_now_playing(&np).any(Dirty::ARTWORK));
+        assert_eq!((None, None), (s.shown_artwork(), s.artwork_hold()));
+
+        // While it plays, the image stays until the fetch of the next item ends.
+        s.cover = Cover::of("shown", s.item_seq);
+        np.title = Some("C".into());
+        np.artwork_id = Some("c".into());
+        assert!(s.update_now_playing(&np).any(Dirty::ARTWORK));
+        assert_eq!(Some("shown"), s.shown_url());
+        assert_eq!(Some(ArtworkHold::Loading), s.artwork_hold());
+        assert_eq!(Dirty::ARTWORK, s.end_artwork_hold());
+        assert_eq!(None, s.shown_artwork());
+    }
+
+    /// The next item has the same artwork id: the image is its image too. An image that was
+    /// asked for and did not come is asked for again.
+    #[test]
+    fn same_artwork_id_for_the_next_item() {
+        let mut s = Snapshot::default();
+        let mut np = NowPlaying::default();
+        np.title = Some("Track 1".into());
+        np.artwork_id = Some("album".into());
+        np.state = Some(PlaybackState::Playing);
+        assert!(s.update_now_playing(&np).any(Dirty::ARTWORK));
+        // The image did not come yet.
+        np.title = Some("Track 2".into());
+        assert!(s.update_now_playing(&np).any(Dirty::ARTWORK), "asked again");
+        let image = ShownArtwork::Url("album".into());
+        assert_eq!(Dirty::ARTWORK, s.show_artwork(image.clone()));
+        assert_eq!(Dirty::NONE, s.show_artwork(image));
+
+        np.title = Some("Track 3".into());
+        assert!(!s.update_now_playing(&np).any(Dirty::ARTWORK));
+        assert_eq!(Some("album"), s.artwork_url());
+        assert_eq!(Some("album"), s.shown_url());
+
+        // A new artwork id for the same item, then the next item before the image came.
+        np.artwork_id = Some("single".into());
+        assert!(s.update_now_playing(&np).any(Dirty::ARTWORK));
+        np.title = Some("Track 4".into());
+        assert!(s.update_now_playing(&np).any(Dirty::ARTWORK), "asked again");
+        assert_eq!(None, s.item_artwork());
+        assert_eq!(Some("album"), s.shown_url(), "until the fetch ends");
+    }
+
     #[test]
     fn companion_artwork_after_the_item() {
         let mut s = Snapshot::default();
@@ -1550,18 +1882,15 @@ mod tests {
         let image = Bytes::from_static(b"\xff\xd8\xff");
         np.artwork_data = Some(image.clone());
         assert_eq!(Dirty::ARTWORK, s.update_now_playing(&np));
-        assert_eq!(Some("image/jpeg"), s.artwork_mime);
         // The same buffer again is no change.
         np.artwork_data = Some(image);
         assert_eq!(Dirty::NONE, s.update_now_playing(&np));
         np.artwork_data = Some(Bytes::from_static(b"\x89PNG\r\n"));
         assert_eq!(Dirty::ARTWORK, s.update_now_playing(&np));
-        assert_eq!(Some("image/png"), s.artwork_mime);
         // A lost image keeps the shown one.
         np.artwork_data = None;
         assert_eq!(Dirty::NONE, s.update_now_playing(&np));
         assert!(s.artwork_data.is_none());
-        assert_eq!(None, s.artwork_mime);
     }
 
     #[test]
@@ -1573,58 +1902,117 @@ mod tests {
         assert!(!same_image(&a, &Bytes::from_static(b"im")));
     }
 
-    #[test]
-    fn item_artwork() {
+    #[tokio::test]
+    async fn item_artwork() {
+        let [a, b, x] = ["a", "b", "x"].map(crate::test_support::artwork);
+        let (a, b, x) = (a.await, b.await, x.await);
         let mut art = ItemArtwork::default();
-        art.remember(1, "a".into());
-        art.remember(1, "a".into());
-        assert_eq!(Some("a"), art.get(1));
+        art.remember(1, a.clone());
+        art.remember(1, a.clone());
+        assert_eq!(Some(&a), art.get(1));
         // One title with two images: not used.
-        art.remember(2, "a".into());
-        art.remember(2, "b".into());
+        art.remember(2, a);
+        art.remember(2, b.clone());
         assert_eq!(None, art.get(2));
-        art.remember(2, "b".into());
+        art.remember(2, b);
         assert_eq!(None, art.get(2));
         for k in 10..10 + ItemArtwork::KEEP as u64 {
-            art.remember(k, "x".into());
+            art.remember(k, x.clone());
         }
         assert_eq!(None, art.get(1));
+    }
+
+    /// The next item comes while the load of an item runs: the hold moves to the next item.
+    #[test]
+    fn hold_moves_to_the_next_item_while_a_load_runs() {
+        let mut s = Snapshot::default();
+        let mut comp = NowPlaying::default();
+        comp.title = Some("A".into());
+        comp.state = Some(PlaybackState::Playing);
+        s.update_companion_now_playing(&comp);
+        s.cover = Cover::of("shown", s.item_seq);
+        for title in ["B", "C"] {
+            comp.title = Some(title.into());
+            comp.artwork_data = Some(Bytes::copy_from_slice(title.as_bytes()));
+            s.update_companion_now_playing(&comp);
+            assert_eq!(Some("shown"), s.shown_url(), "{title}");
+            assert_eq!(Some(ArtworkHold::Loading), s.artwork_hold(), "{title}");
+            assert_eq!(None, s.item_artwork());
+        }
+        assert_eq!(Dirty::ARTWORK, s.end_artwork_hold());
+        assert_eq!(None, s.shown_artwork());
     }
 
     #[test]
     fn short_item_passes_its_image_on_once() {
         let mut s = Snapshot {
-            artwork_item: 1,
+            cover: Cover::of("logo", 1),
+            item_seq: 2,
+            state: Some(PlaybackState::Playing),
             prev_item_lasted: Some(Duration::from_secs(1)),
             ..Snapshot::default()
         };
-        assert!(s.keep_artwork(2));
-        assert!(!s.keep_artwork(3));
-        s.artwork_kept = true;
-        assert!(!s.keep_artwork(2));
-        s.artwork_kept = false;
+        assert!(s.keep_artwork());
+        assert_eq!(Dirty::ARTWORK, s.keep_short_item_artwork());
+        assert_eq!(Some(ArtworkHold::ShortItem), s.artwork_hold());
+        assert_eq!(Some("logo"), s.shown_url());
+        assert_eq!(Dirty::NONE, s.keep_short_item_artwork());
+        // The item after it does not get the image.
+        s.item_seq = 3;
+        assert!(!s.keep_artwork());
+        assert_eq!((None, None), (s.shown_artwork(), s.artwork_hold()));
+        assert_eq!(Dirty::NONE, s.keep_short_item_artwork());
+        assert_eq!(None, s.shown_artwork());
+        // The item before was not short.
+        s.item_seq = 2;
         s.prev_item_lasted = Some(Duration::from_secs(60));
-        assert!(!s.keep_artwork(2));
+        assert!(!s.keep_artwork());
+        assert_eq!(Dirty::NONE, s.keep_short_item_artwork());
+        assert_eq!(None, s.shown_artwork());
     }
 
+    /// The image shows only with a state, and only for its item or for the item of a hold.
     #[test]
-    fn older_artwork_is_cleared() {
+    fn shown_artwork_rule() {
         let mut s = Snapshot {
-            artwork_url: Some("url".into()),
-            artwork_item: 1,
+            cover: Cover::of("url", 1),
             item_seq: 1,
             ..Snapshot::default()
         };
-        assert_eq!(Dirty::NONE, s.clear_older_artwork_url());
-        assert!(s.artwork_url.is_some());
-        // The image of a short item before stays.
+        assert_eq!(None, s.shown_artwork(), "nothing plays");
+        assert_eq!(Some("url"), s.artwork_url());
+        s.state = Some(PlaybackState::Paused);
+        assert_eq!(Some("url"), s.shown_url());
+        // An image of the item ends no hold and stays.
+        assert_eq!(Dirty::NONE, s.end_artwork_hold());
+        assert_eq!(Some("url"), s.shown_url());
+
+        // The next item: only with a hold.
         s.item_seq = 2;
-        s.prev_item_lasted = Some(Duration::from_secs(1));
-        assert_eq!(Dirty::NONE, s.clear_older_artwork_url());
-        s.prev_item_lasted = Some(Duration::from_secs(60));
-        assert_eq!(Dirty::ARTWORK, s.clear_older_artwork_url());
-        assert_eq!(None, s.artwork_url);
-        assert_eq!(Dirty::NONE, s.clear_older_artwork_url());
+        assert_eq!(None, s.shown_artwork());
+        for hold in [ArtworkHold::Loading, ArtworkHold::ShortItem] {
+            s.cover = Cover::of("url", 1).with_hold(2, hold);
+            assert_eq!(Some("url"), s.shown_url(), "{hold:?}");
+            assert_eq!(Some(hold), s.artwork_hold());
+            assert_eq!(None, s.item_artwork());
+            // A hold of item 2 is not valid for item 3.
+            s.item_seq = 3;
+            assert_eq!((None, None), (s.shown_artwork(), s.artwork_hold()));
+            s.item_seq = 2;
+            s.state = None;
+            assert_eq!(None, s.shown_artwork(), "nothing plays");
+            s.state = Some(PlaybackState::Paused);
+            assert_eq!(Dirty::ARTWORK, s.end_artwork_hold());
+            assert_eq!(None, s.shown_artwork());
+            assert_eq!(Dirty::NONE, s.end_artwork_hold());
+        }
+
+        // A new image belongs to the current item and ends the hold.
+        s.cover = Cover::of("url", 1).with_hold(2, ArtworkHold::Loading);
+        assert_eq!(Dirty::ARTWORK, s.show_artwork("new".into()));
+        assert_eq!((Some("new"), None), (s.shown_url(), s.artwork_hold()));
+        assert_eq!(Dirty::ARTWORK, s.clear_artwork());
+        assert_eq!(Dirty::NONE, s.clear_artwork());
     }
 
     #[test]
@@ -1964,5 +2352,122 @@ mod tests {
         let d = s.update_volume(&v);
         assert!(d.any(Dirty::VOLUME) && !d.any(Dirty::OUTPUTS));
         assert_eq!(Some(0.7), s.outputs[1].volume);
+    }
+
+    // The `#[proptest]` macro writes paths that the lint finds too long.
+    #[allow(unused_qualifications)]
+    mod props {
+        use super::super::{ArtworkHold, Dirty, ShownArtwork, Snapshot};
+        use proptest::prelude::*;
+        use ratv::mrp::{NowPlaying, PlaybackState};
+        use test_strategy::proptest;
+
+        /// One step that can change the image to send.
+        #[derive(Debug, Clone)]
+        enum Op {
+            Mrp(NowPlaying),
+            Companion(NowPlaying),
+            /// `show_artwork` with a URL that names the current item.
+            Show,
+            EndHold,
+            ShortItem,
+            Clear,
+        }
+
+        /// One of `values`, or none.
+        fn one_of(values: &'static [&'static str]) -> impl Strategy<Value = Option<&'static str>> {
+            prop::option::of(prop::sample::select(values))
+        }
+
+        /// A now playing value from small sets, so that items repeat and change often.
+        fn now_playing() -> impl Strategy<Value = NowPlaying> {
+            let state = prop::sample::select(&[PlaybackState::Playing, PlaybackState::Paused][..]);
+            (
+                one_of(&["", "A", "B"]),
+                any::<bool>(),
+                one_of(&["a", "b"]),
+                one_of(&["http://cdn/a.jpg", "http://cdn/b.jpg"]),
+                one_of(&["one", "two"]),
+                prop::option::of(state),
+            )
+                .prop_map(|(title, artist, id, url, data, state)| {
+                    let mut np = NowPlaying::default();
+                    np.title = title.map(Into::into);
+                    np.artist = artist.then(|| "Artist".into());
+                    np.artwork_id = id.map(Into::into);
+                    np.artwork_url = url.map(Into::into);
+                    np.artwork_data = data.map(|d| bytes::Bytes::from_static(d.as_bytes()));
+                    np.state = state;
+                    np
+                })
+        }
+
+        fn op() -> impl Strategy<Value = Op> {
+            prop_oneof![
+                3 => now_playing().prop_map(Op::Mrp),
+                3 => now_playing().prop_map(Op::Companion),
+                1 => Just(Op::Show),
+                1 => Just(Op::EndHold),
+                1 => Just(Op::ShortItem),
+                1 => Just(Op::Clear),
+            ]
+        }
+
+        /// The URL that `Op::Show` gives the item with the sequence `item`.
+        fn item_url(item: u32) -> ShownArtwork {
+            ShownArtwork::Url(format!("item {item}"))
+        }
+
+        /// A change of the image to send is always reported. The hold of a fetch or load is
+        /// set only for an item that wants an image. The image of another item is sent only
+        /// with a hold, or for an MRP item that follows with the same artwork id.
+        #[proptest]
+        fn cover_rule(#[strategy(prop::collection::vec(op(), 1..40))] ops: Vec<Op>) {
+            let mut s = Snapshot::default();
+            // The image that the same artwork id carried on, and the item that got it.
+            let mut carried: Option<(ShownArtwork, u32)> = None;
+            for op in &ops {
+                let before = s.shown_artwork().cloned();
+                let (own, id, item) = (s.item_artwork().cloned(), s.artwork_id.clone(), s.item_seq);
+                let dirty = match op {
+                    Op::Mrp(np) => s.update_now_playing(np),
+                    Op::Companion(np) => s.update_companion_now_playing(np),
+                    Op::Show => s.show_artwork(item_url(s.item_seq)),
+                    Op::EndHold => s.end_artwork_hold(),
+                    Op::ShortItem => s.keep_short_item_artwork(),
+                    Op::Clear => s.clear_artwork(),
+                };
+                let shown = s.shown_artwork();
+                prop_assert!(
+                    before.as_ref() == shown || dirty.any(Dirty::ARTWORK),
+                    "{op:?}: {before:?} -> {shown:?} with {dirty:?}"
+                );
+                prop_assert!(
+                    s.artwork_hold() != Some(ArtworkHold::Loading) || s.artwork_fetch,
+                    "{op:?}: a hold for an item that wants no image"
+                );
+                // The model: an MRP update with the next item and the same artwork id.
+                if let (Op::Mrp(np), Some(own)) = (op, own)
+                    && s.item_seq == item.wrapping_add(1)
+                    && id.is_some()
+                    && id == np.artwork_id
+                {
+                    carried = Some((own, s.item_seq));
+                }
+                if let Some(url @ ShownArtwork::Url(text)) = shown
+                    && text.starts_with("item ")
+                    && *url != item_url(s.item_seq)
+                {
+                    let carried = carried
+                        .as_ref()
+                        .is_some_and(|(c, at)| c == url && *at == s.item_seq);
+                    prop_assert!(
+                        s.artwork_hold().is_some() || carried,
+                        "{op:?}: {url:?} with item {}",
+                        s.item_seq
+                    );
+                }
+            }
+        }
     }
 }

@@ -395,8 +395,8 @@ The log needs debug lines (RUST_LOG from the start of the script)." \
 Telia: change between channels, also back to a channel seen before. Each channel shows its image.
 A channel without an image shows no image, not the image of the last channel.
 The log shows 'artwork url' (the image has a URL), or 'from Companion' (the image came with now playing)
-or 'fetching artwork', and then 'artwork file'.
-The file URL stays the same for the same image.
+or 'fetching artwork', and then 'artwork image'.
+The image name stays the same for the same image.
 Telia: a channel seen before with a logo shows the logo again, also when the TV sends none
 (log: 'using the cached image').
 If the image goes black: copy the artwork lines and the lines around them into the note." \

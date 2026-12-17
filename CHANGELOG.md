@@ -22,10 +22,11 @@ their notes only on GitHub.
 - `UC_API_MSG_TRACING` shows the messages only with a debug log level.
 - A stop request while the driver starts stops it cleanly after the start.
 - The driver runs on the integration library of Unfolded Circle.
-- Images that the Apple TV sends without a URL come from a separate port. `UC_ARTWORK_PORT` sets
-  a fixed port.
-- The image URLs have the address that this computer uses to reach the Apple TV, or the address
-  of `UC_INTEGRATION_INTERFACE` when it is a specific address.
+- Images that the Apple TV sends without a URL are scaled and kept in the folder `artwork`, up
+  to 100 MB. `UC_ARTWORK_CACHE_SIZE_MB` sets another limit. Only JPEG, PNG, WebP and GIF images
+  are shown.
+- The image URLs have the address that the Remote is connected to. `UC_ARTWORK_BASE_URL` sets
+  another start of the URLs.
 - The driver announces itself with mDNS with the host name `appletv-rs.local.`.
   `UC_MDNS_LOCAL_HOSTNAME` changes it.
 - Command parameters are checked more strictly. A value of the wrong type or out of its range
@@ -38,7 +39,8 @@ their notes only on GitHub.
 - While the Apple TV is off, the Remote shows no title, artist, album, image, length or position.
 - `UC_SETUP_TIMEOUT` sets a time limit for the setup. There is none by default.
 - The driver does not start when `UC_INTEGRATION_INTERFACE`, `UC_INTEGRATION_HTTP_PORT`,
-  `UC_ARTWORK_PORT` or `UC_SETUP_TIMEOUT` has a value that cannot be used.
+  `UC_ARTWORK_CACHE_SIZE_MB`, `UC_ARTWORK_BASE_URL` or `UC_SETUP_TIMEOUT` has a value that cannot
+  be used.
   `UC_INTEGRATION_INTERFACE` must be an IP address.
 - The setup uses the common pages of the integration library. They are translated; the Apple TV
   pages are in English.
@@ -64,6 +66,7 @@ their notes only on GitHub.
 
 - A second Siri press right after the first one could fail with "no audio".
 - After the Home Screen, the Remote sometimes showed an app that did not play.
+- The image of the item before could stay with a new item.
 
 ## [0.0.4-pre04] - 2026-12-11
 

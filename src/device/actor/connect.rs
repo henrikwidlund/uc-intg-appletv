@@ -331,9 +331,8 @@ impl AppleTvActor {
         {
             dirty |= self.update_volume();
         }
-        if mrp_open && self.artwork_after_mrp {
-            dirty |= self.update_artwork(ctx);
-        }
+        // An item that waits for MRP gets its fetch now, or after the first MRP value.
+        dirty |= self.artwork_connected(ctx);
         // Before the first MRP value, the channel has only Companion data: the wait for ratv runs.
         self.first_state_wait(np_known && !self.mrp_first, ctx);
         self.emit(dirty);
@@ -365,7 +364,9 @@ impl AppleTvActor {
         ctx.run_later(FIRST_STATE_WAIT, move |act, ctx| {
             if act.generation == generation {
                 act.mrp_first = false;
-                let dirty = act.update_now_playing(ctx) | act.update_volume();
+                let dirty = act.update_now_playing(ctx)
+                    | act.update_volume()
+                    | act.fetch_artwork_if_wanted(ctx);
                 act.emit(dirty);
             }
         });
@@ -457,18 +458,19 @@ impl AppleTvActor {
     }
 
     /// Clear the state that comes from `protocol`, which is not connected.
-    fn clear_protocol_state(&mut self, protocol: Protocol) -> Dirty {
+    pub(super) fn clear_protocol_state(&mut self, protocol: Protocol) -> Dirty {
         match protocol {
             Protocol::Mrp => {
                 // Results of requests to the closed client are not used.
                 self.mrp_gen += 1;
                 self.mrp_first = false;
+                let artwork = self.artwork_mrp_lost();
                 self.expected_mute = None;
                 // A running fast forward or rewind would block the retry of MRP.
                 self.seek = None;
                 // The volume channel ends with MRP. Now playing goes on with Companion data.
                 self.volume = None;
-                self.s.update_volume(&Volume::default())
+                self.s.update_volume(&Volume::default()) | artwork
             }
             Protocol::Companion => {
                 // Results of requests to the closed client are not used.
@@ -1174,7 +1176,7 @@ mod tests {
     /// An actor in the wait for the next connect while the network is not ready, as after a
     /// connect that failed for that reason.
     async fn network_retry_wait(name: &str) -> DeviceAddr {
-        let actor = idle_actor(name, None);
+        let actor = idle_actor(name);
         let waits = actor
             .send(RunCtx(|act: &mut AppleTvActor, ctx: &mut Ctx<_>| {
                 act.want = true;
@@ -1289,7 +1291,7 @@ mod tests {
     #[tokio::test]
     async fn first_state_wait_stops_on_close_cancel_handle_and_restart() {
         local(async {
-            let actor = idle_actor("first state", None);
+            let actor = idle_actor("first state");
             for (stop, what) in [
                 (Step::Close, "close"),
                 (Step::CancelTimers, "cancel_timers"),
@@ -1308,7 +1310,7 @@ mod tests {
     #[tokio::test]
     async fn connect_and_missing_try_stop_only_on_close() {
         local(async {
-            let actor = idle_actor("connect tasks", None);
+            let actor = idle_actor("connect tasks");
             for slot in [Slot::Connect, Slot::MissingTry] {
                 let flag = task(&actor, slot).await;
                 let _ = step(&actor, Step::CancelTimers).await;
@@ -1333,7 +1335,7 @@ mod tests {
     #[tokio::test]
     async fn running_connect_keeps_its_handle_until_close() {
         local(async {
-            let actor = idle_actor("connect-handle", None);
+            let actor = idle_actor("connect-handle");
             let kept = || actor.send(Run(|a: &mut AppleTvActor| a.timers.connect.is_some()));
             actor.send(DeviceMsg::Connect).await.expect("send");
             assert!(kept().await.expect("send"), "connect runs");
@@ -1347,7 +1349,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn mrp_first_ends_on_close_mrp_loss_and_first_state_wait() {
         local(async {
-            let actor = idle_actor("mrp-first", None);
+            let actor = idle_actor("mrp-first");
             let set = || actor.send(Run(|act: &mut AppleTvActor| act.mrp_first = true));
             let get = || actor.send(Run(|act: &mut AppleTvActor| act.mrp_first));
 
@@ -1379,7 +1381,7 @@ mod tests {
     #[tokio::test]
     async fn first_state_done_ignores_old_generation() {
         local(async {
-            let actor = idle_actor("first state done", None);
+            let actor = idle_actor("first state done");
             let _flag = task(&actor, Slot::FirstState).await;
             let _ = step(&actor, Step::FirstStateDoneOld).await;
             let kept = actor
@@ -1401,7 +1403,7 @@ mod tests {
     #[tokio::test]
     async fn want_again_keeps_the_retry_timer() {
         local(async {
-            let actor = idle_actor("want-again", None);
+            let actor = idle_actor("want-again");
             let retry = task(&actor, Slot::Missing).await;
             let _ = step(&actor, Step::WantAgain).await;
             let (want, running, timer) = actor
@@ -1421,7 +1423,7 @@ mod tests {
     #[tokio::test]
     async fn command_timeouts_reconnect_only_within_the_window() {
         local(async {
-            let actor = idle_actor("command-timeouts", None);
+            let actor = idle_actor("command-timeouts");
             let count = async || {
                 actor
                     .send(Run(|act: &mut AppleTvActor| act.command_timeouts.len()))
@@ -1463,7 +1465,7 @@ mod tests {
     #[tokio::test]
     async fn stop_missing_ends_the_retries() {
         local(async {
-            let actor = idle_actor("stop-missing", None);
+            let actor = idle_actor("stop-missing");
             let retry = task(&actor, Slot::Missing).await;
             assert!(!retry.load(Ordering::Relaxed));
             assert!(
@@ -1485,7 +1487,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn running_missing_try_keeps_the_retry_step() {
         local(async {
-            let actor = idle_actor("missing-step", None);
+            let actor = idle_actor("missing-step");
             let missing_step = || actor.send(Run(|act: &mut AppleTvActor| act.missing_step));
             actor
                 .send(Run(|act: &mut AppleTvActor| {
@@ -1519,7 +1521,7 @@ mod tests {
     #[tokio::test]
     async fn new_missing_retries_start_at_the_first_step() {
         local(async {
-            let actor = idle_actor("missing-restart", None);
+            let actor = idle_actor("missing-restart");
             let old_timer = task(&actor, Slot::Missing).await;
             actor
                 .send(Run(|act: &mut AppleTvActor| act.missing_step = 4))
@@ -1538,7 +1540,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn missing_tick_in_the_disconnect_wait_keeps_the_retry_step() {
         local(async {
-            let actor = idle_actor("missing-step-wait", None);
+            let actor = idle_actor("missing-step-wait");
             actor.send(Step::ScheduleMissing).await.unwrap();
             // Part of the time check: the first tick at 1 s comes in the disconnect wait.
             tokio::time::sleep(Duration::from_millis(1500)).await;

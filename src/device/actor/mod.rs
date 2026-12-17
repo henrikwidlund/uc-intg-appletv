@@ -23,6 +23,7 @@ use crate::device::{
     browse, discovery, now,
 };
 use crate::entities::{self, EntityKind};
+use artwork::ArtworkFetchState;
 use connect::Link;
 pub(crate) use ctx::Ctx;
 use ctx::SpawnHandle;
@@ -42,6 +43,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 use tracing::Instrument;
+use ucr_integration::artwork::ArtworkStore;
 
 /// Waits between tries to connect a missing protocol. The last wait repeats. Each try uses the
 /// known endpoints first. The device can change the port of a service when it restarts, so a
@@ -263,7 +265,8 @@ pub struct AppleTvActor {
     /// ignored. A handle from `connect_missing` that keeps Companion keeps this value.
     companion_gen: u64,
     /// Incremented when MRP connects or closes. The result of an artwork fetch from before is
-    /// ignored. A handle from `connect_missing` that keeps MRP keeps this value.
+    /// not used: the image is fetched again, see [`ArtworkFetchState`].
+    /// A handle from `connect_missing` that keeps MRP keeps this value.
     mrp_gen: u64,
     /// Set while MRP connects after a connect with Companion only. Holds the end of the
     /// command wait for it, see [`MRP_JOIN_WAIT`].
@@ -272,8 +275,8 @@ pub struct AppleTvActor {
     /// channel holds Companion data at most. Ends with [`Self::waits_first_mrp`], after the first
     /// state wait, or when MRP closes.
     mrp_first: bool,
-    /// The artwork needs MRP. It is fetched when MRP connects.
-    artwork_after_mrp: bool,
+    /// The fetch of the image of the current item over MRP.
+    artwork_state: ArtworkFetchState,
     np: Option<watch::Receiver<NowPlaying>>,
     volume: Option<watch::Receiver<Volume>>,
     seek: Option<Seek>,
@@ -295,7 +298,7 @@ pub struct AppleTvActor {
     outputs_scanned: Option<Instant>,
     /// Last sent current chapter.
     chapter: Option<usize>,
-    /// Incremented on each artwork update. Results of older fetches are ignored.
+    /// Incremented on each artwork update. Results of older fetches and loads are ignored.
     artwork_seq: u64,
     /// The Home Screen shows: now playing is cleared.
     home: Option<HomeClear>,
@@ -312,12 +315,9 @@ pub struct AppleTvActor {
     chapter_due: Option<Instant>,
     /// Time of the last app launch through the driver.
     launched_at: Option<Instant>,
-    /// Name of the shown artwork file.
-    shown_file: Option<Box<str>>,
+    /// The artwork store of this device: the scope of its key.
+    art: ArtworkStore,
     item_art: ItemArtwork,
-    /// Cached result of `artwork::artwork_base`. Reset on close and when the device address
-    /// changes.
-    artwork_base: Option<String>,
     /// Endpoints of the last successful connect, or of the last scan while a protocol is missing.
     /// Tried before discovery on reconnect.
     endpoints: Option<Endpoints>,
@@ -354,6 +354,7 @@ impl AppleTvActor {
         };
         s.set_apps(cache.apps);
         s.set_airplay_devices(cache.airplay_devices);
+        let art = ctx.artwork.scoped(&*key);
         Self {
             key,
             cfg,
@@ -379,7 +380,7 @@ impl AppleTvActor {
             mrp_gen: 0,
             mrp_join: watch::Sender::new(None),
             mrp_first: false,
-            artwork_after_mrp: false,
+            artwork_state: ArtworkFetchState::Idle,
             np: None,
             volume: None,
             seek: None,
@@ -394,9 +395,8 @@ impl AppleTvActor {
             refreshing: None,
             chapter_due: None,
             launched_at: None,
-            shown_file: None,
+            art,
             item_art: ItemArtwork::default(),
-            artwork_base: None,
             endpoints: None,
             missing_running: false,
             missing_step: 0,
@@ -480,9 +480,6 @@ impl AppleTvActor {
             self.s.global_volume = cfg.global_volume;
             dirty |= Dirty::VOLUME;
         }
-        if cfg.address != self.cfg.address {
-            self.artwork_base = None;
-        }
         self.cfg = cfg;
         if siri_mode {
             dirty |= self.siri_mode_changed();
@@ -525,7 +522,6 @@ impl AppleTvActor {
                 self.cfg.name
             );
         }
-        self.artwork_base = None;
         self.expected_mute = None;
         self.expected_power = None;
         self.missing_running = false;
@@ -534,7 +530,7 @@ impl AppleTvActor {
         self.missing_network_end = None;
         self.end_mrp_join();
         self.mrp_first = false;
-        self.artwork_after_mrp = false;
+        self.artwork_connection_closed();
         self.refreshing = None;
         // The reconnect timer stays. A running connect and a running try of the missing
         // protocols stop.
@@ -691,7 +687,6 @@ impl AppleTvActor {
         // The session futures are dropped with the actor: their event channels close without an
         // end event. The voice handler then ends the session with an error.
         self.close(ctx);
-        self.ctx.artwork.remove(&self.key);
         // Messages and spawned futures do not run after this, so no save can follow the delete in
         // the write queue.
         if self.remove_cache {

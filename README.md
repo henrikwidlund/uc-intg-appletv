@@ -177,9 +177,11 @@ The driver reads these environment variables:
 | Variable                   | Default              | Description                                                                 |
 |----------------------------|----------------------|-----------------------------------------------------------------------------|
 | `UC_CONFIG_HOME`           | working directory    | Folder for the configuration and cache files.                               |
-| `UC_INTEGRATION_INTERFACE` | all IPv4 addresses   | IP address to listen on. Also the address in the image URLs, see below.     |
-| `UC_INTEGRATION_HTTP_PORT` | `9090`               | WebSocket port.                                                             |
-| `UC_ARTWORK_PORT`          | picked by the system | Port for the images that the Apple TV sends without a URL.                  |
+| `UC_DATA_HOME`             | `UC_CONFIG_HOME`     | Folder for the image cache, in its folder `artwork`.                        |
+| `UC_INTEGRATION_INTERFACE` | all IPv4 addresses   | IP address to listen on.                                                    |
+| `UC_INTEGRATION_HTTP_PORT` | `9090`               | WebSocket port. Also the port of the images, see below.                     |
+| `UC_ARTWORK_CACHE_SIZE_MB` | `100`                | Size limit of the image cache in MB. `0`: at most 8 MiB, in memory only.    |
+| `UC_ARTWORK_BASE_URL`      | none                 | Start of the image URLs, see below.                                         |
 | `UC_DISABLE_MDNS_PUBLISH`  | `false`              | `true` or `1`: do not announce the driver with mDNS.                        |
 | `UC_MDNS_LOCAL_HOSTNAME`   | `appletv-rs.local.`  | Host name in the mDNS announcement.                                         |
 | `UC_SETUP_TIMEOUT`         | none                 | Setup timeout in seconds. `0` or not set: no limit.                         |
@@ -191,15 +193,18 @@ The driver reads these environment variables:
 An empty variable counts as not set. Without `UC_CLIENT_NAME` and without a usable host name, the
 name is `Remote`.
 
-When `UC_INTEGRATION_INTERFACE`, `UC_INTEGRATION_HTTP_PORT`, `UC_ARTWORK_PORT` or
-`UC_SETUP_TIMEOUT` has a value that cannot be used, the driver does not start and logs an error.
-A value with spaces cannot be used. `UC_INTEGRATION_INTERFACE` must be an IP address, for example
-`192.168.1.20` or `::`, without brackets. A host name or an interface name does not work.
+When `UC_INTEGRATION_INTERFACE`, `UC_INTEGRATION_HTTP_PORT`, `UC_ARTWORK_CACHE_SIZE_MB`,
+`UC_ARTWORK_BASE_URL` or `UC_SETUP_TIMEOUT` has a value that cannot be used, the driver does not
+start and logs an error.
+Except for `UC_ARTWORK_BASE_URL`, a value with spaces cannot be used. `UC_INTEGRATION_INTERFACE`
+must be an IP address, for example `192.168.1.20` or `::`, without brackets. A host name or an
+interface name does not work.
 
-Set `UC_ARTWORK_PORT` for a fixed artwork port, for example when a firewall must allow it. The image
-URLs have the address of `UC_INTEGRATION_INTERFACE` when it is a specific address (not `0.0.0.0` or
-`::`). Otherwise they have the address that this computer uses to reach the Apple TV. The Remote
-must be able to reach that address and port.
+The driver serves the images that the Apple TV sends without a URL on the WebSocket port. JPEG,
+PNG, WebP and GIF images are shown. The image URLs have the address that the Remote is connected
+to. Set `UC_ARTWORK_BASE_URL` when a proxy is between the Remote and the driver, for example
+`https://nas.example:8443/driver`: each image URL then starts with it. An image that cannot be
+kept in the cache is sent in the message, and is not shown when it is too large for that.
 
 The level in `RUST_LOG` is used before `UC_LOG_LEVEL`. A `RUST_LOG` with a part that is not
 valid is ignored with a warning in the log. A log level that was chosen in the setup overrides
@@ -212,12 +217,12 @@ or with `RUST_LOG=info,ucr_integration::msg=debug`.
 
 `config.json` contains the pairing keys. On Linux and macOS, only the owner can read it.
 The folder also holds `log_level.json` (a log level that was chosen in the setup) and the cache
-files. Artwork is kept in memory
-only. A `config.json` that cannot be read, or that has a device that is not valid (for example a
-key that does not belong to its identifier), is moved to `config.json.bad-<time>` with an error in
-the log. The driver then starts without devices. A device whose key an earlier device has is
-skipped. An unknown _Siri protocol_ value of a device, for example from a newer version, loads as
-_Auto_ with a warning in the log.
+files. The images are kept in the folder `artwork` of `UC_DATA_HOME`. The images that were not
+used for the longest time are removed at the size limit. A `config.json` that cannot be read, or
+that has a device that is not valid (for example a key that does not belong to its identifier),
+is moved to `config.json.bad-<time>` with an error in the log. The driver then starts without
+devices. A device whose key an earlier device has is skipped. An unknown _Siri protocol_ value
+of a device, for example from a newer version, loads as _Auto_ with a warning in the log.
 A `log_level.json` that cannot be read is ignored with a warning in the log. A `settings.json`
 from an earlier version is not used and can be deleted.
 
@@ -244,9 +249,7 @@ docker run -d --name uc-intg-appletv --network host \
   Linux only.
 - Without host networking, publish the WebSocket port with `-p 9090:9090` and add
   `-e UC_DISABLE_MDNS_PUBLISH=true`. Add the driver to the Remote with the IP address of the
-  computer. Enter the IP address of the Apple TV in the setup (_Advanced setup_). Images that the
-  Apple TV sends without a URL do not show: their URL has the address of the container, which the
-  Remote cannot reach. Use host networking to see them.
+  computer. Enter the IP address of the Apple TV in the setup (_Advanced setup_).
 - The image has no shell. To change a setting, use the variables in the table above.
 
 ## Known limits

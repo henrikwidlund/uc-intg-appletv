@@ -5,17 +5,13 @@
 //! Driver settings from environment variables and the compiled-in driver metadata.
 //!
 //! `ucr-integration` reads the variables of the Integration API itself: the IP address and port
-//! to listen on, message tracing, mDNS and the setup timeout.
+//! to listen on, message tracing, mDNS, the setup timeout and the artwork settings.
 
 use crate::{APP_VERSION, built_info};
 use std::env;
-use std::io;
 use std::path::PathBuf;
 use ucr_integration::DriverMetadata;
 
-/// Environment variable for the port of the artwork listener. Without it, the system picks a free
-/// port.
-pub const ENV_ARTWORK_PORT: &str = "UC_ARTWORK_PORT";
 /// Environment variable for the client name shown on the Apple TV.
 pub const ENV_CLIENT_NAME: &str = "UC_CLIENT_NAME";
 
@@ -54,25 +50,6 @@ impl Settings {
             client_name_changed,
         }
     }
-}
-
-/// The port of the artwork listener from `UC_ARTWORK_PORT`. Not set or empty gives `0`: the
-/// system picks a free port. A value that is not a port number is an error.
-pub fn artwork_port() -> io::Result<u16> {
-    artwork_port_from(env::var(ENV_ARTWORK_PORT).ok().as_deref())
-}
-
-/// [`artwork_port`] of an environment value.
-fn artwork_port_from(value: Option<&str>) -> io::Result<u16> {
-    let Some(value) = value.filter(|v| !v.is_empty()) else {
-        return Ok(0);
-    };
-    value.parse().map_err(|e| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("Invalid {ENV_ARTWORK_PORT} value {value:?}: {e}"),
-        )
-    })
 }
 
 /// `name` without control characters and without spaces at the ends. `None` if nothing is left.
@@ -147,24 +124,6 @@ mod tests {
             let (got, got_changed) = env_client_name(value);
             assert_eq!(name, got.as_deref(), "{value:?}");
             assert_eq!(changed, got_changed, "{value:?}");
-        }
-    }
-
-    #[test]
-    fn artwork_port_from_the_environment() {
-        for (value, port) in [
-            (None, 0),
-            (Some(""), 0),
-            (Some("0"), 0),
-            (Some("9091"), 9091),
-            (Some("65535"), 65535),
-        ] {
-            assert_eq!(port, artwork_port_from(value).expect("valid"), "{value:?}");
-        }
-        for value in ["65536", "-1", "http", " 9091", "9091\n", "90 91"] {
-            let e = artwork_port_from(Some(value)).expect_err(value);
-            assert_eq!(io::ErrorKind::InvalidInput, e.kind());
-            assert!(e.to_string().contains(ENV_ARTWORK_PORT), "{e}");
         }
     }
 

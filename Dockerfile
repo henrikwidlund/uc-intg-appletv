@@ -27,7 +27,6 @@ COPY --from=build /uc-intg-appletv /uc-intg-appletv
 COPY --from=build --chown=65532:65532 /data /data
 ENV UC_CONFIG_HOME=/data
 VOLUME /data
-# The WebSocket port. The system picks the artwork port at each start, unless UC_ARTWORK_PORT
-# sets it.
+# The WebSocket port. It also serves the artwork.
 EXPOSE 9090
 ENTRYPOINT ["/uc-intg-appletv"]

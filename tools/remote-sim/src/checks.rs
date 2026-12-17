@@ -2788,19 +2788,14 @@ async fn http_get(url: &str) -> Result<(String, usize), Fail> {
 }
 
 /// The base of an artwork URL of the driver, with the `/` at its end: the driver serves artwork
-/// on the address that it listens on, with its own port. `None` for a URL of the app.
+/// on the address and port of its WebSocket, as `/artwork/<name>/normal`. `None` for a URL of
+/// the app.
 fn driver_artwork_base<'a>(ctx: &Ctx, url: &'a str) -> Option<&'a str> {
-    let at = url.find(&format!("/artwork/{}/", ctx.key))?;
+    let at = url.find("/artwork/")?;
     // For example `127.0.0.1:0` or `[::1]:0`.
     let host = std::net::SocketAddr::new(ctx.driver.interface, 0).to_string();
     let prefix = format!("http://{}", host.strip_suffix('0')?);
-    url.starts_with(&prefix).then(|| &url[..=at])
-}
-
-/// The port of an `http://` URL. `None` without one.
-fn url_port(url: &str) -> Option<&str> {
-    let host = url.strip_prefix("http://")?.split('/').next()?;
-    host.rsplit_once(':').map(|(_, port)| port)
+    (url.starts_with(&prefix) && url.ends_with("/normal")).then(|| &url[..=at])
 }
 
 /// Read an artwork URL of the driver. Returns a note. A URL of the app is not read.
@@ -2852,7 +2847,7 @@ pub async fn artwork(ctx: &mut Ctx) -> Check {
     }
     let note = fetch_artwork(ctx, &url).await?;
     if let Some(own) = driver_artwork_base(ctx, &url) {
-        let (missing, _) = http_get(&format!("{own}artwork/{}/missing.png", ctx.key)).await?;
+        let (missing, _) = http_get(&format!("{own}artwork/missing/normal")).await?;
         ensure!(missing.contains(" 404 "), "unknown artwork: {missing}");
     }
     Ok(note)
@@ -6311,7 +6306,7 @@ pub async fn driver_restart(ctx: &mut Ctx) -> Check {
         }
     }
     let mp = ctx.mp();
-    // An image of the driver while a video plays: it must come again on a new port.
+    // An image of the driver while a video plays: it must come again.
     let image_before = Some(ctx.client.text(&mp, "media_image_url"))
         .filter(|url| mp_state(ctx) == "PLAYING" && driver_artwork_base(ctx, url).is_some());
     ctx.driver.stop().await;
@@ -6367,7 +6362,7 @@ pub async fn driver_restart(ctx: &mut Ctx) -> Check {
         fresh = ", second connection opened again: it had an old item";
     }
     let artwork = match image_before {
-        Some(before) => artwork_after_restart(ctx, &before).await?,
+        Some(_) => artwork_after_restart(ctx).await?,
         None => "artwork not checked: no image of the driver while a video played".to_owned(),
     };
     Ok(format!(
@@ -6375,26 +6370,16 @@ pub async fn driver_restart(ctx: &mut Ctx) -> Check {
     ))
 }
 
-/// Wait up to 15 s for an image URL of the driver on another port than `before`, the URL before
-/// the driver restart, and read it. The first states after a restart can have the old URL from
-/// the cache.
-async fn artwork_after_restart(ctx: &mut Ctx, before: &str) -> Result<String, Fail> {
+/// Wait up to 15 s for an image URL after the driver restart, and read it.
+async fn artwork_after_restart(ctx: &mut Ctx) -> Result<String, Fail> {
     let mp = ctx.mp();
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let url = ctx.client.text(&mp, "media_image_url");
-        if !url.is_empty() && url_port(&url) != url_port(before) {
-            let note = fetch_artwork(ctx, &url).await?;
-            return Ok(format!(
-                "artwork port {} before and {} after the restart, {note}",
-                url_port(before).unwrap_or_default(),
-                url_port(&url).unwrap_or_default()
-            ));
+        if !url.is_empty() {
+            return fetch_artwork(ctx, &url).await;
         }
-        ensure!(
-            Instant::now() < deadline,
-            "no image on a new port 15 s after the restart: before {before:?}, now {url:?}"
-        );
+        ensure!(Instant::now() < deadline, "no image 15 s after the restart");
         ctx.client.listen_ms(200).await?;
     }
 }

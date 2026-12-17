@@ -324,6 +324,8 @@ impl AppleTvActor {
             // `dirty` already has the flag that `update_artwork` returns.
             self.update_artwork(ctx);
         }
+        // An item that waits for the first MRP value gets its fetch when the value is used.
+        let dirty = dirty | self.fetch_artwork_if_wanted(ctx);
         if dirty.any(Dirty::CHAPTERS | Dirty::POSITION | Dirty::PLAYBACK) {
             self.schedule_chapter(ctx);
         }
@@ -738,7 +740,7 @@ mod tests {
                 (true, paused, false, AttentionState::Unknown, false),
                 (false, paused, false, Awake, false),
             ];
-            let actor = idle_actor("wake-clear", None);
+            let actor = idle_actor("wake-clear");
             actor
                 .send(RunCtx(
                     move |act: &mut AppleTvActor, ctx: &mut Ctx<AppleTvActor>| {
@@ -783,7 +785,7 @@ mod tests {
     #[tokio::test]
     async fn refresh_needs_a_connection_and_close_resets_it() {
         local(async {
-            let actor = idle_actor("refresh", None);
+            let actor = idle_actor("refresh");
             actor
                 .send(RunCtx(
                     |act: &mut AppleTvActor, ctx: &mut Ctx<AppleTvActor>| {
@@ -804,7 +806,7 @@ mod tests {
     #[tokio::test]
     async fn refresh_result_counts_a_timeout_only_on_the_same_handle() {
         local(async {
-            let actor = idle_actor("refresh-done", None);
+            let actor = idle_actor("refresh-done");
             actor
                 .send(RunCtx(
                     |act: &mut AppleTvActor, ctx: &mut Ctx<AppleTvActor>| {
@@ -848,7 +850,7 @@ mod tests {
     async fn wake_needs_a_sleep_before_it() {
         local(async {
             use AttentionState::{Asleep, Awake, Unknown};
-            let actor = idle_actor("wake-order", None);
+            let actor = idle_actor("wake-order");
             actor
                 .send(RunCtx(
                     |act: &mut AppleTvActor, ctx: &mut Ctx<AppleTvActor>| {
@@ -887,7 +889,7 @@ mod tests {
     #[tokio::test]
     async fn wake_clear_holds_until_the_item_changes_or_plays() {
         local(async {
-            let actor = idle_actor("wake-hold", None);
+            let actor = idle_actor("wake-hold");
             actor
                 .send(RunCtx(
                     |act: &mut AppleTvActor, ctx: &mut Ctx<AppleTvActor>| {
@@ -952,7 +954,7 @@ mod tests {
     #[tokio::test]
     async fn empty_companion_value_keeps_the_item_while_mrp_joins() {
         local(async {
-            let actor = idle_actor("join-empty", None);
+            let actor = idle_actor("join-empty");
             actor
                 .send(RunCtx(
                     |act: &mut AppleTvActor, ctx: &mut Ctx<AppleTvActor>| {
@@ -995,7 +997,7 @@ mod tests {
     #[tokio::test]
     async fn companion_value_keeps_the_mrp_fields_before_the_first_mrp_value() {
         local(async {
-            let actor = idle_actor("first-mrp", None);
+            let actor = idle_actor("first-mrp");
             actor
                 .send(RunCtx(
                     |act: &mut AppleTvActor, ctx: &mut Ctx<AppleTvActor>| {

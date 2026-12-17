@@ -13,16 +13,15 @@ pub mod state;
 pub(crate) use actor::tests::{TestFn, connecting_actor, local, save_cache_now, waiting_commands};
 pub use actor::{AppleTvActor, DeviceCache};
 
-use crate::artwork::ArtworkStore;
 use crate::config_store::{DeviceConfig, FileStore};
 use crate::entities::remote::RemoteRun;
 use crate::entities::{Change, EntityKind};
 use crate::errors::ServiceError;
 use bytes::Bytes;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::{mpsc, oneshot};
+use ucr_integration::artwork::ArtworkStore;
 use ucr_integration::media::{BrowseResult, Paging};
 use ucr_integration::voice::VoiceError;
 
@@ -31,11 +30,10 @@ use ucr_integration::voice::VoiceError;
 pub struct DeviceContext {
     /// Name shown on the Apple TV.
     pub client_name: String,
-    /// The bound address of the artwork listener. `0.0.0.0` listens on all IPv4 addresses, `::`
-    /// also on IPv6.
-    pub artwork_listen: SocketAddr,
     /// The settings and cache files.
     pub store: FileStore,
+    /// The artwork store of the library. It scales, caches and serves the images that have no
+    /// URL. Each device uses its own scope, named by the device key.
     pub artwork: ArtworkStore,
 }
 

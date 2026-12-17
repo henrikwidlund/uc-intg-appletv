@@ -638,7 +638,7 @@ mod tests {
     #[tokio::test]
     async fn alloc_command_parse_and_plan() {
         local(async {
-            let actor = idle_actor("alloc-command", None);
+            let actor = idle_actor("alloc-command");
             let play = EntityCommand::of(EntityKind::MediaPlayer, "play_pause", Value::Null);
             let key = EntityCommand::of(
                 EntityKind::Remote,
@@ -677,7 +677,7 @@ mod tests {
     #[tokio::test]
     async fn a_repeat_sends_the_whole_sequence_again() {
         local(async {
-            let actor = idle_actor("sequence-order", None);
+            let actor = idle_actor("sequence-order");
             let plan = |delay: u64| {
                 let params = serde_json::json!({
                     "sequence": ["CURSOR_UP", "CURSOR_DOWN"],
@@ -720,7 +720,7 @@ mod tests {
     #[tokio::test]
     async fn unlisted_without_connection_does_not_refuse() {
         local(async {
-            let actor = idle_actor("unlisted", None);
+            let actor = idle_actor("unlisted");
             let results = actor
                 .send(Run(|act: &mut AppleTvActor| {
                     let mut np = NowPlaying::default();
@@ -801,7 +801,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn unsent_command_keeps_lock_until_it_is_dropped() {
         local(async {
-            let actor = idle_actor("send-again", None);
+            let actor = idle_actor("send-again");
             let free = || {
                 actor.send(Run(|act: &mut AppleTvActor| {
                     act.cmd_lock.clone().try_lock_owned().is_ok()
@@ -851,7 +851,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn command_before_disconnect_is_not_sent() {
         local(async {
-            let actor = idle_actor("disconnect-skip", None);
+            let actor = idle_actor("disconnect-skip");
             actor
                 .send(Run(|act: &mut AppleTvActor| {
                     act.want = true;
@@ -889,7 +889,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn command_in_the_same_run_as_disconnect_runs() {
         local(async {
-            let actor = idle_actor("disconnect-same-run", None);
+            let actor = idle_actor("disconnect-same-run");
             actor
                 .send(Run(|act: &mut AppleTvActor| {
                     act.want = true;
@@ -947,7 +947,7 @@ mod tests {
     async fn running_command_is_sent_again_after_disconnect_and_connect() {
         local(async {
             // The connect at the end is the only IO. Paused time keeps the order of the steps.
-            let actor = idle_actor("disconnect-resend", None);
+            let actor = idle_actor("disconnect-resend");
             actor
                 .send(Run(|act: &mut AppleTvActor| {
                     act.want = true;
@@ -1002,7 +1002,7 @@ mod tests {
     async fn waiting_command_runs_once_it_has_the_lock() {
         local(async {
             // The connect at the end is the only IO. Paused time keeps the order of the steps.
-            let actor = idle_actor("disconnect-waited", None);
+            let actor = idle_actor("disconnect-waited");
             let guard = connected_with_running_command(&actor).await;
             actor
                 .send(Run(|act: &mut AppleTvActor| {
@@ -1056,7 +1056,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn command_during_connect_is_not_sent_after_disconnect_and_connect() {
         local(async {
-            let actor = idle_actor("disconnect-reconnect", None);
+            let actor = idle_actor("disconnect-reconnect");
             let connecting = || {
                 Run(|act: &mut AppleTvActor| {
                     act.want = true;
@@ -1092,7 +1092,7 @@ mod tests {
     #[tokio::test]
     async fn waiting_command_keeps_its_place() {
         local(async {
-            let actor = idle_actor("command-order", None);
+            let actor = idle_actor("command-order");
             let guard = connected_with_running_command(&actor).await;
             actor
                 .send(Run(|act: &mut AppleTvActor| {
@@ -1168,7 +1168,7 @@ mod tests {
     /// `new` ends it and runs after the join.
     async fn new_command_ends_the_run(name: &str, long: Command, new: Command) {
         tokio::time::pause();
-        let actor = idle_actor(name, None);
+        let actor = idle_actor(name);
         joining(&actor).await;
         actor.send(long).await.unwrap().expect("accepted");
         assert_eq!((0, false), queue(&actor).await, "the run holds the lock");
@@ -1216,7 +1216,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn two_fast_commands_keep_their_order() {
         local(async {
-            let actor = idle_actor("fast-order", None);
+            let actor = idle_actor("fast-order");
             joining(&actor).await;
             // Queued at once. The answers are not read.
             drop(actor.send(key()));
@@ -1236,7 +1236,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn new_command_ends_a_sequence_that_waits_for_the_lock() {
         local(async {
-            let actor = idle_actor("new-ends-waiting", None);
+            let actor = idle_actor("new-ends-waiting");
             let guard = connected_with_running_command(&actor).await;
             joining(&actor).await;
             actor.send(sequence()).await.unwrap().expect("accepted");
@@ -1264,7 +1264,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn voice_command_does_not_end_a_run() {
         local(async {
-            let actor = idle_actor("voice-keeps-run", None);
+            let actor = idle_actor("voice-keeps-run");
             joining(&actor).await;
             actor.send(sequence()).await.unwrap().expect("accepted");
             let voice = VoiceStart {
@@ -1284,7 +1284,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn new_command_ends_a_run_that_waits_to_be_sent_again() {
         local(async {
-            let actor = idle_actor("new-ends-send-again", None);
+            let actor = idle_actor("new-ends-send-again");
             joining(&actor).await;
             actor.send(sequence()).await.unwrap().expect("accepted");
             actor
@@ -1310,7 +1310,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn new_command_ends_a_run_that_waits_for_the_reconnect() {
         local(async {
-            let actor = idle_actor("new-ends-reconnect", None);
+            let actor = idle_actor("new-ends-reconnect");
             joining(&actor).await;
             actor.send(sequence()).await.unwrap().expect("accepted");
             actor
@@ -1336,7 +1336,7 @@ mod tests {
     #[tokio::test]
     async fn command_without_a_connection_fails_at_once() {
         local(async {
-            let actor = idle_actor("no-connection", None);
+            let actor = idle_actor("no-connection");
             actor
                 .send(Run(|act: &mut AppleTvActor| {
                     act.want = true;
@@ -1358,7 +1358,7 @@ mod tests {
     #[tokio::test]
     async fn config_reconnect_skips_older_commands_and_stops_the_timer() {
         local(async {
-            let actor = idle_actor("config-reconnect", None);
+            let actor = idle_actor("config-reconnect");
             let disconnects = || actor.send(Run(|act: &mut AppleTvActor| act.disconnect_count()));
             actor
                 .send(Run(|act: &mut AppleTvActor| act.want = true))
@@ -1398,7 +1398,7 @@ mod tests {
     #[tokio::test]
     async fn skip_reason_after_disconnect() {
         local(async {
-            let actor = idle_actor("disconnect-reason", None);
+            let actor = idle_actor("disconnect-reason");
             let reasons = actor
                 .send(Run(|act: &mut AppleTvActor| {
                     let start = Start {

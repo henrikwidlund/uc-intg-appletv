@@ -4,7 +4,7 @@
 //! Media player entity.
 
 use crate::config_store::DeviceConfig;
-use crate::device::state::{Dirty, Power, Snapshot};
+use crate::device::state::{Dirty, Power, ShownArtwork, Snapshot};
 use crate::entities::{EntityKind, Parsed, SelectKind, entity_name, not_supported, select};
 use crate::errors::ServiceError;
 use crate::logging::RemoteText;
@@ -227,12 +227,13 @@ pub fn change(s: &Snapshot, dirty: Dirty, now: f64) -> Option<PlayerChange> {
         }
     }
     if !off && dirty.any(ARTWORK_GROUPS) {
-        let url = if s.state.is_none() {
-            None
-        } else {
-            s.artwork_url.as_deref()
-        };
-        change.set(|u| u.image_url(url.unwrap_or("")));
+        // A URL of the Apple TV goes out as it is. The library sends the URL of an image in its
+        // artwork store.
+        match s.shown_artwork() {
+            Some(ShownArtwork::Url(url)) => change.set(|u| u.image_url(url)),
+            Some(ShownArtwork::Image(image)) => change.set(|u| u.artwork(image)),
+            None => change.set(|u| u.image_url("")),
+        }
     }
     if dirty.any(Dirty::APPS | Dirty::CONNECTION) {
         change.set(|u| u.source_list(select::app_names(s)));
@@ -643,6 +644,7 @@ const fn simple_command(cmd: SimpleCommand) -> Action {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::device::state::Cover;
     use lib::EntityKind as _;
     use serde_json::{Map, Value, json};
     use uc_api::MediaPlayerCommand as Cmd;
@@ -1087,6 +1089,33 @@ mod tests {
         assert_eq!(Some(expected), change.update);
     }
 
+    /// An image of the artwork store is sent as artwork of the library, a URL of the Apple TV as
+    /// it is.
+    #[tokio::test]
+    async fn image_of_the_artwork_store_or_url() {
+        let image = crate::test_support::artwork("art").await;
+        let mut s = Snapshot {
+            connected: true,
+            power: Power::On,
+            state: Some(PlaybackState::Playing),
+            cover: Cover::of(image.clone(), 0),
+            ..Snapshot::default()
+        };
+        let update = |s: &Snapshot| change(s, Dirty::ARTWORK, 0.0).expect("a change").update;
+        let expected = lib::MediaPlayerUpdate::new().artwork(&image);
+        assert_eq!(Some(expected), update(&s));
+        s.cover = Cover::of("https://cdn.example/1.jpg", 0);
+        let expected = lib::MediaPlayerUpdate::new().image_url("https://cdn.example/1.jpg");
+        assert_eq!(Some(expected), update(&s));
+        // The image of another item, then nothing plays.
+        for (item, state) in [(1, s.state), (0, None)] {
+            s.item_seq = item;
+            s.state = state;
+            let expected = lib::MediaPlayerUpdate::new().image_url("");
+            assert_eq!(Some(expected), update(&s));
+        }
+    }
+
     /// The position pair and the length in whole seconds. A length or a position out of the
     /// range of the library is `u32::MAX`.
     #[test]
@@ -1160,7 +1189,7 @@ mod tests {
                 media_type: Some(MediaType::Audio),
                 shuffle: Some(ShuffleMode::Songs),
                 repeat: Some(RepeatMode::All),
-                artwork_url: Some("http://host/artwork".into()),
+                cover: Cover::of("http://host/artwork", 0),
                 volume_level: Some(0.5),
                 muted: Some(false),
                 apps: vec![app.clone()],

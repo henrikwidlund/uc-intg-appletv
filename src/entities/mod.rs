@@ -188,7 +188,7 @@ pub fn entity_name(device: &str, kind: EntityKind) -> String {
 pub(crate) mod tests {
     use super::*;
     use crate::config_store::{DeviceConfig, KEY_LEN};
-    use crate::device::state::{AppInfo, Power};
+    use crate::device::state::{AppInfo, Cover, Power};
     use crate::test_support::TestDriver;
     use ratv::mrp::{MediaType, PlaybackState, RepeatMode, ShuffleMode};
     use serde_json::{Map, Value, json};
@@ -368,7 +368,7 @@ pub(crate) mod tests {
             volume_level: Some(0.5),
             muted: Some(false),
             volume_available: Some(true),
-            artwork_url: Some("http://192.0.2.1:10001/artwork/KEY/1.jpg".into()),
+            cover: Cover::of("https://cdn.example/1.jpg", 0),
             ..Snapshot::default()
         };
         s.set_apps(vec![
@@ -427,7 +427,7 @@ pub(crate) mod tests {
             "media_duration": 200,
             "media_position": 15,
             "media_position_updated_at": "2001-01-01T00:01:45.000Z",
-            "media_image_url": "http://192.0.2.1:10001/artwork/KEY/1.jpg",
+            "media_image_url": "https://cdn.example/1.jpg",
             "source_list": ["Music", "TV"],
             "source": "Music",
             "sound_mode_list": [],

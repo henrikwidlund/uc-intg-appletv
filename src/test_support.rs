@@ -10,6 +10,8 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
+use ucr_integration::artwork::{Artwork, ArtworkConfig, ArtworkSource, ArtworkStore};
+use ucr_integration::setup::SetupScript;
 use ucr_integration::{Integration, IntegrationBuilder, IntegrationHandle};
 use ucr_integration_testing::RemoteSimulator;
 
@@ -36,6 +38,24 @@ pub const WAIT_LIMIT: Duration = Duration::from_secs(15);
 /// an `assert`. A fake device that the code waits for never answers, so that wait ends only at
 /// [`WAIT_LIMIT`].
 pub const AT_ONCE: Duration = Duration::from_secs(5);
+
+/// A PNG image of 1 x 1 pixel.
+pub const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\
+    \x90\x77\x53\xde\x00\x00\x00\x0cIDAT\x78\xda\x63\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00\xf7\x03\x41\x43\
+    \x00\x00\x00\x00IEND\xae\x42\x60\x82";
+
+/// An artwork store that keeps its images in memory: the store of a handle without a running
+/// driver. Each call gives a new store.
+pub fn artwork_store() -> ArtworkStore {
+    SetupScript::new().context().integration().artwork()
+}
+
+/// The artwork of [`PNG`] with the key `key`, from a new [`artwork_store`]. Two keys give two
+/// values that are not equal.
+pub async fn artwork(key: &str) -> Artwork {
+    let source = ArtworkSource::from(PNG).with_key(key);
+    artwork_store().load(source).await.expect("a PNG image")
+}
 
 /// How often the wait helpers check their condition.
 const POLL: Duration = Duration::from_millis(20);
@@ -193,6 +213,8 @@ impl TestDriver {
         let builder = Integration::builder(metadata)
             .listen(([127, 0, 0, 1], 0))
             .mdns(false)
+            // No image files of a test in the data directory.
+            .artwork(ArtworkConfig::new().cache_size_mb(0))
             .setup_timeout(Duration::ZERO);
         let integration = configure(builder).bind().await.expect("bind the driver");
         let addr = integration.local_addr();

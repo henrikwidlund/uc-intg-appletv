@@ -6,6 +6,7 @@
 /settings.json
 /log_level.json
 /cache_*.json
+/artwork/
 *.json.tmp
 /driver.log
 /tools/remote-sim/target

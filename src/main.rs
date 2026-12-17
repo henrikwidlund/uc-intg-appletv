@@ -7,7 +7,6 @@
 //! `ucr-integration` serves the Integration-API. The Apple TV devices are controlled with the
 //! `ratv` library.
 
-mod artwork;
 mod config_store;
 mod configuration;
 mod device;
@@ -25,7 +24,6 @@ mod util;
 #[cfg(test)]
 mod wait_limit_tests;
 
-use crate::artwork::ArtworkStore;
 use crate::config_store::FileStore;
 use crate::configuration::Settings;
 use crate::device::DeviceContext;
@@ -34,7 +32,6 @@ use crate::setup::Ratv;
 use log::{error, info, warn};
 use startup::{APP_VERSION, built_info};
 use std::io;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use ucr_integration::{Integration, ShutdownSignal};
 
@@ -66,7 +63,6 @@ async fn run() -> io::Result<()> {
             settings.client_name
         );
     }
-    let artwork_port = configuration::artwork_port().inspect_err(|e| error!("{e}"))?;
     let metadata = configuration::driver_metadata()
         .inspect_err(|e| error!("Cannot read the driver metadata: {e}"))
         .map_err(io::Error::other)?;
@@ -76,7 +72,6 @@ async fn run() -> io::Result<()> {
         .inspect_err(|e| error!("Cannot read the configured devices: {e}"))
         .map_err(io::Error::other)?;
     let store = FileStore::new(settings.config_home.clone());
-    let artwork = ArtworkStore::new(settings.config_home.join("artwork"));
 
     let network = Ratv {
         client_name: settings.client_name.clone(),
@@ -94,23 +89,10 @@ async fn run() -> io::Result<()> {
         .map_err(io::Error::other)?;
     info!("Listening on: {}", integration.local_addr());
 
-    // The address of the Integration API: a specific address, or all IPv4 addresses. `::` also
-    // takes IPv6.
-    let artwork_address = SocketAddr::new(integration.local_addr().ip(), artwork_port);
-    let artwork_listener = tokio::net::TcpListener::bind(artwork_address)
-        .await
-        .inspect_err(|e| error!("Cannot listen for artwork on {artwork_address}: {e}"))?;
-    let artwork_address = artwork_listener
-        .local_addr()
-        .inspect_err(|e| error!("Cannot read the artwork address: {e}"))?;
-    info!("Artwork on port: {}", artwork_address.port());
-    tokio::spawn(artwork::serve(artwork_listener, artwork.clone()));
-
     let ctx = Arc::new(DeviceContext {
         client_name: settings.client_name,
-        artwork_listen: artwork_address,
         store: store.clone(),
-        artwork,
+        artwork: integration.handle().artwork(),
     });
     let manager = Manager::new(
         integration.handle(),
