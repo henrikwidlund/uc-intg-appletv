@@ -10,8 +10,9 @@
 //! the choice of the found Apple TVs, the choice of a configured device and the backup and
 //! restore pages, and stores the devices in the [`DeviceStore`]. [`AppleTvSetup`] finds and pairs
 //! Apple TVs through a [`Network`], shows the options of a new Apple TV after the pairing, and
-//! runs the own actions of the menu. With a log handle, the library flow also offers the log
-//! level in the menu of the advanced setup.
+//! runs the own actions of the menu. The choice of a configured device marks a device that
+//! rejected the credentials, see [`LostPairings`]. With a log handle, the library flow also
+//! offers the log level in the menu of the advanced setup.
 //! The library runs one setup at a time and ends a setup that takes longer than
 //! `UC_SETUP_TIMEOUT`, if it is set.
 
@@ -19,12 +20,14 @@ mod pages;
 
 use crate::config_store::{DeviceConfig, SiriMode, device_key};
 use crate::device::{discovery, pairing_not_valid};
+use crate::driver::lost_pairing::LostPairings;
 use crate::errors::NOT_SENT;
 use log::{info, warn};
 use ratv::discovery::{Address, Device};
 use ratv::{Credentials, Endpoints, PairOptions, PinPrompt};
 use std::net::IpAddr;
 use tracing::Instrument;
+use ucr_integration::Text;
 use ucr_integration::config::DeviceStore;
 use ucr_integration::i18n::{Catalog, CatalogError};
 use ucr_integration::setup::{
@@ -40,6 +43,9 @@ const DEVICE_PAGE: &str = "device";
 /// The own actions of the menu.
 const CONFIGURE_DEVICE: &str = "configure_device";
 const PAIR: &str = "pair";
+/// What the user does for a device that rejected the credentials. The choice of a configured
+/// device shows it after the name of the device.
+const PAIR_AGAIN: &str = "Pair again";
 
 /// Finds and pairs Apple TVs. [`Ratv`] does it on the network. Only this module and its tests
 /// can build a [`Found`].
@@ -388,7 +394,8 @@ fn checked(cfg: DeviceConfig) -> Result<DeviceConfig, SetupError> {
 }
 
 /// The setup flow of the driver: the library flow with [`AppleTvSetup`] and the texts of the
-/// driver.
+/// driver. `lost` has the devices that rejected the credentials, see
+/// [`DeviceSetup::attention`].
 ///
 /// # Errors
 ///
@@ -396,11 +403,13 @@ fn checked(cfg: DeviceConfig) -> Result<DeviceConfig, SetupError> {
 pub fn apple_tv_flow<N: Network>(
     network: N,
     store: DeviceStore<DeviceConfig>,
+    lost: LostPairings,
 ) -> Result<DeviceSetupFlow<AppleTvSetup<N>>, CatalogError> {
     let texts = Catalog::builder().language("en_US", TEXTS).build()?;
     let setup = AppleTvSetup {
         network,
         store: store.clone(),
+        lost,
     };
     Ok(DeviceSetupFlow::new(setup, store).with_texts(&texts))
 }
@@ -499,6 +508,8 @@ fn discovery_failed(e: &ratv::Error) -> SetupError {
 pub struct AppleTvSetup<N = Ratv> {
     network: N,
     store: DeviceStore<DeviceConfig>,
+    /// The devices that rejected the credentials, set by the links of the devices.
+    lost: LostPairings,
 }
 
 impl<N: Network> AppleTvSetup<N> {
@@ -647,6 +658,14 @@ impl<N: Network> DeviceSetup for AppleTvSetup<N> {
         } else {
             Ok(cfg)
         })
+    }
+
+    /// Marks only a device that rejected the credentials in its last connect, from the last
+    /// status that its link got: pairing again fixes it. Not marked: a device where another
+    /// device answers at the address, a device that cannot be reached, and a device that did
+    /// not try to connect since the driver started.
+    fn attention(&self, cfg: &DeviceConfig) -> Option<Text> {
+        self.lost.contains(&cfg.key).then(|| Text::from(PAIR_AGAIN))
     }
 
     fn menu_actions(&self) -> Vec<MenuAction> {

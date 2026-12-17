@@ -121,7 +121,7 @@ enum Seen {
 fn take_seen(events: &mut mpsc::UnboundedReceiver<DeviceEvent>) -> Vec<Seen> {
     let mut seen: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
         .map(|msg| match msg {
-            DeviceEvent::Status { status, wanted } => Seen::Status(status, wanted),
+            DeviceEvent::Status { status, wanted, .. } => Seen::Status(status, wanted),
             DeviceEvent::Change(_) => Seen::Changes,
         })
         .collect();
@@ -165,7 +165,7 @@ async fn status_tells_whether_the_connection_is_wanted() {
         actor.send(DeviceMsg::Disconnect).await.expect("send");
         let statuses: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
             .filter_map(|msg| match msg {
-                DeviceEvent::Status { status, wanted } => Some((status, wanted)),
+                DeviceEvent::Status { status, wanted, .. } => Some((status, wanted)),
                 DeviceEvent::Change(_) => None,
             })
             .collect();
@@ -177,6 +177,53 @@ async fn status_tells_whether_the_connection_is_wanted() {
             ],
             statuses
         );
+    })
+    .await;
+}
+
+/// A pairing error tells the link whether the device rejected the credentials. Another device
+/// at the address gives the same status and `wanted`, and `rejected` is `false`, also after a
+/// connect that the device rejected.
+#[tokio::test]
+async fn pairing_error_tells_whether_the_credentials_were_rejected() {
+    local(async {
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let actor = idle_actor_with("pairing-rejected", tx);
+        for (name, end, expected) in [
+            ("rejected", Step::PairingFailed, true),
+            ("other device", Step::OtherDevice, false),
+        ] {
+            // A new connect starts.
+            let connecting = Run(|act: &mut AppleTvActor| {
+                act.want = true;
+                act.set_status(DeviceStatus::Connecting);
+            });
+            actor.send(connecting).await.expect("send");
+            actor.send(end).await.expect("send");
+            let mut statuses: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+                .filter_map(|msg| match msg {
+                    DeviceEvent::Status {
+                        status,
+                        wanted,
+                        rejected,
+                    } => Some((status, wanted, rejected)),
+                    DeviceEvent::Change(_) => None,
+                })
+                .collect();
+            let last = statuses.pop();
+            assert_eq!(
+                Some((DeviceStatus::AuthError, true, expected)),
+                last,
+                "{name}"
+            );
+            assert_eq!(
+                Some(&(DeviceStatus::Connecting, true, false)),
+                statuses.first(),
+                "{name}"
+            );
+            // Only `AuthError` can have it.
+            assert!(statuses.iter().all(|s| !s.2), "{name}: {statuses:?}");
+        }
     })
     .await;
 }
@@ -393,6 +440,8 @@ pub(super) enum Step {
     FirstStateDone,
     CommandTimedOut,
     PairingFailed,
+    /// A pairing error because another device has the address.
+    OtherDevice,
     ConnectFailed,
     Nothing,
 }
@@ -424,7 +473,8 @@ impl AppleTvActor {
             }
             Step::FirstStateDone => self.first_state_done(self.generation, true, ctx),
             Step::CommandTimedOut => self.command_timed_out(ctx),
-            Step::PairingFailed => self.pairing_failed(ctx),
+            Step::PairingFailed => self.pairing_failed(true, ctx),
+            Step::OtherDevice => self.pairing_failed(false, ctx),
             Step::ConnectFailed => self.connect_failed(ctx),
             Step::Nothing => {}
         }

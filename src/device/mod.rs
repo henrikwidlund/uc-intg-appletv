@@ -78,6 +78,9 @@ pub enum DeviceEvent {
         /// for since. With [`DeviceStatus::Disconnected`], `true` means that the connection was
         /// lost, could not be made, or is made again for a new configuration.
         wanted: bool,
+        /// The device rejected the credentials: pairing again fixes it. Only with
+        /// [`DeviceStatus::AuthError`]. `false` when another device has the address.
+        rejected: bool,
     },
 }
 

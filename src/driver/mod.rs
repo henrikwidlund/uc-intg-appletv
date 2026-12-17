@@ -6,6 +6,7 @@
 
 pub mod handlers;
 pub mod link;
+pub mod lost_pairing;
 pub mod manager;
 pub mod position;
 pub mod voice;

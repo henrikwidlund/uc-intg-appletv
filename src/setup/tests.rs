@@ -3,8 +3,9 @@
 
 use super::*;
 use crate::config_store::SiriMode;
-use crate::config_store::tests::device;
-use crate::device::local;
+use crate::config_store::open_devices;
+use crate::config_store::tests::{device, test_dir};
+use crate::device::{DeviceStatus, local};
 use crate::driver::manager::tests::{Actors, Running, fake_actors, other};
 use crate::test_support::{until, until_async};
 use serde_json::{Value, json};
@@ -2002,6 +2003,127 @@ async fn remove_removes_the_device() {
             setup.actors.borrow_mut()[0].messages() == ["Stop(true)"]
         })
         .await;
+    })
+    .await;
+}
+
+/// The label of the item `id` of the dropdown `field`.
+fn item_label<'a>(page: &'a SetupPage, field: &str, id: &str) -> &'a Value {
+    let items = &page.field(field).expect("the field")["field"]["dropdown"]["items"];
+    let items = items.as_array().expect("items");
+    let item = items.iter().find(|item| item["id"] == id).expect("item");
+    &item["label"]["en"]
+}
+
+/// The hook marks only a device that rejected the credentials: not a device that is fine, a
+/// device without a link, or a removed device.
+#[tokio::test]
+async fn attention_marks_only_a_lost_pairing() {
+    let dir = test_dir("setup-attention-hook");
+    let lost = LostPairings::default();
+    let setup = AppleTvSetup {
+        network: Arc::<FakeNetwork>::default(),
+        store: open_devices(&dir).await.expect("open"),
+        lost: lost.clone(),
+    };
+    let (cfg, den) = (device(), other());
+    let mut living_room = lost.mark(cfg.key.as_str().into());
+    let mut mark = lost.mark(den.key.as_str().into());
+
+    mark.set(true);
+    living_room.set(false);
+    assert_eq!(Some(Text::from("Pair again")), setup.attention(&den));
+    assert_eq!(None, setup.attention(&cfg));
+    // No link has the key.
+    let unknown = DeviceConfig {
+        key: "UNKNOWN".into(),
+        ..device()
+    };
+    assert_eq!(None, setup.attention(&unknown));
+
+    // The pairing works again.
+    mark.set(false);
+    assert_eq!(None, setup.attention(&den));
+
+    // The device manager removed the device.
+    mark.set(true);
+    lost.remove(&den.key);
+    assert_eq!(None, setup.attention(&den));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The page with the configured devices marks a device after its actor reported that the
+/// device rejected the credentials, and an own action has it selected. A device where another
+/// device answers at the address is not marked. The mark ends with the next other status, and
+/// when the device is removed.
+#[tokio::test]
+async fn a_lost_pairing_is_marked_on_the_device_page() {
+    local(async {
+        let (cfg, den) = (device(), other());
+        let setup = Setup::start("attention", &[&cfg, &den], Vec::new()).await;
+        let lost = &setup.running.lost;
+        // A status of the actor of the device with `key`.
+        let status = |key: &str, status, rejected| {
+            let actors = setup.actors.borrow();
+            let actor = actors.iter().find(|a| *a.key == *key);
+            actor.expect("the actor").status(status, rejected);
+        };
+        // Another device answers at the address of `cfg`.
+        status(&cfg.key, DeviceStatus::AuthError, false);
+        let keys = vec![cfg.key.as_str(), den.key.as_str()];
+        let plain = format!("Living Room ({})", cfg.key);
+        let mut remote = setup.remote().await;
+
+        status(&den.key, DeviceStatus::AuthError, true);
+        until("the mark", || lost.contains(&den.key)).await;
+        assert!(!lost.contains(&cfg.key));
+        // Only an own action has the marked device selected.
+        for (action, title, selected) in [
+            (PAIR, "Pair a device again", &den.key),
+            (CONFIGURE_DEVICE, "Configure a device", &den.key),
+            ("remove", "Remove a device", &cfg.key),
+        ] {
+            let mut session = start_expert(&mut remote, true).await;
+            page(&mut session, MENU).await;
+            let devices = answer(&mut session, json!({ "uc.action": action }), title).await;
+            assert_eq!(keys, devices.items("uc.device"), "{action}");
+            assert_eq!(plain, *item_label(&devices, "uc.device", &cfg.key));
+            assert_eq!(
+                format!("! Den ({}): Pair again", den.key),
+                *item_label(&devices, "uc.device", &den.key)
+            );
+            assert_eq!(selected, field_value(&devices, "uc.device"), "{action}");
+            session.abort().await.expect("abort");
+        }
+
+        // The actor tries the pairing again: no mark.
+        status(&den.key, DeviceStatus::Disconnected, false);
+        until("no mark", || !lost.contains(&den.key)).await;
+        let mut session = start_expert(&mut remote, true).await;
+        page(&mut session, MENU).await;
+        let devices = answer(
+            &mut session,
+            json!({ "uc.action": PAIR }),
+            "Pair a device again",
+        )
+        .await;
+        assert_eq!(
+            format!("Den ({})", den.key),
+            *item_label(&devices, "uc.device", &den.key)
+        );
+        assert_eq!(&cfg.key, field_value(&devices, "uc.device"));
+        session.abort().await.expect("abort");
+
+        // A removed device has no mark.
+        status(&den.key, DeviceStatus::AuthError, true);
+        until("the mark", || lost.contains(&den.key)).await;
+        let mut session = start(&mut remote, true).await;
+        page(&mut session, MENU).await;
+        let title = "Remove a device";
+        answer(&mut session, json!({ "uc.action": "remove" }), title).await;
+        let result = last(&mut session, json!({ "uc.device": den.key })).await;
+        assert_eq!(SetupResult::Completed, result);
+        until("the removed mark", || !lost.contains(&den.key)).await;
     })
     .await;
 }

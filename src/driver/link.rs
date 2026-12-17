@@ -13,9 +13,12 @@
 //!   player through the position pre-filter. Each wake and each [`DeviceStatus::Connected`]
 //!   make the filter send the next position pair, see [`PositionFilter::forget_pair`].
 //! - [`DeviceEvent::Status`]: [`DeviceHandle::set_connection`], see [`connection`]. A new
-//!   connection is shown after the next changes of the device, see [`CONNECTED_HOLD`].
+//!   connection is shown after the next changes of the device, see [`CONNECTED_HOLD`]. The
+//!   [`PairingMark`] of the device is set while the device rejects the credentials (`rejected`),
+//!   for the setup flow.
 
 use crate::device::{DeviceAddr, DeviceEvent, DeviceMsg, DeviceStatus};
+use crate::driver::lost_pairing::PairingMark;
 use crate::driver::position::PositionFilter;
 use crate::entities::{Change, SelectKind, SensorKind};
 use futures::FutureExt;
@@ -90,6 +93,9 @@ pub struct DeviceLink {
     /// The events of the actor.
     events: mpsc::UnboundedReceiver<DeviceEvent>,
     position: PositionFilter,
+    /// Set while the last status of the actor has `rejected`: the device rejected the
+    /// credentials.
+    pairing: PairingMark,
     /// The held [`DeviceStatus::Connected`], see [`Hold`].
     holding: Hold,
     /// Ends a [`Hold::Waiting`].
@@ -100,6 +106,7 @@ impl DeviceLink {
     /// A link for `device`. Take `wanted` with [`DeviceHandle::wanted`] right after the device was
     /// added, before its entities: a Remote can start to use the device as soon as it has an
     /// entity. For a new link of a device that has its entities, take it before the link starts.
+    /// `pairing` is the mark of the device for rejected credentials.
     /// Needs a Tokio runtime with time.
     pub fn new(
         device: DeviceHandle,
@@ -107,6 +114,7 @@ impl DeviceLink {
         entities: Entities,
         actor: DeviceAddr,
         events: mpsc::UnboundedReceiver<DeviceEvent>,
+        pairing: PairingMark,
     ) -> Self {
         Self {
             device,
@@ -115,6 +123,7 @@ impl DeviceLink {
             actor,
             events,
             position: PositionFilter::default(),
+            pairing,
             holding: Hold::Off,
             hold: Box::pin(tokio::time::sleep(Duration::ZERO)),
         }
@@ -194,7 +203,12 @@ impl DeviceLink {
                     self.holding = Hold::Changed;
                 }
             }
-            DeviceEvent::Status { status, wanted } => {
+            DeviceEvent::Status {
+                status,
+                wanted,
+                rejected,
+            } => {
+                self.pairing.set(rejected);
                 self.holding = Hold::Off;
                 if status == DeviceStatus::Connected {
                     self.position.forget_pair();
@@ -228,6 +242,7 @@ impl DeviceLink {
 mod tests {
     use super::*;
     use crate::config_store::DeviceConfig;
+    use crate::driver::lost_pairing::LostPairings;
     use crate::entities::media_player::{PlayerChange, Position};
     use crate::entities::{EntityKind, media_player, remote, select, sensor, voice};
     use crate::test_support::{TestDriver, WAIT_LIMIT, until};
@@ -337,7 +352,9 @@ mod tests {
         fn start(device: DeviceHandle, wanted: Wanted, entities: Entities) -> Self {
             let (tx, rx) = mpsc::unbounded_channel();
             let (events, events_rx) = mpsc::unbounded_channel();
-            let link = DeviceLink::new(device, wanted, entities, DeviceAddr::new(tx), events_rx);
+            let pairing = LostPairings::default().mark(device.id().into());
+            let actor = DeviceAddr::new(tx);
+            let link = DeviceLink::new(device, wanted, entities, actor, events_rx, pairing);
             let run = tokio::spawn(link.run());
             Self {
                 actor: FakeActor(rx),
@@ -351,7 +368,12 @@ mod tests {
         }
 
         fn status(&self, status: DeviceStatus, wanted: bool) {
-            self.send(DeviceEvent::Status { status, wanted });
+            let rejected = false;
+            self.send(DeviceEvent::Status {
+                status,
+                wanted,
+                rejected,
+            });
         }
 
         /// Changes of the media player.

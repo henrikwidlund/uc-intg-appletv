@@ -235,6 +235,10 @@ pub struct AppleTvActor {
     status: DeviceStatus,
     /// Sends each status change. Commands wait on it while a connect runs.
     status_tx: watch::Sender<DeviceStatus>,
+    /// The device rejected the credentials in the last connect that failed with a pairing
+    /// error. `false` when another device had the address. Used only with
+    /// [`DeviceStatus::AuthError`].
+    rejected: bool,
     /// A Remote or a command wants a connection. False while `Connected` only in the wait
     /// of a [`DeviceMsg::Disconnect`].
     want: bool,
@@ -366,6 +370,7 @@ impl AppleTvActor {
             s,
             status: DeviceStatus::Disconnected,
             status_tx: watch::Sender::new(DeviceStatus::Disconnected),
+            rejected: false,
             want: false,
             shown_want: false,
             remove_cache: false,
@@ -461,6 +466,7 @@ impl AppleTvActor {
             let _ = self.events.send(DeviceEvent::Status {
                 status,
                 wanted: self.want,
+                rejected: status == DeviceStatus::AuthError && self.rejected,
             });
         }
     }

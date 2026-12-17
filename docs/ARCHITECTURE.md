@@ -67,6 +67,9 @@ flowchart LR
   `Wanted` value of the library into `Connect` and `Disconnect`, the status of the actor into the
   connection of the device, and the changes of the actor into entity updates. See
   [Connection in the library](#connection-in-the-library) and [State changes](#state-changes).
+  While the status is `AuthError` because the device rejected the credentials (`rejected`), it
+  marks the device in `LostPairings` (`driver/lost_pairing.rs`), a set of device keys that the
+  setup flow reads.
 - The command handlers (`driver/handlers.rs`) parse each command of the library and send it to
   the actor. The voice handler (`driver/voice.rs`) relays a voice session to Siri in the actor.
   Both hold the address of the actor of their device (`DeviceAddr`): a device has one actor from
@@ -170,6 +173,15 @@ stateDiagram-v2
   error. The driver refuses an empty PIN or one with a non-digit and shows the page again.
 - The own action `pair` first searches for the configured device (`Network::find`). If it is
   not found, the setup ends with an error.
+- The choice of a configured device marks a device that rejected the credentials:
+  `! <name> (<key>): Pair again`. An own action (`configure_device`, `pair`) has the first
+  marked device selected. `AppleTvSetup::attention` reads the mark from `LostPairings`, without
+  a wait: the link of the device sets it while the status of the actor is `AuthError` with
+  `rejected` (`ratv::Error::is_auth`), and the manager removes it with the device. `AuthError`
+  because another device answers at the address (`is_other_device`) is not marked: pairing
+  again may not fix it. A device that cannot be reached is not marked. A device is marked only
+  after a connect failed this way since the driver started. With one device, the library shows
+  no choice, so the mark is seen only for `remove`.
 - The device page (`device`) follows the PIN of a new device. It has the `global_volume`
   option, and in the advanced setup the address and the Siri mode. A field that the page does
   not show keeps its value; the address follows the address rule below.
@@ -263,7 +275,8 @@ stateDiagram-v2
   new pairing, address or ids. A command in `AuthError` starts no connect and is refused with an
   error.
 - The driver device state does not show `AuthError`. The entities of the device show as
-  unavailable, and the log says why.
+  unavailable, and the log says why. The setup marks a device that rejected the credentials,
+  see [Setup pages](#setup-pages).
 
 The actor has its own connect and reconnect logic and does not use the `Supervisor` of the
 library, because the `Supervisor` does not fit how an Apple TV connects:

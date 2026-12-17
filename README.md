@@ -109,6 +109,10 @@ Tick _Advanced setup_ on the first page for more: enter the IP address of the Ap
 restore, pair a device again, or change the log level. _Remove all devices and set up
 again_ starts a new setup. When an Apple TV is paired in it, all other devices are removed.
 
+When an Apple TV rejects the pairing of the driver, the list of devices in the setup shows it
+with `!` and _Pair again_. Pair it with _Pair a device again_: tick _Advanced setup_ on the first
+page to see it.
+
 A first setup replaces the configured devices when it pairs an Apple TV or restores a backup. A
 setup that is canceled keeps them. The devices are listed in the order in which they were added.
 

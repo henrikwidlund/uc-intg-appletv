@@ -11,7 +11,9 @@
 //! the next change.
 //!
 //! Each device has one actor and one [`DeviceLink`], from when it is added until it is removed.
-//! A changed device keeps its actor: the actor gets the new configuration.
+//! A changed device keeps its actor: the actor gets the new configuration. The link marks the
+//! device in the [`LostPairings`] of the setup flow while the device rejects the credentials;
+//! the manager removes the mark of a removed device.
 //!
 //! A setup write that has the stored values from before keeps the found values in memory, for
 //! example after a failed write: the manager stores them again. A setup keeps the values that
@@ -32,6 +34,7 @@ use crate::device::{
 };
 use crate::driver::handlers::{MediaPlayerHandler, RemoteHandler, SelectHandler};
 use crate::driver::link::{DeviceLink, Entities};
+use crate::driver::lost_pairing::{LostPairings, PairingMark};
 use crate::driver::voice::SiriVoice;
 use crate::entities::{
     EntityKind, SelectKind, SensorKind, media_player, remote, select, sensor, voice,
@@ -254,13 +257,16 @@ pub struct Manager {
     configs: mpsc::UnboundedSender<ConfigChanged>,
     configs_rx: mpsc::UnboundedReceiver<ConfigChanged>,
     store: DeviceStore<DeviceConfig>,
+    /// The devices that rejected the credentials, shared with the setup flow.
+    lost: LostPairings,
 }
 
 // The manager runs as a local task: `StartActor` is not `Send`.
 #[allow(clippy::future_not_send)]
 impl Manager {
     /// A manager with the devices of `store`, each with its saved cache. `start_actor` starts
-    /// each device actor, see [`start_apple_tv`].
+    /// each device actor, see [`start_apple_tv`]. The links mark the devices that rejected the
+    /// credentials in `lost`.
     ///
     /// # Errors
     ///
@@ -270,6 +276,7 @@ impl Manager {
         ctx: Arc<DeviceContext>,
         store: DeviceStore<DeviceConfig>,
         start_actor: StartActor,
+        lost: LostPairings,
     ) -> Result<Self, Error> {
         let (configs, configs_rx) = mpsc::unbounded_channel();
         // The first changes are the stored devices. Later changes, also those while the
@@ -289,6 +296,7 @@ impl Manager {
             configs,
             configs_rx,
             store,
+            lost,
         };
         for cfg in devices {
             let cache = manager
@@ -416,7 +424,8 @@ impl Manager {
                 return Err(e);
             }
         };
-        let link = spawn_link(&handle, wanted, &entities, addr.clone(), events);
+        let mark = self.lost.mark(key.clone());
+        let link = spawn_link(&handle, wanted, &entities, addr.clone(), events, mark);
         let device = Device {
             key: key.clone(),
             cfg,
@@ -430,14 +439,16 @@ impl Manager {
         Ok(())
     }
 
-    /// Remove a device: stop its actor, which deletes its cache file, remove it from the
-    /// library, and remove its images from the artwork store. A key that is not configured
-    /// changes nothing.
+    /// Remove a device: stop its actor, which deletes its cache file, remove its mark in
+    /// [`LostPairings`], remove it from the library, and remove its images from the artwork
+    /// store. A key that is not configured changes nothing.
     async fn remove(&mut self, key: &str) -> Result<(), Error> {
         let Some(device) = self.devices.remove(key) else {
             return Ok(());
         };
         device.stop();
+        // The stopped link does not run again, so it cannot set the mark after this.
+        self.lost.remove(key);
         let removed = device.handle.remove().await;
         // After the entities are removed: no entity reports an image that is removed here.
         if let Err(e) = self.ctx.artwork.scoped(key).clear().await {
@@ -527,8 +538,9 @@ fn spawn_link(
     entities: &Entities,
     addr: DeviceAddr,
     events: mpsc::UnboundedReceiver<DeviceEvent>,
+    mark: PairingMark,
 ) -> AbortHandle {
-    let link = DeviceLink::new(handle.clone(), wanted, entities.clone(), addr, events);
+    let link = DeviceLink::new(handle.clone(), wanted, entities.clone(), addr, events, mark);
     tokio::task::spawn_local(link.run()).abort_handle()
 }
 
@@ -647,6 +659,18 @@ pub(crate) mod tests {
                 })
                 .collect()
         }
+
+        /// Sends a wanted status of the actor to the link of the device.
+        pub(crate) fn status(&self, status: DeviceStatus, rejected: bool) {
+            let wanted = true;
+            self.events
+                .send(DeviceEvent::Status {
+                    status,
+                    wanted,
+                    rejected,
+                })
+                .expect("the link runs");
+        }
     }
 
     pub(crate) type Actors = Rc<RefCell<Vec<Started>>>;
@@ -722,6 +746,8 @@ pub(crate) mod tests {
         pub(crate) devices: DeviceStore<DeviceConfig>,
         /// The cache files.
         pub(crate) files: FileStore,
+        /// The devices that rejected the credentials.
+        pub(crate) lost: LostPairings,
     }
 
     impl Running {
@@ -784,16 +810,23 @@ pub(crate) mod tests {
             let store = open_devices(&dir).await.expect("open");
             let files = FileStore::new(&dir);
             let (host, requests) = host();
-            let flow = apple_tv_flow(network, store.clone()).expect("texts");
+            let pairings = LostPairings::default();
+            let flow = apple_tv_flow(network, store.clone(), pairings.clone()).expect("texts");
             let driver = TestDriver::start_with(|builder| builder.setup(flow)).await;
             let ctx = Arc::new(DeviceContext {
                 client_name: "test".into(),
                 store: files.clone(),
                 artwork: driver.handle().artwork(),
             });
-            let manager = Manager::new(driver.handle().clone(), ctx, store.clone(), start)
-                .await
-                .expect("load the devices");
+            let manager = Manager::new(
+                driver.handle().clone(),
+                ctx,
+                store.clone(),
+                start,
+                pairings.clone(),
+            )
+            .await
+            .expect("load the devices");
             hook(&store).await;
             tokio::task::spawn_local(manager.run_with(requests));
             Self {
@@ -802,6 +835,7 @@ pub(crate) mod tests {
                 dir,
                 devices: store,
                 files,
+                lost: pairings,
             }
         }
 
@@ -974,6 +1008,7 @@ pub(crate) mod tests {
             let status = DeviceEvent::Status {
                 status: DeviceStatus::AuthError,
                 wanted: true,
+                rejected: true,
             };
             actors.borrow()[0]
                 .events

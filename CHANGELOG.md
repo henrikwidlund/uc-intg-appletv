@@ -56,6 +56,7 @@ their notes only on GitHub.
   while the search does not find the Apple TV. Otherwise the setup uses the address that it
   found.
 - _Remove a device_ always asks which device.
+- The list of devices in the setup marks an Apple TV that must be paired again.
 - Backup and restore are separate, in a new format. A backup of an earlier version cannot be
   restored: make a new backup after the update. A restored empty list removes all devices.
 - The devices are listed in the order in which they were added.

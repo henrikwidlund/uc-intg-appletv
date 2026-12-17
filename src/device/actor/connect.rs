@@ -151,7 +151,7 @@ impl AppleTvActor {
                         "[{}] pairing is not valid anymore, pair again: {e}",
                         act.cfg.name
                     );
-                    act.pairing_failed(ctx);
+                    act.pairing_failed(e.is_auth(), ctx);
                 }
                 // The ratv check: true also when only the Apple TV cannot be reached.
                 Err(ConnectError::Failed(e)) if e.is_network_down() && act.network_retry(ctx) => {
@@ -178,7 +178,10 @@ impl AppleTvActor {
     }
 
     /// A connect failed because the pairing is not valid. No connect is tried again by itself.
-    pub(super) fn pairing_failed(&mut self, ctx: &mut Ctx<Self>) {
+    /// `rejected`: the device rejected the credentials. `false` when another device has the
+    /// address.
+    pub(super) fn pairing_failed(&mut self, rejected: bool, ctx: &mut Ctx<Self>) {
+        self.rejected = rejected;
         self.endpoints = None;
         self.lost_connection(ctx);
         self.set_status(DeviceStatus::AuthError);
