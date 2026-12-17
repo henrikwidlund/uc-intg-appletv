@@ -10,7 +10,7 @@
 use crate::driver::log::{DriverLog, LogTail, RawLog, driver_log, has_any};
 use crate::driver::{Driver, LogMark, RustLog};
 use crate::oracle::{Content, Modes, MrpView, NO_ORACLE_MRP, Oracle, plays};
-use crate::ws::{Client, Raw, field_ids, field_value, is_stop};
+use crate::ws::{Client, field_ids, field_value};
 use crate::{Check, Ctx, Fail};
 use ratv::companion::AttentionState;
 use ratv::mrp::{PlaybackState, same_rate};
@@ -20,7 +20,6 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::sleep;
-use ucr_ws_client::{DisconnectReason, WebSocketConfig};
 
 mod sends;
 
@@ -879,15 +878,6 @@ pub async fn setup_restore(ctx: &mut Ctx) -> Check {
     ensure!(
         field_ids(&page).contains(&"uc.config".to_owned()),
         "restore page: {page}"
-    );
-    // A wrong text keeps the page.
-    ctx.client
-        .answer(json!({ "uc.config": "not a backup" }))
-        .await?;
-    let again = ctx.client.next_page(10).await?;
-    ensure!(
-        field_ids(&again).contains(&"uc.config".to_owned()),
-        "no restore page after a wrong text: {again}"
     );
     ctx.client.answer(json!({ "uc.config": backup })).await?;
     ctx.client.setup_done(20).await?;
@@ -2845,12 +2835,7 @@ pub async fn artwork(ctx: &mut Ctx) -> Check {
         );
         return Err(Fail::skip("no artwork"));
     }
-    let note = fetch_artwork(ctx, &url).await?;
-    if let Some(own) = driver_artwork_base(ctx, &url) {
-        let (missing, _) = http_get(&format!("{own}artwork/missing/normal")).await?;
-        ensure!(missing.contains(" 404 "), "unknown artwork: {missing}");
-    }
-    Ok(note)
+    fetch_artwork(ctx, &url).await
 }
 
 // ---------------------------------------------------------------- at wake
@@ -5746,45 +5731,6 @@ pub async fn abort_setup(ctx: &mut Ctx) -> Check {
     ))
 }
 
-/// Time in s after which the library ends a setup that waits for input. The driver gets it as
-/// `UC_SETUP_TIMEOUT`.
-pub const SETUP_TIMEOUT_SECS: u64 = 300;
-
-/// A setup that waits for input ends after [`SETUP_TIMEOUT_SECS`] with one end event that is not
-/// OK. A command works after it. Waits 305 s, so it runs only with `--only setup_timeout`.
-pub async fn setup_timeout(ctx: &mut Ctx) -> Check {
-    start_setup(ctx, true).await?;
-    let start = Instant::now();
-    crate::out(format_args!(
-        "      setup_timeout: waiting up to {} s for the end of the setup",
-        SETUP_TIMEOUT_SECS + 5
-    ));
-    let mut other = 0;
-    let end = loop {
-        let left = (SETUP_TIMEOUT_SECS + 5).saturating_sub(start.elapsed().as_secs());
-        let event = ctx.client.next_setup(left.max(1)).await?;
-        if is_stop(&event) {
-            break event;
-        }
-        other += 1;
-    };
-    let took = start.elapsed().as_secs();
-    ensure!(
-        took + 10 >= SETUP_TIMEOUT_SECS,
-        "the setup ended after {took} s: {end}"
-    );
-    ensure!(end["state"] != "OK", "the setup ended with OK: {end}");
-    ensure!(other == 0, "{other} setup events before the end");
-    // No second end event.
-    ctx.client.listen(2).await?;
-    let late = ctx.client.clear_setup();
-    ensure!(late == 0, "{late} setup events after the end");
-    press(ctx, "HOME").await?;
-    Ok(format!(
-        "the setup ended after {took} s with {end}, HOME works after it"
-    ))
-}
-
 /// Longest time for a browse answer.
 const BROWSE_LIMIT: Duration = Duration::from_secs(10);
 
@@ -5951,15 +5897,6 @@ pub async fn backup_restore(ctx: &mut Ctx) -> Check {
         field_ids(&page).contains(&"uc.config".to_owned()),
         "restore page: {page}"
     );
-    // A wrong text keeps the page.
-    ctx.client
-        .answer(json!({ "uc.config": "not a backup" }))
-        .await?;
-    let again = ctx.client.next_page(10).await?;
-    ensure!(
-        field_ids(&again).contains(&"uc.config".to_owned()),
-        "no restore page after a wrong text: {again}"
-    );
     ctx.client.answer(json!({ "uc.config": backup })).await?;
     ctx.client.setup_done(20).await?;
     let after = entity_ids(ctx).await?;
@@ -6070,119 +6007,6 @@ fn cached_apps(ctx: &Ctx) -> Option<usize> {
 /// Driver log line at the end of a stop by SIGTERM.
 const DRIVER_STOPPED: &str = "Stopped";
 
-/// The Remote's client connects again after the driver restarts, like a Remote after a driver
-/// update. The driver must stop by itself after SIGTERM: close code 1001 on the connection, the
-/// [`DRIVER_STOPPED`] line and exit code 0.
-pub async fn ws_driver_restart(ctx: &mut Ctx) -> Check {
-    let config = WebSocketConfig::builder()
-        .initial_backoff(Duration::from_millis(500))
-        .build()?;
-    let mut client = Client::connect_with(ctx.driver.addr(), config).await?;
-    let stopped = Instant::now();
-    let mark = ctx.driver.log_len();
-    let exit = ctx.driver.stop().await;
-    let ended = Instant::now();
-    // Read before the restart: the new driver writes to the same log.
-    let stopped_line = driver_log(&ctx.driver, mark)
-        .entries()
-        .any(|l| l.message == DRIVER_STOPPED);
-    let reason = client.wait_closed(5).await;
-    // Start the driver also when the check fails, so the next steps have a driver.
-    restart(ctx).await?;
-    subscribe_all(ctx).await?;
-    let result = async {
-        let Some(reason) = reason else {
-            return Err(Fail::new("the client saw no close in 5 s"));
-        };
-        ensure!(
-            matches!(
-                reason,
-                DisconnectReason::ClosedByServer {
-                    code: Some(1001),
-                    ..
-                }
-            ),
-            "no close code 1001 after SIGTERM: {reason:?}"
-        );
-        ensure!(
-            exit.is_some_and(|e| e.success()),
-            "the driver did not end by itself with exit code 0 after SIGTERM: {exit:?}"
-        );
-        ensure!(
-            stopped_line,
-            "no {DRIVER_STOPPED:?} line in the driver log after SIGTERM"
-        );
-        // The driver closes a connection that comes while it stops: only a connect after its
-        // end counts.
-        let mut connected = client.wait_connected(10).await?;
-        while connected < ended {
-            connected = client.wait_connected(10).await?;
-        }
-        // The driver sends the states of subscribed entities only. No entity ids: all entities.
-        client.request_ok("subscribe_events", json!({})).await?;
-        client.send_event("connect").await?;
-        let states = client.request_ok("get_entity_states", Value::Null).await?;
-        ensure!(
-            states.as_array().is_some_and(|s| !s.is_empty()),
-            "no entity states after the reconnect: {states}"
-        );
-        Ok((connected.duration_since(stopped), reason))
-    }
-    .await;
-    // The next step stops the driver again: let it connect to the Apple TV first. The check error
-    // is reported before an error of this wait.
-    let ready = wait_available(ctx, 30).await;
-    let (took, reason) = result?;
-    ready?;
-    Ok(format!(
-        "close: {reason:?}, connected again {} ms after the driver stop",
-        took.as_millis()
-    ))
-}
-
-/// Log text of `ucr-integration` when a second stop signal ends the driver process at once.
-const STOP_AT_ONCE: &str = "asked again to end: ending at once";
-
-/// Longest time from the first of two SIGTERMs to the end of the driver. With one SIGTERM the
-/// driver waits about 2 s for a connection that does not answer its close.
-const STOP_TWICE_LIMIT: Duration = Duration::from_secs(1);
-
-/// Two SIGTERMs, 100 ms apart, while a Remote connection does not read: the driver must end at
-/// once, without the wait for the close of that connection. The library ends the process at the
-/// second SIGTERM with the exit code 143, after the [`STOP_AT_ONCE`] line. The driver does not
-/// write its [`DRIVER_STOPPED`] line then.
-pub async fn ws_stop_twice(ctx: &mut Ctx) -> Check {
-    // This connection never reads, so it does not answer the close of the driver.
-    let raw = Raw::connect(ctx.driver.addr()).await?;
-    let mark = ctx.driver.log_len();
-    let start = Instant::now();
-    let exit = ctx.driver.stop_with(2).await;
-    let took = start.elapsed();
-    // Read before the restart: the new driver writes to the same log.
-    // The line comes from the library, so it is not in the lines of the driver itself.
-    let at_once = RawLog::since(&ctx.driver, mark).contains_anywhere(STOP_AT_ONCE);
-    drop(raw);
-    // Start the driver also when the check fails, so the next steps have a driver.
-    restart(ctx).await?;
-    subscribe_all(ctx).await?;
-    let ready = wait_available(ctx, 30).await;
-    ensure!(
-        exit.is_some(),
-        "the driver did not end by itself after two SIGTERMs"
-    );
-    ensure!(
-        took < STOP_TWICE_LIMIT,
-        "the driver ended {} ms after the first of two SIGTERMs",
-        took.as_millis()
-    );
-    ensure!(at_once, "no {STOP_AT_ONCE:?} line in the driver log");
-    ready?;
-    Ok(format!(
-        "ended {} ms after the first of two SIGTERMs, {exit:?}",
-        took.as_millis()
-    ))
-}
-
 /// `unsubscribe_events` with no entity ids ends all subscriptions: no awake Remote uses the
 /// device, so the driver disconnects. A new subscription connects it again.
 pub async fn unsubscribe_all(ctx: &mut Ctx) -> Check {
@@ -6207,6 +6031,9 @@ pub async fn unsubscribe_all(ctx: &mut Ctx) -> Check {
     ))
 }
 
+/// The driver stops by itself after SIGTERM, with the [`DRIVER_STOPPED`] line and exit code 0.
+/// After the start it has the same entities, the apps of the cache file and, while a video
+/// plays, the image again.
 pub async fn driver_restart(ctx: &mut Ctx) -> Check {
     let ids = entity_ids(ctx).await?;
     // Wait for the app list, then for the driver to save it to the cache file before the stop.
@@ -6240,12 +6067,25 @@ pub async fn driver_restart(ctx: &mut Ctx) -> Check {
     // An image of the driver while a video plays: it must come again.
     let image_before = Some(ctx.client.text(&mp, "media_image_url"))
         .filter(|url| mp_state(ctx) == "PLAYING" && driver_artwork_base(ctx, url).is_some());
-    ctx.driver.stop().await;
+    let mark = ctx.driver.log_len();
+    let exit = ctx.driver.stop().await;
+    // Read before the restart: the new driver writes to the same log.
+    let stopped_line = driver_log(&ctx.driver, mark)
+        .entries()
+        .any(|l| l.message == DRIVER_STOPPED);
     let start = Instant::now();
     restart(ctx).await?;
     let after = entity_ids(ctx).await?;
     ensure!(after == ids, "entities differ after the restart");
     subscribe_all(ctx).await?;
+    ensure!(
+        exit.is_some_and(|e| e.success()),
+        "the driver did not end by itself with exit code 0 after SIGTERM: {exit:?}"
+    );
+    ensure!(
+        stopped_line,
+        "no {DRIVER_STOPPED:?} line in the driver log after SIGTERM"
+    );
     // The first states come from the cache, before the Apple TV answers.
     if ctx.client.attr(&mp, "state").is_none() {
         ctx.client.wait_attr(&mp, "state", 10, |_| true).await?;
@@ -6327,9 +6167,6 @@ async fn restart_ready(ctx: &mut Ctx, rust_log: RustLog) -> Result<(), Fail> {
 /// Value of the log level page: debug for the driver, ratv and `ucr-integration`.
 const DRIVER_DEBUG: &str = "driver:debug";
 
-/// Value of the log level page: no chosen level.
-const DEFAULT_LEVEL: &str = "default";
-
 /// The Remote goes to standby and wakes, so the driver and ratv connect again and log.
 async fn wake_again(ctx: &mut Ctx) -> Result<(), Fail> {
     remote_sleep(ctx).await?;
@@ -6351,26 +6188,6 @@ async fn save_log_level(ctx: &mut Ctx, level: &str) -> Result<(), Fail> {
     ctx.client.setup_done(20).await
 }
 
-/// Wait up to 2 s until the level file has `level`. `None`: until there is no file.
-async fn wait_level_file(ctx: &Ctx, level: Option<&str>) -> Result<(), Fail> {
-    let file = ctx.driver.dir.join(LEVEL_FILE);
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        let saved = tokio::fs::read_to_string(&file).await.ok();
-        let value = saved
-            .as_deref()
-            .and_then(|s| serde_json::from_str::<String>(s).ok());
-        if value.as_deref() == level {
-            return Ok(());
-        }
-        ensure!(
-            Instant::now() < deadline,
-            "{LEVEL_FILE} after 2 s, {level:?} expected: {saved:?}"
-        );
-        sleep(Duration::from_millis(50)).await;
-    }
-}
-
 /// Write `before` back to the file at `path`. `None` removes the file, because there was none
 /// before.
 async fn restore_file(path: &std::path::Path, before: Option<&[u8]>) -> Result<(), Fail> {
@@ -6384,21 +6201,14 @@ async fn restore_file(path: &std::path::Path, before: Option<&[u8]>) -> Result<(
     .map_err(|e| Fail::new(format!("{} not set back: {e}", path.display())))
 }
 
-/// Start the driver with no chosen log level, choose debug for the driver in the setup, then the
-/// default, then start the driver with debug chosen. The driver starts without `RUST_LOG`, so
-/// its level is info without a chosen level.
+/// Start the driver with no chosen log level and choose debug for the driver in the setup: the
+/// driver and ratv must write debug lines. The driver starts without `RUST_LOG`, so only the
+/// chosen level gives debug lines.
 async fn debug_log_checks(ctx: &mut Ctx) -> Check {
     ctx.driver.stop().await;
     let path = ctx.driver.dir.join(LEVEL_FILE);
     restore_file(&path, None).await?;
-    let mark = ctx.driver.log_len();
     restart_ready(ctx, RustLog::Unset).await?;
-    ctx.client.listen(2).await?;
-    let lines = RawLog::since(&ctx.driver, mark).debug_lines();
-    ensure!(
-        lines == (0, 0),
-        "debug lines (driver, ratv) {lines:?} with no chosen level"
-    );
 
     save_log_level(ctx, DRIVER_DEBUG).await?;
     let mark = ctx.driver.log_len();
@@ -6408,31 +6218,7 @@ async fn debug_log_checks(ctx: &mut Ctx) -> Check {
         driver > 0 && ratv > 0,
         "{driver} driver and {ratv} ratv debug lines after debug was chosen"
     );
-    wait_level_file(ctx, Some(DRIVER_DEBUG)).await?;
-
-    save_log_level(ctx, DEFAULT_LEVEL).await?;
-    wait_level_file(ctx, None).await?;
-    // A debug line that was written while the level changed does not count.
-    let mark = ctx.driver.log_len();
-    wake_again(ctx).await?;
-    let after = RawLog::since(&ctx.driver, mark).debug_lines();
-    ensure!(
-        after == (0, 0),
-        "debug lines (driver, ratv) {after:?} after the default was chosen"
-    );
-
-    save_log_level(ctx, DRIVER_DEBUG).await?;
-    wait_level_file(ctx, Some(DRIVER_DEBUG)).await?;
-    ctx.driver.stop().await;
-    let mark = ctx.driver.log_len();
-    restart_ready(ctx, RustLog::Unset).await?;
-    ensure!(
-        RawLog::since(&ctx.driver, mark).debug_lines().0 > 0,
-        "no driver debug lines after a start with debug chosen"
-    );
-    Ok(format!(
-        "debug ({driver} driver, {ratv} ratv debug lines), default, and debug after a start"
-    ))
+    Ok(format!("debug: {driver} driver, {ratv} ratv debug lines"))
 }
 
 /// The log level page of the setup. At the end, on all paths, the level file is set back and

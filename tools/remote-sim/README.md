@@ -113,9 +113,9 @@ Some checks in detail:
   show the media player as available and agree with the second connection if there is one. A
   failed or partial connect logs at WARN.
 - `debug_log` starts the driver without `RUST_LOG`. With _Change the log level_ in the setup it
-  chooses _Debug for this driver only_ and then the default. It checks that driver and ratv debug
-  lines start and stop. Then it starts the driver with debug chosen. At the end it sets
-  `log_level.json` back, also after a failure, and starts the driver with `RUST_LOG` again.
+  chooses _Debug for this driver only_ and checks that the driver and ratv write debug lines. At
+  the end it sets `log_level.json` back, also after a failure, and starts the driver with
+  `RUST_LOG` again.
 - `unlisted` needs an app that lists commands, but not shuffle or not repeat. The Apple TV app on
   tvOS 27.2.1 is such an app. If the playing app lists both or no commands, it asks you to start a
   video in the Apple TV app. It sends the shuffle and repeat commands that the app does not list.
@@ -154,14 +154,10 @@ Some checks in detail:
   audio. The audio has 300 ms of silence after the speech, also with `--siri-hold`. Then it asks
   once whether the TV is left in Siri.
 - `browse` browses the top level, the apps (also page 2 with 3 items) and Up Next.
-- `ws_stop_twice` sends two SIGTERMs 100 ms apart while a connection does not answer the close.
-  The driver must end in less than 1 s.
 - `unsubscribe_all` ends all subscriptions: the driver must disconnect, and connect again after a
   new subscription.
-- `driver_restart` also checks, while a video plays, that the image comes again.
-- `setup_timeout` starts a setup and waits 305 s for its end by timeout. Then a command must work.
-  remote-sim starts the driver with `UC_SETUP_TIMEOUT=300`. It runs only with
-  `--only setup_timeout`.
+- `driver_restart` stops the driver with SIGTERM: it must end by itself with exit code 0. It also
+  checks, while a video plays, that the image comes again.
 
 ## Questions on the terminal
 

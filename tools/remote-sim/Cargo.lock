@@ -749,7 +749,6 @@ dependencies = [
  "ratv",
  "serde_json",
  "tokio",
- "tokio-tungstenite",
  "tracing-subscriber",
  "ucr-ws-client",
 ]

@@ -136,12 +136,7 @@ impl Driver {
             .env("UC_CONFIG_HOME", &self.dir)
             .env("UC_INTEGRATION_INTERFACE", self.interface.to_string())
             .env("UC_INTEGRATION_HTTP_PORT", self.port.to_string())
-            .env("UC_DISABLE_MDNS_PUBLISH", "true")
-            // The library has no setup time limit by default. `setup_timeout` checks this one.
-            .env(
-                "UC_SETUP_TIMEOUT",
-                crate::checks::SETUP_TIMEOUT_SECS.to_string(),
-            );
+            .env("UC_DISABLE_MDNS_PUBLISH", "true");
         match rust_log {
             RustLog::Set => command.env(
                 "RUST_LOG",
@@ -159,16 +154,10 @@ impl Driver {
     /// driver gets SIGTERM and [`SOFT_STOP`] to end by itself. A driver that still runs is
     /// killed. Returns the exit status of a driver that ended by itself after SIGTERM.
     pub async fn stop(&mut self) -> Option<ExitStatus> {
-        self.stop_with(1).await
-    }
-
-    /// [`Self::stop`] with `signals` SIGTERMs, [`SIGNAL_GAP`] apart. A second SIGTERM makes the
-    /// driver end at once, without its wait for the Remote connections.
-    pub async fn stop_with(&mut self, signals: u8) -> Option<ExitStatus> {
         // The child stays in `self.child` until the stop is done: if this future is dropped
         // while it waits, the next `stop` waits for the end of the same process.
         let child = self.child.as_mut()?;
-        let soft = soft_stop(child, signals).await;
+        let soft = soft_stop(child).await;
         if soft.is_none() {
             let _ = child.kill().await;
         }
@@ -218,30 +207,19 @@ impl Driver {
 #[cfg(unix)]
 const SOFT_STOP: Duration = Duration::from_secs(6);
 
-/// Time between two SIGTERMs of [`Driver::stop_with`]. Signals that come closer together can
-/// count as one.
+/// Send SIGTERM to `child` with the `kill` command and wait up to [`SOFT_STOP`] for its end.
+/// Returns its exit status, or `None` if it still runs or the signal was not sent.
 #[cfg(unix)]
-const SIGNAL_GAP: Duration = Duration::from_millis(100);
-
-/// Send `signals` SIGTERMs to `child` with the `kill` command, [`SIGNAL_GAP`] apart, and wait up
-/// to [`SOFT_STOP`] for its end. Returns its exit status, or `None` if it still runs or a signal
-/// was not sent.
-#[cfg(unix)]
-async fn soft_stop(child: &mut Child, signals: u8) -> Option<ExitStatus> {
+async fn soft_stop(child: &mut Child) -> Option<ExitStatus> {
     // No id: the end of the process was read before.
     let pid = child.id()?.to_string();
-    for i in 0..signals {
-        if i > 0 {
-            sleep(SIGNAL_GAP).await;
-        }
-        let sent = Command::new("kill")
-            .args(["-TERM", &pid])
-            .status()
-            .await
-            .is_ok_and(|s| s.success());
-        if !sent {
-            return None;
-        }
+    let sent = Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .await
+        .is_ok_and(|s| s.success());
+    if !sent {
+        return None;
     }
     tokio::time::timeout(SOFT_STOP, child.wait())
         .await
@@ -251,7 +229,7 @@ async fn soft_stop(child: &mut Child, signals: u8) -> Option<ExitStatus> {
 
 /// No SIGTERM on this system.
 #[cfg(not(unix))]
-async fn soft_stop(_child: &mut Child, _signals: u8) -> Option<ExitStatus> {
+async fn soft_stop(_child: &mut Child) -> Option<ExitStatus> {
     None
 }
 

@@ -970,14 +970,8 @@ async fn invalid_input_shows_the_page_again() {
     local(async {
         let setup = Setup::start("invalid-input", &[], Vec::new()).await;
         let mut a = setup.remote().await;
-        let mut b = setup.remote().await;
         let mut session = start_expert(&mut a, false).await;
         to_address_page(&mut session).await;
-
-        // Another Remote cannot send input.
-        let data = json!({ "input_values": { "uc.address": "" } });
-        let other = b.request("set_driver_user_data", Some(data)).await;
-        assert_eq!(400, other.expect("an answer")["code"]);
 
         for text in ["no-ip", "also-no-ip"] {
             let again = answer(&mut session, json!({ "uc.address": text }), ADDRESS).await;

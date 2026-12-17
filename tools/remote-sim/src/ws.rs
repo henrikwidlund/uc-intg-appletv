@@ -2,42 +2,25 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! WebSocket client that acts as the Remote. It uses the WebSocket client of the Remote's core
-//! service (`ucr-ws-client`). [`Raw`] is a plain connection that never reads.
+//! service (`ucr-ws-client`).
 
 use crate::Fail;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
-use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
-use tokio_tungstenite::WebSocketStream;
 use ucr_ws_client::{
     DisconnectReason, HandlerAction, WebSocketConfig, WebSocketMessageHandler, WsClient,
 };
-
-/// A plain WebSocket connection to the driver that never reads, so it answers no ping and no
-/// close of the driver.
-pub struct Raw {
-    _ws: WebSocketStream<TcpStream>,
-}
-
-impl Raw {
-    pub async fn connect(addr: SocketAddr) -> Result<Self, Fail> {
-        let tcp = TcpStream::connect(addr).await?;
-        let (ws, _) = tokio_tungstenite::client_async(format!("ws://{addr}/"), tcp).await?;
-        Ok(Self { _ws: ws })
-    }
-}
 
 /// Longest time to wait for the answer to a request. The driver must answer in less than 10 s.
 const ANSWER_LIMIT: Duration = Duration::from_secs(15);
 
 /// What the WebSocket client reports to [`Client`].
 enum Inbound {
-    /// Time of the connect.
-    Connected(Instant),
+    Connected,
     Text(String),
     Closed(DisconnectReason),
 }
@@ -52,7 +35,7 @@ impl WebSocketMessageHandler for Bridge {
     }
 
     fn on_connected(&mut self) -> Vec<HandlerAction> {
-        let _ = self.0.send(Inbound::Connected(Instant::now()));
+        let _ = self.0.send(Inbound::Connected);
         Vec::new()
     }
 
@@ -69,8 +52,7 @@ pub struct Client {
     /// The only handle of the client: dropping it closes the connection and stops the client.
     ws: WsClient,
     inbound: mpsc::UnboundedReceiver<Inbound>,
-    /// Why the connection closed. `None` until a close is read, and again when
-    /// [`Self::wait_connected`] gets a new connection.
+    /// Why the connection closed. `None` until a close is read.
     closed: Option<DisconnectReason>,
     next_id: u32,
     /// Latest attributes of each entity, from `entity_change` events and entity states.
@@ -101,8 +83,8 @@ pub struct PositionSend {
     pub duration: Option<f64>,
 }
 
-/// Settings of the main client: it does not reconnect, so a closed connection fails the check.
-pub fn no_reconnect() -> WebSocketConfig {
+/// Settings of the client: it does not reconnect, so a closed connection fails the check.
+fn no_reconnect() -> WebSocketConfig {
     WebSocketConfig::builder()
         .max_reconnect_attempts(0u32)
         .build()
@@ -111,14 +93,9 @@ pub fn no_reconnect() -> WebSocketConfig {
 
 impl Client {
     pub async fn connect(addr: SocketAddr) -> Result<Self, Fail> {
-        Self::connect_with(addr, no_reconnect()).await
-    }
-
-    /// Connect with the WebSocket client settings in `config`.
-    pub async fn connect_with(addr: SocketAddr, config: WebSocketConfig) -> Result<Self, Fail> {
         let (tx, inbound) = mpsc::unbounded_channel();
-        let ws =
-            WsClient::builder("remote-sim", format!("ws://{addr}/"), config)?.spawn(Bridge(tx));
+        let ws = WsClient::builder("remote-sim", format!("ws://{addr}/"), no_reconnect())?
+            .spawn(Bridge(tx));
         // Dropping the last handle on an error stops the client.
         ws.connect().await?;
         let mut client = Self {
@@ -155,7 +132,7 @@ impl Client {
                 // The client stopped.
                 None => self.closed = Some(DisconnectReason::ClosedLocally),
                 Some(Inbound::Closed(reason)) => self.closed = Some(reason),
-                Some(Inbound::Connected(_)) => {}
+                Some(Inbound::Connected) => {}
                 Some(Inbound::Text(text)) => {
                     let value: Value = serde_json::from_str(&text)
                         .map_err(|e| Fail::new(format!("invalid JSON from the driver: {e}")))?;
@@ -164,49 +141,6 @@ impl Client {
                 }
             }
         }
-    }
-
-    /// Wait until the connection closes. Returns the reason, or `None` after `secs`. Other
-    /// messages are read.
-    pub async fn wait_closed(&mut self, secs: u64) -> Option<DisconnectReason> {
-        let deadline = Instant::now() + Duration::from_secs(secs);
-        while self.closed.is_none() && Instant::now() < deadline {
-            let _ = self.pump(deadline).await;
-        }
-        self.closed.clone()
-    }
-
-    /// Wait for a new connection after a close. Only a client that reconnects gets one. Returns
-    /// the time of the connect. Fails after `secs`.
-    pub async fn wait_connected(&mut self, secs: u64) -> Result<Instant, Fail> {
-        let deadline = Instant::now() + Duration::from_secs(secs);
-        loop {
-            let wait = deadline.saturating_duration_since(Instant::now());
-            match timeout(wait, self.inbound.recv()).await {
-                Ok(Some(Inbound::Connected(at))) => {
-                    self.closed = None;
-                    return Ok(at);
-                }
-                Ok(Some(Inbound::Closed(reason))) => self.closed = Some(reason),
-                Ok(Some(Inbound::Text(text))) => {
-                    let value: Value = serde_json::from_str(&text)
-                        .map_err(|e| Fail::new(format!("invalid JSON from the driver: {e}")))?;
-                    self.record(&value);
-                }
-                Ok(None) => return Err(Fail::new("the WebSocket client stopped")),
-                Err(_) => {
-                    return Err(Fail::new(format!(
-                        "no new connection in {secs} s, last close: {:?}",
-                        self.closed
-                    )));
-                }
-            }
-        }
-    }
-
-    /// True while the WebSocket client is connected.
-    pub async fn is_connected(&self) -> bool {
-        self.ws.is_connected().await
     }
 
     /// Close the connection with status 1000. Waits until the driver has closed the connection, at

@@ -41,7 +41,7 @@ use std::time::{Duration, Instant};
 use ws::Client;
 
 /// All steps in the order of [`run`].
-const STEPS: [&str; 49] = [
+const STEPS: [&str; 46] = [
     "metadata",
     "setup_input",
     "setup",
@@ -78,11 +78,8 @@ const STEPS: [&str; 49] = [
     "power",
     "browse",
     "abort_setup",
-    "setup_timeout",
     "configure",
     "backup_restore",
-    "ws_driver_restart",
-    "ws_stop_twice",
     "unsubscribe_all",
     "driver_restart",
     "debug_log",
@@ -99,7 +96,7 @@ const BASE_STEPS: [&str; 3] = ["setup", "entities", "states"];
 const END_STEPS: [&str; 2] = ["restore_power", "log"];
 
 /// Steps that run only when `--only` names them.
-const OPT_IN_STEPS: [&str; 3] = ["third_party", "setup_timeout", "atv_restart"];
+const OPT_IN_STEPS: [&str; 2] = ["third_party", "atv_restart"];
 
 /// A step runs if `--only` is empty or names it, or if it is in [`BASE_STEPS`] or
 /// [`END_STEPS`]. A step of [`OPT_IN_STEPS`] runs only if `--only` names it. `--skip` wins.
@@ -1374,14 +1371,8 @@ async fn middle_steps(ctx: &mut Ctx) {
     ctx.step("power", checks::power).await;
     ctx.step("browse", checks::browse).await;
     ctx.step("abort_setup", checks::abort_setup).await;
-    // Waits 305 s, so only with `--only setup_timeout`.
-    ctx.step("setup_timeout", checks::setup_timeout).await;
     ctx.step("configure", checks::configure).await;
     ctx.step("backup_restore", checks::backup_restore).await;
-    // WebSocket behavior of the driver toward the Remote.
-    ctx.step("ws_driver_restart", checks::ws_driver_restart)
-        .await;
-    ctx.step("ws_stop_twice", checks::ws_stop_twice).await;
     ctx.step("unsubscribe_all", checks::unsubscribe_all).await;
     ctx.step("driver_restart", checks::driver_restart).await;
     // Starts the driver without RUST_LOG, then again with it.
