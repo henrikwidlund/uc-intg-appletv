@@ -231,10 +231,13 @@ the hold.
 The folder also holds `log_level.json` (a log level that was chosen in the setup) and the cache
 files. The images are kept in the folder `artwork` of `UC_DATA_HOME`. The images that were not
 used for the longest time are removed at the size limit. A `config.json` that cannot be read, or
-that has a device that is not valid (for example a key that does not belong to its identifier),
-is moved to `config.json.bad-<time>` with an error in the log. The driver then starts without
-devices. A device whose key an earlier device has is skipped. An unknown _Siri protocol_ value
-of a device, for example from a newer version, loads as _Auto_ with a warning in the log.
+that has a device without a valid identifier, key or pairing key (for example a key that does
+not belong to its identifier), is moved to `config.json.bad-<time>` with an error in the log.
+The driver then starts without devices. A device whose key an earlier device has is skipped.
+Another value of a device that cannot be used, for example an unknown _Siri protocol_ from a
+newer version, takes its default with a warning in the log. A name that cannot be used is
+replaced by the identifier. A known identifier that cannot be used is dropped. Fields that the
+driver does not know are kept.
 A `log_level.json` that cannot be read is ignored with a warning in the log. A `settings.json`
 from an earlier version is not used and can be deleted.
 

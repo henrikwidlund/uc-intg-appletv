@@ -28,6 +28,10 @@ their notes only on GitHub.
   setup is changed or the driver restarts. A failure in a command, a setup page or a Siri
   session gives an error on the Remote, and the driver keeps running.
 - Clearer texts on the setup pages.
+- A device in `config.json` with a value that cannot be used still loads. The value takes its
+  default or is dropped, with a warning in the log. A bad identifier, key or pairing key of a
+  device still moves the file to `config.json.bad-<time>`. Fields that the driver does not know
+  are kept.
 - A log level choice in _Advanced setup_ replaces the _Debug log_ checkbox. A debug log that
   was on must be chosen again.
 - The log lines have a new layout and go to the standard output. `UC_LOG_LEVEL` sets the log

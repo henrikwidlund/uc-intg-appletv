@@ -889,8 +889,8 @@ async fn redefine(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::config_store::tests::{device, test_dir};
-    use crate::config_store::{FileStore, SiriMode, device_key, open_devices};
+    use crate::config_store::tests::{device, test_dir, with_unknown};
+    use crate::config_store::{FileStore, SiriMode, UnknownFields, device_key, open_devices};
     use crate::device::{DEVICE_STOPPED, DeviceEvent, SiriEvent, local, panic_msg, save_cache_now};
     use crate::entities::media_player::PlayerChange;
     use crate::entities::voice::VOICE_SAMPLE_RATE;
@@ -1553,6 +1553,35 @@ pub(crate) mod tests {
             assert_eq!(stored(), memory);
             assert_eq!(Vec::<String>::new(), actors.borrow_mut()[0].messages());
             running.stop([remote]).await;
+        })
+        .await;
+    }
+
+    /// Found values go into the stored device: the fields that this version does not know
+    /// stay, also when the found configuration does not have them.
+    #[tokio::test]
+    async fn found_values_keep_unknown_fields() {
+        local(async {
+            let (actors, start) = fake_actors();
+            let cfg = with_unknown(device());
+            let running = Running::start("found-unknown", &[&cfg], &[], start).await;
+            let found = DeviceConfig {
+                name: "Kitchen".into(),
+                known_ids: vec!["marker".into()],
+                unknown: UnknownFields::default(),
+                ..cfg.clone()
+            };
+            let changed = ConfigChanged {
+                key: actors.borrow()[0].key.clone(),
+                cfg: found,
+                version: 0,
+            };
+            let configs = actors.borrow()[0].configs.clone();
+            configs.send(changed).expect("the manager runs");
+            let stored = || running.devices.get(&cfg.key).expect("stored");
+            until("the stored name", || stored().name == "Kitchen").await;
+            assert_eq!(cfg.unknown, stored().unknown);
+            running.stop([]).await;
         })
         .await;
     }

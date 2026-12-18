@@ -14,6 +14,8 @@ use crate::panics::abort_on_panic;
 use log::{error, warn};
 use ratv::{Credentials, ExposeSecret};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::{Map, Value};
+use std::fmt;
 use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -30,10 +32,10 @@ const TEXT_CHARS: usize = 255;
 
 /// One configured Apple TV.
 ///
-/// A device is read only if it passes [`DeviceConfig::check`]: in `config.json` and in a
-/// restored backup.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "StoredDevice")]
+/// A device that is read, from `config.json` or a restored backup, passes
+/// [`DeviceConfig::check`]. See the [`Deserialize`] implementation for the fields that must be
+/// valid.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DeviceConfig {
     /// Identifier at pairing time. It never changes.
     #[serde(rename = "id")]
@@ -55,6 +57,9 @@ pub struct DeviceConfig {
     pub global_volume: bool,
     /// Protocol for the Siri audio of this device.
     pub siri_mode: SiriMode,
+    /// Stored fields that this version does not know.
+    #[serde(flatten)]
+    pub unknown: UnknownFields,
 }
 
 impl DeviceConfig {
@@ -96,76 +101,160 @@ impl ucr_integration::config::DeviceConfig for DeviceConfig {
     }
 }
 
-/// A device as it is read, before [`DeviceConfig::check`].
-#[derive(Deserialize)]
-struct StoredDevice {
-    id: String,
-    key: String,
-    name: String,
-    #[serde(default)]
-    known_ids: Vec<String>,
-    #[serde(default)]
-    address: Option<IpAddr>,
-    #[serde(default)]
-    manual_address: bool,
-    #[serde(deserialize_with = "de_credentials")]
-    credentials: Credentials,
-    #[serde(default = "default_true")]
-    global_volume: bool,
-    #[serde(default)]
-    siri_mode: StoredSiriMode,
+/// The fields of a stored device that this version does not know. They are written back, so
+/// that a backup of a newer version keeps them. `Debug` prints only the names.
+#[derive(Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct UnknownFields(Map<String, Value>);
+
+impl fmt::Debug for UnknownFields {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.0.keys()).finish()
+    }
 }
 
-/// A [`SiriMode`] as it is read. An unknown name, for example of a newer version, is `Unknown`,
-/// so that the device still loads.
-#[derive(Clone, Copy, Default, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum StoredSiriMode {
-    #[default]
-    Auto,
-    Mrp,
-    #[serde(other)]
-    Unknown,
+/// The fields of a stored device while it is read. Notes the fields that cannot be used.
+struct Fields {
+    object: Map<String, Value>,
+    /// The names of the fields that were replaced or dropped.
+    replaced: Vec<&'static str>,
 }
 
-impl TryFrom<StoredDevice> for DeviceConfig {
-    type Error = &'static str;
+impl Fields {
+    /// Takes the text field `name` out. `None` if it is absent or not a text.
+    fn text(&mut self, name: &str) -> Option<String> {
+        self.object.remove(name).and_then(text)
+    }
 
-    fn try_from(d: StoredDevice) -> Result<Self, Self::Error> {
-        let cfg = Self {
-            pairing_id: d.id,
-            key: d.key,
-            name: d.name,
-            known_ids: d.known_ids,
-            address: d.address,
-            manual_address: d.manual_address,
-            credentials: d.credentials,
-            global_volume: d.global_volume,
-            siri_mode: match d.siri_mode {
-                StoredSiriMode::Auto | StoredSiriMode::Unknown => SiriMode::Auto,
-                StoredSiriMode::Mrp => SiriMode::Mrp,
-            },
+    /// Takes the field `name` out and reads it with `read`. `None` if it is absent, `null` or
+    /// cannot be read. A field that cannot be read is noted.
+    fn get<T>(&mut self, name: &'static str, read: impl FnOnce(Value) -> Option<T>) -> Option<T> {
+        match self.object.remove(name) {
+            None | Some(Value::Null) => None,
+            Some(value) => {
+                let read = read(value);
+                if read.is_none() {
+                    self.note(name);
+                }
+                read
+            }
+        }
+    }
+
+    /// Notes that the field `name` was replaced or dropped.
+    fn note(&mut self, name: &'static str) {
+        self.replaced.push(name);
+    }
+}
+
+/// The text in `value`, if it is one.
+fn text(value: Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text),
+        _ => None,
+    }
+}
+
+/// Reads a device leniently. The error texts do not contain the values. The warning names
+/// the device and the fields, not their values.
+///
+/// - `id`, `key` and `credentials` must be valid, or the device is refused. The key must belong to
+///   the identifier, and the identifier must be one line of at most 255 characters.
+/// - A name that is missing, not a text or fails [`DeviceConfig::check`] is replaced by the
+///   identifier. A known identifier that is not a text or fails it is dropped.
+/// - Another field that cannot be used takes its default. A manual address needs an address.
+/// - Each replaced or dropped field is logged by name. A `null` field other than the name takes its
+///   default without a log.
+/// - Fields that are not known are kept.
+impl<'de> Deserialize<'de> for DeviceConfig {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+
+        let mut fields = Fields {
+            object: Map::deserialize(deserializer)?,
+            replaced: Vec::new(),
         };
-        cfg.check()?;
-        // After the check: the name is one line.
-        if matches!(d.siri_mode, StoredSiriMode::Unknown) {
-            warn!("[{}] unknown Siri mode, Auto is used", cfg.name);
+        let mut required = |name: &'static str| {
+            fields
+                .text(name)
+                .ok_or_else(|| D::Error::custom(format_args!("a device without the text `{name}`")))
+        };
+        let pairing_id = required("id")?;
+        let key = required("key")?;
+        let credentials = required("credentials")?
+            .parse::<Credentials>()
+            .map_err(D::Error::custom)?;
+        if !is_one_line(&pairing_id, TEXT_CHARS) {
+            return Err(D::Error::custom(
+                "an identifier is not one line of at most 255 characters",
+            ));
+        }
+        if key != device_key(&pairing_id) {
+            return Err(D::Error::custom(
+                "the key does not belong to the identifier",
+            ));
+        }
+        let valid = |text: &String| is_one_line(text, TEXT_CHARS);
+        let name = fields.text("name").filter(valid).unwrap_or_else(|| {
+            fields.note("name");
+            pairing_id.clone()
+        });
+        let mut dropped = false;
+        let known_ids = fields
+            .get("known_ids", |v| match v {
+                Value::Array(ids) => {
+                    let count = ids.len();
+                    let ids: Vec<_> = ids
+                        .into_iter()
+                        .filter_map(|id| text(id).filter(valid))
+                        .collect();
+                    dropped = ids.len() != count;
+                    Some(ids)
+                }
+                _ => None,
+            })
+            .unwrap_or_default();
+        if dropped {
+            fields.note("known_ids");
+        }
+        let address = fields.get("address", |v| text(v)?.parse().ok());
+        let mut manual_address = fields
+            .get("manual_address", |v| v.as_bool())
+            .unwrap_or(false);
+        if manual_address && address.is_none() {
+            fields.note("manual_address");
+            manual_address = false;
+        }
+        let global_volume = fields.get("global_volume", |v| v.as_bool()).unwrap_or(true);
+        let siri_mode = fields
+            .get("siri_mode", |v| text(v)?.parse().ok())
+            .unwrap_or(SiriMode::Auto);
+        let cfg = Self {
+            pairing_id,
+            key,
+            name,
+            known_ids,
+            address,
+            manual_address,
+            credentials,
+            global_volume,
+            siri_mode,
+            unknown: UnknownFields(fields.object),
+        };
+        debug_assert_eq!(Ok(()), cfg.check());
+        if !fields.replaced.is_empty() {
+            warn!(
+                "[{}] stored values that cannot be used were replaced or dropped: {}",
+                cfg.name,
+                fields.replaced.join(", ")
+            );
         }
         Ok(cfg)
     }
 }
 
-const fn default_true() -> bool {
-    true
-}
-
 fn ser_credentials<S: Serializer>(credentials: &Credentials, s: S) -> Result<S::Ok, S::Error> {
     s.serialize_str(credentials.to_secret_string().expose_secret())
-}
-
-fn de_credentials<'de, D: Deserializer<'de>>(d: D) -> Result<Credentials, D::Error> {
-    let value = String::deserialize(d)?;
-    value.parse().map_err(serde::de::Error::custom)
 }
 
 /// Derive the entity id key from the device identifier.
@@ -196,9 +285,9 @@ fn fnv1a(data: &[u8]) -> u64 {
 
 /// Open the configured devices in `config.json` of `dir`. A missing file gives an empty list.
 ///
-/// A file that cannot be read, or that has a device that fails [`DeviceConfig::check`], is
-/// moved to `config.json.bad-<unix time>`, so the next save does not overwrite it. Then the
-/// list starts empty.
+/// A file that cannot be read, or that has a device that the [`Deserialize`] implementation
+/// of [`DeviceConfig`] refuses, is moved to `config.json.bad-<unix time>`, so the next save does
+/// not overwrite it. Then the list starts empty.
 ///
 /// # Errors
 ///
@@ -368,7 +457,15 @@ pub(crate) mod tests {
             credentials: CREDS.parse().expect("credentials"),
             global_volume: true,
             siri_mode: SiriMode::Auto,
+            unknown: UnknownFields::default(),
         }
+    }
+
+    /// `cfg` with the field `later`, which this version does not know.
+    pub(crate) fn with_unknown(cfg: DeviceConfig) -> DeviceConfig {
+        let mut v = serde_json::to_value(cfg).expect("json");
+        v["later"] = serde_json::json!({ "level": 2 });
+        serde_json::from_value(v).expect("device")
     }
 
     /// A new empty directory for the test `name`.
@@ -418,7 +515,7 @@ pub(crate) mod tests {
         use strum::VariantArray;
         let ids: Vec<&str> = SiriMode::VARIANTS.iter().map(|&t| t.into()).collect();
         assert_eq!(["auto", "mrp"], ids.as_slice());
-        let read = |v: serde_json::Value| serde_json::from_value::<DeviceConfig>(v);
+        let read = |v: Value| serde_json::from_value::<DeviceConfig>(v);
         // Each mode is saved with its id and loads again.
         for &t in SiriMode::VARIANTS {
             assert_eq!(Ok(t), <&str>::from(t).parse());
@@ -474,7 +571,7 @@ pub(crate) mod tests {
         };
         store.add_or_update(d.clone()).await.expect("add");
         let text = fs::read_to_string(dir.join(CONFIG_FILE)).expect("read");
-        let file: serde_json::Value = serde_json::from_str(&text).expect("json");
+        let file: Value = serde_json::from_str(&text).expect("json");
         assert_eq!("AA:BB:CC:DD:EE:FF", file[0]["id"]);
         assert!(file[0].get("pairing_id").is_none());
         assert_eq!(CREDS, file[0]["credentials"]);
@@ -519,22 +616,105 @@ pub(crate) mod tests {
         assert_eq!(expected, read);
     }
 
-    /// A device with a key of another identifier, or a name on two lines, is refused. A field
-    /// that is not known is read.
+    /// A device with a key of another identifier, or without a valid `id`, `key` or
+    /// `credentials`, is refused. The error does not contain the values.
     #[test]
     fn devices_are_checked() {
-        let read = |v: serde_json::Value| serde_json::from_value::<DeviceConfig>(v);
+        let read = |v: Value| serde_json::from_value::<DeviceConfig>(v);
         let good = serde_json::to_value(device()).expect("json");
+        for (field, value) in [
+            ("key", Value::from("000000000000")),
+            ("key", Value::Null),
+            ("id", Value::from(5)),
+            ("id", Value::from("a\nb")),
+            ("credentials", Value::from("secret-marker")),
+            ("credentials", Value::Bool(true)),
+        ] {
+            let mut v = good.clone();
+            v[field] = value;
+            let e = read(v).expect_err(field);
+            assert!(!e.to_string().contains("secret-marker"), "{e}");
+            assert!(!e.to_string().contains("a\nb"), "{e}");
+        }
+    }
+
+    /// Other fields that cannot be used take their default. The rest of the device is read.
+    #[test]
+    fn bad_fields_take_defaults() {
+        let read = |v: Value| serde_json::from_value::<DeviceConfig>(v).expect("device");
+        let good = serde_json::to_value(device()).expect("json");
+        let with = |field: &str, value: Value| {
+            let mut v = good.clone();
+            v[field] = value;
+            read(v)
+        };
+        let d = device();
+        assert_eq!(d.pairing_id, with("name", "a\nb".into()).name);
+        assert_eq!(d.pairing_id, with("name", 1.into()).name);
+        assert_eq!(d.pairing_id, with("name", Value::Null).name);
         let mut v = good.clone();
-        v["other"] = true.into();
-        assert_eq!(device(), read(v).expect("unknown field"));
+        v.as_object_mut().expect("object").remove("name");
+        assert_eq!(d.pairing_id, read(v).name);
+        assert_eq!(
+            d.pairing_id,
+            with("name", "x".repeat(TEXT_CHARS + 1).into()).name
+        );
+        // Only the bad identifiers are dropped.
+        let ids = with(
+            "known_ids",
+            serde_json::json!(["UUID-1", 2, "a\nb", "UUID-3"]),
+        );
+        assert_eq!(["UUID-1", "UUID-3"], ids.known_ids.as_slice());
+        assert_eq!(
+            Vec::<String>::new(),
+            with("known_ids", "UUID-1".into()).known_ids
+        );
+        // The other fields stay.
+        let no_address = DeviceConfig {
+            address: None,
+            ..device()
+        };
+        assert_eq!(no_address, with("address", "not an address".into()));
+        let no_ids = DeviceConfig {
+            known_ids: Vec::new(),
+            ..device()
+        };
+        assert_eq!(no_ids, with("known_ids", 1.into()));
+        let named_by_id = DeviceConfig {
+            name: d.pairing_id,
+            ..device()
+        };
+        assert_eq!(named_by_id, with("name", true.into()));
+        assert!(!with("manual_address", "yes".into()).manual_address);
+        assert!(with("global_volume", "no".into()).global_volume);
+        assert_eq!(SiriMode::Auto, with("siri_mode", 1.into()).siri_mode);
         let mut v = good.clone();
-        v["key"] = "000000000000".into();
-        assert!(read(v).is_err());
+        v["siri_mode"] = "mrp".into();
+        v["global_volume"] = false.into();
+        v["address"] = Value::Null;
+        let read_back = read(v);
+        assert_eq!(SiriMode::Mrp, read_back.siri_mode);
+        assert!(!read_back.global_volume);
+        assert_eq!(None, read_back.address);
+        // A manual address needs an address.
+        assert!(with("manual_address", true.into()).manual_address);
         let mut v = good;
-        v["name"] = "a\nb".into();
-        let e = read(v).expect_err("two lines");
-        assert!(!e.to_string().contains("a\nb"), "{e}");
+        v["manual_address"] = true.into();
+        v["address"] = 5.into();
+        assert!(!read(v).manual_address);
+    }
+
+    /// Fields that are not known are written back. `Debug` shows only their names.
+    #[test]
+    fn unknown_fields_are_kept() {
+        let mut v = serde_json::to_value(device()).expect("json");
+        v["later"] = serde_json::json!({ "secret": "secret-marker" });
+        v["flag"] = true.into();
+        let d: DeviceConfig = serde_json::from_value(v.clone()).expect("device");
+        assert_eq!(v, serde_json::to_value(&d).expect("json"));
+        let debug = format!("{d:?}");
+        assert!(debug.contains("later") && debug.contains("flag"), "{debug}");
+        assert!(!debug.contains("secret-marker"), "{debug}");
     }
 
     /// The files in `dir` that a read error moved there.
@@ -567,8 +747,8 @@ pub(crate) mod tests {
         fs::remove_dir_all(&dir).expect("cleanup");
     }
 
-    /// A file with one device that fails the check or has a value of the wrong type is moved as
-    /// a whole, and the error does not quote the values of the file.
+    /// A file with one device that has a bad `id`, `key` or `credentials` is moved as a whole,
+    /// and the error does not quote the values of the file.
     #[tokio::test]
     async fn config_with_a_bad_device_is_moved() {
         for (name, text) in [
@@ -578,15 +758,17 @@ pub(crate) mod tests {
                     r#"[{{"id":"x","key":"secret-marker","name":"x","credentials":"{CREDS}"}}]"#
                 ),
             ),
-            (
-                "bad-type",
-                r#"[{"id":"x","key":"x","name":"x","global_volume":"secret-marker"}]"#.into(),
-            ),
-            // A Siri mode that is not a text.
-            ("bad-siri-mode", {
-                let mut v = serde_json::to_value(device()).expect("json");
-                v["siri_mode"] = 1.into();
-                serde_json::json!([v]).to_string()
+            // Credentials that cannot be read, in the second device.
+            ("bad-credentials", {
+                let id = "11:22:33:44:55:66";
+                let other = DeviceConfig {
+                    pairing_id: id.into(),
+                    key: device_key(id),
+                    ..device()
+                };
+                let mut v = serde_json::to_value(other).expect("json");
+                v["credentials"] = "secret-marker".into();
+                serde_json::json!([device(), v]).to_string()
             }),
         ] {
             let dir = test_dir(name);
@@ -614,6 +796,8 @@ pub(crate) mod tests {
         use super::super::{DeviceConfig, TEXT_CHARS, device_key};
         use super::device;
         use proptest::prelude::*;
+        use serde_json::{Map, Value};
+        use std::collections::BTreeMap;
         use test_strategy::proptest;
 
         /// A text that a device can hold: no character that breaks a line.
@@ -681,17 +865,83 @@ pub(crate) mod tests {
             let _ = serde_json::from_slice::<Vec<DeviceConfig>>(&text);
         }
 
-        /// A device with one hostile text in one field is refused.
+        /// The fields that take a default when they cannot be used.
+        const LENIENT: [&str; 6] = [
+            "name",
+            "known_ids",
+            "address",
+            "manual_address",
+            "global_volume",
+            "siri_mode",
+        ];
+
+        /// Any JSON value, with some values that the fields can use. No decimal numbers: they
+        /// are not always read back exactly.
+        fn any_value() -> impl Strategy<Value = Value> {
+            let leaf = prop_oneof![
+                Just(Value::Null),
+                any::<bool>().prop_map(Value::from),
+                any::<i64>().prop_map(Value::from),
+                any::<u64>().prop_map(Value::from),
+                ".{0,20}".prop_map(Value::from),
+                Just(Value::from("mrp")),
+                Just(Value::from("192.0.2.1")),
+            ];
+            leaf.prop_recursive(2, 8, 4, |inner| {
+                prop_oneof![
+                    prop::collection::vec(inner.clone(), 0..4).prop_map(Value::from),
+                    prop::collection::btree_map("[a-z]{1,4}", inner, 0..4)
+                        .prop_map(|m| Value::Object(m.into_iter().collect::<Map<_, _>>())),
+                ]
+            })
+        }
+
+        /// Any values in the fields that take a default, and any unknown fields, still give
+        /// the device. It passes the check and is read back as it is written.
         #[proptest]
-        fn hostile_device_is_refused(
+        fn lenient_fields_never_refuse(
+            #[strategy(prop::collection::vec(any_value(), LENIENT.len()))] values: Vec<Value>,
+            #[strategy(prop::collection::btree_map("[a-z_]{1,12}", any_value(), 0..4))]
+            extra: BTreeMap<String, Value>,
+        ) {
+            let mut v = serde_json::to_value(device()).expect("json");
+            for (name, value) in LENIENT.into_iter().zip(values) {
+                v[name] = value;
+            }
+            for (name, value) in extra {
+                if v.get(&name).is_none() {
+                    v[name] = value;
+                }
+            }
+            let d: DeviceConfig = serde_json::from_value(v).expect("device");
+            prop_assert_eq!(Ok(()), d.check());
+            prop_assert_eq!(Some(d.clone()), read(&d));
+        }
+
+        /// What is read from a device with one hostile text in the field `field`: a hostile
+        /// pairing id is refused, a hostile name becomes the pairing id, and a hostile known id
+        /// is dropped.
+        fn read_hostile(field: u8) -> Option<DeviceConfig> {
+            let mut expected = device();
+            match field {
+                0 => expected.name.clone_from(&expected.pairing_id),
+                1 => return None,
+                _ => expected.known_ids.clear(),
+            }
+            Some(expected)
+        }
+
+        /// A hostile text in one field gives what [`read_hostile`] says.
+        #[proptest]
+        fn hostile_text_is_not_read(
             #[strategy(hostile())] text: String,
             #[strategy(0_u8..3)] field: u8,
         ) {
-            prop_assert!(read(&with(field, text)).is_none());
+            prop_assert_eq!(read_hostile(field), read(&with(field, text)));
         }
 
         /// Each text field at its limit is read. One character more, or a character that
-        /// breaks a line, is refused.
+        /// breaks a line, is not read.
         #[test]
         fn text_limits() {
             for field in 0..3 {
@@ -700,7 +950,8 @@ pub(crate) mod tests {
                     assert_eq!(Some(d.clone()), read(&d), "field {field}");
                 }
                 for bad in ["\u{e5}".repeat(TEXT_CHARS + 1), "a\nb".into()] {
-                    assert_eq!(None, read(&with(field, bad)), "field {field}");
+                    let expected = read_hostile(field);
+                    assert_eq!(expected, read(&with(field, bad)), "field {field}");
                 }
             }
         }

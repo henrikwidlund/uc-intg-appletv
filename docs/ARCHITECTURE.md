@@ -232,7 +232,10 @@ stateDiagram-v2
   the address rule.
 - The backup is the device list of `config.json`. It holds the pairing keys. The library checks
   the pasted list; each device is checked like a device of `config.json` (`DeviceConfig::check`).
-  Invalid text shows the page again. The text is not logged.
+  A bad identifier, key or pairing key refuses the list. Another value that cannot be used
+  takes its default or is dropped, with a warning in the log. Fields that the driver does not
+  know are kept. Invalid text shows the page again. The text is not logged, only the device
+  name in a warning.
 - After a store change, the manager changes the devices. A new device gets a new actor with
   empty lists. A changed device keeps its actor, if it has one (see [Panics](#panics)), and its
   lists, and gets the new configuration (`UpdateConfig`). While a connection is wanted, the

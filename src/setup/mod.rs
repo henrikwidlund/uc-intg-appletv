@@ -18,7 +18,7 @@
 
 mod pages;
 
-use crate::config_store::{DeviceConfig, SiriMode, device_key};
+use crate::config_store::{DeviceConfig, SiriMode, UnknownFields, device_key};
 use crate::device::{discovery, pairing_not_valid};
 use crate::driver::lost_pairing::LostPairings;
 use crate::errors::NOT_SENT;
@@ -339,8 +339,8 @@ fn matching_config<'a>(
 
 /// The configuration of a new pairing, with the identifiers and credentials of `found`, and the
 /// address of [`device_address`] with the address `field` of the path. `existing`, the
-/// configuration of the same device, keeps its key, pairing id, name, volume option and Siri
-/// mode. A new device has the volume option on.
+/// configuration of the same device, keeps its key, pairing id, name, volume option, Siri mode
+/// and the fields that this version does not know. A new device has the volume option on.
 fn paired_config(
     existing: Option<DeviceConfig>,
     credentials: Credentials,
@@ -369,6 +369,7 @@ fn paired_config(
             credentials,
             global_volume: true,
             siri_mode: SiriMode::default(),
+            unknown: UnknownFields::default(),
         },
     }
 }

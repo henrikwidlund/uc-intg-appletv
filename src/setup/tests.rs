@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use super::*;
-use crate::config_store::SiriMode;
 use crate::config_store::open_devices;
-use crate::config_store::tests::{device, test_dir};
+use crate::config_store::tests::{device, test_dir, with_unknown};
+use crate::config_store::{SiriMode, UnknownFields};
 use crate::device::{DeviceStatus, local};
 use crate::driver::manager::tests::{Actors, Running, fake_actors, other};
 use crate::test_support::{until, until_async};
@@ -480,6 +480,21 @@ fn merged_keeps_found_values_that_the_setup_did_not_change() {
     // Another device.
     let edited = other();
     assert_eq!(edited, merged(Some(&base), &stored, edited.clone()));
+}
+
+/// A setup keeps the fields that this version does not know.
+#[test]
+fn merged_keeps_unknown_fields() {
+    let base = with_unknown(device());
+    let stored = DeviceConfig {
+        name: "Renamed".into(),
+        ..base.clone()
+    };
+    let edited = DeviceConfig {
+        global_volume: false,
+        ..base.clone()
+    };
+    assert_eq!(base.unknown, merged(Some(&base), &stored, edited).unknown);
 }
 
 #[test]
@@ -1017,6 +1032,7 @@ async fn a_first_setup_pairs_and_replaces_the_devices() {
             credentials: new_credentials(),
             global_volume: false,
             siri_mode: SiriMode::Auto,
+            unknown: UnknownFields::default(),
         };
         assert_eq!(vec![expected], setup.stored());
         assert_eq!(
