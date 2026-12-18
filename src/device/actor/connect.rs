@@ -315,6 +315,7 @@ impl AppleTvActor {
         }
         self.watch_closed(ctx);
         self.set_status(DeviceStatus::Connected);
+        self.release_lost_ends(ctx);
         // A kept Companion has these from the handle before.
         if !keep_companion {
             // The power state first, then the apps and accounts, one request at a time.

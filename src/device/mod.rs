@@ -12,12 +12,14 @@ pub mod state;
 #[cfg(test)]
 pub(crate) use actor::tests::{TestFn, connecting_actor, local, save_cache_now, waiting_commands};
 pub use actor::{AppleTvActor, DeviceCache};
+pub use commands::Seek;
 
 use crate::config_store::{DeviceConfig, FileStore};
 use crate::entities::remote::{PressAndHold, RemoteRun};
 use crate::entities::{Change, EntityKind};
 use crate::errors::ServiceError;
 use bytes::Bytes;
+use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::{mpsc, oneshot};
@@ -224,6 +226,9 @@ pub enum DeviceMsg {
     Stop {
         /// Delete the cache file when the actor stops, after its last save.
         remove_cache: bool,
+        /// Dropped when the actor has stopped and the send of its lost ends at the stop has
+        /// ended, so its receiver can wait for both. Nothing can be sent on it.
+        done: Option<oneshot::Sender<Infallible>>,
     },
     /// New configuration of the device.
     UpdateConfig(DeviceConfig),

@@ -4,6 +4,7 @@
 //! Remote entity: buttons, UI page and commands. Commands use the media player mapping.
 
 use crate::config_store::DeviceConfig;
+use crate::device::Seek;
 use crate::device::state::{Power, Snapshot};
 use crate::entities::media_player::{self, Action, SimpleCommand};
 use crate::entities::{EntityKind, Parsed, entity_name, not_supported};
@@ -166,9 +167,10 @@ impl RemoteRun {
     /// A run that takes time: more than one command, a repeat count above 1 or a key that is
     /// held for a set time ([`Action::Hold`]). The delay is only used between commands, so it
     /// alone does not make a run long.
-    /// A new command for the device or a `Stop` of the Remote stops only such runs, the repeat
-    /// of a run with a [`Self::repeat_pause`], and the held key of a run with an
-    /// [`Action::KeyDown`].
+    /// A new command for the device, a `Stop` of the Remote, the release of a key or repeat
+    /// hold, and a `Disconnect` or a close of the connection with a key or repeat hold kept stop
+    /// only such runs, the repeat of a run with a [`Self::repeat_pause`], and the held key of a run
+    /// with an [`Action::KeyDown`].
     pub fn is_long(&self) -> bool {
         self.actions.len() > 1
             || self.repeat > 1
@@ -177,15 +179,15 @@ impl RemoteRun {
 }
 
 /// What a held button does with the action of its command.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HoldKind {
     /// The action runs once at the hold, as a tap. The release does nothing.
     Once,
     /// A key of the Apple TV remote that has a long press: the cursor keys, Select, Back, Home
-    /// and the Play/Pause key. The key goes down at the hold and up at the release.
+    /// and the key of `PLAY_PAUSE_KEY`. The key goes down at the hold and up at the release.
     Key(Key),
-    /// Fast forward or rewind begins at the hold. The release runs `end`.
-    Seek { end: Action },
+    /// Fast forward or rewind begins at the hold. The release ends it.
+    Seek(Seek),
     /// The action runs at the hold and then again and again until the release, with `pause`
     /// after each time: a volume step or a skip.
     Repeat { pause: Duration },
@@ -205,12 +207,8 @@ impl HoldKind {
                 | Key::Home),
             ) => Self::Key(*key),
             Action::PlayPauseKey => Self::Key(Key::PlayPause),
-            Action::FastForwardBegin => Self::Seek {
-                end: Action::FastForwardEnd,
-            },
-            Action::RewindBegin => Self::Seek {
-                end: Action::RewindEnd,
-            },
+            Action::FastForwardBegin => Self::Seek(Seek::FastForward),
+            Action::RewindBegin => Self::Seek(Seek::Rewind),
             Action::VolumeUp | Action::VolumeDown => Self::Repeat {
                 pause: HOLD_VOLUME_PAUSE,
             },
@@ -220,6 +218,16 @@ impl HoldKind {
             _ => Self::Once,
         }
     }
+}
+
+/// The key that each advertised command keeps down at a hold, see [`HoldKind::Key`]. For the
+/// tests of the device actor.
+#[cfg(test)]
+pub(crate) fn held_keys() -> impl Iterator<Item = Key> {
+    simple_commands().filter_map(|name| match HoldKind::of(&map_command(name).ok()?) {
+        HoldKind::Key(key) => Some(key),
+        _ => None,
+    })
 }
 
 /// A command of the remote entity that the library sends only to an entity with the
@@ -608,14 +616,13 @@ mod tests {
         }
         // The device does not answer the key down of the screensaver key, so it runs as a tap.
         assert_eq!(HoldKind::Once, kind("SCREENSAVER"));
-        let (forward, rewind) = (Action::FastForwardEnd, Action::RewindEnd);
-        for (name, end) in [
-            ("FAST_FORWARD", &forward),
-            ("FAST_FORWARD_BEGIN", &forward),
-            ("REWIND", &rewind),
-            ("REWIND_BEGIN", &rewind),
+        for (name, seek) in [
+            ("FAST_FORWARD", Seek::FastForward),
+            ("FAST_FORWARD_BEGIN", Seek::FastForward),
+            ("REWIND", Seek::Rewind),
+            ("REWIND_BEGIN", Seek::Rewind),
         ] {
-            assert_eq!(HoldKind::Seek { end: end.clone() }, kind(name), "{name}");
+            assert_eq!(HoldKind::Seek(seek), kind(name), "{name}");
         }
         let pause = Duration::from_millis(300);
         for name in ["VOLUME_UP", "VOLUME_DOWN", "SKIP_FORWARD", "SKIP_BACKWARD"] {

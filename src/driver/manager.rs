@@ -4,7 +4,7 @@
 //! The device manager: the configured Apple TVs, their device actors and their devices in
 //! `ucr-integration`.
 //!
-//! The manager runs as a local task, see [`Manager::run`]. It follows the [`DeviceStore`]: the
+//! The manager runs as a local task, see [`Manager::spawn`]. It follows the [`DeviceStore`]: the
 //! setup flow changes the stored devices, and the manager adds, changes and removes the devices
 //! of the driver to match. It stores the values that a device actor finds on the network
 //! ([`ConfigChanged`]) and waits for the write, so the store has them before the manager reads
@@ -26,6 +26,12 @@
 //! the actor finds for such a device is kept only in memory. It stays there until a setup
 //! changes the address or the manual address setting, or until the driver stops. A setup that
 //! ends the manual address and keeps the address stores the found address.
+//!
+//! At the driver stop, [`ManagerTask::stop`] ends the manager. The manager then sends
+//! [`DeviceMsg::Stop`] to each device actor, which keeps its cache file, and the driver waits up
+//! to [`STOP_WAIT`] for the actors to stop. Without this, the runtime drops the actors and
+//! `stopped` of the actor does not run: a fast forward, rewind or held key that the release of
+//! the library ended can then keep running on the Apple TV, see `AppleTvActor::end_hold`.
 
 use crate::config_store::DeviceConfig;
 use crate::device::{
@@ -42,14 +48,22 @@ use crate::entities::{
 use futures::{FutureExt, Stream, StreamExt};
 use log::{info, warn};
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::time::Duration;
 use strum::VariantArray;
-use tokio::sync::mpsc;
-use tokio::task::AbortHandle;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::{AbortHandle, JoinHandle};
 use ucr_integration::config::{DeviceChange, DeviceChanges, DeviceStore};
 use ucr_integration::entity::NoCommands;
 use ucr_integration::{DeviceHandle, Error, IntegrationHandle, Wanted};
+
+/// The longest wait at the driver stop for the device actors to stop, see
+/// [`ManagerTask::stop`]. Long enough for the lost ends that the actors send at their stop on a
+/// live connection; a dead connection is not waited for until the timeout of ratv. It adds to
+/// the wait of the library for the Remote connections.
+pub const STOP_WAIT: Duration = Duration::from_secs(1);
 
 /// Starts a device actor and returns its address.
 pub type StartActor = Box<dyn Fn(ActorStart) -> DeviceAddr>;
@@ -202,7 +216,67 @@ impl Device {
     /// Stop the link and the actor, which deletes its cache file.
     fn stop(&self) {
         self.link.abort();
-        self.send(DeviceMsg::Stop { remove_cache: true });
+        self.send(DeviceMsg::Stop {
+            remove_cache: true,
+            done: None,
+        });
+    }
+
+    /// Stop the link and the actor at the driver stop. The cache file stays. The returned
+    /// receiver ends when the actor has stopped and has sent its lost ends, see
+    /// [`DeviceMsg::Stop`].
+    fn stop_kept(&self) -> oneshot::Receiver<Infallible> {
+        let (done, stopped) = oneshot::channel();
+        self.link.abort();
+        self.send(DeviceMsg::Stop {
+            remove_cache: false,
+            done: Some(done),
+        });
+        stopped
+    }
+}
+
+/// The receivers of [`Device::stop_kept`] of each device, at the end of the manager.
+type Stopping = Vec<oneshot::Receiver<Infallible>>;
+
+/// Wait until each actor of `stopping` has stopped.
+async fn all_stopped(stopping: Stopping) {
+    // An error is the end: nothing is sent on the channels.
+    futures::future::join_all(stopping).await;
+}
+
+/// The task of a running [`Manager`], see [`Manager::spawn`].
+pub struct ManagerTask {
+    task: JoinHandle<Stopping>,
+    shutdown: oneshot::Sender<()>,
+}
+
+impl ManagerTask {
+    /// End the manager at the driver stop: it stops each device actor, see the module docs.
+    /// Waits until the actors have stopped, for at most [`STOP_WAIT`] in all. The manager may
+    /// have ended already, after a library call failed at the stop of the driver: it has then
+    /// stopped the actors.
+    pub async fn stop(self) {
+        // An error: the manager has ended.
+        let _ = self.shutdown.send(());
+        wait_stopped(self.task).await;
+    }
+}
+
+/// Wait until the manager of `task` has ended and its actors have stopped, for at most
+/// [`STOP_WAIT`] in all.
+async fn wait_stopped(task: JoinHandle<Stopping>) {
+    let ended = async {
+        // An error: the manager panicked, and it stopped no actor.
+        if let Ok(stopping) = task.await {
+            all_stopped(stopping).await;
+        }
+    };
+    if tokio::time::timeout(STOP_WAIT, ended).await.is_err() {
+        warn!(
+            "the devices did not stop within {} ms",
+            STOP_WAIT.as_millis()
+        );
     }
 }
 
@@ -216,7 +290,7 @@ pub struct ManagerHost {
     requests: mpsc::UnboundedSender<Inspect>,
 }
 
-/// The requests of a [`ManagerHost`], for [`Manager::run_with`].
+/// The requests of a [`ManagerHost`], for [`Manager::spawn_with`].
 #[cfg(test)]
 pub struct HostRequests {
     rx: mpsc::UnboundedReceiver<Inspect>,
@@ -233,7 +307,7 @@ pub fn host() -> (ManagerHost, HostRequests) {
 impl ManagerHost {
     /// The devices in memory, by key. Empty when the manager has stopped.
     pub(crate) async fn devices(&self) -> Vec<DeviceConfig> {
-        let (reply, answer) = tokio::sync::oneshot::channel();
+        let (reply, answer) = oneshot::channel();
         let read: Inspect = Box::new(move |manager| {
             let mut devices: Vec<DeviceConfig> =
                 manager.devices.values().map(|d| d.cfg.clone()).collect();
@@ -310,26 +384,48 @@ impl Manager {
         Ok(manager)
     }
 
-    /// Follow the stored devices and handle the configurations of the actors. Ends when the
-    /// driver stops.
-    pub async fn run(self) {
-        self.serve(futures::stream::pending()).await;
+    /// Run the manager as a local task: follow the stored devices and handle the configurations
+    /// of the actors, until [`ManagerTask::stop`] or until a library call fails after the stop of
+    /// the driver.
+    pub fn spawn(self) -> ManagerTask {
+        self.spawn_reading(futures::stream::pending())
     }
 
-    /// As [`Self::run`], and answer the requests of a test. Ends also when the test drops its
+    /// As [`Self::spawn`], and answer the requests of a test. Ends also when the test drops its
     /// [`ManagerHost`].
     #[cfg(test)]
-    pub async fn run_with(self, requests: HostRequests) {
+    pub fn spawn_with(self, requests: HostRequests) -> ManagerTask {
         let requests = tokio_stream::wrappers::UnboundedReceiverStream::new(requests.rx);
-        self.serve(requests).await;
+        self.spawn_reading(requests)
     }
 
-    /// The loop of [`Self::run`]. Each item of `reads` reads the manager between two changes.
-    async fn serve(mut self, mut reads: impl Stream<Item = Inspect> + Unpin) {
+    /// [`Self::spawn`] with the reads of [`Self::serve`].
+    fn spawn_reading(self, reads: impl Stream<Item = Inspect> + Unpin + 'static) -> ManagerTask {
+        let (shutdown, shutdown_rx) = oneshot::channel();
+        let ended = async move {
+            // A dropped sender does not end the manager.
+            if shutdown_rx.await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        };
+        let task = tokio::task::spawn_local(self.serve(reads, ended));
+        ManagerTask { task, shutdown }
+    }
+
+    /// The loop of [`Self::spawn`]. Each item of `reads` reads the manager between two changes.
+    /// Ends when `shutdown` ends, and then stops each actor, see [`Device::stop_kept`].
+    async fn serve(
+        mut self,
+        mut reads: impl Stream<Item = Inspect> + Unpin,
+        shutdown: impl Future<Output = ()>,
+    ) -> Stopping {
+        let mut shutdown = std::pin::pin!(shutdown);
         loop {
             let result = tokio::select! {
-                // The configurations that the actors found come before a later change.
+                // The stop of the driver comes first: it waits only a short time. The
+                // configurations that the actors found come before a later change.
                 biased;
+                () = &mut shutdown => break,
                 Some(changed) = self.configs_rx.recv() => self.config_changed(changed).await,
                 Some(change) = self.changes.next() => self.store_changed(change).await,
                 read = reads.next() => match read {
@@ -350,6 +446,7 @@ impl Manager {
                 Err(e) => warn!("changing the devices failed: {e}"),
             }
         }
+        self.devices.values().map(Device::stop_kept).collect()
     }
 
     /// Change the devices of the driver to match a change of the store.
@@ -419,6 +516,7 @@ impl Manager {
             Err(e) => {
                 addr.do_send(DeviceMsg::Stop {
                     remove_cache: false,
+                    done: None,
                 });
                 let _ = handle.remove().await;
                 return Err(e);
@@ -665,7 +763,7 @@ pub(crate) mod tests {
                 .map(|msg| match msg {
                     DeviceMsg::Connect => "Connect".into(),
                     DeviceMsg::Disconnect => "Disconnect".into(),
-                    DeviceMsg::Stop { remove_cache } => format!("Stop({remove_cache})"),
+                    DeviceMsg::Stop { remove_cache, .. } => format!("Stop({remove_cache})"),
                     DeviceMsg::UpdateConfig(cfg) => {
                         format!("UpdateConfig({})", cfg.name)
                     }
@@ -763,6 +861,8 @@ pub(crate) mod tests {
         pub(crate) files: FileStore,
         /// The devices that rejected the credentials.
         pub(crate) lost: LostPairings,
+        /// A drop keeps the manager running.
+        pub(crate) manager: ManagerTask,
     }
 
     impl Running {
@@ -847,7 +947,7 @@ pub(crate) mod tests {
             .await
             .expect("load the devices");
             hook(&store).await;
-            tokio::task::spawn_local(manager.run_with(requests));
+            let manager = manager.spawn_with(requests);
             Self {
                 driver,
                 host,
@@ -855,6 +955,7 @@ pub(crate) mod tests {
                 devices: store,
                 files,
                 lost: pairings,
+                manager,
             }
         }
 
@@ -1499,6 +1600,60 @@ pub(crate) mod tests {
         .await;
     }
 
+    /// At the driver stop, the manager stops each actor and keeps its cache file. Without lost
+    /// ends to send, the stop does not wait for [`STOP_WAIT`].
+    #[tokio::test]
+    async fn the_driver_stop_stops_each_actor() {
+        local(async {
+            let (addrs, start) = real_actors();
+            let (a, b) = (device(), other());
+            let Running {
+                driver,
+                host,
+                dir,
+                files,
+                manager,
+                ..
+            } = Running::start("shutdown", &[&a, &b], &[], start).await;
+            let addrs = addrs.borrow().clone();
+            assert_eq!(2, addrs.len());
+            for addr in &addrs {
+                addr.do_send(save_cache_now());
+            }
+            let started = tokio::time::Instant::now();
+            manager.stop().await;
+            assert!(started.elapsed() < STOP_WAIT, "no wait without sends");
+            assert!(
+                addrs.iter().all(|addr| !addr.connected()),
+                "each actor stopped"
+            );
+            assert!(host.devices().await.is_empty(), "the manager has ended");
+            files.flush().await;
+            for cfg in [&a, &b] {
+                let cache = dir.join(format!("cache_{}.json", cfg.key));
+                assert!(cache.exists(), "{} kept", cfg.name);
+            }
+            driver.stop().await.expect("a clean stop");
+            let _ = std::fs::remove_dir_all(&dir);
+        })
+        .await;
+    }
+
+    /// The wait of the driver stop for the actors ends after [`STOP_WAIT`], also when an actor
+    /// does not stop.
+    #[tokio::test(start_paused = true)]
+    async fn the_wait_for_the_actors_is_bounded() {
+        local(async {
+            let (done, stopped) = oneshot::channel::<Infallible>();
+            let task = tokio::task::spawn_local(async move { vec![stopped] });
+            let started = tokio::time::Instant::now();
+            wait_stopped(task).await;
+            assert_eq!(STOP_WAIT, started.elapsed());
+            drop(done);
+        })
+        .await;
+    }
+
     /// A new Siri mode of one device goes only to the actor of that device.
     #[tokio::test]
     async fn siri_mode_goes_to_its_actor() {
@@ -1822,7 +1977,7 @@ pub(crate) mod tests {
             let stored = || running.devices.get(&cfg.key).expect("stored");
             until("the stored name", || stored() == early).await;
             // Time for a write of the old values that must not come.
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
             assert_eq!(early, stored());
             assert_eq!(Some(early), running.device(&cfg.key).await);
             running.stop([]).await;

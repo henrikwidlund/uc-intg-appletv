@@ -221,9 +221,9 @@ are logged when the log level has them: with a debug level from the setup or fro
 or with `RUST_LOG=info,ucr_integration::msg=debug`.
 
 `UC_PRESS_AND_HOLD` is for tests. With `1` or `true`, the remote entity takes a held button as
-one hold. The cursor keys, Select, Back, Home and the Play/Pause key stay down until the button
-is released, as a long press on the Apple TV remote. Fast forward and rewind run until then.
-Volume up, volume down, skip forward and skip backward repeat until then. Each other command
+one hold. The cursor keys, Select, Back, Home and the key of `PLAY_PAUSE_KEY` stay down until the
+button is released, as a long press on the Apple TV remote. Fast forward and rewind run until
+then. Volume up, volume down, skip forward and skip backward repeat until then. Each other command
 runs once. It is off by default: the Remote sends a tap at the press of a physical button, before
 the hold.
 
