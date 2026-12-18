@@ -91,7 +91,7 @@ jobs:
     timeout-minutes: 30
     env:
       # The CPU of the Remote. Only for this job: the arm64 Linux binary of the native job must run
-      # on older arm64 CPUs too.
+      # on older arm64 CPUs too. Remote 2/R3 both use this SoC
       RUSTFLAGS: -C target-cpu=cortex-a55
       # The pushed tag on tag runs, else empty. The Build step sets it to the version of the
       # Remote package for build.rs.
