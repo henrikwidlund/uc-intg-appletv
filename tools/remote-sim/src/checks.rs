@@ -414,6 +414,27 @@ pub async fn setup_input(ctx: &mut Ctx) -> Check {
 /// Pair the driver with the Apple TV at `--address` through the setup flow, or with a found
 /// Apple TV without it. The PIN is read from the terminal.
 pub async fn pair_driver(ctx: &mut Ctx) -> Check {
+    if ctx.opt.wrong_pin {
+        crate::out("Sending the wrong PIN 0000. A PIN shows on the Apple TV: do not type it.");
+        let error = match pair_flow(ctx, Some("0000")).await {
+            Ok(()) => return Err(Fail::new("the wrong PIN 0000 paired the driver")),
+            Err(e) => e,
+        };
+        crate::out(format!("The wrong PIN ended the setup: {error}"));
+        // After a wrong PIN the Apple TV asks for a wait before the next pairing.
+        ctx.client.listen(5).await?;
+        crate::out("Now the setup runs again with the PIN that the Apple TV shows.");
+    }
+    pair_flow(ctx, None).await?;
+    Ok(if ctx.opt.wrong_pin {
+        "a wrong PIN ends the setup with an error, then the driver paired".into()
+    } else {
+        "driver paired".into()
+    })
+}
+
+/// One setup flow up to the end. Sends `pin`, or else asks for the PIN in the terminal.
+async fn pair_flow(ctx: &mut Ctx, pin: Option<&str>) -> Result<(), Fail> {
     let mut page = if let Some(address) = ctx.opt.address {
         start_address_page(ctx).await?;
         ctx.client
@@ -434,8 +455,13 @@ pub async fn pair_driver(ctx: &mut Ctx) -> Check {
         field_ids(&page).contains(&"pin".to_owned()),
         "PIN page: {page}"
     );
-    crate::out("Type the PIN shown on the Apple TV and press Enter:");
-    let pin = read_pin(ctx).await?;
+    let pin = match pin {
+        Some(pin) => pin.to_owned(),
+        None => {
+            crate::out("Type the PIN shown on the Apple TV and press Enter:");
+            read_pin(ctx).await?
+        }
+    };
     ctx.client.answer(json!({ "pin": pin })).await?;
     let page = ctx.client.next_page(30).await?;
     ensure!(
@@ -444,8 +470,7 @@ pub async fn pair_driver(ctx: &mut Ctx) -> Check {
     );
     // Missing fields keep their values.
     ctx.client.answer(json!({})).await?;
-    ctx.client.setup_done(30).await?;
-    Ok("driver paired".into())
+    ctx.client.setup_done(30).await
 }
 
 /// Read the PIN from the terminal.

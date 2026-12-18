@@ -16,8 +16,9 @@
 //! Usage:
 //! - `remote-sim pair <address> [--credentials <path>]`: pair the second connection one time.
 //! - `remote-sim pair-driver <address> [--config <path>] [--driver <path>] [--no-build]
-//!   [--port <port>]`: pair the driver through its setup flow and save its `config.json` as
-//!   `--config`. An old file is kept as `<config>.old-<unix time>`.
+//!   [--port <port>] [--wrong-pin]`: pair the driver through its setup flow and save its
+//!   `config.json` as `--config`. An old file is kept as `<config>.old-<unix time>`. With
+//!   `--wrong-pin` it first sends the PIN 0000 and expects the setup to end with an error.
 //! - `remote-sim <address> [--config <path>] [--driver <path>] [--credentials <path>]
 //!   [--only a,b] [--skip a,b] [--no-power] [--no-build] [--port <port>] [--siri-hold]`
 //!
@@ -128,7 +129,7 @@ fn runs(only: &[String], skip: &[String], stopped: bool, name: &str) -> bool {
 const USAGE: &str = "Usage:
   remote-sim pair <address> [--credentials <path>]
   remote-sim pair-driver <address> [--config <path>] [--driver <path>] [--no-build]
-             [--port <port>]
+             [--port <port>] [--wrong-pin]
   remote-sim <address> [--config <path>] [--driver <path>] [--credentials <path>]
              [--only a,b] [--skip a,b] [--no-power] [--no-build] [--port <port>] [--siri-hold]
              [--interface <address>]";
@@ -300,6 +301,8 @@ pub struct Options {
     /// dimmed Siri overlay on the Apple TV, which blocks navigation until Siri and then Back
     /// twice are pressed. It is for testing that.
     pub siri_hold: bool,
+    /// `pair-driver` sends the wrong PIN 0000 first and expects the setup to fail.
+    pub wrong_pin: bool,
     pub port: u16,
     /// The address that the driver listens on and the tool connects to.
     pub interface: IpAddr,
@@ -930,6 +933,7 @@ fn parse_from(args: impl Iterator<Item = String>) -> Result<Options, String> {
         skip: Vec::new(),
         no_power: false,
         siri_hold: false,
+        wrong_pin: false,
         port: 19190,
         interface: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
     };
@@ -959,6 +963,7 @@ fn parse_from(args: impl Iterator<Item = String>) -> Result<Options, String> {
                 }
             }
             "--siri-hold" => opt.siri_hold = true,
+            "--wrong-pin" => opt.wrong_pin = true,
             "--port" => {
                 opt.port = args
                     .next()
