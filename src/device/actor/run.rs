@@ -240,7 +240,9 @@ impl AppleTvActor {
     /// its own, see [`send_lost_ends_at_stop`]: also the end of a seek hold that was released
     /// just before. Its clone of the handle keeps the connection open until it ends. Each call
     /// has the timeout of ratv. The result is only logged. The `done` channel of the stop
-    /// message ends with that task, so the driver stop can wait for it.
+    /// message ends with that task, so the driver stop can wait for it. In standby, or while
+    /// the power state is read, the ends that can wake the Apple TV are not sent and are lost,
+    /// see [`Self::take_lost_ends`]: a wake at the stop would turn the Apple TV on for no reason.
     ///
     /// A send of lost ends stops after the first call that timed out, see [`send_lost_ends`].
     /// A command waits at most one request timeout for its own send of lost ends. The first
@@ -337,12 +339,14 @@ impl AppleTvActor {
         }
     }
 
-    /// Send the ends of [`Self::lost_ends`] on a new connection. It waits for the command lock.
+    /// Send the ends of [`Self::lost_ends`] under the command lock: at a connect, on a newer
+    /// handle, or when the hold of the wake ends ends. It waits for the command lock.
     /// A command that gets the lock first sends the ends before its own calls, see
-    /// [`Self::run_command`]. Without lost ends it does nothing. A timeout counts as one of a
-    /// command, see [`Self::command_timed_out`].
+    /// [`Self::run_command`]. Without ends to send it does nothing. A timeout counts as one of a
+    /// command, see [`Self::command_timed_out`]. The ends that can wake the Apple TV are left
+    /// out while they are held, see [`Self::take_lost_ends`].
     pub(super) fn release_lost_ends(&self, ctx: &mut Ctx<Self>) {
-        if self.lost_ends.is_empty() {
+        if self.lost_ends.to_send(self.wake_ends()).is_empty() {
             return;
         }
         let lock = self.cmd_lock.clone();
@@ -353,7 +357,8 @@ impl AppleTvActor {
 
     /// Send the ends of [`Self::lost_ends`] with the command lock in `guard`, which is freed
     /// after the kept ends are back, see [`LostSent::kept`]. Without lost ends or without a
-    /// handle it does nothing: a command sent them already, or the connection closed.
+    /// handle it does nothing: a command sent them already, or the connection closed. It also
+    /// does nothing when all of them are held, see [`Self::take_lost_ends`].
     fn send_lost_ends_locked(
         &mut self,
         guard: tokio::sync::OwnedMutexGuard<()>,
@@ -402,17 +407,53 @@ impl AppleTvActor {
     }
 
     /// What sending the ends of [`Self::lost_ends`] needs. The ends are then taken from the
-    /// set. `None` without lost ends, or without a handle: the ends are then kept.
+    /// set. In standby, or while the power state is read, the ends that can wake the Apple TV
+    /// stay in the set, see [`Self::wake_ends`]. `None` without ends to send, or without a
+    /// handle: the ends are then kept. Each send of lost ends takes them through here.
     fn take_lost_ends(&mut self) -> Option<LostSend> {
-        if self.lost_ends.is_empty() {
+        let wake = self.wake_ends();
+        if self.lost_ends.to_send(wake).is_empty() {
             return None;
         }
         let tv = self.tv.clone()?;
         Some(LostSend {
             tv,
-            ends: self.lost_ends.take(),
+            ends: self.lost_ends.take_to_send(wake),
             name: self.cfg.name.clone(),
         })
+    }
+
+    /// Whether the lost ends that can wake the Apple TV go out now, see [`WakeEnds::of`]. The
+    /// power state counts only when the current Companion connection reported it: the state
+    /// of an older connection, which stays in the UI state after a reconnect, is unknown here.
+    fn wake_ends(&self) -> WakeEnds {
+        let power = self
+            .attention
+            .filter(|&(g, _)| g == self.companion_gen)
+            .map_or(Power::Unknown, |(_, state)| state.into());
+        let read = if self.power_pending == Some(self.companion_gen) {
+            PowerRead::Pending
+        } else {
+            PowerRead::Done
+        };
+        WakeEnds::of(power, read)
+    }
+
+    /// Run `change`, which changes an input of [`Self::wake_ends`], and send the held lost ends
+    /// when the change ends the hold, see [`WakeEnds::ends_hold`] and
+    /// [`Self::release_lost_ends`]: the power state left standby, or its read ended. A command
+    /// that wakes the Apple TV holds the command lock, so these ends go out after its calls.
+    pub(super) fn with_wake_rule<R>(
+        &mut self,
+        ctx: &mut Ctx<Self>,
+        change: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let before = self.wake_ends();
+        let result = change(self);
+        if before.ends_hold(self.wake_ends()) {
+            self.release_lost_ends(ctx);
+        }
+        result
     }
 
     /// At the end of a run on the handle of `generation`: handle the lost ends that the run sent
@@ -830,6 +871,33 @@ impl LostEnds {
         all
     }
 
+    /// The bits of the ends that can wake the Apple TV: the key ups of `Menu` and `Home`. In
+    /// standby, the Apple TV wakes at a key up of one of these keys, also without its key down.
+    /// The key ups of the other keys and the seek ends do not wake it.
+    const WAKE: u16 = match (
+        Self::bit(LostEnd::Key(Key::Menu)),
+        Self::bit(LostEnd::Key(Key::Home)),
+    ) {
+        (Some(menu), Some(home)) => menu | home,
+        _ => panic!("the set holds Menu and Home"),
+    };
+
+    /// The ends of the set that go out with `wake`: all ends, or all ends but the ones that can
+    /// wake the Apple TV, see [`WakeEnds`].
+    const fn to_send(self, wake: WakeEnds) -> Self {
+        match wake {
+            WakeEnds::Send => self,
+            WakeEnds::Hold => Self(self.0 & !Self::WAKE),
+        }
+    }
+
+    /// Take the ends that go out with `wake`, see [`Self::to_send`]. The others stay in the set.
+    const fn take_to_send(&mut self, wake: WakeEnds) -> Self {
+        let send = self.to_send(wake);
+        self.0 &= !send.0;
+        send
+    }
+
     /// The ends of the set, in the order of [`Self::ALL`].
     fn iter(self) -> impl Iterator<Item = LostEnd> {
         Self::ALL
@@ -837,6 +905,45 @@ impl LostEnds {
             .enumerate()
             .filter(move |&(index, _)| (self.0 >> index) & 1 != 0)
             .map(|(_, end)| end)
+    }
+}
+
+/// Whether the power state of the current Companion connection is still being read, see
+/// [`AppleTvActor::power_pending`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PowerRead {
+    /// The request has no answer yet.
+    Pending,
+    /// The state is known, the read failed, or no read runs, for example without Companion.
+    Done,
+}
+
+/// Whether the lost ends that can wake the Apple TV go out, see [`LostEnds::to_send`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WakeEnds {
+    /// Send them with the other ends.
+    Send,
+    /// Keep them in the set: the Apple TV is in standby, or its power state is still being
+    /// read, and the key up could wake it. They go out when it wakes, when the read ends
+    /// without standby, or when Companion is lost, see [`AppleTvActor::with_wake_rule`].
+    Hold,
+}
+
+impl WakeEnds {
+    /// The rule for the power state `power` and its `read`. Standby holds the ends, and so does
+    /// an unknown state while it is read. An unknown state after the read sends them: the read
+    /// failed, or there is no Companion, so the state can stay unknown. A key that stays down on
+    /// an awake Apple TV is worse than a wake from standby.
+    const fn of(power: Power, read: PowerRead) -> Self {
+        match (power, read) {
+            (Power::Off, _) | (Power::Unknown, PowerRead::Pending) => Self::Hold,
+            (Power::On, _) | (Power::Unknown, PowerRead::Done) => Self::Send,
+        }
+    }
+
+    /// Whether a change from this rule to `after` ends the hold, so the held ends go out.
+    const fn ends_hold(self, after: Self) -> bool {
+        matches!((self, after), (Self::Hold, Self::Send))
     }
 }
 
@@ -1387,11 +1494,12 @@ impl AppleTvActor {
     /// Sets [`RunEnd::first_error`] if nothing of a first try was sent (no connection, or see
     /// [`exec_all`]), a new connection can help and there is time left. That error is then
     /// logged at info, not warn.
-    /// With a handle, the ends of [`Self::lost_ends`] are sent before the calls. A timeout of
-    /// these sends counts like one of the calls, see [`Self::command_timed_out`]. A key hold that
-    /// fails after it may have sent the key down adds its key to [`Self::lost_ends`], see
-    /// [`run_end`] and [`may_go_on`]. That key and the kept lost ends, see [`LostSent::kept`],
-    /// are added at the end of the run, see [`Self::keep_lost_ends`].
+    /// With a handle, the ends of [`Self::lost_ends`] are sent before the calls, except the ones
+    /// that are held, see [`Self::take_lost_ends`]. A timeout of these sends counts like one of
+    /// the calls, see [`Self::command_timed_out`]. A key hold that fails after it may have sent
+    /// the key down adds its key to [`Self::lost_ends`], see [`run_end`] and [`may_go_on`]. That
+    /// key and the kept lost ends, see [`LostSent::kept`], are added at the end of the run, see
+    /// [`Self::keep_lost_ends`].
     fn run_command<C>(
         &mut self,
         name: &'static str,
@@ -3158,6 +3266,138 @@ mod tests {
         set
     }
 
+    /// Standby holds the ends that can wake the Apple TV, and so does an unknown power state
+    /// while it is read. Awake, or unknown after the read, sends them.
+    #[test]
+    fn wake_ends_held_in_standby_and_while_the_power_is_read() {
+        use PowerRead::{Done, Pending};
+        for (power, read, want) in [
+            (Power::Off, Done, WakeEnds::Hold),
+            (Power::Off, Pending, WakeEnds::Hold),
+            (Power::Unknown, Pending, WakeEnds::Hold),
+            (Power::Unknown, Done, WakeEnds::Send),
+            (Power::On, Done, WakeEnds::Send),
+            (Power::On, Pending, WakeEnds::Send),
+        ] {
+            assert_eq!(want, WakeEnds::of(power, read), "{power:?} {read:?}");
+        }
+    }
+
+    /// The read of the power state counts only for the Companion connection that started it.
+    /// An answer, the last failed try and a new Companion connection end it.
+    #[tokio::test]
+    async fn power_read_holds_until_it_ends() {
+        local(async {
+            let actor = idle_actor("power-read");
+            actor
+                .send(RunCtx(
+                    |act: &mut AppleTvActor, ctx: &mut Ctx<AppleTvActor>| {
+                        use ratv::companion::AttentionState;
+                        assert_eq!(WakeEnds::Send, act.wake_ends(), "no read");
+                        act.power_pending = Some(act.companion_gen);
+                        assert_eq!(WakeEnds::Hold, act.wake_ends(), "read runs");
+                        act.set_attention(ctx, AttentionState::Awake);
+                        assert_eq!(None, act.power_pending, "answer");
+                        assert_eq!(WakeEnds::Send, act.wake_ends(), "awake");
+                        act.set_attention(ctx, AttentionState::Asleep);
+                        assert_eq!(WakeEnds::Hold, act.wake_ends(), "asleep");
+
+                        act.companion_gen += 1;
+                        act.power_pending = Some(act.companion_gen);
+                        act.power_read_failed(ctx);
+                        assert_eq!(WakeEnds::Send, act.wake_ends(), "read failed");
+
+                        // Without a handle the read cannot start: it ends at once.
+                        act.power_pending = Some(act.companion_gen);
+                        act.query_power(ctx, 0, false);
+                        assert_eq!(WakeEnds::Send, act.wake_ends(), "no Companion");
+
+                        act.power_pending = Some(act.companion_gen);
+                        act.companion_gen += 1;
+                        assert_eq!(WakeEnds::Send, act.wake_ends(), "new Companion connection");
+                    },
+                ))
+                .await
+                .expect("send");
+        })
+        .await;
+    }
+
+    /// The rule takes the power state only from the current Companion connection. The state
+    /// of the UI and the attention of an older connection, which stay after a reconnect, do
+    /// not count: a stale awake state does not send the ends while the read runs, and a stale
+    /// standby does not hold them after the read failed.
+    #[tokio::test]
+    async fn wake_rule_ignores_the_power_of_an_older_connection() {
+        local(async {
+            let actor = idle_actor("power-stale");
+            actor
+                .send(RunCtx(
+                    |act: &mut AppleTvActor, ctx: &mut Ctx<AppleTvActor>| {
+                        use ratv::companion::AttentionState;
+                        act.set_attention(ctx, AttentionState::Awake);
+                        act.companion_gen += 1;
+                        assert_eq!(Power::On, act.s.power);
+                        act.power_pending = Some(act.companion_gen);
+                        assert_eq!(WakeEnds::Hold, act.wake_ends(), "stale awake, read runs");
+
+                        act.set_attention(ctx, AttentionState::Asleep);
+                        act.companion_gen += 1;
+                        assert_eq!(Power::Off, act.s.power);
+                        act.power_pending = Some(act.companion_gen);
+                        act.power_read_failed(ctx);
+                        assert_eq!(
+                            WakeEnds::Send,
+                            act.wake_ends(),
+                            "stale standby, read failed"
+                        );
+                    },
+                ))
+                .await
+                .expect("send");
+        })
+        .await;
+    }
+
+    /// In standby, the key ups of Menu and Home stay in the set, and each other end is taken.
+    /// Awake, all ends are taken.
+    #[test]
+    fn standby_holds_only_the_key_ups_that_wake() {
+        let wake = lost(&[Key::Menu, Key::Home]);
+        let all = ends(&LostEnds::ALL);
+        let others = LostEnds(all.0 & !wake.0);
+        assert_eq!(8, others.iter().count());
+
+        assert_eq!(others, all.to_send(WakeEnds::Hold));
+        assert_eq!(all, all.to_send(WakeEnds::Send));
+
+        let mut set = all;
+        assert_eq!(others, set.take_to_send(WakeEnds::Hold));
+        assert_eq!(wake, set, "held");
+        assert_eq!(LostEnds::default(), set.take_to_send(WakeEnds::Hold));
+        assert_eq!(wake, set, "still held");
+        assert_eq!(wake, set.take_to_send(WakeEnds::Send));
+        assert!(set.is_empty());
+
+        // Only wake keys: nothing goes out in standby.
+        assert!(wake.to_send(WakeEnds::Hold).is_empty());
+    }
+
+    /// Only a change from Hold to Send ends the hold: a change between Send states, or into
+    /// Hold, sends nothing.
+    #[test]
+    fn only_a_change_from_hold_to_send_ends_the_hold() {
+        let (hold, send) = (WakeEnds::Hold, WakeEnds::Send);
+        for (before, after, ends) in [
+            (hold, send, true),
+            (hold, hold, false),
+            (send, send, false),
+            (send, hold, false),
+        ] {
+            assert_eq!(ends, before.ends_hold(after), "{before:?} -> {after:?}");
+        }
+    }
+
     /// A close with a kept key hold or seek hold keeps its end, for the next connection. A
     /// close after the release of a key hold, or with a repeat hold, keeps nothing. After the
     /// release of a seek hold, its end waits behind the begin: the close keeps it too.
@@ -3755,6 +3995,11 @@ mod tests {
             ratv::Error::CommandFailed {
                 send_error: 1,
                 handler_status: 0,
+            },
+            // The answer to a seek end in standby.
+            ratv::Error::CommandFailed {
+                send_error: 0,
+                handler_status: 107,
             },
             ratv::Error::NotListed(ratv::mrp::Command::EndFastForward),
             ratv::Error::VolumeNotAvailable,

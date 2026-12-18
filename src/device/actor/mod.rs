@@ -271,7 +271,10 @@ pub struct AppleTvActor {
     /// A connect or command in the wait then connects again with them.
     stale_config: bool,
     /// Incremented when Companion connects or closes. Results of older Companion requests are
-    /// ignored. A handle from `connect_missing` that keeps Companion keeps this value.
+    /// ignored. A handle from `connect_missing` that keeps Companion keeps this value. An input
+    /// of the rule for held lost ends: a write while connected goes through
+    /// `run::AppleTvActor::with_wake_rule`. The writes at a connect and at a close do not: the
+    /// connect sends the lost ends itself, and a close has no handle to send them on.
     companion_gen: u64,
     /// Incremented when MRP connects or closes. The result of an artwork fetch from before is
     /// not used: the image is fetched again, see [`ArtworkFetchState`].
@@ -307,7 +310,9 @@ pub struct AppleTvActor {
     /// see [`Self::release_lost_ends`]. An end that may not have reached the Apple TV stays in
     /// the set, see `run::may_go_on`. Ends are added through [`Self::keep_lost_ends`], except at
     /// a close, at a stop and for a released seek hold, see [`Self::end_hold`]. The end of a
-    /// released seek hold first waits in [`Self::queued_ends`].
+    /// released seek hold first waits in [`Self::queued_ends`]. In standby, and while the
+    /// power state is read, the key ups that can wake the Apple TV stay in the set, see
+    /// `run::WakeEnds`.
     lost_ends: LostEnds,
     /// The ends of released seek holds that wait behind the begin of their hold, see
     /// [`Self::queue_seek_end`]. A close or a stop moves them into [`Self::lost_ends`].
@@ -344,8 +349,16 @@ pub struct AppleTvActor {
     /// `companion_gen` of the connection that reported the Apple TV asleep. `None` if the last
     /// known state is not asleep.
     asleep_gen: Option<u64>,
-    /// Last attention state with the `companion_gen` of the connection that reported it.
+    /// Last attention state with the `companion_gen` of the connection that reported it. An
+    /// input of the rule for held lost ends: each write goes through
+    /// `run::AppleTvActor::with_wake_rule`.
     attention: Option<(u64, AttentionState)>,
+    /// `companion_gen` of the Companion connection whose power state is being read: ratv did
+    /// not know it, and the request has no answer yet. Ends with the answer or an attention
+    /// event, with the last failed try, with a read that finds no open Companion, and with a
+    /// new Companion connection. See `run::PowerRead`. An input of the rule for held lost
+    /// ends: each write goes through `run::AppleTvActor::with_wake_rule`.
+    power_pending: Option<u64>,
     /// [`Self::generation`] at the start of the running [`Self::refresh`]. `None` if none runs.
     refreshing: Option<u64>,
     /// When the chapter timer fires.
@@ -437,6 +450,7 @@ impl AppleTvActor {
             home_dropped: false,
             asleep_gen: None,
             attention: None,
+            power_pending: None,
             refreshing: None,
             chapter_due: None,
             launched_at: None,

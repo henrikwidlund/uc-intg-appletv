@@ -513,6 +513,24 @@ sequenceDiagram
   wait for the send at the connect. A timeout of a
   lost end counts toward the reconnect after 3 timeouts, as a timeout of a command does, while the
   connection is the same.
+- In standby, the key up of `Menu` or `Home` wakes the Apple TV, also without its key down. The key
+  ups of the other keys and the seek ends do not. So while Companion reports standby, these two ends
+  stay in the set and the other ends go out as usual (`WakeEnds`, applied in `take_lost_ends`, which
+  each send of lost ends uses). The rule takes the power state only from the current Companion
+  connection: a state of an older connection counts as unknown. Each change of its inputs goes
+  through one method (`with_wake_rule`): when the change ends the hold, the actor sends the held
+  ends under the command lock. Two changes do not: a new Companion connection at a connect, which
+  sends the lost ends itself, and a close, which has no connection to send them on. A power-on
+  command holds the lock, so the held ends go out after its calls. While the power state of the
+  current Companion connection is still being read (`power_pending`, for example right after a
+  connect), the two ends are held too, also when the send at the connect comes first. When the read
+  ends without standby, they go out. When the current Companion connection has not reported a power
+  state after the read, the ends go out: the read failed, or there is no Companion (MRP only, or
+  Companion was lost), so the state can stay unknown, and a key that stays down on an awake Apple TV
+  is worse than a wake. So the hold during the read always ends: with the answer, with an
+  attention event, with the last failed try, with the loss of Companion, or with a new Companion
+  connection. At the stop of the actor, held ends are not sent and are lost. In standby the
+  Apple TV refuses the end of a fast forward or rewind, so that end is cleared.
 - One rule (`may_go_on`) decides for all paths whether a key can still be down or a seek can
   still run: after an error of the run of a key hold that may have sent the key down, and of a
   lost end. The end is kept after an error after which it may not have reached the Apple TV:

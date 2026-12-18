@@ -16,7 +16,7 @@ their notes only on GitHub.
 
 - Press-and-hold for the buttons of the remote entity, for tests. `UC_PRESS_AND_HOLD` turns it
   on. A held key, fast forward or rewind that was still on when the connection was lost is
-  ended at the next connect.
+  ended at the next connect. In standby, a held Back or Home is ended when the Apple TV wakes.
 
 ### Changed
 
