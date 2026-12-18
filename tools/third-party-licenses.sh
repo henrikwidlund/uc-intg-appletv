@@ -59,10 +59,13 @@ sed $'s/\r$//' "$raw" >"$new"
 # A generic license text with a placeholder in place of the copyright line
 # means that an entry in about.toml no longer applies, a download failed, or
 # a new crate needs an entry.
-if grep -nE '<year>|<owner>|<copyright holders>' "$new" >&2; then
-    echo "The license list has placeholder copyright lines. Check the" \
+# The generic ISC text has the copyright line of the Internet Systems
+# Consortium in place of a placeholder. The generic Zlib text has no
+# copyright line at all, so this check does not catch it.
+if grep -nE '<year>|<owner>|<copyright holders>|Internet Systems Consortium' "$new" >&2; then
+    echo "The license list has generic copyright lines. Check the" \
         "warnings of cargo about and the entries in about.toml. A download" \
-        "from GitHub may have failed." >&2
+        "from GitHub may have failed, or a new crate needs an entry." >&2
     exit 1
 fi
 if [ "$check" = 0 ]; then

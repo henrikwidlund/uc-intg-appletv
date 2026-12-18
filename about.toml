@@ -27,10 +27,11 @@ workarounds = ["chrono"]
 # The crates below ship a license file that cargo-about does not detect, or none at all. Without
 # these entries the list shows the generic license text without the copyright line. Each entry
 # names the file with the real text and the SHA-256 of the text it uses. When a crate update
-# changes that text, the entry no longer applies and the list check in CI fails: check the new
-# text and update the checksum. For a crate from crates.io, a `git` entry downloads the file from
-# GitHub, at the commit in the .cargo_vcs_info.json of the crate. For a git dependency, the file
-# comes from the local checkout.
+# changes that text, the entry no longer applies and tools/third-party-licenses.sh fails: check
+# the new text and update the checksum. A `files` entry uses the file in the crate folder. For a
+# crate from crates.io, a `git` entry downloads the file from GitHub, at the commit in the
+# .cargo_vcs_info.json of the crate. For a git dependency, the file comes from the local
+# checkout. To get a checksum, run `shasum -a 256` on that file.
 
 # The license files are at the root of the repository, not in the crate folder.
 [ucr-integration.clarify]
