@@ -1,0 +1,9 @@
+# The Rust version for builds and checks. It is the version of the build image in the Dockerfile,
+# so that the archives and the Docker image use the same compiler. CI fails when the two differ.
+# Change both together. Dependabot updates only the Dockerfile.
+#
+# Install it with `rustup toolchain install` in the repository. The minimum Rust version is
+# `rust-version` in Cargo.toml. The comment wrap check uses its own nightly, see
+# tools/fmt-comments.sh.
+[toolchain]
+channel = "1.100.1"

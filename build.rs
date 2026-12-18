@@ -15,11 +15,12 @@ mod build_version;
 
 /// The files and folders that go into the build. A change in one of them runs this script again
 /// and sets the dirty flag.
-const BUILD_INPUTS: [&str; 8] = [
+const BUILD_INPUTS: [&str; 9] = [
     "build.rs",
     "build_version.rs",
     "Cargo.toml",
     "Cargo.lock",
+    "rust-toolchain.toml",
     ".cargo",
     "src",
     "resources",

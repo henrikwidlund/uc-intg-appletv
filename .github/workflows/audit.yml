@@ -29,6 +29,11 @@ jobs:
         with:
           persist-credentials: false
 
+      # cargo audit and cargo deny start through rustup, which needs the toolchain of
+      # rust-toolchain.toml.
+      - name: Install Rust
+        run: rustup toolchain install
+
       - name: Install cargo-audit and cargo-deny
         uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:

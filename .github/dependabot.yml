@@ -23,6 +23,7 @@ updates:
     cooldown:
       default-days: 14
 
+  # A new Rust image needs the same version in rust-toolchain.toml. See the reason there.
   - package-ecosystem: "docker"
     directory: "/"
     schedule:

@@ -138,7 +138,7 @@ jobs:
           echo "UC_RELEASE_DATE=$(date -u +%Y-%m-%d)" >> $GITHUB_ENV
 
       - name: Install Rust
-        run: rustup update stable && rustup default stable && rustup target add ${{ env.TARGET }}
+        run: rustup toolchain install && rustup target add ${{ env.TARGET }}
 
       - name: Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -230,7 +230,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        run: rustup update stable && rustup default stable && rustup target add ${{ matrix.target }}
+        run: rustup toolchain install && rustup target add ${{ matrix.target }}
 
       - name: Set the release date
         shell: bash

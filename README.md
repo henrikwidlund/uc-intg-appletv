@@ -429,7 +429,8 @@ such as `<4>`:
 
 ## Build
 
-Needs Rust 1.100 or later.
+Needs Rust 1.100 or later. `rust-toolchain.toml` pins the version for builds and checks. Install
+it with `rustup toolchain install`.
 
 ```shell
 cargo build --release
@@ -469,11 +470,11 @@ The version is `UC_VERSION` when it is set, without a leading `v`. The Docker wo
 the image version, and the build of the Remote package sets it on each run with the rule above.
 Without `UC_VERSION`, `build.rs` makes the version from `git describe` with the same rule. A build
 gets `+d` at the end when the build inputs (`src`, `resources`, `locales`, `.cargo`, the Cargo
-files and the build scripts) have changes that are not committed, or files that git does not
-track. Files that git ignores do not count. After a tag, the mark takes the room of hash
-characters and is left out when fewer than 4 hash characters would be left. On a tagged commit, it
-is left out when the version would be longer than 20 bytes. A build without git data has the
-version `<Cargo.toml version>-non-git`. A version that is longer than 20 bytes stops the build.
+files, `rust-toolchain.toml` and the build scripts) have changes that are not committed, or files
+that git does not track. Files that git ignores do not count. After a tag, the mark takes the room
+of hash characters and is left out when fewer than 4 hash characters would be left. On a tagged
+commit, it is left out when the version would be longer than 20 bytes. A build without git data has
+the version `<Cargo.toml version>-non-git`. A version that is longer than 20 bytes stops the build.
 
 `UC_RELEASE_DATE` (`YYYY-MM-DD`) sets the release date. The release and Docker workflows set it to
 the build date. Without it, the date of `resources/driver.json` is used. The driver does not start
@@ -489,7 +490,8 @@ hook in `.githooks` checks it before each commit, once it is turned on with
 `git config core.hooksPath .githooks`.
 
 ```shell
-rustup component add llvm-tools-preview
+rustup toolchain install
+rustup component add rustfmt clippy llvm-tools-preview
 rustup toolchain install "$(tools/fmt-comments.sh --toolchain)" --profile minimal --component rustfmt
 cargo install cargo-llvm-cov cargo-audit cargo-deny
 git config core.hooksPath .githooks

@@ -1,3 +1,4 @@
+# The Rust version must match rust-toolchain.toml. See the reason there.
 FROM rust:1.100.1-alpine3.24@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 AS build
 RUN apk add --no-cache musl-dev
 WORKDIR /src
@@ -5,9 +6,9 @@ WORKDIR /src
 # matters for the Remote build.
 ENV CARGO_PROFILE_RELEASE_LTO=thin \
     CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
-# Build the dependencies first. A local build caches this layer until Cargo.toml, Cargo.lock or the
-# build script change.
-COPY Cargo.toml Cargo.lock build.rs build_version.rs ./
+# Build the dependencies first. A local build caches this layer until Cargo.toml, Cargo.lock, the
+# build script or the Rust version change.
+COPY Cargo.toml Cargo.lock build.rs build_version.rs rust-toolchain.toml ./
 RUN mkdir src && echo 'fn main() {}' > src/main.rs && \
     cargo build --release --locked
 COPY . .

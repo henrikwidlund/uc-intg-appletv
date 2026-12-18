@@ -30,8 +30,19 @@ jobs:
         with:
           persist-credentials: false
 
+      # The Rust versions of the Dockerfile and rust-toolchain.toml must match.
+      # See the reason there.
+      - name: Rust version check
+        run: |
+          image="$(sed -nE 's/^FROM rust:([0-9.]+)-.*/\1/p' Dockerfile)"
+          pinned="$(sed -nE 's/^channel = "(.*)"/\1/p' rust-toolchain.toml)"
+          if [ -z "$image" ] || [ "$image" != "$pinned" ]; then
+            echo "::error::Dockerfile has Rust '$image', rust-toolchain.toml has '$pinned'"
+            exit 1
+          fi
+
       - name: Install Rust
-        run: rustup update stable && rustup default stable && rustup component add rustfmt clippy
+        run: rustup toolchain install && rustup component add rustfmt clippy
 
       # Before the cache, so that the cache does not keep the tool. Used by the license list check.
       - name: Get the cargo-about version
@@ -113,7 +124,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        run: rustup update stable && rustup default stable && rustup target add ${{ matrix.target }}
+        run: rustup toolchain install && rustup target add ${{ matrix.target }}
 
       - name: Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -140,7 +151,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        run: rustup update stable && rustup default stable && rustup component add rustfmt clippy
+        run: rustup toolchain install && rustup component add rustfmt clippy
 
       - name: Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -177,7 +188,7 @@ jobs:
 
       - name: Install Rust
         run: |
-          rustup update stable && rustup default stable
+          rustup toolchain install
           rustup component add llvm-tools-preview
 
       - name: Install cargo-llvm-cov
@@ -210,7 +221,8 @@ jobs:
         run: |
           msrv="$(grep -m1 '^rust-version' Cargo.toml | sed -E 's/rust-version = "(.*)"/\1/')"
           rustup toolchain install "$msrv" --profile minimal
-          rustup default "$msrv"
+          # Overrides rust-toolchain.toml for the steps after this one.
+          echo "RUSTUP_TOOLCHAIN=$msrv" >> "$GITHUB_ENV"
 
       - name: Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
