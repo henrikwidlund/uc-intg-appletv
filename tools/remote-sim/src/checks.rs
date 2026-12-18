@@ -2026,6 +2026,105 @@ const HOLD_KEYS: [ratv::Key; 8] = [
     ratv::Key::PlayPause,
 ];
 
+/// A command while the Apple TV cannot be reached gets an answer in time, the log says why it is
+/// not sent, and the driver works again when the network is back. Only with
+/// `--only unreachable`: the owner cuts the network of this computer.
+pub async fn unreachable(ctx: &mut Ctx) -> Check {
+    turn_on(ctx).await?;
+    let text = "After Enter, cut the network of this computer (for example turn off Wi-Fi) and \
+                keep it off until the sim asks for it. The sim then sends Up to the Apple TV \
+                each few seconds.";
+    let keys = Ask::Action {
+        done: "start",
+        skip: SKIP_CHECK,
+    };
+    match ask(ctx, keys, text).await? {
+        Answer::Done => {}
+        Answer::NoTerminal => return Err(Fail::skip(NO_TERMINAL)),
+        _ => return Err(Fail::skip("not started")),
+    }
+    let remote = ctx.remote();
+    let mark = ctx.driver.log_len();
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let mut tail = LogTail::new(mark);
+    let mut answers = Vec::new();
+    let mut closed = false;
+    // Each command must get an answer: `command` fails after 15 s without one.
+    while Instant::now() < deadline && !closed {
+        let (response, took) = ctx
+            .client
+            .command(
+                "remote",
+                &remote,
+                "send_cmd",
+                json!({ "command": "CURSOR_UP" }),
+            )
+            .await?;
+        answers.push(format!("{} in {} ms", response["code"], took.as_millis()));
+        closed = tail.read(&ctx.driver).has_any(&CLOSED);
+        ctx.client.listen(3).await?;
+    }
+    ensure!(
+        closed,
+        "no closed line in 90 s. Answers: {}",
+        answers.join(", ")
+    );
+    // A command for an Apple TV that is not connected is answered OK at once. It waits for the
+    // connect in the background and is not sent when that fails. The log says why.
+    let dropped = ctx.driver.log_len();
+    let (response, took) = ctx
+        .client
+        .command(
+            "remote",
+            &remote,
+            "send_cmd",
+            json!({ "command": "CURSOR_UP" }),
+        )
+        .await?;
+    let after = format!("{} in {} ms", response["code"], took.as_millis());
+    let quick = response["code"] == 200 && took <= Duration::from_secs(1);
+    ensure!(
+        quick,
+        "the command after the cut: {after}, expected 200 at once"
+    );
+    wait_log_any(
+        ctx,
+        dropped,
+        &[
+            "] send_cmd not sent",
+            "] send_cmd failed",
+            "] send_cmd waited too long",
+        ],
+        20,
+    )
+    .await?;
+    let back = ctx.driver.log_len();
+    let keys = Ask::Action {
+        done: "the network is back",
+        skip: SKIP_CHECK,
+    };
+    let text = "Connect this computer to the network again.";
+    match ask(ctx, keys, text).await? {
+        Answer::Done => {}
+        Answer::NoTerminal => return Err(Fail::skip(NO_TERMINAL)),
+        _ => return Err(Fail::skip("network not back")),
+    }
+    wait_joined(ctx, back, Instant::now(), 120).await?;
+    ctx.client
+        .command_ok(
+            "remote",
+            &remote,
+            "send_cmd",
+            json!({ "command": "CURSOR_UP" }),
+        )
+        .await?;
+    Ok(format!(
+        "before the closed line: {}; after it: {after}, not sent with a log line; works again \
+         after the reconnect",
+        answers.join(", ")
+    ))
+}
+
 /// Which ends with no begin wake the Apple TV in standby. The driver sends such ends at a
 /// connect for keys and seeks that can still be active after a lost connection, and holds the
 /// ends that wake it while it sleeps. Expected: only the key ups of Menu and Home wake it. Only

@@ -42,7 +42,7 @@ use std::time::{Duration, Instant};
 use ws::Client;
 
 /// All steps in the order of [`run`].
-const STEPS: [&str; 49] = [
+const STEPS: [&str; 50] = [
     "metadata",
     "setup_input",
     "setup",
@@ -89,6 +89,7 @@ const STEPS: [&str; 49] = [
     "atv_restart",
     "hold",
     "hold_lost",
+    "unreachable",
     "key_up_standby",
     "restore_power",
     "log",
@@ -100,11 +101,12 @@ const BASE_STEPS: [&str; 3] = ["setup", "entities", "states"];
 const END_STEPS: [&str; 2] = ["restore_power", "log"];
 
 /// Steps that run only when `--only` names them.
-const OPT_IN_STEPS: [&str; 5] = [
+const OPT_IN_STEPS: [&str; 6] = [
     "third_party",
     "atv_restart",
     "hold",
     "hold_lost",
+    "unreachable",
     "key_up_standby",
 ];
 
@@ -1398,6 +1400,7 @@ async fn middle_steps(ctx: &mut Ctx) {
     // Need `UC_PRESS_AND_HOLD=1` and a person, so only with `--only hold` or `--only hold_lost`.
     ctx.step("hold", checks::hold).await;
     ctx.step("hold_lost", checks::hold_lost).await;
+    ctx.step("unreachable", checks::unreachable).await;
     // Turns the Apple TV off, so only with `--only key_up_standby`.
     ctx.step("key_up_standby", checks::key_up_standby).await;
 }
