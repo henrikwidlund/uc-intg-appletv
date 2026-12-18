@@ -184,7 +184,7 @@ The driver reads these environment variables:
 | `UC_DATA_HOME`             | `UC_CONFIG_HOME`     | Folder for the image cache, in its folder `artwork`.                        |
 | `UC_INTEGRATION_INTERFACE` | all IPv4 addresses   | IP address to listen on.                                                    |
 | `UC_INTEGRATION_HTTP_PORT` | `9090`               | WebSocket port. Also the port of the images, see below.                     |
-| `UC_ARTWORK_CACHE_SIZE_MB` | `100`                | Size limit of the image cache in MB. `0`: at most 8 MiB, in memory only.    |
+| `UC_ARTWORK_CACHE_SIZE_MB` | `16`                 | Size limit of the image cache in MB. `0`: at most 8 MiB, in memory only.    |
 | `UC_ARTWORK_BASE_URL`      | none                 | Start of the image URLs, see below.                                         |
 | `UC_DISABLE_MDNS_PUBLISH`  | `false`              | `true` or `1`: do not announce the driver with mDNS.                        |
 | `UC_MDNS_LOCAL_HOSTNAME`   | `appletv-rs.local.`  | Host name in the mDNS announcement.                                         |

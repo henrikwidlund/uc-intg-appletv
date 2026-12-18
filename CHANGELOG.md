@@ -38,7 +38,7 @@ their notes only on GitHub.
 - The driver for the Remote is one static program. It does not depend on the system libraries
   of the Remote.
 - Images that the Apple TV sends without a URL are scaled and kept in the folder `artwork`, up
-  to 100 MB. `UC_ARTWORK_CACHE_SIZE_MB` sets another limit. Only JPEG, PNG, WebP and GIF images
+  to 16 MB. `UC_ARTWORK_CACHE_SIZE_MB` sets another limit. Only JPEG, PNG, WebP and GIF images
   are shown.
 - The image URLs have the address that the Remote is connected to. `UC_ARTWORK_BASE_URL` sets
   another start of the URLs.

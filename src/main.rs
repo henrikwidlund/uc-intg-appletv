@@ -35,7 +35,12 @@ use log::{error, info, warn};
 use startup::{APP_VERSION, built_info};
 use std::io;
 use std::sync::Arc;
+use ucr_integration::artwork::ArtworkConfig;
 use ucr_integration::{Integration, ShutdownSignal};
+
+/// Size limit of the image cache on disk, in units of 1,000,000 bytes.
+/// `UC_ARTWORK_CACHE_SIZE_MB` overrides it.
+const ARTWORK_CACHE_MB: u32 = 16;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> io::Result<()> {
@@ -93,6 +98,7 @@ async fn run() -> io::Result<()> {
         .with_log_level(log);
     let integration = Integration::builder(metadata)
         .setup(flow)
+        .artwork(ArtworkConfig::new().cache_size_mb(ARTWORK_CACHE_MB))
         .bind()
         .await
         .inspect_err(|e| error!("Cannot start the driver: {e}"))

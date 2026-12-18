@@ -95,7 +95,7 @@ flowchart LR
   `UC_LOG_LEVEL` and `RUST_LOG` set the level when the page has not set one. `logging` has
   only helpers that keep texts from the Remote short and on one line.
 - The artwork store of the library (`ucr_integration::artwork`) takes the images that have no
-  URL: it scales them, keeps them in the folder `artwork` of the data directory (100 MB by
+  URL: it scales them, keeps them in the folder `artwork` of the data directory (16 MB by
   default) and serves them on the WebSocket port as `GET /artwork/{name}/normal`. Each Remote
   gets the URL with the address that it is connected to. Each device actor has its own scope
   of the store (`device/actor/artwork.rs`). The artwork id of the Apple TV names an image, so
