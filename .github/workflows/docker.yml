@@ -127,6 +127,7 @@ jobs:
           path: ${{ runner.temp }}/digests/*
           if-no-files-found: error
           retention-days: 1
+          archive: 'false'
 
   merge:
     if: github.event_name != 'pull_request'
