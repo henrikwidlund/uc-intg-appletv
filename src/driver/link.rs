@@ -3,15 +3,14 @@
 
 //! The link of one Apple TV: connects the device actor to the device in `ucr-integration`.
 //!
-//! - A Remote starts to use the device ([`Wanted::woken`]): the actor gets
-//!   [`DeviceMsg::Connect`], if the device is wanted at that moment. It connects, or reads the
-//!   state again when connected.
+//! - A Remote starts to use the device ([`Wanted::woken`]): the actor gets [`DeviceMsg::Connect`],
+//!   if the device is wanted at that moment. It connects, or reads the state again when connected.
 //! - The device is not wanted after a [`DeviceMsg::Connect`] of the link ([`Wanted::wait_for`]
 //!   `false`): the actor gets [`DeviceMsg::Disconnect`]. The link waits for the value, not for a
 //!   change, so a short wake that ends while the link handles an event is not missed.
 //! - [`DeviceEvent::Change`]: the update goes to [`EntityHandle::update`], the one of the media
-//!   player through the position pre-filter. Each wake and each [`DeviceStatus::Connected`]
-//!   make the filter send the next position pair, see [`PositionFilter::forget_pair`].
+//!   player through the position pre-filter. Each wake and each [`DeviceStatus::Connected`] make
+//!   the filter send the next position pair, see [`PositionFilter::forget_pair`].
 //! - [`DeviceEvent::Status`]: [`DeviceHandle::set_connection`], see [`connection`]. A new
 //!   connection is shown after the next changes of the device, see [`CONNECTED_HOLD`]. The
 //!   [`PairingMark`] of the device is set while the device rejects the credentials (`rejected`),

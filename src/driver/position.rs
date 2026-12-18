@@ -56,8 +56,8 @@ impl PositionFilter {
     /// - while not counted on (a state that is not `PLAYING`, or a length of 0 or no length), with
     ///   or without a time: the position is the shown position. A new time changes nothing.
     /// - while `PLAYING` with a length of 0 or no length, with a time: also a position that starts
-    ///   at the same time as the shown one, as the Apple TV can send new values with the same
-    ///   start for live content.
+    ///   at the same time as the shown one, as the Apple TV can send new values with the same start
+    ///   for live content.
     ///
     /// A new state or length always sends the pair: the Remote counts on from the time of the
     /// pair, so the time must be fresh with the new state or length. Without a known state, only

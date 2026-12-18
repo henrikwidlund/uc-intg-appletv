@@ -20,7 +20,8 @@ Contributions must also follow the other rules in this document.
 Please do:
 
 - **DO** follow the style of the file you change, even if it differs from the general guidelines.
-- **DO** run `cargo fmt` and `cargo clippy` before you push.
+- **DO** run `tools/fmt-comments.sh` (needs nightly rustfmt, see the README) and `cargo clippy`
+  before you push.
 - **DO** keep discussions focused. For a new topic, open a new issue.
 
 Please do not:

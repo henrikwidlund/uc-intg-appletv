@@ -480,10 +480,18 @@ with a date in another form.
 
 How the driver works: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
+Comments wrap at 100 columns. Stable rustfmt cannot do this, so `tools/fmt-comments.sh` formats
+the code and wraps the comments with nightly rustfmt of a fixed date. CI checks it. The pre-commit
+hook in `.githooks` checks it before each commit, once it is turned on with
+`git config core.hooksPath .githooks`.
+
 ```shell
 rustup component add llvm-tools-preview
+rustup toolchain install "$(tools/fmt-comments.sh --toolchain)" --profile minimal --component rustfmt
 cargo install cargo-llvm-cov cargo-audit cargo-deny
+git config core.hooksPath .githooks
 cargo fmt --all --check
+tools/fmt-comments.sh --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo clippy --locked --all-targets --no-default-features -- -D warnings
 cargo clippy --locked --all-targets --features sensitive-logs -- -D warnings

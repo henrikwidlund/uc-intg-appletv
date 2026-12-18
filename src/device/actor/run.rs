@@ -197,11 +197,11 @@ impl AppleTvActor {
     /// - Repeat or key hold: its run is stopped, see [`Self::stop_hold_run`]. The run stops its
     ///   repeat, or sends the key up.
     /// - Seek hold: its end waits behind the begin, see [`Self::queue_seek_end`], and then goes
-    ///   into [`Self::lost_ends`], which are sent at once. So the end is never skipped, it is
-    ///   not planned and does not turn the Apple TV on, and an end that may not have reached
-    ///   the Apple TV stays in the set. When the begin was not sent, the end does nothing on
-    ///   the device. As the planner does for an end action, it clears [`Self::seek`] when that
-    ///   is the same seek, see [`Self::seek_end_waited`].
+    ///   into [`Self::lost_ends`], which are sent at once. So the end is never skipped, it is not
+    ///   planned and does not turn the Apple TV on, and an end that may not have reached the Apple
+    ///   TV stays in the set. When the begin was not sent, the end does nothing on the device. As
+    ///   the planner does for an end action, it clears [`Self::seek`] when that is the same seek,
+    ///   see [`Self::seek_end_waited`].
     ///
     /// It starts no connect, and it does not change whether a connection is wanted: the release
     /// also comes when the Remote is gone. A [`Disconnect`] while connected ends the hold before
@@ -210,21 +210,21 @@ impl AppleTvActor {
     ///
     /// At a close ([`HoldExit::Close`]: lost connection, [`Disconnect`] while a connect runs,
     /// reconnect for a new configuration), the hold is forgotten:
-    /// - The begin of each hold up to now is not sent after this, see [`Skip::HoldDropped`]: a
-    ///   run that still waits for a connect or for the command before it, and a run that waits
-    ///   to be sent again. So no fast forward or rewind begins after its hold was forgotten.
+    /// - The begin of each hold up to now is not sent after this, see [`Skip::HoldDropped`]: a run
+    ///   that still waits for a connect or for the command before it, and a run that waits to be
+    ///   sent again. So no fast forward or rewind begins after its hold was forgotten.
     /// - A kept fast forward or rewind can still run on the Apple TV after the close. Its end goes
-    ///   into [`Self::lost_ends`], so the next connection sends it. So do the seek ends that
-    ///   still wait behind their begin, see [`Self::queued_ends`].
-    /// - The repeat of a kept run is stopped. That run holds a clone of the handle, which keeps
-    ///   the connection open.
-    /// - The run of a kept key hold is stopped too: it holds the key of ratv, which also keeps
-    ///   the connection of its protocol open. The run then sends the key up. After a lost
-    ///   connection that fails, and the run ends with one warning in the log. At a reconnect
-    ///   for a new configuration, the run still has its clone of the handle: the key up is
-    ///   sent on that connection, which closes after the run. In both cases the key goes into
-    ///   [`Self::lost_ends`], so the next connection sends its key up once more. An extra key
-    ///   up does nothing on the device.
+    ///   into [`Self::lost_ends`], so the next connection sends it. So do the seek ends that still
+    ///   wait behind their begin, see [`Self::queued_ends`].
+    /// - The repeat of a kept run is stopped. That run holds a clone of the handle, which keeps the
+    ///   connection open.
+    /// - The run of a kept key hold is stopped too: it holds the key of ratv, which also keeps the
+    ///   connection of its protocol open. The run then sends the key up. After a lost connection
+    ///   that fails, and the run ends with one warning in the log. At a reconnect for a new
+    ///   configuration, the run still has its clone of the handle: the key up is sent on that
+    ///   connection, which closes after the run. In both cases the key goes into
+    ///   [`Self::lost_ends`], so the next connection sends its key up once more. An extra key up
+    ///   does nothing on the device.
     ///
     /// Over MRP, ratv gives `Ok` for the key up when it is only queued. After a silent loss of
     /// the connection, the run then ends with `Ok`, the key is not kept, and it can stay down
@@ -1173,14 +1173,14 @@ const fn releases_on_newer_handle(handle: bool, generation: u64, used: u64) -> b
 /// with this.
 ///
 /// The error decides, through its [`ServiceError`] (see `From<ratv::Error>`):
-/// - Kept: an error after which the request may not have reached the Apple TV: not sent,
-///   connection closed or lost, not connected, timeout, no answer, and each other error that
-///   maps to `NotConnected`, `Timeout` or `ServiceUnavailable`. The next command or connect
-///   sends the end again.
-/// - Not kept: a refusal ([`ServiceError::is_refusal`]). The Apple TV got the request and
-///   answered with an error, or ratv did not send it because the Apple TV said it cannot run
-///   it (not listed by the app, no volume control), or the request is not valid. Sending it
-///   again gives the same answer.
+/// - Kept: an error after which the request may not have reached the Apple TV: not sent, connection
+///   closed or lost, not connected, timeout, no answer, and each other error that maps to
+///   `NotConnected`, `Timeout` or `ServiceUnavailable`. The next command or connect sends the end
+///   again.
+/// - Not kept: a refusal ([`ServiceError::is_refusal`]). The Apple TV got the request and answered
+///   with an error, or ratv did not send it because the Apple TV said it cannot run it (not listed
+///   by the app, no volume control), or the request is not valid. Sending it again gives the same
+///   answer.
 ///
 /// Also not kept when the key down was not sent (`start_unsent`, see [`ExecEnd::unsent`]): the
 /// key is then not down.
@@ -1383,8 +1383,8 @@ impl UntilStop {
 /// `Ok(true)`. An error in this phase has `unsent: false`.
 /// - [`Phase::Repeat`]: the last call is sent again and again, see [`repeat_until_error`]. The
 ///   calls before the last one prepare it, for example a power on, and run once.
-/// - [`Phase::KeyDown`]: the run waits for the stop and then sends [`Call::KeyUp`]. After a
-///   stop that came while the calls ran, the key up follows the key down at once.
+/// - [`Phase::KeyDown`]: the run waits for the stop and then sends [`Call::KeyUp`]. After a stop
+///   that came while the calls ran, the key up follows the key down at once.
 async fn exec_run(
     calls: Vec<Call>,
     until_stop: Option<UntilStop>,

@@ -1801,8 +1801,8 @@ async fn hold_key_once(ctx: &mut Ctx, command: &str, key: &str, ms: u64) -> Resu
 /// - Back, Home, the Play/Pause key and the arrows held: one key down each, no failure.
 /// - Home held opens Control Center, Select held opens the context menu: the owner says.
 /// - Skip forward held: the position moves more than one skip, and stops at the release.
-/// - Fast forward held, then the Remote goes to standby: the library releases the hold, the
-///   driver ends the fast forward, and after the wake the rate is normal.
+/// - Fast forward held, then the Remote goes to standby: the library releases the hold, the driver
+///   ends the fast forward, and after the wake the rate is normal.
 pub async fn hold(ctx: &mut Ctx) -> Check {
     need_press_and_hold(ctx).await?;
     turn_on(ctx).await?;

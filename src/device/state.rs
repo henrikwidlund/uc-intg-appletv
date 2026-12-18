@@ -1081,7 +1081,8 @@ impl ItemArtwork {
     const KEEP: usize = 32;
 
     pub fn remember(&mut self, item_key: u64, image: Artwork) {
-        // A title used by many items (for example "No program information") has more than one image.
+        // A title used by many items (for example "No program information") has more than one
+        // image.
         let image = match self.0.iter().position(|(k, _)| *k == item_key) {
             Some(i) => self
                 .0

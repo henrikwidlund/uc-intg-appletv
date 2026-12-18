@@ -16,12 +16,12 @@
 //!
 //! Usage:
 //! - `remote-sim pair <address> [--credentials <path>]`: pair the second connection one time.
-//! - `remote-sim pair-driver <address> [--config <path>] [--driver <path>] [--no-build]
-//!   [--port <port>] [--wrong-pin]`: pair the driver through its setup flow and save its
-//!   `config.json` as `--config`. An old file is kept as `<config>.old-<unix time>`. With
-//!   `--wrong-pin` it first sends the PIN 0000 and expects the setup to end with an error.
-//! - `remote-sim <address> [--config <path>] [--driver <path>] [--credentials <path>]
-//!   [--only a,b] [--skip a,b] [--no-power] [--no-build] [--port <port>] [--siri-hold]`
+//! - `remote-sim pair-driver <address> [--config <path>] [--driver <path>] [--no-build] [--port
+//!   <port>] [--wrong-pin]`: pair the driver through its setup flow and save its `config.json` as
+//!   `--config`. An old file is kept as `<config>.old-<unix time>`. With `--wrong-pin` it first
+//!   sends the PIN 0000 and expects the setup to end with an error.
+//! - `remote-sim <address> [--config <path>] [--driver <path>] [--credentials <path>] [--only a,b]
+//!   [--skip a,b] [--no-power] [--no-build] [--port <port>] [--siri-hold]`
 //!
 //! `--siri-hold` sends 1500 ms of silence after the speech instead of 300 ms, like a user who
 //! holds the button past the end of listening. On tvOS 27.2.1 this leaves the dimmed Siri
@@ -337,9 +337,9 @@ pub struct Ctx {
     /// The least content that was not started: the owner skipped, or there was no terminal to
     /// ask. With the reason. Checks that need it or more skip without asking.
     pub declined: Option<(oracle::Content, String)>,
-    /// The app that last had the state Playing (or a paused movie that a check accepted), seen when
-    /// the second connection started or when a check found its content. A check opens it again
-    /// when nothing plays or the item has no title.
+    /// The app that last had the state Playing (or a paused movie that a check accepted), seen
+    /// when the second connection started or when a check found its content. A check opens it
+    /// again when nothing plays or the item has no title.
     pub played_app: Option<String>,
     /// A check found a video or a movie. Later prompts for any playback ask for a video.
     pub video_seen: bool,

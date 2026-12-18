@@ -295,8 +295,8 @@ const COCOA_EPOCH_SECS: f64 = 978_307_200.0;
 ///
 /// A timestamp after `now` counts as `now`, as in [`ratv::mrp::position`].
 ///
-/// - Rate above 0, with a timestamp: the time at which the position reached the whole second,
-///   at most `now`. At a duration, the time at which it reached the duration in whole seconds.
+/// - Rate above 0, with a timestamp: the time at which the position reached the whole second, at
+///   most `now`. At a duration, the time at which it reached the duration in whole seconds.
 /// - Rate 0 or below, or no rate, with a timestamp: the timestamp.
 /// - Without a timestamp: no time.
 ///

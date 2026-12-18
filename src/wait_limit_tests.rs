@@ -266,10 +266,10 @@ impl<'a> TestCode<'a> {
     }
 
     /// The wrong time limits, as `line: text`:
-    /// - a limit that is not one of [`SHARED_LIMITS`] and has no [`OWN_LIMIT`] comment on the
-    ///   line or on the 3 lines above it;
-    /// - outside [`Kind::Helpers`], a shared limit after a taker that is not in
-    ///   [`SHARED_TAKERS`], with a hint at the end.
+    /// - a limit that is not one of [`SHARED_LIMITS`] and has no [`OWN_LIMIT`] comment on the line
+    ///   or on the 3 lines above it;
+    /// - outside [`Kind::Helpers`], a shared limit after a taker that is not in [`SHARED_TAKERS`],
+    ///   with a hint at the end.
     fn limit_hits(&self, kind: Kind) -> Vec<String> {
         // The limit is the whole argument or operand: `WAIT_LIMIT / 2` is not the shared limit.
         let ends_limit = |rest: &str| {

@@ -691,27 +691,27 @@ pub(super) mod tests {
     /// Paths of [`Ctx`] and the actions that reach them:
     ///
     /// - `push` in a pass: `Start` in a callback. The entry waits for the next pass.
-    /// - `push` between passes: `Start` in a handler, and the entries at the start. The entry
-    ///   waits for the pass after the next one.
+    /// - `push` between passes: `Start` in a handler, and the entries at the start. The entry waits
+    ///   for the pass after the next one.
     /// - `push` gives each entry a new id: `Cancel` of an ended entry, while later entries run.
-    /// - `cancel` of a handle without an entry: `Cancel` of a future after its callback ran,
-    ///   and a second `Cancel` of the same entry.
-    /// - `cancel` with `Run::Idle`, index before `merged`: `Cancel` in a handler of an entry
-    ///   that a pass has polled.
-    /// - `cancel` with `Run::Idle`, index at or after `merged`: `Cancel` in a handler of an
-    ///   entry started by a handler, before the pass that merges it.
-    /// - `cancel` with `Run::Polled`, index before `running`: `Cancel` in a callback of an
-    ///   earlier entry.
-    /// - `cancel` with `Run::Polled`, index at `running`: `CancelOwn`, or `Cancel` of the entry
-    ///   in its own callback.
+    /// - `cancel` of a handle without an entry: `Cancel` of a future after its callback ran, and a
+    ///   second `Cancel` of the same entry.
+    /// - `cancel` with `Run::Idle`, index before `merged`: `Cancel` in a handler of an entry that a
+    ///   pass has polled.
+    /// - `cancel` with `Run::Idle`, index at or after `merged`: `Cancel` in a handler of an entry
+    ///   started by a handler, before the pass that merges it.
+    /// - `cancel` with `Run::Polled`, index before `running`: `Cancel` in a callback of an earlier
+    ///   entry.
+    /// - `cancel` with `Run::Polled`, index at `running`: `CancelOwn`, or `Cancel` of the entry in
+    ///   its own callback.
     /// - `cancel` with `Run::Polled`, index after `running` and before `merged`: `Cancel` in a
     ///   callback of a later entry that the pass polls.
     /// - `cancel` with `Run::Polled`, index at or after `merged`: `Cancel` in a callback of an
     ///   entry started in the same pass, or started by the handler before it.
-    /// - `cancel` with `Run::Canceled`, index before, at and after `running`: `CancelOwn`,
-    ///   then `Cancel` in the same callback.
-    /// - `remove` with index before `merged`: each `cancel` of a merged entry, and the end of
-    ///   an entry in a pass.
+    /// - `cancel` with `Run::Canceled`, index before, at and after `running`: `CancelOwn`, then
+    ///   `Cancel` in the same callback.
+    /// - `remove` with index before `merged`: each `cancel` of a merged entry, and the end of an
+    ///   entry in a pass.
     /// - `remove` with index at or after `merged`: each `cancel` of an entry that is not merged.
     /// - `poll_pass` with stop before the pass: `Stop` in a handler.
     /// - `poll_pass` with stop in a callback: `Stop` in a callback.
@@ -723,8 +723,8 @@ pub(super) mod tests {
     /// - `poll_pass` merges the new entries at the end: `Start` in a callback or a handler.
     /// - `poll_pass` returns whether an entry was started or canceled: `Start` and `Cancel`.
     ///   Without that, the loop of passes ends with work left, or runs to the pass limit.
-    /// - Stream drain until `Pending`: a stream with more than one item, and `Ready` of a
-    ///   stream in its own callback.
+    /// - Stream drain until `Pending`: a stream with more than one item, and `Ready` of a stream in
+    ///   its own callback.
     /// - Stream drain ends at a stop or cancel: `Stop` or `Cancel` of its own entry in a stream
     ///   callback.
     ///

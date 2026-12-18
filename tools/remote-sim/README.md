@@ -317,6 +317,7 @@ not run the checks against an Apple TV. Run the same checks after you change the
 
 ```shell
 cargo fmt --all --check --manifest-path tools/remote-sim/Cargo.toml
+tools/fmt-comments.sh --check
 cargo clippy --locked --all-targets --manifest-path tools/remote-sim/Cargo.toml -- -D warnings
 cargo test --locked --no-fail-fast --manifest-path tools/remote-sim/Cargo.toml
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --document-private-items \

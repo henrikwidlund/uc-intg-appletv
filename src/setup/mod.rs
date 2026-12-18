@@ -192,13 +192,13 @@ impl Seen<'_> {
 /// and no manual address before. This is the one rule for an address that the user entered:
 ///
 /// - An entered address in a shown field is the manual address.
-/// - Otherwise the address stays while the own Apple TV of the device still has it, or while
-///   the search did not find its Apple TV. Else the device takes the address of the found Apple
-///   TV, its own or a new link, if it has one.
-/// - An empty field ends the manual address. Without the field, the manual address stays only
-///   when the address stays. With an empty or hidden field, a link to another Apple TV always
-///   ends the entered address. When the own Apple TV moved but has no address to store, the
-///   address stays and the manual address ends.
+/// - Otherwise the address stays while the own Apple TV of the device still has it, or while the
+///   search did not find its Apple TV. Else the device takes the address of the found Apple TV, its
+///   own or a new link, if it has one.
+/// - An empty field ends the manual address. Without the field, the manual address stays only when
+///   the address stays. With an empty or hidden field, a link to another Apple TV always ends the
+///   entered address. When the own Apple TV moved but has no address to store, the address stays
+///   and the manual address ends.
 fn device_address(
     address: Option<IpAddr>,
     manual: bool,

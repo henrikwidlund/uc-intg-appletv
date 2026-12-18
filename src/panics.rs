@@ -7,40 +7,38 @@
 //!
 //! - The library catches a panic of a command, setup, browse or voice handler and answers the
 //!   Remote with an error.
-//! - The device manager runs the actor and the link of a device with
-//!   [`PanicReport::spawn_local`]. A panic while the task runs or while it is dropped at its end
-//!   goes to the manager. A drop through the [`tokio::task::AbortHandle`], or at the end of the
-//!   driver, is not reported. A panic in a `Drop` while another panic unwinds aborts the
-//!   process, as Rust does.
-//! - The manager stops what is left of the actor and the link, and restarts the device: a new
-//!   actor with the configuration in memory and the cache file, and a new link. The entities
-//!   and their handlers stay; their address sends to the new actor. Messages that come during
-//!   the restart wait for the new actor. After a panic of the actor, the requests in its queue
-//!   and the requests until the restart get an error; other messages are dropped. After a panic
-//!   of the link, the old actor handles the messages that come before its stop. The device gets
-//!   a new key instance, so found values and panics of the old actor and the old link are
-//!   ignored.
-//! - After a panic of the link, the old actor stops without a wait handle: at the driver stop,
-//!   its send of the lost ends is not waited for, and a late cache save of it can overwrite the
-//!   cache of the new actor.
+//! - The device manager runs the actor and the link of a device with [`PanicReport::spawn_local`].
+//!   A panic while the task runs or while it is dropped at its end goes to the manager. A drop
+//!   through the [`tokio::task::AbortHandle`], or at the end of the driver, is not reported. A
+//!   panic in a `Drop` while another panic unwinds aborts the process, as Rust does.
+//! - The manager stops what is left of the actor and the link, and restarts the device: a new actor
+//!   with the configuration in memory and the cache file, and a new link. The entities and their
+//!   handlers stay; their address sends to the new actor. Messages that come during the restart
+//!   wait for the new actor. After a panic of the actor, the requests in its queue and the requests
+//!   until the restart get an error; other messages are dropped. After a panic of the link, the old
+//!   actor handles the messages that come before its stop. The device gets a new key instance, so
+//!   found values and panics of the old actor and the old link are ignored.
+//! - After a panic of the link, the old actor stops without a wait handle: at the driver stop, its
+//!   send of the lost ends is not waited for, and a late cache save of it can overwrite the cache
+//!   of the new actor.
 //! - The new actor sends its empty state at its start: the entities show it, unavailable and
 //!   without media, until the actor connects. This does not depend on whether a Remote wants the
 //!   device.
-//! - After a panic of the actor, a held key, fast forward or rewind can keep running on the
-//!   Apple TV: its lost ends are dropped with the actor.
-//! - At most [`RESTARTS`] restarts in [`RESTART_WINDOW`] ([`Restarts`]). The next panic leaves
-//!   the device unreachable, without an actor: commands fail. Its cache file is deleted, in case
-//!   the cache makes the actor panic; the next connect reads the lists again. A setup that
-//!   changes the device starts it again with new restarts; a driver restart does too.
-//! - Each restart after a panic, and each device that stays unreachable, is logged as an error.
-//!   A start by a setup is logged as info.
+//! - After a panic of the actor, a held key, fast forward or rewind can keep running on the Apple
+//!   TV: its lost ends are dropped with the actor.
+//! - At most [`RESTARTS`] restarts in [`RESTART_WINDOW`] ([`Restarts`]). The next panic leaves the
+//!   device unreachable, without an actor: commands fail. Its cache file is deleted, in case the
+//!   cache makes the actor panic; the next connect reads the lists again. A setup that changes the
+//!   device starts it again with new restarts; a driver restart does too.
+//! - Each restart after a panic, and each device that stays unreachable, is logged as an error. A
+//!   start by a setup is logged as info.
 //! - A panic of the device manager or of the cache file writer stops the driver
 //!   ([`abort_on_panic`]): all devices need them. The Remote then starts the driver again. The
 //!   manager makes the actor and the link (`AppleTvActor::new`, `DeviceLink::new`), so a panic
 //!   there also stops the driver.
-//! - A panic in another task ends only that task, for example the send of the lost ends at the
-//!   stop of an actor (`send_lost_ends_at_stop`). A panic in the task of the MRP or Companion
-//!   connection of ratv closes that connection, and the actor connects it again.
+//! - A panic in another task ends only that task, for example the send of the lost ends at the stop
+//!   of an actor (`send_lost_ends_at_stop`). A panic in the task of the MRP or Companion connection
+//!   of ratv closes that connection, and the actor connects it again.
 //! - A panic while a device is removed can leave its cache file. A new device with the same key
 //!   writes over it.
 

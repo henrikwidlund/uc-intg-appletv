@@ -38,18 +38,17 @@ struct ArtworkLoad {
 
 /// The fetch of the image of the current item over MRP.
 ///
-/// - Any state becomes `Idle` with an artwork update that needs no fetch, and `Fetching`
-///   becomes `Idle` with a result that is used: an image, no image, or an error of the
-///   request.
+/// - Any state becomes `Idle` with an artwork update that needs no fetch, and `Fetching` becomes
+///   `Idle` with a result that is used: an image, no image, or an error of the request.
 /// - An artwork update that needs a fetch gives `Fetching` if the fetch can start, else
 ///   `WaitsForMrp`.
-/// - `WaitsForMrp` becomes `Fetching` when the fetch can start: at a connect with MRP, when
-///   the first MRP now playing value is used, or at the end of the first state wait.
-/// - `Fetching` becomes `WaitsForMrp` when MRP is not connected and the connection stays
-///   open, when the result says that the connection closed, when a newer MRP connection is
-///   open and the fetch cannot start over it, and when the whole connection closes.
-/// - `Fetching` becomes `Fetching` over the current MRP connection when a newer MRP
-///   connection is open and the fetch can start over it.
+/// - `WaitsForMrp` becomes `Fetching` when the fetch can start: at a connect with MRP, when the
+///   first MRP now playing value is used, or at the end of the first state wait.
+/// - `Fetching` becomes `WaitsForMrp` when MRP is not connected and the connection stays open, when
+///   the result says that the connection closed, when a newer MRP connection is open and the fetch
+///   cannot start over it, and when the whole connection closes.
+/// - `Fetching` becomes `Fetching` over the current MRP connection when a newer MRP connection is
+///   open and the fetch can start over it.
 ///
 /// While the device is connected, `AppleTvActor::artwork_waits` alone sets `WaitsForMrp`,
 /// and it applies the rule for a waiting item (`AppleTvActor::wait_for_mrp_artwork`). So a

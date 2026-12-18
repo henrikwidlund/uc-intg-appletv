@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Copyright (c) 2026 Henrik Widlund
+# SPDX-License-Identifier: MPL-2.0
+#
+# Stops a commit when code or comments in the working tree are not formatted,
+# see tools/fmt-comments.sh. Turn it on once per clone:
+#   git config core.hooksPath .githooks
+# Fix the places with: tools/fmt-comments.sh
+set -euo pipefail
+
+if ! command -v cargo >/dev/null 2>&1; then
+    echo "pre-commit: cargo is not in PATH. Add ~/.cargo/bin to the PATH of this app." >&2
+    exit 1
+fi
+
+script="$(git rev-parse --show-toplevel)/tools/fmt-comments.sh"
+toolchain="$("$script" --toolchain)"
+if ! cargo "+$toolchain" fmt --version >/dev/null 2>&1; then
+    echo "pre-commit: rustfmt of $toolchain is missing. Install it with rustup:" >&2
+    echo "  rustup toolchain install $toolchain --profile minimal --component rustfmt" >&2
+    exit 1
+fi
+
+if ! "$script" --check >&2; then
+    echo "pre-commit: code or comments are not formatted. Run tools/fmt-comments.sh," >&2
+    echo "check the changes, and add them to the commit." >&2
+    exit 1
+fi
