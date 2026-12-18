@@ -205,6 +205,11 @@ impl Oracle {
         Ok(companion.power_state().await?)
     }
 
+    /// Send a key up of `key` with no key down before it, over the protocol that is open.
+    pub async fn key_up(&self, key: ratv::Key) -> Result<(), ratv::Error> {
+        self.tv.key(key, false).await
+    }
+
     /// Power state from the Companion events, without a request. Unknown without Companion. Can
     /// be old: [`power`](Self::power) asks the Apple TV.
     pub fn last_power_state(&self) -> AttentionState {

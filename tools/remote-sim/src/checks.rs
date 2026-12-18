@@ -1711,6 +1711,331 @@ async fn held_key(ctx: &mut Ctx) -> Result<(), Fail> {
     Ok(())
 }
 
+/// Time between two requests of a held button. The Remote sends them with less than 300 ms
+/// between two; after 300 ms without one the library ends the hold.
+const HOLD_EVERY_MS: u64 = 150;
+
+/// Send `command` as a held button for about `ms`: requests with `press: true`, like the
+/// Remote. No `stop_send` follows: the caller ends the hold.
+async fn hold_button(ctx: &mut Ctx, command: &str, ms: u64) -> Result<(), Fail> {
+    let remote = ctx.remote();
+    let end = Instant::now() + Duration::from_millis(ms);
+    while Instant::now() < end {
+        ctx.client
+            .command_ok(
+                "remote",
+                &remote,
+                "send_cmd",
+                json!({ "command": command, "repeat": 4, "press": true }),
+            )
+            .await?;
+        ctx.client.listen_ms(HOLD_EVERY_MS).await?;
+    }
+    Ok(())
+}
+
+/// Release the held button, like the Remote: `stop_send`.
+async fn release_button(ctx: &mut Ctx) -> Result<(), Fail> {
+    let remote = ctx.remote();
+    ctx.client
+        .command_ok("remote", &remote, "stop_send", json!({}))
+        .await
+}
+
+/// Skips when the driver runs without press-and-hold.
+async fn need_press_and_hold(ctx: &mut Ctx) -> Result<(), Fail> {
+    if press_and_hold(ctx).await? {
+        Ok(())
+    } else {
+        Err(Fail::skip(
+            "press-and-hold is off: start with UC_PRESS_AND_HOLD=1",
+        ))
+    }
+}
+
+/// Hold `command` for `ms` and release it. The driver must plan one key down of `key` and no
+/// run may fail.
+async fn hold_key_once(ctx: &mut Ctx, command: &str, key: &str, ms: u64) -> Result<(), Fail> {
+    let mark = ctx.driver.log_len();
+    hold_button(ctx, command, ms).await?;
+    release_button(ctx).await?;
+    let down = format!("KeyDown({key})");
+    wait_log(ctx, mark, &down, 3).await?;
+    // Time for the key up and for a failure line.
+    ctx.client.listen_ms(500).await?;
+    let log = driver_log(&ctx.driver, mark);
+    let downs = log.lines_with(&[&down]).len();
+    ensure!(downs == 1, "held {command}: {downs} key downs planned");
+    let failed = log.lines_with(&["failed", "not sent"]);
+    ensure!(failed.is_empty(), "held {command}: {}", failed.join(" | "));
+    Ok(())
+}
+
+/// Press-and-hold on the device. Only with `--only hold` and with `UC_PRESS_AND_HOLD=1`.
+///
+/// - Back, Home, the Play/Pause key and the arrows held: one key down each, no failure.
+/// - Home held opens Control Center, Select held opens the context menu: the owner says.
+/// - Skip forward held: the position moves more than one skip, and stops at the release.
+/// - Fast forward held, then the Remote goes to standby: the library releases the hold, the
+///   driver ends the fast forward, and after the wake the rate is normal.
+pub async fn hold(ctx: &mut Ctx) -> Check {
+    need_press_and_hold(ctx).await?;
+    turn_on(ctx).await?;
+    press(ctx, "HOME").await?;
+    ctx.client.listen_ms(1000).await?;
+    for (command, key) in [
+        ("BACK", "Menu"),
+        ("PLAY_PAUSE_KEY", "PlayPause"),
+        ("CURSOR_UP", "Up"),
+        ("CURSOR_DOWN", "Down"),
+        ("CURSOR_LEFT", "Left"),
+        ("CURSOR_RIGHT", "Right"),
+    ] {
+        hold_key_once(ctx, command, key, 1200).await?;
+        ctx.client.listen_ms(500).await?;
+    }
+    let mut notes = vec!["one key down for each held key".to_owned()];
+    hold_key_once(ctx, "HOME", "Home", 1500).await?;
+    let keys = Ask::Question {
+        yes: "Control Center is open",
+        no: "it is not open",
+        skip: SKIP_CHECK,
+    };
+    notes.push(
+        match ask(ctx, keys, "Home was held: is Control Center open?").await? {
+            Answer::Yes => "Home held opens Control Center".to_owned(),
+            Answer::No => return Err(Fail::new("Home held: no Control Center")),
+            _ => "Control Center not checked".to_owned(),
+        },
+    );
+    press(ctx, "BACK").await?;
+    press(ctx, "HOME").await?;
+    ctx.client.listen_ms(1000).await?;
+    hold_key_once(ctx, "CURSOR_ENTER", "Select", 1500).await?;
+    let keys = Ask::Question {
+        yes: "a context menu is open",
+        no: "no menu is open",
+        skip: SKIP_CHECK,
+    };
+    notes.push(
+        match ask(
+            ctx,
+            keys,
+            "Select was held on an app icon: is a context menu open?",
+        )
+        .await?
+        {
+            Answer::Yes => "Select held opens the context menu".to_owned(),
+            Answer::No => return Err(Fail::new("Select held: no context menu")),
+            _ => "context menu not checked".to_owned(),
+        },
+    );
+    press(ctx, "BACK").await?;
+    ctx.client.listen_ms(500).await?;
+    notes.push(hold_skip(ctx).await?);
+    notes.push(hold_seek_standby(ctx).await?);
+    Ok(notes.join(", "))
+}
+
+/// Hold skip forward for 2 s while content plays. The position must move by more than two
+/// skips and stay still (apart from playback) after the release.
+async fn hold_skip(ctx: &mut Ctx) -> Result<String, Fail> {
+    need_content(ctx, Content::Playing, PlaybackSeen::Driver).await?;
+    ctx.client.refresh_states().await?;
+    let before = position(ctx).ok_or_else(|| Fail::new("no media_position before the hold"))?;
+    let start = Instant::now();
+    hold_button(ctx, "SKIP_FORWARD", 2000).await?;
+    release_button(ctx).await?;
+    ctx.client.listen_ms(1500).await?;
+    ctx.client.refresh_states().await?;
+    let held = start.elapsed().as_secs_f64();
+    let after = position(ctx).ok_or_else(|| Fail::new("no media_position after the hold"))?;
+    ctx.client.listen_ms(2000).await?;
+    ctx.client.refresh_states().await?;
+    let later = position(ctx).ok_or_else(|| Fail::new("no media_position after the wait"))?;
+    let moved = after - before - held;
+    let drift = later - after;
+    let skipped = moved > 15.0;
+    ensure!(
+        skipped,
+        "skip forward held 2 s: position moved {moved:.0} s more than playback"
+    );
+    let stopped = drift < 5.0;
+    ensure!(
+        stopped,
+        "skip forward released: position moved {drift:.0} s in 2 s"
+    );
+    Ok(format!(
+        "skip forward held 2 s moved {moved:.0} s, it stops at the release"
+    ))
+}
+
+/// Hold fast forward while content plays, then send `enter_standby` with no release. The library
+/// must end the hold, the driver must send the end of the fast forward, and after the wake the
+/// Apple TV must not seek. The playback state shows the seek: some apps keep the rate at 1 while
+/// they seek.
+async fn hold_seek_standby(ctx: &mut Ctx) -> Result<String, Fail> {
+    need_content(ctx, Content::Playing, PlaybackSeen::Driver).await?;
+    let mark = ctx.driver.log_len();
+    hold_button(ctx, "FAST_FORWARD_BEGIN", 1500).await?;
+    let held = compare_oracle(ctx).and_then(MrpView::playback_state);
+    ctx.client.send_event("enter_standby").await?;
+    // The driver sends the end of a seek hold with its lost ends.
+    wait_log(ctx, mark, "end of fast forward", 3).await?;
+    ctx.client.listen(3).await?;
+    let wake = ctx.driver.log_len();
+    ctx.client.send_event("exit_standby").await?;
+    wait_joined(ctx, wake, Instant::now(), 8).await?;
+    ctx.client.listen(2).await?;
+    let after = compare_oracle(ctx).and_then(MrpView::playback_state);
+    ensure!(
+        after != Some(PlaybackState::Seeking),
+        "after the standby the Apple TV still seeks"
+    );
+    let log = driver_log(&ctx.driver, mark);
+    let failed = log.lines_with(&["failed"]);
+    ensure!(
+        failed.is_empty(),
+        "fast forward hold: {}",
+        failed.join(" | ")
+    );
+    Ok(match (held, after) {
+        (Some(held), Some(after)) => {
+            format!("fast forward held ({held:?}) ends at the standby ({after:?})")
+        }
+        _ => "fast forward held ends at the standby (state not known: no MRP)".to_owned(),
+    })
+}
+
+/// Press-and-hold when the connection to the Apple TV is lost while a key is held. Only with
+/// `--only hold_lost` and with `UC_PRESS_AND_HOLD=1`. The owner cuts and restores the network of
+/// this computer. With another remote, for example the Siri Remote or a UC Remote with its own
+/// connection, the owner moves the focus to the top during the cut and after it, and says if a
+/// stuck Down moved it down again. If the key is still stuck after the reconnect, the sim sends a
+/// key down and a key up of Down over the new connection and asks again.
+pub async fn hold_lost(ctx: &mut Ctx) -> Check {
+    need_press_and_hold(ctx).await?;
+    turn_on(ctx).await?;
+    press(ctx, "HOME").await?;
+    ctx.client.listen_ms(1000).await?;
+    let text = "After Enter the sim holds Down for up to 60 s. When the focus moves down, cut \
+                the network of this computer (for example turn off Wi-Fi). Keep the Apple TV on \
+                the network: the other remote needs it. Then move the focus to the top with \
+                another remote, let go and watch for 5 s: a stuck Down moves it down again.";
+    let keys = Ask::Action {
+        done: "start the hold",
+        skip: SKIP_CHECK,
+    };
+    match ask(ctx, keys, text).await? {
+        Answer::Done => {}
+        Answer::NoTerminal => return Err(Fail::skip(NO_TERMINAL)),
+        _ => return Err(Fail::skip("not started")),
+    }
+    let mark = ctx.driver.log_len();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut tail = LogTail::new(mark);
+    let mut closed = false;
+    while Instant::now() < deadline {
+        hold_button(ctx, "CURSOR_DOWN", 1000).await?;
+        if tail.read(&ctx.driver).has_any(&CLOSED) {
+            closed = true;
+            break;
+        }
+    }
+    release_button(ctx).await?;
+    ensure!(closed, "no closed line in 60 s of the hold");
+    let downs = driver_log(&ctx.driver, mark)
+        .lines_with(&["KeyDown(Down)"])
+        .len();
+    ensure!(downs == 1, "held CURSOR_DOWN: {downs} key downs planned");
+    // Before the question: the network can come back before the answer.
+    let back = ctx.driver.log_len();
+    let keys = Ask::Action {
+        done: "the network is back",
+        skip: SKIP_CHECK,
+    };
+    let text = "The driver saw the cut. Move the focus to the top with another remote, let go \
+                and watch for 5 s. Then connect this computer to the network again.";
+    match ask(ctx, keys, text).await? {
+        Answer::Done => {}
+        Answer::NoTerminal => return Err(Fail::skip(NO_TERMINAL)),
+        _ => return Err(Fail::skip("network not back")),
+    }
+    wait_joined(ctx, back, Instant::now(), 120).await?;
+    let still = Ask::Question {
+        yes: "the focus stays at the top",
+        no: "it moves down by itself",
+        skip: SKIP_CHECK,
+    };
+    let text = "The driver is connected again. Move the focus to the top with the other remote, \
+                let go and watch for 5 s. Does it stay at the top?";
+    match ask(ctx, still, text).await? {
+        Answer::Yes => return Ok("a stuck key ends at the reconnect".to_owned()),
+        Answer::No => {}
+        _ => return Err(Fail::skip("not answered")),
+    }
+    // Probe: a key down and key up of the same key over the new connection.
+    hold_key_once(ctx, "CURSOR_DOWN", "Down", 300).await?;
+    let text = "The sim sent a key down and a key up of Down. Move the focus to the top with the \
+                other remote, let go and watch for 5 s. Does it stay at the top now?";
+    match ask(ctx, still, text).await? {
+        Answer::Yes => Err(Fail::new(
+            "the key stays down after the reconnect; a key up over the new connection ends it",
+        )),
+        Answer::No => Err(Fail::new(
+            "the key stays down after the reconnect, also after a key up over the new connection",
+        )),
+        _ => Err(Fail::skip("not answered")),
+    }
+}
+
+/// The keys that the driver can hold, see `LostKeys` of the driver.
+const HOLD_KEYS: [ratv::Key; 8] = [
+    ratv::Key::Up,
+    ratv::Key::Down,
+    ratv::Key::Left,
+    ratv::Key::Right,
+    ratv::Key::Select,
+    ratv::Key::Menu,
+    ratv::Key::Home,
+    ratv::Key::PlayPause,
+];
+
+/// A key up with no key down before it must not wake the Apple TV. The driver sends such key
+/// ups at a connect for keys that can still be down after a lost connection. Only with
+/// `--only key_up_standby`: it turns the Apple TV off. No person is needed.
+pub async fn key_up_standby(ctx: &mut Ctx) -> Check {
+    if ctx.opt.no_power {
+        return Err(Fail::skip("--no-power"));
+    }
+    oracle(ctx)?;
+    turn_on(ctx).await?;
+    let mp = ctx.mp();
+    mp_command(ctx, "off", json!({})).await?;
+    ctx.client.wait_text(&mp, "state", 15, "OFF").await?;
+    wait_power(ctx, false, 10).await?;
+    // tvOS ignores input for about 5 s after the sleep command.
+    ctx.client.listen(8).await?;
+    for key in HOLD_KEYS {
+        let o = oracle(ctx)?;
+        o.key_up(key)
+            .await
+            .map_err(|e| Fail::new(format!("key up of {key:?}: {e}")))?;
+        ctx.client.listen_ms(300).await?;
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let awake = oracle(ctx)?.power().await?.is_on();
+        ensure!(!awake, "a key up with no key down woke the Apple TV");
+        ctx.client.listen_ms(500).await?;
+    }
+    turn_on(ctx).await?;
+    Ok(format!(
+        "{} key ups with no key down in standby: the Apple TV stays asleep",
+        HOLD_KEYS.len()
+    ))
+}
+
 /// Start of the run plan in the driver debug line `[<device>] <command> -> [<calls>]`, after the
 /// command name.
 const PLAN_START: &str = " -> [";
