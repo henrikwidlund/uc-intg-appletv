@@ -336,6 +336,16 @@ impl<'a> MrpView<'a> {
         self.0.tv.set_playback_rate(rate).await
     }
 
+    /// Skip `seconds` forward, or back if negative, as the driver does for a skip command.
+    pub async fn skip(self, seconds: f64) -> Result<(), ratv::Error> {
+        self.0.tv.skip(seconds).await
+    }
+
+    /// Seek to `position` in seconds.
+    pub async fn seek(self, position: f64) -> Result<(), ratv::Error> {
+        self.0.tv.seek(position).await
+    }
+
     /// True if ratv sends `rate`: the app lists it and has the rate command enabled.
     pub fn accepts_rate(self, rate: f32) -> bool {
         self.0.tv.now_playing().borrow().accepts_rate(rate)

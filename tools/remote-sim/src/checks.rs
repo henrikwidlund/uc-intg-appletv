@@ -13,7 +13,7 @@ use crate::oracle::{Content, Modes, MrpView, NO_ORACLE_MRP, Oracle, plays};
 use crate::ws::{Client, field_ids, field_value};
 use crate::{Check, Ctx, Fail};
 use ratv::companion::AttentionState;
-use ratv::mrp::{PlaybackState, same_rate};
+use ratv::mrp::{Command, PlaybackState, same_rate};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant, SystemTime};
@@ -2123,6 +2123,114 @@ pub async fn unreachable(ctx: &mut Ctx) -> Check {
          after the reconnect",
         answers.join(", ")
     ))
+}
+
+/// Pauses after each skip that [`hold_pace`] tries, in ms.
+const PACE_PAUSES_MS: [u64; 7] = [0, 50, 100, 150, 200, 300, 500];
+/// Skips that [`hold_pace`] sends for each pause.
+const PACE_SKIPS: u32 = 6;
+/// Position in seconds where each run of [`hold_pace`] starts.
+const PACE_START: f64 = 30.0;
+/// How long [`hold_pace`] watches the position after the last skip.
+const PACE_WATCH: Duration = Duration::from_secs(3);
+/// Longest wait in [`hold_pace`] until the position shows the seek to [`PACE_START`].
+const PACE_SEEK_LIMIT: Duration = Duration::from_secs(5);
+/// Time between two reads of the position in [`hold_pace`].
+const PACE_SAMPLE: Duration = Duration::from_millis(50);
+
+/// Measure skips that are sent one after the other with a pause, as for a held skip button. The
+/// skips go over the second connection, so the driver and its press-and-hold switch play no part.
+/// For each pause: the skips that the position shows, the time of the calls, and the time of the
+/// last position jump after the last call. There is no pass rule: the note gives the numbers.
+/// Only with `--only hold_pace`: it seeks in the video that plays.
+pub async fn hold_pace(ctx: &mut Ctx) -> Check {
+    need_content(ctx, Content::Video, PlaybackSeen::DriverOrOracle).await?;
+    let mrp = oracle_mrp(ctx)?;
+    let np = mrp.now_playing();
+    let interval = np.skip_interval(true);
+    let need = PACE_START + f64::from(PACE_SKIPS) * interval + 20.0;
+    if np.known_duration().is_some_and(|d| d < need) {
+        return Err(Fail::skip(format!("the video is shorter than {need:.0} s")));
+    }
+    // As ratv chooses: a seek only when the app lists no skip.
+    let way = match mrp.listed(Command::SkipForward) {
+        Some(false) => "seek or Companion",
+        _ => "skip",
+    };
+    let mut notes = vec![format!("{way} of {interval:.0} s")];
+    for pause in PACE_PAUSES_MS {
+        let note = pace_run(ctx, interval, Duration::from_millis(pause)).await?;
+        crate::say(format_args!("  hold_pace {pause} ms: {note}"));
+        notes.push(format!("{pause} ms: {note}"));
+    }
+    Ok(notes.join("; "))
+}
+
+/// One run of [`hold_pace`] with `pause` after each skip.
+async fn pace_run(ctx: &mut Ctx, interval: f64, pause: Duration) -> Result<String, Fail> {
+    oracle_mrp(ctx)?.seek(PACE_START).await?;
+    // Wait until the second connection shows the seek, then 4 s more: the app ignores skips for
+    // about 2 to 3 s after a seek.
+    let seek = Instant::now();
+    while (oracle_position(ctx)?.0 - PACE_START).abs() > 3.0 {
+        if seek.elapsed() > PACE_SEEK_LIMIT {
+            return Err(Fail::new(format!(
+                "position {:.0} s, {PACE_START:.0} s not shown after the seek",
+                oracle_position(ctx)?.0
+            )));
+        }
+        sleep(PACE_SAMPLE).await;
+    }
+    let seek_ms = seek.elapsed().as_millis();
+    sleep(Duration::from_secs(4)).await;
+    let (start_pos, rate) = oracle_position(ctx)?;
+    let start = Instant::now();
+    let mut calls = Vec::with_capacity(PACE_SKIPS as usize);
+    for i in 0..PACE_SKIPS {
+        if i > 0 {
+            sleep(pause).await;
+        }
+        let call = Instant::now();
+        oracle_mrp(ctx)?.skip(interval).await?;
+        calls.push(call.elapsed());
+    }
+    let sent = Instant::now();
+    let mut prev = (sent, oracle_position(ctx)?.0);
+    let mut last_jump = None;
+    while sent.elapsed() < PACE_WATCH {
+        sleep(PACE_SAMPLE).await;
+        let now = Instant::now();
+        let pos = oracle_position(ctx)?.0;
+        let jump = pos - prev.1 - (now - prev.0).as_secs_f64() * rate;
+        if jump.abs() > interval / 2.0 {
+            last_jump = Some(now - sent);
+        }
+        prev = (now, pos);
+    }
+    let moved = prev.1 - start_pos - (prev.0 - start).as_secs_f64() * rate;
+    let shown = moved / interval;
+    let total: Duration = calls.iter().sum();
+    let avg = total.as_millis() / u128::from(PACE_SKIPS);
+    let max = calls.iter().max().map_or(0, Duration::as_millis);
+    let send_ms = (sent - start).as_millis();
+    let jump = last_jump.map_or_else(|| "none".to_owned(), |d| format!("{} ms", d.as_millis()));
+    Ok(format!(
+        "{shown:.1} of {PACE_SKIPS} skips shown ({start_pos:.0} s to {:.0} s, rate {rate:.2}, \
+         seek shown after {seek_ms} ms), sent in {send_ms} ms (call avg {avg} ms, max {max} ms), \
+         last jump after the last call: {jump}",
+        prev.1
+    ))
+}
+
+/// Position and rate of the item on the second connection. The rate is 1 when unknown.
+fn oracle_position(ctx: &Ctx) -> Result<(f64, f64), Fail> {
+    let mrp = oracle_mrp(ctx)?;
+    let rate = f64::from(mrp.rate().unwrap_or(1.0));
+    let pos = mrp
+        .now_playing()
+        .position(ratv::mrp::cocoa_time(SystemTime::now()))
+        .ok_or_else(|| Fail::new("no position on the second connection"))?;
+    Ok((pos, rate))
 }
 
 /// Which ends with no begin wake the Apple TV in standby. The driver sends such ends at a

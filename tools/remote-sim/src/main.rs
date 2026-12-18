@@ -4,7 +4,8 @@
 //! Test program that acts as the Remote. It starts the driver, sets it up with a real Apple TV
 //! and runs the checks over the WebSocket. Some checks ask the owner on the terminal, for example
 //! to start the right video. Without a terminal they skip the question. `third_party`,
-//! `atv_restart`, `hold`, `hold_lost` and `key_up_standby` run only when `--only` names them.
+//! `atv_restart`, `hold`, `hold_lost`, `unreachable`, `key_up_standby` and `hold_pace` run only
+//! when `--only` names them.
 //!
 //! The driver pairing comes from a `config.json` of the driver: the setup restores it as a
 //! backup. Values are compared with a second connection that has its own pairing, see
@@ -42,7 +43,7 @@ use std::time::{Duration, Instant};
 use ws::Client;
 
 /// All steps in the order of [`run`].
-const STEPS: [&str; 50] = [
+const STEPS: [&str; 51] = [
     "metadata",
     "setup_input",
     "setup",
@@ -91,6 +92,7 @@ const STEPS: [&str; 50] = [
     "hold_lost",
     "unreachable",
     "key_up_standby",
+    "hold_pace",
     "restore_power",
     "log",
 ];
@@ -101,13 +103,14 @@ const BASE_STEPS: [&str; 3] = ["setup", "entities", "states"];
 const END_STEPS: [&str; 2] = ["restore_power", "log"];
 
 /// Steps that run only when `--only` names them.
-const OPT_IN_STEPS: [&str; 6] = [
+const OPT_IN_STEPS: [&str; 7] = [
     "third_party",
     "atv_restart",
     "hold",
     "hold_lost",
     "unreachable",
     "key_up_standby",
+    "hold_pace",
 ];
 
 /// A step runs if `--only` is empty or names it, or if it is in [`BASE_STEPS`] or
@@ -1403,6 +1406,8 @@ async fn middle_steps(ctx: &mut Ctx) {
     ctx.step("unreachable", checks::unreachable).await;
     // Turns the Apple TV off, so only with `--only key_up_standby`.
     ctx.step("key_up_standby", checks::key_up_standby).await;
+    // Seeks in the video and takes about a minute, so only with `--only hold_pace`.
+    ctx.step("hold_pace", checks::hold_pace).await;
 }
 
 #[cfg(test)]

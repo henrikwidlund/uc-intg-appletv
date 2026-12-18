@@ -289,6 +289,14 @@ The driver gets the environment of the tool. With `UC_PRESS_AND_HOLD=1`, the dri
 press-and-hold on: `remote_commands` then expects that `stop_send` stops a run, and it also holds
 a key.
 
+`hold_pace` measures the pause after each skip of a held skip button. It does not need
+`UC_PRESS_AND_HOLD`: it sends the skips over its second connection. For each pause in
+`PACE_PAUSES_MS` it seeks to 30 s, waits until the position shows it and 4 s more, sends 6 skips
+forward with that pause, and watches the position for 3 s. The note gives, for each pause, the
+skips the position shows, the time of the calls and the time of the last position jump after the
+last call. It needs a video of at least about 2 minutes and has no pass rule. It runs only with
+`--only hold_pace`.
+
 The driver log is in the folder that the run prints. Checks read only the log lines after the last
 driver start or after a point in their step. They look for texts only in lines of the driver itself,
 not in lines of ratv. `debug_log` also counts the debug lines of ratv. The `log` step reads the
