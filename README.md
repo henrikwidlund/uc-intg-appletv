@@ -368,7 +368,8 @@ MRP (Media Remote Protocol) gives most of the playback data.
   change the address in the setup, and keeps the entered address in the configuration.
 - After the Remote wakes up, the driver connects to the last address first. While the network of the
   Remote starts, it tries again every 50 ms for up to 3 seconds. A connect step without an answer in
-  0.5 seconds is started again once.
+  0.5 seconds is started again once. If the Remote wakes while a connect runs and that connect
+  fails, the driver tries again at once.
 - A command that comes while the driver connects waits up to 10 seconds for the connection.
   After that, the command is dropped.
 - The driver connects Companion first. Commands wait at most 0.5 seconds for MRP. Siri in the

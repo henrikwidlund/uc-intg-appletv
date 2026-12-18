@@ -25,6 +25,8 @@ their notes only on GitHub.
 - A short loss of a connection no longer shows the Apple TV as unavailable. The driver connects
   again at once and keeps the state on the Remote. Only if that fails does it show as
   unavailable. Later tries come sooner at first and wait at most 30 seconds.
+- When the Remote wakes while the driver connects and that connect fails, the driver tries again
+  at once.
 - A failure in the driver for one Apple TV ends only the connection to that Apple TV, and the
   driver connects it again, at most 3 times in 10 minutes. Then it stays unavailable until its
   setup is changed or the driver restarts. A failure in a command, a setup page or a Siri

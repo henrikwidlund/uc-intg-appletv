@@ -515,7 +515,7 @@ impl AppleTvActor {
             Step::CommandTimedOut => self.command_timed_out(ctx),
             Step::PairingFailed => self.pairing_failed(true, ctx),
             Step::OtherDevice => self.pairing_failed(false, ctx),
-            Step::ConnectFailed => self.attempt_failed(Instant::now(), ctx),
+            Step::ConnectFailed => self.connect_failed(Instant::now(), ctx),
             Step::Nothing => {}
         }
         self.missing_network_end.is_some()

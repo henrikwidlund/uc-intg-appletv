@@ -261,6 +261,7 @@ stateDiagram-v2
     Connecting --> Connected: connected
     Connecting --> Connecting: new pairing, address or ids [connect starts again]
     Connecting --> Disconnected: failed, not found [reconnect timer]
+    Connecting --> Connecting: failed, not found after a Connect while it ran [unavailable, connect starts again]
     Connecting --> Disconnected: Disconnect
     Connecting --> Connecting: network not ready [retry every 50 ms, up to 3 s]
     Connecting --> AuthError: pairing not valid
@@ -276,9 +277,13 @@ stateDiagram-v2
 - Reconnect timer: the `RetryPolicy` of the library. 0.5 s after the first failed try, doubled
   for each further one, at most 30 s, shortened at random by up to a fifth. The wait counts from
   the start of the connect that failed, or from the end of a connection that was not stable, and
-  is at least 50 ms. The count starts again at a `Connect` or a command that comes while the
-  device is disconnected, and at each connect at once (below). The timer runs only while the
-  device is wanted.
+  is at least 50 ms. The count starts again at a `Connect` while the device is disconnected or a
+  connect runs, at a command while it is disconnected, and at each connect at once (below). The
+  timer runs only while the device is wanted.
+- A `Connect` while a connect runs, for example after the Remote woke: if that connect fails or
+  does not find the device, the entities become unavailable and the next connect starts at once
+  with a new count. The Remote wants the device now, so it does not wait for the timer. An
+  ended 3 s window for a network that is not ready starts again.
 - Connect at once: after the loss of a stable connection (up for 30 s or more, the
   `RetryPolicy` limit), after 3 timeouts, and after a new pairing, address or ids. The status goes
   to `Connecting`, so the entities keep their state through this connect. Only if it fails do
@@ -344,7 +349,8 @@ The link (`driver/link.rs`) sets the connection of the device in the library (`c
   Remote subscribed to it, is not in standby and did not send `disconnect`. This value is not the
   `wanted` field of the actor. When a Remote starts to use the device (`Wanted::woken`), the link
   sends `Connect` if `Wanted` is true at that moment. `Connect` connects, or reads the state again
-  when connected. After a pairing error it tries again.
+  when connected. After a pairing error it tries again. If a connect runs and fails, the next one
+  starts at once, see [Device connection](#device-connection).
 - When `Wanted` turns false after a `Connect` of the link, the link sends `Disconnect`. A command
   also connects a device when `Wanted` is false. The link sends no `Disconnect` for that
   connection: it stays until `Wanted` turns true and then false again.

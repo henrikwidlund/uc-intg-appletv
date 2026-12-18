@@ -253,6 +253,10 @@ pub struct AppleTvActor {
     /// configuration change, timeouts or the loss of a stable connection). Sets the reconnect
     /// delay, see `connect::AppleTvActor::schedule_reconnect`.
     attempts: u32,
+    /// A Remote asked for the device while a connect ran, for example after it woke. If that
+    /// connect fails, the next one starts at once with a reset count, see
+    /// `connect::AppleTvActor::connect_failed`. Cleared at the start of each connect.
+    retry_at_once: bool,
     /// Number of connects started.
     #[cfg(test)]
     connects: u64,
@@ -422,6 +426,7 @@ impl AppleTvActor {
             remove_cache: false,
             stop_done: None,
             attempts: 0,
+            retry_at_once: false,
             #[cfg(test)]
             connects: 0,
             connected_at: None,
@@ -824,7 +829,7 @@ impl AppleTvActor {
         // A Remote wants the device, for example after it woke. An open connection can have
         // missed changes, or the Apple TV does not answer on it.
         let connected = self.status == DeviceStatus::Connected;
-        self.start_connect(ctx);
+        self.start_connect_for_remote(ctx);
         if connected {
             self.refresh(ctx, "connect asked");
         }

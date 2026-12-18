@@ -121,6 +121,7 @@ impl AppleTvActor {
     fn connect_now(&mut self, ctx: &mut Ctx<Self>) {
         debug_assert!(self.timers.connect.is_none() && self.tv.is_none());
         self.set_status(DeviceStatus::Connecting);
+        self.retry_at_once = false;
         #[cfg(test)]
         {
             self.connects += 1;
@@ -172,7 +173,7 @@ impl AppleTvActor {
                             }
                         }
                     }
-                    act.attempt_failed(start, ctx);
+                    act.connect_failed(start, ctx);
                 }
             }
         });
@@ -189,11 +190,28 @@ impl AppleTvActor {
         self.set_status(DeviceStatus::AuthError);
     }
 
+    /// A connect failed for another reason than the pairing, and no fast retry for a network
+    /// that is not ready follows. After a [`Self::start_connect_for_remote`] while it ran,
+    /// a new row of attempts starts at once, see [`Self::connect_anew`]: a Remote wants the
+    /// device now. Else the next connect waits, see [`Self::attempt_failed`].
+    pub(super) fn connect_failed(&mut self, start: Instant, ctx: &mut Ctx<Self>) {
+        if self.retry_at_once && self.want {
+            info!(
+                "[{}] connect asked during the failed connect, connecting again",
+                self.cfg.name
+            );
+            self.lost_connection(ctx);
+            self.connect_anew(ctx);
+        } else {
+            self.attempt_failed(start, ctx);
+        }
+    }
+
     /// A connect failed for another reason, or a connection that was not stable was lost. The
     /// entities become unavailable, and a connect is tried again later. `since` is the start of
     /// the connect, or the end of the connection. Without `want`, it is the disconnect, see
     /// [`Self::lost_connection`].
-    pub(super) fn attempt_failed(&mut self, since: Instant, ctx: &mut Ctx<Self>) {
+    fn attempt_failed(&mut self, since: Instant, ctx: &mut Ctx<Self>) {
         self.lost_connection(ctx);
         self.schedule_reconnect(since, ctx);
     }
@@ -564,7 +582,7 @@ impl AppleTvActor {
 
     /// Close the connection and connect again at once. The entities keep their state through
     /// this connect: the status is `Connecting` until it ends, and only a failed connect makes
-    /// them unavailable, see [`Self::attempt_failed`]. Without `want`, it is the disconnect, as
+    /// them unavailable, see [`Self::connect_failed`]. Without `want`, it is the disconnect, as
     /// in [`Self::lost_connection`].
     fn reconnect_now(&mut self, ctx: &mut Ctx<Self>) {
         if !self.want {
@@ -680,6 +698,19 @@ impl AppleTvActor {
             self.network_retry_end = running_window(self.network_retry_end, Instant::now());
             self.connect_anew(ctx);
         }
+    }
+
+    /// [`Self::start_connect`] for a Remote that wants the device now, for example after it woke.
+    /// If a connect runs, the count of failed attempts starts again, and if that connect fails,
+    /// the next one starts at once, see [`Self::connect_failed`]. An ended fast retry window
+    /// for a network that is not ready opens again.
+    pub(super) fn start_connect_for_remote(&mut self, ctx: &mut Ctx<Self>) {
+        if self.timers.connect.is_some() {
+            self.retry_at_once = true;
+            self.attempts = 0;
+            self.network_retry_end = running_window(self.network_retry_end, Instant::now());
+        }
+        self.start_connect(ctx);
     }
 
     /// Keep the connection during the wait of a [`Disconnect`]. The missing protocols are tried
@@ -1401,6 +1432,76 @@ mod tests {
         .await;
     }
 
+    /// After a connect request while a connect runs, a failed connect starts the next one at
+    /// once with a reset count. Without that request, the next connect waits.
+    #[tokio::test]
+    async fn connect_asked_during_a_connect_retries_at_once() {
+        local(async {
+            use DeviceStatus::{Connecting, Disconnected};
+            // Status, connects started, attempts, reconnect timer, flag.
+            for (asked, expected) in [
+                (false, (Disconnected, 1, 4, true, false)),
+                (true, (Connecting, 2, 0, false, false)),
+            ] {
+                let actor = idle_actor(&format!("retry-at-once-{asked}"));
+                // One turn of the actor: the connect is stopped before its first poll, so the
+                // test does no IO.
+                let state = actor.send(RunCtx(move |act: &mut AppleTvActor, ctx: &mut Ctx<_>| {
+                    act.dispatch(DeviceMsg::Connect, ctx);
+                    if asked {
+                        act.dispatch(DeviceMsg::Connect, ctx);
+                    }
+                    act.attempts = 3;
+                    end_connect(act, ctx);
+                    act.connect_failed(Instant::now(), ctx);
+                    let state = (
+                        act.status,
+                        act.connects,
+                        act.attempts,
+                        act.timers.reconnect.is_some(),
+                        act.retry_at_once,
+                    );
+                    act.close(ctx);
+                    act.cancel_timers(ctx);
+                    state
+                }));
+                assert_eq!(expected, state.await.expect("send"), "asked: {asked}");
+            }
+        })
+        .await;
+    }
+
+    /// While a connect runs, a Remote request starts the count of failed attempts again, opens
+    /// an ended fast retry window for a network that is not ready again and keeps a running one.
+    /// A command changes neither, and does not make a failed connect start the next one at once.
+    #[tokio::test]
+    async fn connect_asked_during_a_connect_opens_an_ended_network_window() {
+        local(async {
+            let actor = idle_actor("retry-at-once-window");
+            // One turn of the actor: the connect is stopped before its first poll, so the test
+            // does no IO.
+            let state = actor.send(RunCtx(|act: &mut AppleTvActor, ctx: &mut Ctx<_>| {
+                act.dispatch(DeviceMsg::Connect, ctx);
+                act.attempts = 3;
+                act.connect_for_command(ctx);
+                let command = (act.retry_at_once, act.attempts);
+                let now = Instant::now();
+                let running = now + Duration::from_secs(10);
+                act.network_retry_end = Some(running);
+                act.dispatch(DeviceMsg::Connect, ctx);
+                let kept = (act.network_retry_end == Some(running), act.attempts);
+                act.network_retry_end = Some(now);
+                act.dispatch(DeviceMsg::Connect, ctx);
+                let ended = act.network_retry_end;
+                act.close(ctx);
+                act.cancel_timers(ctx);
+                (command, kept, ended)
+            }));
+            assert_eq!(((false, 3), (true, 0), None), state.await.expect("send"));
+        })
+        .await;
+    }
+
     /// A connect keeps its handle while it runs, and `close` clears it.
     #[tokio::test]
     async fn running_connect_keeps_its_handle_until_close() {
@@ -1881,7 +1982,7 @@ mod tests {
                 after_loss("stable-loss-fails", true, stable, |act, ctx| {
                     act.all_protocols_closed(ctx);
                     end_connect(act, ctx);
-                    act.attempt_failed(Instant::now(), ctx);
+                    act.connect_failed(Instant::now(), ctx);
                 })
                 .await,
                 "connect failed"
