@@ -370,7 +370,10 @@ MRP (Media Remote Protocol) gives most of the playback data.
   After that, the command is dropped.
 - The driver connects Companion first. Commands wait at most 0.5 seconds for MRP. Siri in the
   _MRP only_ mode waits for the MRP connect, also at most 10 seconds.
-- If 3 commands or state reads time out within 60 seconds, the driver connects again.
+- The driver connects again at once when a connection that was up for 30 seconds or more is lost,
+  when 3 commands or state reads time out within 60 seconds, and after a new pairing, address or
+  device ids. The entities keep their state, and become unavailable only if that connect fails.
+  After that, the wait between tries grows from 0.5 to 30 seconds.
 
 ### Log format
 

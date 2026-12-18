@@ -58,10 +58,11 @@ pub struct Entities {
 /// The connection that the library shows for a status of the actor. `None`: keep the last one.
 ///
 /// [`DeviceStatus::Connecting`] keeps the last connection: the library's `Connecting` would not
-/// change the entities either, and a connect is short. A connection that was lost or could not be
-/// made, or a reconnect for a new configuration, is `Disconnected` with `wanted`, and shows the
-/// entities as unavailable. A disconnect that was asked for keeps their state. The link shows
-/// `Connected` after the next changes of the device, see [`CONNECTED_HOLD`].
+/// change the entities either. A connection that was lost before it was stable, or a connect that
+/// failed, is `Disconnected` with `wanted`, and shows the entities as unavailable. A connect at
+/// once after a stable connection, timeouts or a new configuration is `Connecting`, so the
+/// entities keep their state until it fails. A disconnect that was asked for keeps their state.
+/// The link shows `Connected` after the next changes of the device, see [`CONNECTED_HOLD`].
 pub const fn connection(status: DeviceStatus, wanted: bool) -> Option<DeviceConnection> {
     match status {
         DeviceStatus::Connected => Some(DeviceConnection::Connected),

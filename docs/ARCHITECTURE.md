@@ -262,26 +262,32 @@ stateDiagram-v2
     Connecting --> Connecting: network not ready [retry every 50 ms, up to 3 s]
     Connecting --> AuthError: pairing not valid
     Connected --> Disconnected: Disconnect [waits up to 2 s for a running command]
-    Connected --> Disconnected: all protocols closed [reconnect timer]
+    Connected --> Connecting: all protocols closed after 30 s or more [connect at once]
+    Connected --> Disconnected: all protocols closed sooner [reconnect timer]
     Connected --> Connecting: 3 timeouts in 60 s
     Connected --> Connecting: new pairing, address or ids
     AuthError --> Connecting: Connect, or new pairing, address or ids while wanted
     AuthError --> Disconnected: new pairing, address or ids while not wanted
 ```
 
-- Reconnect timer: 2 s times the number of tries, at most 30 s. The count starts again at a
-  `Connect` or a command that comes while the device is disconnected, at a new pairing, address
-  or ids, and after a connection that stayed up for 60 s. The timer runs only while the device
-  is wanted.
-- A reconnect after 3 timeouts, or after a new pairing, address or ids, closes the connection
-  first. The status is `Disconnected` for a short time and the entities become unavailable.
+- Reconnect timer: the `RetryPolicy` of the library. 0.5 s after the first failed try, doubled
+  for each further one, at most 30 s, shortened at random by up to a fifth. The wait counts from
+  the start of the connect that failed, or from the end of a connection that was not stable, and
+  is at least 50 ms. The count starts again at a `Connect` or a command that comes while the
+  device is disconnected, and at each connect at once (below). The timer runs only while the
+  device is wanted.
+- Connect at once: after the loss of a stable connection (up for 30 s or more, the
+  `RetryPolicy` limit), after 3 timeouts, and after a new pairing, address or ids. The status goes
+  to `Connecting`, so the entities keep their state through this connect. Only if it fails do
+  they become unavailable, and the reconnect timer starts. A loss of a connection that was up for
+  a shorter time counts as a failed try: the entities become unavailable at once.
 - `Connected` can have only one protocol open. The actor tries to connect the missing protocol
   again and keeps the status.
 - With the MRP join, Companion connects first and the status becomes `Connected`. MRP connects
   next. Commands wait for MRP for at most 0.5 s. Siri over MRP waits for the end of the join.
   If MRP connects while Companion connects, both are used at once and there is no join.
 - After a requested `Disconnect`, the entities keep their state. After a lost connection, they
-  become unavailable.
+  become unavailable, unless the connect at once above works.
 - The actor closes a connection by dropping its ratv `AppleTv`. When the last clone is
   dropped (a running request can hold one), ratv closes the connection cleanly in the
   background, in at most 1 s, while the tokio runtime runs. At driver exit the runtime
@@ -327,8 +333,7 @@ The link (`driver/link.rs`) sets the connection of the device in the library (`c
 
 - "While wanted" in the table: the `wanted` field of `DeviceEvent::Status` is true. The actor
   wants a connection: a `Connect` or a command asked for one, and no `Disconnect` came since. This
-  is the case when the connection was lost or could not be made, or when the actor connects again
-  for a changed configuration.
+  is the case when the connection was lost or could not be made.
 - `Connected` is held until the next `Change` of the actor, at most 500 ms (`CONNECTED_HOLD`).
   The link applies those changes, and the events queued with them, first. So the entities show
   again with the state of the connection, not with the state from before it.

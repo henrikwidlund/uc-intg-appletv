@@ -18,14 +18,16 @@ use futures::StreamExt;
 use log::{debug, info, warn};
 use ratv::mrp::{NowPlaying, Volume};
 use ratv::{AppleTv, ClientOptions, Endpoints, Protocol};
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::net::IpAddr;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_stream::wrappers::BroadcastStream;
+use ucr_integration::supervisor::RetryPolicy;
 
-const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// Time that Companion connects alone. If it takes longer, MRP alone is tried at the same time.
 /// Companion connects in about 30 ms, so a longer time means that a step stalled.
 const COMPANION_HEAD_START: Duration = STALL_TIMEOUT;
@@ -170,7 +172,7 @@ impl AppleTvActor {
                             }
                         }
                     }
-                    act.connect_failed(ctx);
+                    act.attempt_failed(start, ctx);
                 }
             }
         });
@@ -187,10 +189,13 @@ impl AppleTvActor {
         self.set_status(DeviceStatus::AuthError);
     }
 
-    /// A connect failed for another reason. It is tried again later.
-    pub(super) fn connect_failed(&mut self, ctx: &mut Ctx<Self>) {
+    /// A connect failed for another reason, or a connection that was not stable was lost. The
+    /// entities become unavailable, and a connect is tried again later. `since` is the start of
+    /// the connect, or the end of the connection. Without `want`, it is the disconnect, see
+    /// [`Self::lost_connection`].
+    pub(super) fn attempt_failed(&mut self, since: Instant, ctx: &mut Ctx<Self>) {
         self.lost_connection(ctx);
-        self.schedule_reconnect(ctx);
+        self.schedule_reconnect(since, ctx);
     }
 
     /// Send the configuration that the device found on the network to the device manager, which
@@ -435,8 +440,7 @@ impl AppleTvActor {
             if open {
                 act.protocol_lost(protocol, ctx);
             } else {
-                act.lost_connection(ctx);
-                act.schedule_reconnect(ctx);
+                act.all_protocols_closed(ctx);
             }
         });
         self.timers.closed = Some(handle);
@@ -535,15 +539,64 @@ impl AppleTvActor {
         }
     }
 
-    fn schedule_reconnect(&mut self, ctx: &mut Ctx<Self>) {
+    /// Both protocols closed. A connection that was up for [`RetryPolicy::stable_after`] is made
+    /// again at once, and the entities keep their state through that connect, see
+    /// [`Self::reconnect_now`]. The loss of a connection that was not stable counts as a failed
+    /// attempt: the entities become unavailable, and the next connect waits. Without `want`, it
+    /// is the disconnect.
+    fn all_protocols_closed(&mut self, ctx: &mut Ctx<Self>) {
+        let policy = RetryPolicy::default();
+        if self
+            .connected_at
+            .is_some_and(|t| policy.is_stable(t.elapsed()))
+        {
+            if self.want {
+                info!(
+                    "[{}] connection was stable, reconnecting at once",
+                    self.cfg.name
+                );
+            }
+            self.reconnect_now(ctx);
+        } else {
+            self.attempt_failed(Instant::now(), ctx);
+        }
+    }
+
+    /// Close the connection and connect again at once. The entities keep their state through
+    /// this connect: the status is `Connecting` until it ends, and only a failed connect makes
+    /// them unavailable, see [`Self::attempt_failed`]. Without `want`, it is the disconnect, as
+    /// in [`Self::lost_connection`].
+    fn reconnect_now(&mut self, ctx: &mut Ctx<Self>) {
+        if !self.want {
+            self.disconnect(ctx);
+            return;
+        }
+        self.close(ctx);
+        self.connect_anew(ctx);
+    }
+
+    /// Start a new row of attempts: stop the reconnect timer, reset the count and connect. The
+    /// caller has checked that there is no connection and that no connect runs.
+    fn connect_anew(&mut self, ctx: &mut Ctx<Self>) {
+        if let Some(handle) = self.timers.reconnect.take() {
+            ctx.cancel(handle);
+        }
+        self.attempts = 0;
+        self.connect_now(ctx);
+    }
+
+    /// Connect again after the [`RetryPolicy`] delay for the failed attempts in a row, counted
+    /// with this one. The delay counts from `since`: the start of a connect that failed, or the
+    /// end of a connection that was not stable. The wait is at least [`RetryPolicy::min_gap`].
+    fn schedule_reconnect(&mut self, since: Instant, ctx: &mut Ctx<Self>) {
         if !self.want {
             return;
         }
         self.cancel_timers(ctx);
         self.attempts = self.attempts.saturating_add(1);
-        let delay = Duration::from_secs(u64::from(self.attempts) * 2).min(MAX_BACKOFF);
-        debug!("[{}] reconnect in {}s", self.cfg.name, delay.as_secs());
-        self.timers.reconnect = Some(ctx.run_later(delay, |act, ctx| {
+        let wait = reconnect_wait(self.attempts, since.elapsed(), jitter());
+        debug!("[{}] reconnect in {} ms", self.cfg.name, wait.as_millis());
+        self.timers.reconnect = Some(ctx.run_later(wait, |act, ctx| {
             act.timers.reconnect = None;
             act.connect(ctx);
         }));
@@ -606,8 +659,7 @@ impl AppleTvActor {
             if self.want { "reconnecting" } else { "closing" }
         );
         self.command_timeouts.clear();
-        self.lost_connection(ctx);
-        self.connect(ctx);
+        self.reconnect_now(ctx);
     }
 
     /// Start a connect if none runs. A failed pairing is tried again. During the wait of a
@@ -624,13 +676,9 @@ impl AppleTvActor {
             self.set_status(DeviceStatus::Disconnected);
         }
         if self.can_connect() {
-            if let Some(handle) = self.timers.reconnect.take() {
-                ctx.cancel(handle);
-            }
-            self.attempts = 0;
             // A running fast network retry keeps its end, so key presses cannot extend it.
             self.network_retry_end = running_window(self.network_retry_end, Instant::now());
-            self.connect_now(ctx);
+            self.connect_anew(ctx);
         }
     }
 
@@ -650,19 +698,14 @@ impl AppleTvActor {
         }
     }
 
-    /// Connect again after a change of address, pairing or device ids. A command from before the
-    /// change that does not run yet is not sent (see `run::Start::running`). A voice start from
-    /// before that has not started Siri does not start it (see `siri::SiriFlags::closed`). A
-    /// reconnect timer from before is stopped.
+    /// Connect again at once after a change of address, pairing or device ids, see
+    /// [`Self::reconnect_now`]. A command from before the change that does not run yet is not
+    /// sent (see `run::Start::running`). A voice start from before that has not started Siri does
+    /// not start it (see `siri::SiriFlags::closed`). A reconnect timer from before is stopped.
     pub(super) fn reconnect_for_config(&mut self, ctx: &mut Ctx<Self>) {
         info!("[{}] configuration changed, reconnecting", self.cfg.name);
         self.disconnects.fetch_add(1, Ordering::Relaxed);
-        if let Some(handle) = self.timers.reconnect.take() {
-            ctx.cancel(handle);
-        }
-        self.lost_connection(ctx);
-        self.attempts = 0;
-        self.connect(ctx);
+        self.reconnect_now(ctx);
     }
 
     /// Connect the missing protocols: first at the known endpoints, then after a scan if the
@@ -865,7 +908,7 @@ impl AppleTvActor {
             keep_mrp,
         };
         self.on_connected(tv, link, start, ctx);
-        // The connection did not drop, so the time for the reconnect delay stays.
+        // The connection did not drop, so its start stays.
         self.connected_at = connected_at;
     }
 }
@@ -1118,6 +1161,25 @@ pub(super) async fn connect_ended(wait: Option<ConnectWait>, join_wait: JoinWait
     let _ = tokio::time::timeout(CONNECT_WAIT, ended).await;
 }
 
+/// The wait before the next connect after `failed` attempts in a row. `elapsed` is the time
+/// since the start of the connect that failed, or since the end of a connection that was not
+/// stable. `sample` is a random number in `0.0..1.0` for the jitter, see [`RetryPolicy::delay`].
+fn reconnect_wait(failed: u32, elapsed: Duration, sample: f64) -> Duration {
+    let policy = RetryPolicy::default();
+    policy
+        .delay(failed, sample)
+        .saturating_sub(elapsed)
+        .max(policy.min_gap())
+}
+
+/// A random number in `0.0..1.0` for [`RetryPolicy::delay`]. The standard library seeds each
+/// `RandomState` anew.
+fn jitter() -> f64 {
+    let random = RandomState::new().build_hasher().finish();
+    // The upper 53 bits: what a float holds exactly.
+    (random >> 11) as f64 / (1_u64 << 53) as f64
+}
+
 /// The wait at `step` in [`MISSING_RETRY_STEPS`]. The last wait repeats.
 fn missing_retry_wait(step: usize) -> Duration {
     MISSING_RETRY_STEPS[step.min(MISSING_RETRY_STEPS.len() - 1)]
@@ -1137,7 +1199,8 @@ fn running_window(end: Option<Instant>, now: Instant) -> Option<Instant> {
 mod tests {
     use super::*;
     use crate::device::actor::tests::{
-        LONG, Run, RunCtx, Slot, Step, command, idle_actor, local, new_address, step, task,
+        LONG, Run, RunCtx, Seen, Slot, Step, command, idle_actor, idle_actor_with, local,
+        new_address, step, take_seen, task,
     };
     use crate::device::{DeviceAddr, DeviceMsg};
     use crate::entities::EntityKind;
@@ -1480,6 +1543,368 @@ mod tests {
                 "missing network end cleared"
             );
             assert!(retry.load(Ordering::Relaxed), "retry timer stopped");
+        })
+        .await;
+    }
+
+    #[test]
+    fn reconnect_waits_follow_the_retry_policy() {
+        let ms = |failed, elapsed, sample| {
+            reconnect_wait(failed, Duration::from_millis(elapsed), sample).as_millis()
+        };
+        let waits: Vec<_> = (1..=8).map(|failed| ms(failed, 0, 0.0)).collect();
+        assert_eq!(
+            vec![500, 1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000],
+            waits
+        );
+        assert_eq!(30_000, ms(u32::MAX, 0, 0.0), "at most the maximum");
+        assert_eq!(400, ms(1, 0, 1.0), "the jitter shortens by up to a fifth");
+        assert_eq!(
+            1500,
+            ms(3, 500, 0.0),
+            "counts from the start of the attempt"
+        );
+        assert_eq!(50, ms(1, 10_000, 0.0), "at least the minimum gap");
+        let sample = jitter();
+        assert!((0.0..1.0).contains(&sample), "{sample}");
+    }
+
+    /// What the loss tests read after the end.
+    #[derive(Debug, PartialEq, Eq)]
+    struct LossState {
+        status: DeviceStatus,
+        shown: DeviceStatus,
+        want: bool,
+        /// The entities show the connection.
+        connected: bool,
+        /// Connects started.
+        connects: u64,
+        attempts: u32,
+        /// The reconnect timer runs.
+        timer: bool,
+        /// The events that the link got.
+        seen: Vec<Seen>,
+    }
+
+    impl LossState {
+        /// The state after a connect at once that still runs: the entities keep their state.
+        fn at_once() -> Self {
+            let connecting = DeviceStatus::Connecting;
+            Self {
+                status: connecting,
+                shown: connecting,
+                want: true,
+                connected: true,
+                connects: 1,
+                attempts: 0,
+                timer: false,
+                seen: vec![Seen::Status(connecting, true)],
+            }
+        }
+    }
+
+    /// Runs `end` on a connected actor whose connection was up for `uptime`, and returns the
+    /// state after it. A connect that it started is stopped at once, so the test does no IO.
+    async fn after_loss(
+        name: &str,
+        want: bool,
+        uptime: Duration,
+        end: fn(&mut AppleTvActor, &mut Ctx<AppleTvActor>),
+    ) -> LossState {
+        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let actor = idle_actor_with(name, tx);
+        actor
+            .send(Run(move |act: &mut AppleTvActor| {
+                act.want = want;
+                act.s.connected = true;
+                act.attempts = 3;
+                act.set_status(DeviceStatus::Connected);
+                act.connected_at = Instant::now().checked_sub(uptime);
+            }))
+            .await
+            .unwrap();
+        take_seen(&mut events);
+        let mut state = actor
+            .send(RunCtx(move |act: &mut AppleTvActor, ctx: &mut Ctx<_>| {
+                end(act, ctx);
+                let state = LossState {
+                    status: act.status,
+                    shown: *act.status_tx.borrow(),
+                    want: act.want,
+                    connected: act.s.connected,
+                    connects: act.connects,
+                    attempts: act.attempts,
+                    timer: act.timers.reconnect.is_some(),
+                    seen: Vec::new(),
+                };
+                act.close(ctx);
+                act.cancel_timers(ctx);
+                state
+            }))
+            .await
+            .unwrap();
+        state.seen = take_seen(&mut events);
+        state
+    }
+
+    /// The connect at once ends as a connect ends: its slot is free.
+    fn end_connect(act: &mut AppleTvActor, ctx: &mut Ctx<AppleTvActor>) {
+        if let Some(handle) = act.timers.connect.take() {
+            ctx.cancel(handle);
+        }
+    }
+
+    /// A stable connection that is lost, and each reconnect for timeouts or a new configuration,
+    /// connect again at once. The entities keep their state through that connect: the link gets
+    /// only `Connecting`, which it does not show, and no changes.
+    #[tokio::test]
+    async fn reconnect_at_once_keeps_the_entity_state() {
+        local(async {
+            let stable = RetryPolicy::default().stable_after();
+            assert_eq!(
+                LossState::at_once(),
+                after_loss(
+                    "stable-loss",
+                    true,
+                    stable,
+                    AppleTvActor::all_protocols_closed
+                )
+                .await,
+                "stable loss"
+            );
+            assert_eq!(
+                LossState::at_once(),
+                after_loss("timeout-reconnect", true, Duration::ZERO, |act, ctx| {
+                    act.command_timeouts.clear();
+                    for _ in 0..MAX_COMMAND_TIMEOUTS {
+                        act.command_timed_out(ctx);
+                    }
+                })
+                .await,
+                "timeouts"
+            );
+            assert_eq!(
+                LossState::at_once(),
+                after_loss("config-reconnect", true, Duration::ZERO, |act, ctx| {
+                    act.reconnect_for_config(ctx);
+                })
+                .await,
+                "new configuration"
+            );
+        })
+        .await;
+    }
+
+    /// A new configuration connects at once also without a connection: from `AuthError`, and
+    /// from `Disconnected` while the reconnect timer runs. The timer stops.
+    #[tokio::test]
+    async fn config_reconnect_without_a_connection_connects_at_once() {
+        local(async {
+            for from in [DeviceStatus::AuthError, DeviceStatus::Disconnected] {
+                let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+                let actor = idle_actor_with("config-no-connection", tx);
+                actor
+                    .send(RunCtx(move |act: &mut AppleTvActor, ctx: &mut Ctx<_>| {
+                        act.want = true;
+                        act.set_status(from);
+                        // A pairing error has no reconnect timer.
+                        if from == DeviceStatus::Disconnected {
+                            act.schedule_reconnect(Instant::now(), ctx);
+                        }
+                    }))
+                    .await
+                    .unwrap();
+                take_seen(&mut events);
+                let state = actor
+                    .send(RunCtx(|act: &mut AppleTvActor, ctx: &mut Ctx<_>| {
+                        act.reconnect_for_config(ctx);
+                        let state = (
+                            act.status,
+                            act.connects,
+                            act.attempts,
+                            act.timers.reconnect.is_some(),
+                        );
+                        act.close(ctx);
+                        state
+                    }))
+                    .await
+                    .unwrap();
+                let connecting = DeviceStatus::Connecting;
+                assert_eq!((connecting, 1, 0, false), state, "{from:?}");
+                assert_eq!(
+                    vec![Seen::Status(connecting, true)],
+                    take_seen(&mut events),
+                    "{from:?}"
+                );
+            }
+        })
+        .await;
+    }
+
+    /// After a network error, the retry of the connect at once waits with the status
+    /// `Connecting`, so the entities keep their state.
+    #[tokio::test]
+    async fn network_retry_after_stable_loss_keeps_the_entity_state() {
+        local(async {
+            let stable = RetryPolicy::default().stable_after();
+            let state = after_loss("stable-loss-network", true, stable, |act, ctx| {
+                act.all_protocols_closed(ctx);
+                end_connect(act, ctx);
+                assert!(act.network_retry(ctx), "the retry window is open");
+            })
+            .await;
+            let expected = LossState {
+                timer: true,
+                ..LossState::at_once()
+            };
+            assert_eq!(expected, state);
+        })
+        .await;
+    }
+
+    /// A loss in the wait of a `Disconnect`, stable or not, is that disconnect, and a `Disconnect`
+    /// during the connect at once ends it. The entities keep their state in all of them.
+    #[tokio::test]
+    async fn disconnect_and_stable_loss_keep_the_entity_state() {
+        local(async {
+            use DeviceStatus::{Connecting, Disconnected};
+            let stable = RetryPolicy::default().stable_after();
+            let disconnected = LossState {
+                status: Disconnected,
+                shown: Disconnected,
+                want: false,
+                connected: true,
+                connects: 0,
+                attempts: 3,
+                timer: false,
+                seen: vec![Seen::Status(Disconnected, false)],
+            };
+            assert_eq!(
+                disconnected,
+                after_loss(
+                    "loss-in-wait",
+                    false,
+                    stable,
+                    AppleTvActor::all_protocols_closed
+                )
+                .await,
+                "loss in the disconnect wait"
+            );
+            let short = stable.saturating_sub(Duration::from_secs(1));
+            assert_eq!(
+                disconnected,
+                after_loss(
+                    "unstable-loss-in-wait",
+                    false,
+                    short,
+                    AppleTvActor::all_protocols_closed
+                )
+                .await,
+                "unstable loss in the disconnect wait"
+            );
+            assert_eq!(
+                LossState {
+                    connects: 1,
+                    attempts: 0,
+                    seen: vec![
+                        Seen::Status(Connecting, true),
+                        Seen::Status(Disconnected, false)
+                    ],
+                    ..disconnected
+                },
+                after_loss("disconnect-in-connect", true, stable, |act, ctx| {
+                    act.all_protocols_closed(ctx);
+                    act.dispatch(DeviceMsg::Disconnect, ctx);
+                })
+                .await,
+                "disconnect during the connect at once"
+            );
+        })
+        .await;
+    }
+
+    /// A connection that is lost before it was stable counts as a failed attempt: the entities
+    /// become unavailable, and the next connect waits for the reconnect timer.
+    #[tokio::test]
+    async fn unstable_loss_waits_and_shows_unavailable() {
+        local(async {
+            let disconnected = DeviceStatus::Disconnected;
+            let short = RetryPolicy::default()
+                .stable_after()
+                .saturating_sub(Duration::from_secs(1));
+            assert_eq!(
+                LossState {
+                    status: disconnected,
+                    shown: disconnected,
+                    want: true,
+                    connected: false,
+                    connects: 0,
+                    attempts: 4,
+                    timer: true,
+                    seen: vec![Seen::Status(disconnected, true), Seen::Changes],
+                },
+                after_loss(
+                    "unstable-loss",
+                    true,
+                    short,
+                    AppleTvActor::all_protocols_closed
+                )
+                .await
+            );
+        })
+        .await;
+    }
+
+    /// A connect at once that fails makes the entities unavailable: a failed connect starts the
+    /// reconnect timer, and a pairing error ends in `AuthError`.
+    #[tokio::test]
+    async fn failed_reconnect_after_stable_loss_shows_unavailable() {
+        local(async {
+            use DeviceStatus::{AuthError, Connecting, Disconnected};
+            let stable = RetryPolicy::default().stable_after();
+            let failed = LossState {
+                status: Disconnected,
+                shown: Disconnected,
+                want: true,
+                connected: false,
+                connects: 1,
+                attempts: 1,
+                timer: true,
+                seen: vec![
+                    Seen::Status(Connecting, true),
+                    Seen::Status(Disconnected, true),
+                    Seen::Changes,
+                ],
+            };
+            assert_eq!(
+                failed,
+                after_loss("stable-loss-fails", true, stable, |act, ctx| {
+                    act.all_protocols_closed(ctx);
+                    end_connect(act, ctx);
+                    act.attempt_failed(Instant::now(), ctx);
+                })
+                .await,
+                "connect failed"
+            );
+            let mut seen = failed.seen.clone();
+            seen.push(Seen::Status(AuthError, true));
+            assert_eq!(
+                LossState {
+                    status: AuthError,
+                    shown: AuthError,
+                    attempts: 0,
+                    timer: false,
+                    seen,
+                    ..failed
+                },
+                after_loss("stable-loss-pairing", true, stable, |act, ctx| {
+                    act.all_protocols_closed(ctx);
+                    end_connect(act, ctx);
+                    act.pairing_failed(true, ctx);
+                })
+                .await,
+                "pairing error"
+            );
         })
         .await;
     }

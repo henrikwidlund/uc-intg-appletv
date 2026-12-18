@@ -146,14 +146,14 @@ fn no_link() -> mpsc::UnboundedSender<DeviceEvent> {
 
 /// A device event without its data. A status has its `wanted` flag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Seen {
+pub(super) enum Seen {
     Status(DeviceStatus, bool),
     Changes,
 }
 
 /// The status and change events that are queued, without their data. Changes in a row count
 /// once.
-fn take_seen(events: &mut mpsc::UnboundedReceiver<DeviceEvent>) -> Vec<Seen> {
+pub(super) fn take_seen(events: &mut mpsc::UnboundedReceiver<DeviceEvent>) -> Vec<Seen> {
     let mut seen: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
         .filter_map(|msg| match msg {
             DeviceEvent::Status { status, wanted, .. } => Some(Seen::Status(status, wanted)),
@@ -515,7 +515,7 @@ impl AppleTvActor {
             Step::CommandTimedOut => self.command_timed_out(ctx),
             Step::PairingFailed => self.pairing_failed(true, ctx),
             Step::OtherDevice => self.pairing_failed(false, ctx),
-            Step::ConnectFailed => self.connect_failed(ctx),
+            Step::ConnectFailed => self.attempt_failed(Instant::now(), ctx),
             Step::Nothing => {}
         }
         self.missing_network_end.is_some()

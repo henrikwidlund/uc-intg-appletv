@@ -82,8 +82,6 @@ const MRP_JOIN_WAIT: Duration = STALL_TIMEOUT;
 /// is made again.
 const MAX_COMMAND_TIMEOUTS: usize = 3;
 const COMMAND_TIMEOUT_WINDOW: Duration = Duration::from_secs(60);
-/// A connection that stayed up this long resets the reconnect delay.
-const STABLE_CONNECTION: Duration = Duration::from_secs(60);
 /// Text for a command or Siri session while the pairing is not valid.
 const PAIRING_INVALID: &str = "Pairing is not valid, pair the Apple TV again";
 
@@ -251,13 +249,15 @@ pub struct AppleTvActor {
     /// Dropped when the actor has stopped and the send of its lost ends at the stop has ended,
     /// see [`DeviceMsg::Stop`]. Set by that message.
     stop_done: Option<oneshot::Sender<Infallible>>,
-    /// Number of reconnects scheduled since the last connect request, configuration change or
-    /// stable connection. Sets the reconnect delay.
+    /// Number of reconnects scheduled since the last connect request or connect at once (after a
+    /// configuration change, timeouts or the loss of a stable connection). Sets the reconnect
+    /// delay, see `connect::AppleTvActor::schedule_reconnect`.
     attempts: u32,
     /// Number of connects started.
     #[cfg(test)]
     connects: u64,
-    /// Time of the last successful connect.
+    /// Start of the connection: set at a connect, kept when a missing protocol connects. Gives
+    /// the uptime for the stable check and the first state wait.
     connected_at: Option<Instant>,
     /// Incremented on each connect and disconnect. Results of older connections are ignored.
     generation: u64,
@@ -564,14 +564,7 @@ impl AppleTvActor {
         self.generation += 1;
         self.companion_gen += 1;
         self.mrp_gen += 1;
-        // A connection that drops at once keeps the reconnect delay growing.
-        if self
-            .connected_at
-            .take()
-            .is_some_and(|t| t.elapsed() >= STABLE_CONNECTION)
-        {
-            self.attempts = 0;
-        }
+        self.connected_at = None;
         self.np = None;
         self.volume = None;
         self.seek = None;

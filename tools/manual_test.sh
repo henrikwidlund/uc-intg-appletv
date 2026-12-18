@@ -591,9 +591,10 @@ step "Apple TV restart and reconnect" \
 (about 1 min). Then press Enter here to show the log." \
 "Entities become unavailable. They are available again within about 30 s after the Apple TV
 has started.
-The log shows 'reconnect in' with longer waits while the Apple TV is off (2s, 4s, 6s ...),
-then 'connected'." \
-"recent_log 'reconnect in|connected|closed|not found|WARN|ERROR' 25"
+After a connection of 30 s or more, the log shows 'reconnecting at once' first. Then it shows
+'reconnect in' while the Apple TV is off, then 'connected'. The waits grow to at most 30000 ms.
+The first ones can be 50 ms: the time of a long try counts as part of the wait." \
+"recent_log 'reconnect|connected|closed|not found|WARN|ERROR' 25"
 
 # ---------------------------------------------------------------- reconfigure
 
