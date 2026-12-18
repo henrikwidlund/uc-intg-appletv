@@ -75,15 +75,26 @@ fn title_key(title: Option<&str>) -> u64 {
     std::hash::Hasher::finish(&h)
 }
 
+/// The power state after a read that gave `answer`: the state that ratv keeps (`last`), which
+/// is as new as the answer or newer, or the answer when ratv knows none.
+const fn newest_power(last: AttentionState, answer: AttentionState) -> AttentionState {
+    match last {
+        AttentionState::Unknown => answer,
+        last => last,
+    }
+}
+
 impl AppleTvActor {
     /// Ask for the power state. `attempt` counts the tries, see [`NOT_READY_RETRY`]. With
-    /// `then_poll`, the apps and accounts are fetched after it.
-    fn query_power(&self, ctx: &mut Ctx<Self>, attempt: usize, then_poll: bool) {
-        let Some(tv) = self.tv.clone() else { return };
-        if !tv.is_open(Protocol::Companion) {
+    /// `then_poll`, the apps and accounts are fetched after it. Until the answer, the read is
+    /// pending, see [`Self::power_pending`]. Without an open Companion it ends at once.
+    pub(super) fn query_power(&mut self, ctx: &mut Ctx<Self>, attempt: usize, then_poll: bool) {
+        let Some(tv) = self.tv.clone().filter(|tv| tv.is_open(Protocol::Companion)) else {
+            self.power_read_failed(ctx);
             return;
-        }
+        };
         let companion_gen = self.companion_gen;
+        self.with_wake_rule(ctx, |act| act.power_pending = Some(companion_gen));
         ctx.spawn(
             async move { tv.power_state().await }.into_span(self),
             move |result, act, ctx| {
@@ -91,7 +102,15 @@ impl AppleTvActor {
                     return;
                 }
                 match result {
-                    Ok(state) => act.set_attention(ctx, state),
+                    Ok(answer) => {
+                        // The answer and the events come on two paths, in either order. ratv
+                        // keeps the newer state, so its state wins over the answer.
+                        let last = act
+                            .tv
+                            .as_ref()
+                            .map_or(AttentionState::Unknown, AppleTv::last_power_state);
+                        act.set_attention(ctx, newest_power(last, answer));
+                    }
                     Err(e) => {
                         if let Some(&delay) = NOT_READY_RETRY.get(attempt) {
                             debug!(
@@ -107,6 +126,7 @@ impl AppleTvActor {
                             return;
                         }
                         warn!("[{}] power state failed: {e}", act.cfg.name);
+                        act.power_read_failed(ctx);
                     }
                 }
                 if then_poll {
@@ -137,6 +157,13 @@ impl AppleTvActor {
         }
     }
 
+    /// The read of the power state has ended without an answer. When no attention event of this
+    /// Companion connection came, its power state is unknown, and the held lost ends go out, see
+    /// `run::WakeEnds::of`.
+    pub(super) fn power_read_failed(&mut self, ctx: &mut Ctx<Self>) {
+        self.with_wake_rule(ctx, |act| act.power_pending = None);
+    }
+
     pub(super) fn set_attention(&mut self, ctx: &mut Ctx<Self>, state: AttentionState) {
         self.expected_power = None;
         // A state of an older connection counts as unknown.
@@ -150,7 +177,10 @@ impl AppleTvActor {
                 self.cfg.name
             );
         }
-        self.attention = Some((self.companion_gen, state));
+        self.with_wake_rule(ctx, |act| {
+            act.attention = Some((act.companion_gen, state));
+            act.power_pending = None;
+        });
         // Only a sleep seen on this connection counts. After a reconnect the old state is not
         // known.
         let woke = self.asleep_gen == Some(self.companion_gen) && state.is_on();
@@ -672,6 +702,23 @@ mod tests {
     use crate::device::actor::tests::{RunCtx, idle_actor, local};
     use crate::device::state::Power;
     use tokio::sync::watch;
+
+    /// The state that ratv keeps wins over a power read answer: an event that came before the
+    /// answer reached the actor is as new or newer. Without a kept state, the answer counts.
+    #[test]
+    fn power_read_takes_the_state_that_ratv_keeps() {
+        use AttentionState::{Asleep, Awake, Unknown};
+        for (last, answer, want) in [
+            (Asleep, Awake, Asleep),
+            (Awake, Asleep, Awake),
+            (Unknown, Asleep, Asleep),
+            (Unknown, Awake, Awake),
+            (Unknown, Unknown, Unknown),
+            (Asleep, Unknown, Asleep),
+        ] {
+            assert_eq!(want, newest_power(last, answer), "{last:?} {answer:?}");
+        }
+    }
 
     #[test]
     fn home_clear_ends_only_on_new_player_flags() {

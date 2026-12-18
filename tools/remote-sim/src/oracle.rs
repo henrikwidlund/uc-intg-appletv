@@ -205,6 +205,20 @@ impl Oracle {
         Ok(companion.power_state().await?)
     }
 
+    /// Send a key up of `key` with no key down before it, over the protocol that is open.
+    pub async fn key_up(&self, key: ratv::Key) -> Result<(), ratv::Error> {
+        self.tv.key(key, false).await
+    }
+
+    /// Send the end of a fast forward (`rewind` false) or of a rewind, with no begin before it.
+    pub async fn seek_end(&self, rewind: bool) -> Result<(), ratv::Error> {
+        if rewind {
+            self.tv.end_rewind().await
+        } else {
+            self.tv.end_fast_forward().await
+        }
+    }
+
     /// Power state from the Companion events, without a request. Unknown without Companion. Can
     /// be old: [`power`](Self::power) asks the Apple TV.
     pub fn last_power_state(&self) -> AttentionState {

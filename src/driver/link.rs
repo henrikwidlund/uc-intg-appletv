@@ -269,7 +269,7 @@ mod tests {
             .await
             .expect("media player");
         let remote = device
-            .add_entity(remote::entity(cfg), accept::<Remote>)
+            .add_entity(remote::entity(cfg, false), accept::<Remote>)
             .await
             .expect("remote");
         let voice = device

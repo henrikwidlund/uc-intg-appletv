@@ -15,6 +15,11 @@ use ucr_integration::DriverMetadata;
 /// Environment variable for the client name shown on the Apple TV.
 pub const ENV_CLIENT_NAME: &str = "UC_CLIENT_NAME";
 
+/// Environment variable that turns on press-and-hold for the remote entity: a held button comes
+/// as one hold and one release. For tests: the Remote sends a tap at the press of a physical
+/// button, before the hold.
+pub const ENV_PRESS_AND_HOLD: &str = "UC_PRESS_AND_HOLD";
+
 /// Compiled-in driver metadata in JSON format.
 const DRIVER_METADATA: &str = include_str!("../resources/driver.json");
 
@@ -29,6 +34,8 @@ pub struct Settings {
     /// Control characters were removed from `UC_CLIENT_NAME`. White space at the ends does not
     /// count.
     pub client_name_changed: bool,
+    /// The remote entity has the press-and-hold feature: `UC_PRESS_AND_HOLD` is `1` or `true`.
+    pub press_and_hold: bool,
 }
 
 impl Settings {
@@ -48,6 +55,7 @@ impl Settings {
             config_home: ucr_integration::config::config_dir(),
             client_name,
             client_name_changed,
+            press_and_hold: env_switch(env::var(ENV_PRESS_AND_HOLD).ok().as_deref()),
         }
     }
 }
@@ -73,6 +81,12 @@ fn env_client_name(value: Option<&str>) -> (Option<String>, bool) {
     let given = value.map(str::trim).filter(|v| !v.is_empty());
     let changed = name.as_deref() != given;
     (name, changed)
+}
+
+/// `true` for the values `1` and `true` of a variable that turns a feature on. Each other
+/// value, and a variable that is not set, is `false`.
+fn env_switch(value: Option<&str>) -> bool {
+    matches!(value, Some("1" | "true"))
 }
 
 /// The driver metadata from the compiled-in `driver.json`, with the version of this build and the
@@ -124,6 +138,24 @@ mod tests {
             let (got, got_changed) = env_client_name(value);
             assert_eq!(name, got.as_deref(), "{value:?}");
             assert_eq!(changed, got_changed, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn env_switch_is_on_for_1_and_true_only() {
+        for (value, on) in [
+            (None, false),
+            (Some(""), false),
+            (Some("0"), false),
+            (Some("false"), false),
+            (Some("1"), true),
+            (Some("true"), true),
+            (Some("TRUE"), false),
+            (Some("yes"), false),
+            (Some(" 1"), false),
+            (Some("on"), false),
+        ] {
+            assert_eq!(on, env_switch(value), "{value:?}");
         }
     }
 

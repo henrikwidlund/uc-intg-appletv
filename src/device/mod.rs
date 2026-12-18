@@ -12,12 +12,14 @@ pub mod state;
 #[cfg(test)]
 pub(crate) use actor::tests::{TestFn, connecting_actor, local, save_cache_now, waiting_commands};
 pub use actor::{AppleTvActor, DeviceCache};
+pub use commands::Seek;
 
 use crate::config_store::{DeviceConfig, FileStore};
-use crate::entities::remote::RemoteRun;
+use crate::entities::remote::{PressAndHold, RemoteRun};
 use crate::entities::{Change, EntityKind};
 use crate::errors::ServiceError;
 use bytes::Bytes;
+use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::{mpsc, oneshot};
@@ -35,6 +37,9 @@ pub struct DeviceContext {
     /// The artwork store of the library. It scales, caches and serves the images that have no
     /// URL. Each device uses its own scope, named by the device key.
     pub artwork: ArtworkStore,
+    /// The remote entities have the press-and-hold feature, see
+    /// [`ENV_PRESS_AND_HOLD`](crate::configuration::ENV_PRESS_AND_HOLD).
+    pub press_and_hold: bool,
 }
 
 /// The pairing does not work with the device at this address: the device rejected the
@@ -119,6 +124,26 @@ pub struct Command {
     pub run: RemoteRun,
 }
 
+impl Command {
+    /// A command of the remote entity.
+    pub(crate) const fn remote(name: &'static str, run: RemoteRun) -> Self {
+        Self {
+            kind: EntityKind::Remote,
+            name,
+            run,
+        }
+    }
+}
+
+/// Press-and-hold command of the remote entity. Answered when it started: the hold of a button
+/// runs later, and a release ends it later.
+#[derive(Debug)]
+pub struct HoldCommand {
+    /// Command name, for the log.
+    pub name: &'static str,
+    pub command: PressAndHold,
+}
+
 /// Id of a voice session, made by the driver. Unique in the driver. A Remote can use a session
 /// id again, and the abort of one session and the start of the next one can reach the actor in
 /// any order: the token tells which session an abort is for.
@@ -201,11 +226,16 @@ pub enum DeviceMsg {
     Stop {
         /// Delete the cache file when the actor stops, after its last save.
         remove_cache: bool,
+        /// Dropped when the actor has stopped and the send of its lost ends at the stop has
+        /// ended, so its receiver can wait for both. Nothing can be sent on it.
+        done: Option<oneshot::Sender<Infallible>>,
     },
     /// New configuration of the device.
     UpdateConfig(DeviceConfig),
     /// With the channel for the answer.
     Command(Command, oneshot::Sender<Result<(), ServiceError>>),
+    /// With the channel for the answer.
+    Hold(HoldCommand, oneshot::Sender<Result<(), ServiceError>>),
     /// With the channel for the answer.
     Browse(Browse, oneshot::Sender<Result<BrowseResult, ServiceError>>),
     /// With the channel for the answer.
@@ -232,6 +262,14 @@ impl Request for Command {
 
     fn into_msg(self, reply: oneshot::Sender<Self::Reply>) -> DeviceMsg {
         DeviceMsg::Command(self, reply)
+    }
+}
+
+impl Request for HoldCommand {
+    type Reply = Result<(), ServiceError>;
+
+    fn into_msg(self, reply: oneshot::Sender<Self::Reply>) -> DeviceMsg {
+        DeviceMsg::Hold(self, reply)
     }
 }
 

@@ -10,7 +10,7 @@ publish = false
 [workspace]
 
 [dependencies]
-ratv = { git = "https://github.com/henrikwidlund/ratv", rev = "8312055aad3fc1aee6b1a941c0ca618c2f070ad9", features = ["opus"] }
+ratv = { git = "https://github.com/henrikwidlund/ratv", rev = "22bfecca685efd964741bf55c94824f57378973c", features = ["opus"] }
 # The WebSocket client of the Remote. Without TLS: the driver is on ws://.
 ucr-ws-client = { git = "https://github.com/unfoldedcircle/ucr-ws-client", rev = "5d44b6be8343e6c6825ccfc6b8d31d9e1704a532", default-features = false }
 serde_json = "1.0"

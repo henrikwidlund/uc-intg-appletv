@@ -217,7 +217,7 @@ pub(crate) mod tests {
                 .await
                 .map(drop),
             EntityKind::Remote => device
-                .add_entity(remote::entity(cfg), accept::<lib::Remote>)
+                .add_entity(remote::entity(cfg, false), accept::<lib::Remote>)
                 .await
                 .map(drop),
             EntityKind::VoiceAssistant => device

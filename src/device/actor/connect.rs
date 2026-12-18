@@ -315,6 +315,7 @@ impl AppleTvActor {
         }
         self.watch_closed(ctx);
         self.set_status(DeviceStatus::Connected);
+        self.release_lost_ends(ctx);
         // A kept Companion has these from the handle before.
         if !keep_companion {
             // The power state first, then the apps and accounts, one request at a time.
@@ -453,14 +454,17 @@ impl AppleTvActor {
             dirty |= Dirty::CONNECTION;
         }
         // The own output uid stays after an MRP loss: it is the fixed AirPlay id of the Apple TV,
-        // and it keeps the Apple TV out of the output list.
-        dirty |= self.clear_protocol_state(protocol);
+        // and it keeps the Apple TV out of the output list. A lost Companion leaves the power
+        // state unknown: the held lost ends go out.
+        dirty |= self.with_wake_rule(ctx, |act| act.clear_protocol_state(protocol));
         self.emit(dirty);
         self.watch_closed(ctx);
         self.start_missing(None, ctx);
     }
 
-    /// Clear the state that comes from `protocol`, which is not connected.
+    /// Clear the state that comes from `protocol`, which is not connected. For Companion it
+    /// changes an input of the rule for held lost ends: a call while connected goes through
+    /// [`Self::with_wake_rule`].
     pub(super) fn clear_protocol_state(&mut self, protocol: Protocol) -> Dirty {
         match protocol {
             Protocol::Mrp => {

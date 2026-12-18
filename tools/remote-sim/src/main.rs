@@ -3,8 +3,8 @@
 
 //! Test program that acts as the Remote. It starts the driver, sets it up with a real Apple TV
 //! and runs the checks over the WebSocket. Some checks ask the owner on the terminal, for example
-//! to start the right video. Without a terminal they skip the question. `third_party` and
-//! `atv_restart` run only when `--only` names them.
+//! to start the right video. Without a terminal they skip the question. `third_party`,
+//! `atv_restart`, `hold`, `hold_lost` and `key_up_standby` run only when `--only` names them.
 //!
 //! The driver pairing comes from a `config.json` of the driver: the setup restores it as a
 //! backup. Values are compared with a second connection that has its own pairing, see
@@ -16,8 +16,9 @@
 //! Usage:
 //! - `remote-sim pair <address> [--credentials <path>]`: pair the second connection one time.
 //! - `remote-sim pair-driver <address> [--config <path>] [--driver <path>] [--no-build]
-//!   [--port <port>]`: pair the driver through its setup flow and save its `config.json` as
-//!   `--config`. An old file is kept as `<config>.old-<unix time>`.
+//!   [--port <port>] [--wrong-pin]`: pair the driver through its setup flow and save its
+//!   `config.json` as `--config`. An old file is kept as `<config>.old-<unix time>`. With
+//!   `--wrong-pin` it first sends the PIN 0000 and expects the setup to end with an error.
 //! - `remote-sim <address> [--config <path>] [--driver <path>] [--credentials <path>]
 //!   [--only a,b] [--skip a,b] [--no-power] [--no-build] [--port <port>] [--siri-hold]`
 //!
@@ -41,7 +42,7 @@ use std::time::{Duration, Instant};
 use ws::Client;
 
 /// All steps in the order of [`run`].
-const STEPS: [&str; 46] = [
+const STEPS: [&str; 50] = [
     "metadata",
     "setup_input",
     "setup",
@@ -86,6 +87,10 @@ const STEPS: [&str; 46] = [
     "config_file",
     "broken_config",
     "atv_restart",
+    "hold",
+    "hold_lost",
+    "unreachable",
+    "key_up_standby",
     "restore_power",
     "log",
 ];
@@ -96,7 +101,14 @@ const BASE_STEPS: [&str; 3] = ["setup", "entities", "states"];
 const END_STEPS: [&str; 2] = ["restore_power", "log"];
 
 /// Steps that run only when `--only` names them.
-const OPT_IN_STEPS: [&str; 2] = ["third_party", "atv_restart"];
+const OPT_IN_STEPS: [&str; 6] = [
+    "third_party",
+    "atv_restart",
+    "hold",
+    "hold_lost",
+    "unreachable",
+    "key_up_standby",
+];
 
 /// A step runs if `--only` is empty or names it, or if it is in [`BASE_STEPS`] or
 /// [`END_STEPS`]. A step of [`OPT_IN_STEPS`] runs only if `--only` names it. `--skip` wins.
@@ -119,7 +131,7 @@ fn runs(only: &[String], skip: &[String], stopped: bool, name: &str) -> bool {
 const USAGE: &str = "Usage:
   remote-sim pair <address> [--credentials <path>]
   remote-sim pair-driver <address> [--config <path>] [--driver <path>] [--no-build]
-             [--port <port>]
+             [--port <port>] [--wrong-pin]
   remote-sim <address> [--config <path>] [--driver <path>] [--credentials <path>]
              [--only a,b] [--skip a,b] [--no-power] [--no-build] [--port <port>] [--siri-hold]
              [--interface <address>]";
@@ -291,6 +303,8 @@ pub struct Options {
     /// dimmed Siri overlay on the Apple TV, which blocks navigation until Siri and then Back
     /// twice are pressed. It is for testing that.
     pub siri_hold: bool,
+    /// `pair-driver` sends the wrong PIN 0000 first and expects the setup to fail.
+    pub wrong_pin: bool,
     pub port: u16,
     /// The address that the driver listens on and the tool connects to.
     pub interface: IpAddr,
@@ -921,6 +935,7 @@ fn parse_from(args: impl Iterator<Item = String>) -> Result<Options, String> {
         skip: Vec::new(),
         no_power: false,
         siri_hold: false,
+        wrong_pin: false,
         port: 19190,
         interface: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
     };
@@ -950,6 +965,7 @@ fn parse_from(args: impl Iterator<Item = String>) -> Result<Options, String> {
                 }
             }
             "--siri-hold" => opt.siri_hold = true,
+            "--wrong-pin" => opt.wrong_pin = true,
             "--port" => {
                 opt.port = args
                     .next()
@@ -1381,6 +1397,12 @@ async fn middle_steps(ctx: &mut Ctx) {
     ctx.step("broken_config", checks::broken_config).await;
     // Needs a person, so only with `--only atv_restart`.
     ctx.step("atv_restart", checks::atv_restart).await;
+    // Need `UC_PRESS_AND_HOLD=1` and a person, so only with `--only hold` or `--only hold_lost`.
+    ctx.step("hold", checks::hold).await;
+    ctx.step("hold_lost", checks::hold_lost).await;
+    ctx.step("unreachable", checks::unreachable).await;
+    // Turns the Apple TV off, so only with `--only key_up_standby`.
+    ctx.step("key_up_standby", checks::key_up_standby).await;
 }
 
 #[cfg(test)]

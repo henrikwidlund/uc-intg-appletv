@@ -103,8 +103,12 @@ flowchart LR
 Stop: at Ctrl-C (SIGINT) or, on Unix, SIGTERM, the library closes each Remote connection with the
 WebSocket close code 1001, ends the mDNS announcement and waits up to 5 s for the connections. The
 driver catches the signals from its start on (`ShutdownSignal`): a signal while the driver starts
-stops it when the start is done. A second Ctrl-C or SIGTERM during the stop ends the driver at
-once.
+stops it when the start is done. After the library has released the held buttons and closed the
+connections, the device manager sends `Stop` to each device actor and waits up to 1 s for them
+(`STOP_WAIT` in `driver/manager.rs`): each actor ends what a held button left running on the
+Apple TV, see the press-and-hold section. Without this, the runtime would drop the actors
+without their stop. Then the queued caches are written. A second Ctrl-C or SIGTERM during the
+stop ends the driver at once.
 
 ## Setup pages
 
@@ -415,8 +419,9 @@ sequenceDiagram
   is needed, a value out of its range, an empty `sequence` and a `cycle` that is not a bool give
   `BAD_REQUEST`. A whole number such as `3.0` is accepted. An unknown entity gives `NOT_FOUND`.
   For the remote and the selects, an unknown command id gives `NOT_IMPLEMENTED` before the
-  handler. For the remote this includes `stop_send`. The media player gets an unknown command id
-  as a simple command.
+  handler. The media player gets an unknown command id as a simple command.
+- The handler of the remote gets `stop_send` from the library. Without `UC_PRESS_AND_HOLD` it
+  answers `NOT_IMPLEMENTED`. With it, see the press-and-hold points below.
 - The handler answers `NOT_IMPLEMENTED` for a command that the driver does not have: a media
   player command or simple command that it does not support, or an unknown button name in
   `send_cmd` or `send_cmd_sequence`. A name with the prefix `remote.`, a name of a command that
@@ -437,6 +442,113 @@ sequenceDiagram
   run.
 - A command that the library or the handler refuses is answered at once, before a connect
   starts, and does not end a run.
+- Press-and-hold is off by default. `UC_PRESS_AND_HOLD` (`1` or `true`), read once at the start,
+  turns it on: the remote entity then has the feature `stop_send`, and the library sends a held
+  button as one hold and, when the hold ends for any reason, one release. A `stop_send` while
+  nothing is held is a stop. The handler sends the three to the device actor.
+- The hold kind comes from the action of the command. Fast forward and rewind begin at the hold,
+  and the release sends the end after the begin. Volume up, volume down and the skips repeat
+  until the release. The cursor keys, Select, Back, Home and the key of `PLAY_PAUSE_KEY` go down
+  at the hold and up at the release. Each other command runs once, as a tap, and its release does
+  nothing.
+- The run of a key hold sends its calls once: the key down is the last one (`key_down` of
+  ratv). A stop does not end these calls. Then the run waits and keeps the command lock and the
+  held key. The release, a `Disconnect`, a new command for the device, a stop and a close of the
+  connection end the wait (`stop_runs`): the run sends the key up over the protocol of the key
+  down and then frees the command lock, so the next command runs after the key up. After a
+  release that came before the key down was sent, the key up follows the key down at once. A
+  failed key up ends the run as an error. When the run is dropped, ratv queues the key up.
+- The run of a repeat hold first sends its calls once. This first pass runs like a tap: a stop
+  does not end it. Then the run sends its last call again and again, with a pause before each
+  time, and keeps the command lock. The release, a `Disconnect`, a new command for the device, a
+  stop and a close of the connection end this repeat phase (`stop_runs`). A failed call ends it
+  too.
+- A stop ends the long runs that run or wait, and is answered OK also when nothing runs.
+- Each exit of a kept hold goes through one method (`end_hold`), and its doc lists them: the
+  release (also before a new hold), a `Disconnect` while connected, a close of the connection
+  (lost, a `Disconnect` while a connect runs, a reconnect for a new configuration), and the stop
+  of the actor (device removed, or the driver stops; the device manager sends `Stop` in both
+  cases). The points below describe each exit.
+- At a `Disconnect` while connected (for example at standby), the actor ends a kept hold as a
+  release does, before it waits for the command lock, while the connection is still open. The
+  library sends its release on another path, and it can come after the close. The end of a fast
+  forward or rewind waits for the lock before the wait of the `Disconnect`. A later release
+  finds nothing to end.
+- Without its end, the Apple TV goes on with a fast forward or rewind. So the end of a seek
+  hold goes out as a lost end (see below), which is never skipped and never turns the Apple TV
+  on. At the release, the end first waits behind the begin (`queue_seek_end`): it waits for the
+  connect and the command lock as a command does, and only then goes into the set of lost
+  ends, which is sent at once. So no command and no connect sends the end before the begin. As the
+  planner does for a tap of the end command, this clears the active seek when it is the same one.
+  This also covers a release that comes just before a `Disconnect`, while another run holds the
+  command lock. When the begin was not sent, the end does nothing on the device. A tap of the
+  end command is a normal command and turns the Apple TV on.
+- When the connection closes, the actor forgets the hold. The begin of a hold that was not sent by
+  then is not sent on a later connection. The end of a kept fast forward or rewind goes into the set
+  of lost ends (see below), and so does each end that still waits behind its begin. The run of a
+  held key is stopped and sends the key up. After a lost connection the key up fails, which gives
+  one warning in the log. At a reconnect for a new configuration, the run still has the old
+  connection: the key up is sent on it, and the connection closes after the run.
+- At the stop of the actor, its runs are dropped, also runs that wait, and no later connection
+  comes. With a connection, the actor sends the lost ends, with the end of a kept key hold or seek
+  hold and each seek end that waits behind its begin, once in a task of its own. It also sends the
+  ends that the run with the command lock may be sending (`sending`): the stop drops that run, for
+  example the run of a key hold that the release of the library stopped just before, and that has
+  not sent its key up yet. An extra end does nothing on the device. That task keeps the connection
+  open until it ends. Each call has the timeout of ratv, and the result is only logged. At the
+  driver stop, the stop waits for this task, for at most 1 s in all. Without a connection, the
+  lost ends are not sent at the stop and are lost when the driver stops.
+- A key whose key up may not have reached the Apple TV stays down there, also after a reconnect, and
+  key presses of other clients do not end it. Only a key up from the same pairing ends it. A fast
+  forward or rewind can also go on after the connection is gone. So the actor keeps these ends in a
+  set of lost ends (`lost_ends`): the key at a close with a key hold kept, and when the run of a key
+  hold fails after it may have sent the key down; the seek end at the release, after the begin, and
+  at a close with a seek hold kept. The next command sends each lost end (key up, end of fast
+  forward, end of rewind) before its own calls, in a fixed order. At a connect the actor also waits
+  for the command lock and sends them, for when no command comes. After an end that worked, it is
+  forgotten. An extra key up or seek end does nothing on the device. The lost ends go out under the
+  command lock before the next command. A send of lost ends stops after the first call that times
+  out, and keeps the ends after it unsent for the next command or connect. A command waits at most
+  one request timeout for its own send of lost ends. The first command after a connect can also
+  wait for the send at the connect. A timeout of a
+  lost end counts toward the reconnect after 3 timeouts, as a timeout of a command does, while the
+  connection is the same.
+- In standby, the key up of `Menu` or `Home` wakes the Apple TV, also without its key down. The key
+  ups of the other keys and the seek ends do not. So while Companion reports standby, these two ends
+  stay in the set and the other ends go out as usual (`WakeEnds`, applied in `take_lost_ends`, which
+  each send of lost ends uses). The rule takes the power state only from the current Companion
+  connection: a state of an older connection counts as unknown. Each change of its inputs goes
+  through one method (`with_wake_rule`): when the change ends the hold, the actor sends the held
+  ends under the command lock. Two changes do not: a new Companion connection at a connect, which
+  sends the lost ends itself, and a close, which has no connection to send them on. A power-on
+  command holds the lock, so the held ends go out after its calls. While the power state of the
+  current Companion connection is still being read (`power_pending`, for example right after a
+  connect), the two ends are held too, also when the send at the connect comes first. When the read
+  ends without standby, they go out. When the current Companion connection has not reported a power
+  state after the read, the ends go out: the read failed, or there is no Companion (MRP only, or
+  Companion was lost), so the state can stay unknown, and a key that stays down on an awake Apple TV
+  is worse than a wake. So the hold during the read always ends: with the answer, with an
+  attention event, with the last failed try, with the loss of Companion, or with a new Companion
+  connection. At the stop of the actor, held ends are not sent and are lost. In standby the
+  Apple TV refuses the end of a fast forward or rewind, so that end is cleared.
+- One rule (`may_go_on`) decides for all paths whether a key can still be down or a seek can
+  still run: after an error of the run of a key hold that may have sent the key down, and of a
+  lost end. The end is kept after an error after which it may not have reached the Apple TV:
+  not sent, connection closed, not connected, timeout or no answer. It is not kept after a
+  refusal: the Apple TV answered with an error, or said that it cannot run the command. Sending
+  it again would give the same answer.
+- All adds to the set, except the ones at a close, at a stop and of a seek end after its begin,
+  go through one method (`keep_lost_ends`).
+  When a reconnect came while the run that adds the ends was on the old connection, that
+  connect may have found the set without them. So the method then sends them at once. On the
+  same connection it does not, so an end that fails does not repeat without end.
+- Over MRP, ratv gives `Ok` for the release of a key hold when it is only queued. After a silent
+  loss of the connection, the key is then not kept and can stay down after the reconnect. ratv
+  sends keys over Companion when it is open, so this happens only without Companion. The key
+  up of a lost end has the same limit.
+- The key up takes the protocol that is open at that time, and the key down took the route of
+  `key_down`. When after a reconnect only the other protocol is open, it is not known if tvOS
+  ends the key.
 - Each device has one command lock (`cmd_lock`). A command takes it at once when the device is
   connected, no other command waits and no command runs. Else it waits for the connect and then
   for the lock, in the order of the commands. A long run holds the lock to its end. A new

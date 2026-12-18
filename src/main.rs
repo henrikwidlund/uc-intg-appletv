@@ -64,6 +64,12 @@ async fn run() -> io::Result<()> {
             settings.client_name
         );
     }
+    if settings.press_and_hold {
+        info!(
+            "Press-and-hold of the remote entity is on ({})",
+            configuration::ENV_PRESS_AND_HOLD
+        );
+    }
     let metadata = configuration::driver_metadata()
         .inspect_err(|e| error!("Cannot read the driver metadata: {e}"))
         .map_err(io::Error::other)?;
@@ -96,6 +102,7 @@ async fn run() -> io::Result<()> {
         client_name: settings.client_name,
         store: store.clone(),
         artwork: integration.handle().artwork(),
+        press_and_hold: settings.press_and_hold,
     });
     let manager = Manager::new(
         integration.handle(),
@@ -107,16 +114,20 @@ async fn run() -> io::Result<()> {
     .await
     .inspect_err(|e| error!("Cannot add the devices: {e}"))
     .map_err(io::Error::other)?;
-    tokio::task::spawn_local(manager.run());
+    let manager = manager.spawn();
 
     // Ctrl-C or SIGTERM stops the driver: the library closes each Remote connection with the
     // close code 1001 and waits up to 5 s for them. A second Ctrl-C or SIGTERM ends the process
-    // at once, also during the flush below.
+    // at once, also during the stop of the devices and the flush below.
     let result = integration
         .run_until(signal)
         .await
         .inspect_err(|e| error!("Server error: {e}"))
         .map_err(io::Error::other);
+    // After the release of the held buttons by the library: each actor ends what a hold left
+    // running on the Apple TV. Waits up to `manager::STOP_WAIT`. Before the flush, so that the
+    // last cache saves of the actors are written.
+    manager.stop().await;
     // The caches that are queued.
     store.flush().await;
     info!("Stopped");

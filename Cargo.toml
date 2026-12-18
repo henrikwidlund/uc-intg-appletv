@@ -19,7 +19,7 @@ sensitive-logs = ["ratv/sensitive-logs"]
 
 [dependencies]
 uc_api = { git = "https://github.com/unfoldedcircle/api-model-rs", tag = "v0.24.0" }
-ratv = { git = "https://github.com/henrikwidlund/ratv", rev = "8312055aad3fc1aee6b1a941c0ca618c2f070ad9", features = ["opus"] }
+ratv = { git = "https://github.com/henrikwidlund/ratv", rev = "22bfecca685efd964741bf55c94824f57378973c", features = ["opus"] }
 # The Integration API server, the log output and the artwork store. A commit of `main`: no
 # release has the crate yet.
 ucr-integration = { git = "https://github.com/unfoldedcircle/integration-rust-sdk", rev = "bccb6af6817ffa1a1919bad900ae477f8f506dec", default-features = false, features = ["artwork", "logging"] }

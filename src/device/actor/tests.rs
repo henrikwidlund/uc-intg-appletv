@@ -347,6 +347,7 @@ fn new_actor(name: &str, link: mpsc::UnboundedSender<DeviceEvent>) -> AppleTvAct
         client_name: "test".into(),
         store: FileStore::new(&dir),
         artwork: artwork_store(),
+        press_and_hold: false,
     });
     let cfg = crate::config_store::tests::device();
     AppleTvActor::new(ActorStart {
@@ -733,11 +734,18 @@ async fn loop_runs_nothing_after_stop() {
         // A pass after this message polls the entry.
         actor.send(Step::Nothing).await.expect("send");
         ready.send(()).expect("send");
+        let (done, stopped) = oneshot::channel();
         actor.do_send(DeviceMsg::Stop {
             remove_cache: false,
+            done: Some(done),
         });
         actor.do_send(log_msg(&order, "message"));
-        until("the actor to stop", || !actor.connected()).await;
+        // Without a handle the stop sends nothing: the channel ends with the actor.
+        tokio::time::timeout(WAIT_LIMIT, stopped)
+            .await
+            .expect("the end of the stop")
+            .expect_err("nothing is sent");
+        assert!(!actor.connected());
         assert!(order.lock().expect("lock").is_empty());
 
         // `stop` in a callback, with a second ready callback.
