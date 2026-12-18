@@ -80,6 +80,11 @@ that has none of them is not updated. Without crates, the script updates all cra
 files. Each crate must be in at least one lock file, else the script fails. The script accepts only
 a few `cargo update` options; the comment at the top of the script lists them.
 
+`THIRD-PARTY-LICENSES.md` lists the licenses of the crates in the driver. The release archives
+and the Docker image contain it, and CI fails when it is not up to date.
+`tools/third-party-licenses.sh` writes it. The comment at the top of the script says when to run
+it and how to install [cargo-about](https://github.com/EmbarkStudios/cargo-about).
+
 ## Testing with real devices
 
 Some changes need a real Apple TV and Remote. `tools/manual_test.sh` runs the manual tests step by step. Run `tools/remote-sim` for the automatic checks; it asks on the terminal when it needs you. In your PR, say which devices and software versions you tested with.

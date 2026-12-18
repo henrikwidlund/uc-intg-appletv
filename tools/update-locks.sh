@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Updates Cargo.lock and tools/remote-sim/Cargo.lock.
+# Updates Cargo.lock and tools/remote-sim/Cargo.lock. After an update of
+# Cargo.lock, it writes THIRD-PARTY-LICENSES.md with
+# tools/third-party-licenses.sh, which needs cargo-about.
 #
 # Usage: update-locks.sh [OPTIONS] [CRATE]...
 #
@@ -11,11 +13,12 @@
 # crate is in no lock file. Only the name is checked: if a lock file has
 # the crate at another version, or at more than one version without
 # `@version`, cargo fails and the script stops. If the second
-# `cargo update` fails, Cargo.lock may already be updated. The value of
+# `cargo update` fails, Cargo.lock may already be updated, and
+# THIRD-PARTY-LICENSES.md is not written. The value of
 # `-p`, `--package` and `--precise` must not start with `-`.
 #
 # Options, passed to each `cargo update` call that runs:
-#   -n, --dry-run       do not write the lock files
+#   -n, --dry-run       do not write the lock files or the license list
 #   --precise VER       update the crate to VER (needs exactly one
 #                       crate); `--precise=VER` also works
 #   --recursive         also update the dependencies of the crates
@@ -42,6 +45,7 @@ root_crates=()
 sim_crates=()
 packages=0
 precise=0
+dry=0
 while (($#)); do
     case $1 in
         -p | --package)
@@ -60,7 +64,8 @@ while (($#)); do
             continue
             ;;
         --precise=*) opts+=("$1"); precise=1; shift; continue ;;
-        -n | --dry-run | --recursive | -v | -vv | --verbose | -q | --quiet)
+        -n | --dry-run) opts+=("$1"); dry=1; shift; continue ;;
+        --recursive | -v | -vv | --verbose | -q | --quiet)
             opts+=("$1")
             shift
             continue
@@ -91,8 +96,14 @@ fi
 # Without crates, cargo update updates all crates.
 if ((packages == 0 || ${#root_crates[@]} > 0)); then
     cargo update ${opts[@]+"${opts[@]}"} ${root_crates[@]+"${root_crates[@]}"}
+    root_updated=1
 fi
 if ((packages == 0 || ${#sim_crates[@]} > 0)); then
     cargo update --manifest-path tools/remote-sim/Cargo.toml \
         ${opts[@]+"${opts[@]}"} ${sim_crates[@]+"${sim_crates[@]}"}
+fi
+
+# The license list follows Cargo.lock. A dry run writes no file.
+if ((${root_updated-0} && !dry)); then
+    tools/third-party-licenses.sh
 fi

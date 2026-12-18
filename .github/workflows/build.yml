@@ -161,7 +161,7 @@ jobs:
           jq --arg version "${VERSION#v}" --arg date "$UC_RELEASE_DATE" \
             '.version = $version | .release_date = $date' \
             resources/driver.json > $GITHUB_WORKSPACE/artifacts/driver.json
-          cp LICENSE $GITHUB_WORKSPACE/artifacts/
+          cp LICENSE THIRD-PARTY-LICENSES.md $GITHUB_WORKSPACE/artifacts/
           echo "$VERSION" > $GITHUB_WORKSPACE/artifacts/version.txt
           tar czvf "$GITHUB_WORKSPACE/$ARTIFACT_NAME.tar.gz" -C "$GITHUB_WORKSPACE/artifacts" .
 
@@ -258,7 +258,7 @@ jobs:
           BIN_EXT: ${{ matrix.bin_ext }}
         run: |
           mkdir pack
-          cp "${RELEASE_DIR}/${{ env.APP_NAME }}${BIN_EXT}" LICENSE pack/
+          cp "${RELEASE_DIR}/${{ env.APP_NAME }}${BIN_EXT}" LICENSE THIRD-PARTY-LICENSES.md pack/
           if [ "${{ matrix.os }}" = "windows" ]; then
             (cd pack && 7z a -tzip "../${NAME}.zip" .)
           else

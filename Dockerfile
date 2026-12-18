@@ -25,6 +25,7 @@ FROM scratch
 USER 65532:65532
 COPY --from=build /uc-intg-appletv /uc-intg-appletv
 COPY --from=build --chown=65532:65532 /data /data
+COPY LICENSE THIRD-PARTY-LICENSES.md /licenses/
 ENV UC_CONFIG_HOME=/data
 VOLUME /data
 # The WebSocket port. It also serves the artwork.

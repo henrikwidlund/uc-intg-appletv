@@ -33,6 +33,15 @@ jobs:
       - name: Install Rust
         run: rustup update stable && rustup default stable && rustup component add rustfmt clippy
 
+      # Before the cache, so that the cache does not keep the tool. Used by the license list check.
+      - name: Get the cargo-about version
+        run: echo "CARGO_ABOUT_VERSION=$(tools/third-party-licenses.sh --version)" >> "$GITHUB_ENV"
+
+      - name: Install cargo-about
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: cargo-about@${{ env.CARGO_ABOUT_VERSION }}
+
       - name: Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -63,6 +72,10 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --locked --no-deps --document-private-items
+
+      # The archives and the Docker image ship this list. See tools/third-party-licenses.sh.
+      - name: Third-party license list check
+        run: tools/third-party-licenses.sh --check
 
   test:
     name: Test (${{ matrix.name }})
