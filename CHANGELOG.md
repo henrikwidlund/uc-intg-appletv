@@ -28,6 +28,8 @@ their notes only on GitHub.
   setup is changed or the driver restarts. A failure in a command, a setup page or a Siri
   session gives an error on the Remote, and the driver keeps running.
 - Clearer texts on the setup pages.
+- A failed setup says what went wrong, for example a wrong PIN or an Apple TV that does not
+  answer.
 - A device in `config.json` with a value that cannot be used still loads. The value takes its
   default or is dropped, with a warning in the log. A bad identifier, key or pairing key of a
   device still moves the file to `config.json.bad-<time>`. Fields that the driver does not know

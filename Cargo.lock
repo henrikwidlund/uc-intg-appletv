@@ -2604,6 +2604,7 @@ dependencies = [
  "pin-project-lite",
  "proptest",
  "ratv",
+ "ratv-hap",
  "serde",
  "serde_json",
  "strum",

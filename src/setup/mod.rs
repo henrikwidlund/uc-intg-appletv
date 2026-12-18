@@ -19,7 +19,7 @@
 mod pages;
 
 use crate::config_store::{DeviceConfig, SiriMode, UnknownFields, device_key};
-use crate::device::{discovery, pairing_not_valid};
+use crate::device::discovery;
 use crate::driver::lost_pairing::LostPairings;
 use crate::errors::NOT_SENT;
 use log::{info, warn};
@@ -32,7 +32,7 @@ use ucr_integration::config::DeviceStore;
 use ucr_integration::i18n::{Catalog, CatalogError};
 use ucr_integration::setup::{
     Candidate, Confirmation, DeviceSetup, DeviceSetupFlow, Form, InputValues, MenuAction, Search,
-    SettingsContext, SetupError, SetupErrorKind, SetupUi,
+    SettingsContext, SetupError, SetupUi,
 };
 
 /// The texts of the driver for the library pages, in English.
@@ -389,7 +389,9 @@ fn checked(cfg: DeviceConfig) -> Result<DeviceConfig, SetupError> {
         Ok(()) => Ok(cfg),
         Err(e) => {
             warn!("[{:?}] cannot be stored: {e}", cfg.name);
-            Err(SetupErrorKind::Other.into())
+            Err(SetupError::other(
+                Catalog::library().text("setup.devices.error.not_stored"),
+            ))
         }
     }
 }
@@ -475,31 +477,58 @@ fn setup_span() -> tracing::Span {
     tracing::debug_span!("setup")
 }
 
-fn setup_error(e: &ratv::Error) -> SetupErrorKind {
+/// Texts of the setup errors, for the user.
+mod error_texts {
+    pub const WRONG_PIN: &str = "The Apple TV did not accept the PIN.";
+    pub const OTHER_DEVICE: &str =
+        "Another device answered at the address of the Apple TV. Search again.";
+    pub const PAIRING_FAILED: &str = "The pairing with the Apple TV failed. Try again later.";
+    pub const TIMEOUT: &str = "The Apple TV did not answer in time. Make sure it is on.";
+    pub const NOT_READING: &str = "The Apple TV did not read the pairing request. Try again.";
+    pub const UNREACHABLE: &str =
+        "The Apple TV could not be reached. Make sure it is on and on the same network.";
+    pub const NOT_FOUND: &str =
+        "The Apple TV was not found. Make sure it is on and on the same network.";
+    pub const SEARCH_FAILED: &str = "The search for Apple TV devices failed. Try again.";
+}
+
+/// The setup error of a failed pairing, with a text for the user.
+fn setup_error(e: &ratv::Error) -> SetupError {
+    use error_texts as t;
     match e {
-        e if pairing_not_valid(e) => SetupErrorKind::AuthorizationError,
+        e if e.is_other_device() => SetupError::authorization(t::OTHER_DEVICE),
+        e if e.is_auth() => SetupError::authorization(t::WRONG_PIN),
         ratv::Error::PairingStep { source, .. } => setup_error(source),
-        ratv::Error::Hap(_) => SetupErrorKind::AuthorizationError,
-        ratv::Error::Timeout | ratv::Error::NoAnswer(_) => SetupErrorKind::Timeout,
+        ratv::Error::Hap(_) => SetupError::authorization(t::PAIRING_FAILED),
+        ratv::Error::Timeout | ratv::Error::NoAnswer(_) => SetupError::timeout(t::TIMEOUT),
         // Not sent: like the `ServiceUnavailable` of a command, which has no setup error code.
-        e if e.is_not_reading() => SetupErrorKind::Other,
-        ratv::Error::Io(_) | ratv::Error::NoEndpoints => SetupErrorKind::ConnectionRefused,
-        _ => SetupErrorKind::Other,
+        e if e.is_not_reading() => SetupError::other(t::NOT_READING),
+        ratv::Error::Io(_) | ratv::Error::NoEndpoints => {
+            SetupError::connection_refused(t::UNREACHABLE)
+        }
+        _ => SetupError::other(Catalog::library().text("setup.error.unexpected")),
     }
 }
 
+/// Log a failed pairing and return its setup error, see [`setup_error`].
 fn pairing_failed(e: &ratv::Error) -> SetupError {
     if e.is_not_reading() {
         warn!("pairing failed: {NOT_SENT} ({e})");
     } else {
         warn!("pairing failed: {e}");
     }
-    setup_error(e).into()
+    setup_error(e)
 }
 
-fn discovery_failed(e: &ratv::Error) -> SetupError {
+/// Log a failed scan.
+fn log_discovery_failed(e: &ratv::Error) {
     warn!("discovery failed: {e}");
-    SetupErrorKind::Other.into()
+}
+
+/// Log a failed scan and return its setup error, with a text for the user.
+fn discovery_failed(e: &ratv::Error) -> SetupError {
+    log_discovery_failed(e);
+    SetupError::other(error_texts::SEARCH_FAILED)
 }
 
 /// The Apple TV part of the setup flow. See the module documentation.
@@ -554,7 +583,7 @@ impl<N: Network> AppleTvSetup<N> {
             .instrument(setup_span())
             .await
             .map_err(|e| discovery_failed(&e))?
-            .ok_or(SetupErrorKind::NotFound)?;
+            .ok_or_else(|| SetupError::not_found(error_texts::NOT_FOUND))?;
         found.name.clone_from(&cfg.name);
         let credentials = self.pair_with(ui, &found).await?;
         checked(paired_config(
@@ -577,7 +606,7 @@ impl<N: Network> AppleTvSetup<N> {
         let mut found = ui
             .wait_for(page, scan)
             .await?
-            .map_err(|e| discovery_failed(&e))
+            .inspect_err(log_discovery_failed)
             .unwrap_or_default();
         let devices = self.store.all();
         // The device itself, and devices that are not configured.

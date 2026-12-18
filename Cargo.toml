@@ -48,6 +48,8 @@ tracing = { version = "0.1", default-features = false, features = ["std"] }
 log = "0.4"
 
 [dev-dependencies]
+# Pairing errors of ratv in setup tests. Same revision as `ratv`.
+ratv-hap = { git = "https://github.com/henrikwidlund/ratv", rev = "22bfecca685efd964741bf55c94824f57378973c" }
 # Plays the Remote in tests of the driver on ucr-integration.
 ucr-integration-testing = { git = "https://github.com/unfoldedcircle/integration-rust-sdk", rev = "a27ce7a47fd7652c90cc3dc92a66b20e8fbf1fa0" }
 # `SetupScript` gives a test a handle without a running driver, for its artwork store.

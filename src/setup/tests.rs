@@ -29,20 +29,105 @@ fn pin_error_refuses_empty_and_non_digit_pins() {
 }
 
 #[test]
-fn setup_error_timeouts_and_not_read() {
-    for e in [ratv::Error::Timeout, ratv::Error::NoAnswer("x")] {
-        assert_eq!(SetupErrorKind::Timeout, setup_error(&e), "{e}");
+fn setup_errors_have_kind_and_text() {
+    use error_texts as t;
+    use ratv_hap::{DeviceError, Error as Hap};
+    use std::io::ErrorKind;
+    use ucr_integration::setup::SetupErrorKind as K;
+    /// Builds the error, and the expected kind and text.
+    type Case = (fn() -> ratv::Error, K, Text);
+    let unexpected = Catalog::library().text("setup.error.unexpected");
+    // A missing key gives the key as text.
+    assert_ne!(Some("setup.error.unexpected"), unexpected.get("en"));
+    // Each error is checked as it is and as the cause of a pairing step.
+    let cases: [Case; 14] = [
+        (|| ratv::Error::Timeout, K::Timeout, Text::en(t::TIMEOUT)),
+        (
+            || ratv::Error::NoAnswer("x"),
+            K::Timeout,
+            Text::en(t::TIMEOUT),
+        ),
+        (
+            || ratv::Error::SendTimeout("x"),
+            K::Other,
+            Text::en(t::NOT_READING),
+        ),
+        (
+            || ratv::Error::QueueFull,
+            K::Other,
+            Text::en(t::NOT_READING),
+        ),
+        (
+            || ratv::Error::Hap(Hap::BadProof),
+            K::AuthorizationError,
+            Text::en(t::WRONG_PIN),
+        ),
+        (
+            || ratv::Error::Hap(Hap::Device(DeviceError::Authentication)),
+            K::AuthorizationError,
+            Text::en(t::WRONG_PIN),
+        ),
+        (
+            || ratv::Error::Hap(Hap::UnknownAccessory),
+            K::AuthorizationError,
+            Text::en(t::OTHER_DEVICE),
+        ),
+        (
+            || ratv::Error::Hap(Hap::Device(DeviceError::MaxTries)),
+            K::AuthorizationError,
+            Text::en(t::PAIRING_FAILED),
+        ),
+        (
+            || ratv::Error::Hap(Hap::Device(DeviceError::Busy)),
+            K::AuthorizationError,
+            Text::en(t::PAIRING_FAILED),
+        ),
+        (
+            || ratv::Error::Hap(Hap::Decrypt),
+            K::AuthorizationError,
+            Text::en(t::PAIRING_FAILED),
+        ),
+        (
+            || ratv::Error::Io(ErrorKind::ConnectionReset.into()),
+            K::ConnectionRefused,
+            Text::en(t::UNREACHABLE),
+        ),
+        (
+            || ratv::Error::NoEndpoints,
+            K::ConnectionRefused,
+            Text::en(t::UNREACHABLE),
+        ),
+        (|| ratv::Error::Protocol("x"), K::Other, unexpected.clone()),
+        (|| ratv::Error::Disconnected, K::Other, unexpected),
+    ];
+    for (make, kind, text) in cases {
+        let step = ratv::Error::PairingStep {
+            step: "pair-setup M2",
+            skipped: Vec::new(),
+            source: Box::new(make()),
+        };
+        for e in [make(), step] {
+            let error = setup_error(&e);
+            assert_eq!(kind, error.kind(), "{e}");
+            assert_eq!(Some(&text), error.message(), "{e}");
+        }
     }
-    for e in [ratv::Error::SendTimeout("x"), ratv::Error::QueueFull] {
-        assert_eq!(SetupErrorKind::Other, setup_error(&e), "{e}");
-    }
-    let step = ratv::Error::PairingStep {
-        step: "pair-setup M2",
-        skipped: Vec::new(),
-        source: Box::new(ratv::Error::SendTimeout("x")),
-    };
-    assert!(step.is_not_reading(), "same cause as setup_error");
-    assert_eq!(SetupErrorKind::Other, setup_error(&step));
+}
+
+#[test]
+fn search_and_store_errors_have_kind_and_text() {
+    use ucr_integration::setup::SetupErrorKind as K;
+    let error = discovery_failed(&ratv::Error::Timeout);
+    assert_eq!(K::Other, error.kind());
+    assert_eq!(Some(&Text::en(error_texts::SEARCH_FAILED)), error.message());
+
+    let mut cfg = device();
+    cfg.key = "other".into();
+    let error = checked(cfg).expect_err("a key of another identifier");
+    assert_eq!(K::Other, error.kind());
+    let text = Catalog::library().text("setup.devices.error.not_stored");
+    assert_ne!(Some("setup.devices.error.not_stored"), text.get("en"));
+    assert_eq!(Some(&text), error.message());
 }
 
 #[test]
