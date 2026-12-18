@@ -7,7 +7,7 @@
 # archives and the Docker image contain this file. Run the script after a
 # change of Cargo.lock, Cargo.toml, about.toml, about.hbs or the version
 # below, for example in a Dependabot pull request. tools/update-locks.sh runs
-# it.
+# it. It downloads some license files from GitHub (see about.toml).
 #
 # Usage: tools/third-party-licenses.sh [--check | --version]
 #
@@ -56,6 +56,15 @@ cargo about generate --locked -o "$raw" about.hbs
 # Some license texts have CRLF line ends. Remove the CR, so that the file has
 # LF only on every system.
 sed $'s/\r$//' "$raw" >"$new"
+# A generic license text with a placeholder in place of the copyright line
+# means that an entry in about.toml no longer applies, a download failed, or
+# a new crate needs an entry.
+if grep -nE '<year>|<owner>|<copyright holders>' "$new" >&2; then
+    echo "The license list has placeholder copyright lines. Check the" \
+        "warnings of cargo about and the entries in about.toml. A download" \
+        "from GitHub may have failed." >&2
+    exit 1
+fi
 if [ "$check" = 0 ]; then
     cat "$new" >"$file"
     exit 0

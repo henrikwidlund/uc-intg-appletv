@@ -21,3 +21,159 @@ ignore-dev-dependencies = true
 ignore-build-dependencies = true
 # The driver itself is not third-party software.
 private = { ignore = true }
+# Crates whose license text cargo-about finds with a built-in rule.
+workarounds = ["chrono"]
+
+# The crates below ship a license file that cargo-about does not detect, or none at all. Without
+# these entries the list shows the generic license text without the copyright line. Each entry
+# names the file with the real text and the SHA-256 of the text it uses. When a crate update
+# changes that text, the entry no longer applies and the list check in CI fails: check the new
+# text and update the checksum. For a crate from crates.io, a `git` entry downloads the file from
+# GitHub, at the commit in the .cargo_vcs_info.json of the crate. For a git dependency, the file
+# comes from the local checkout.
+
+# The license files are at the root of the repository, not in the crate folder.
+[ucr-integration.clarify]
+license = "MIT OR Apache-2.0"
+
+[[ucr-integration.clarify.git]]
+path = "LICENSE-MIT"
+license = "MIT"
+checksum = "8d26de9b5c448df80c148fdc7d40e61d736aa646d50b99b0d6c9080d938a8598"
+
+[[ucr-integration.clarify.git]]
+path = "LICENSE-APACHE"
+license = "Apache-2.0"
+checksum = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+
+# LICENSE.txt has the MIT text, the Apache text and the copyright lines in one file. The list
+# shows the whole file.
+[libm.clarify]
+license = "MIT"
+
+[[libm.clarify.files]]
+path = "LICENSE.txt"
+checksum = "3823dda7cf046602f4b4e77ec8e227863dc4736037cc85bb33d9f19febe16bb7"
+
+# The crate has no license file. The file is the one at the root of its repository.
+[rust-fsm.clarify]
+license = "MIT"
+
+[[rust-fsm.clarify.git]]
+path = "LICENCE"
+checksum = "4bff9d3736b89aceccc44676f51e3bd42a730993d6d472df8514051f5e13e054"
+
+# The formatjs crates have no license file. The files are those of the matching JavaScript
+# packages in the same repository.
+[formatjs_icu_messageformat.clarify]
+license = "BSD-3-Clause"
+
+[[formatjs_icu_messageformat.clarify.git]]
+path = "packages/intl-messageformat/LICENSE.md"
+checksum = "cc4143615b27c66eafbe913f132a9e41ac14c1e2ec6b2df24dafeaa97f028850"
+
+[formatjs_icu_messageformat_parser.clarify]
+license = "MIT"
+
+[[formatjs_icu_messageformat_parser.clarify.git]]
+path = "packages/icu-messageformat-parser/LICENSE.md"
+checksum = "b1cc980e28e9e48f377db191578a9361494ca7117185b69dd66cabaf5b460fb7"
+
+[formatjs_icu_skeleton_parser.clarify]
+license = "MIT"
+
+[[formatjs_icu_skeleton_parser.clarify.git]]
+path = "packages/icu-skeleton-parser/LICENSE.md"
+checksum = "b1cc980e28e9e48f377db191578a9361494ca7117185b69dd66cabaf5b460fb7"
+
+# cargo-about does not detect the license files of the windows crates.
+[windows-core.clarify]
+license = "MIT OR Apache-2.0"
+
+[[windows-core.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[[windows-core.clarify.files]]
+path = "license-apache-2.0"
+license = "Apache-2.0"
+checksum = "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b"
+
+[windows-implement.clarify]
+license = "MIT OR Apache-2.0"
+
+[[windows-implement.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[[windows-implement.clarify.files]]
+path = "license-apache-2.0"
+license = "Apache-2.0"
+checksum = "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b"
+
+[windows-interface.clarify]
+license = "MIT OR Apache-2.0"
+
+[[windows-interface.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[[windows-interface.clarify.files]]
+path = "license-apache-2.0"
+license = "Apache-2.0"
+checksum = "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b"
+
+[windows-link.clarify]
+license = "MIT OR Apache-2.0"
+
+[[windows-link.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[[windows-link.clarify.files]]
+path = "license-apache-2.0"
+license = "Apache-2.0"
+checksum = "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b"
+
+[windows-result.clarify]
+license = "MIT OR Apache-2.0"
+
+[[windows-result.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[[windows-result.clarify.files]]
+path = "license-apache-2.0"
+license = "Apache-2.0"
+checksum = "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b"
+
+[windows-strings.clarify]
+license = "MIT OR Apache-2.0"
+
+[[windows-strings.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[[windows-strings.clarify.files]]
+path = "license-apache-2.0"
+license = "Apache-2.0"
+checksum = "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b"
+
+[windows-sys.clarify]
+license = "MIT OR Apache-2.0"
+
+[[windows-sys.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[[windows-sys.clarify.files]]
+path = "license-apache-2.0"
+license = "Apache-2.0"
+checksum = "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b"

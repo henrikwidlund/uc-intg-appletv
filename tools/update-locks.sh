@@ -14,7 +14,8 @@
 # the crate at another version, or at more than one version without
 # `@version`, cargo fails and the script stops. If the second
 # `cargo update` fails, Cargo.lock may already be updated, and
-# THIRD-PARTY-LICENSES.md is not written. The value of
+# THIRD-PARTY-LICENSES.md is not written. If tools/third-party-licenses.sh
+# fails, the lock files are updated and the license list is not. The value of
 # `-p`, `--package` and `--precise` must not start with `-`.
 #
 # Options, passed to each `cargo update` call that runs:
