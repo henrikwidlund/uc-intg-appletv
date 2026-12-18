@@ -2001,9 +2001,10 @@ const HOLD_KEYS: [ratv::Key; 8] = [
     ratv::Key::PlayPause,
 ];
 
-/// A key up with no key down before it must not wake the Apple TV. The driver sends such key
-/// ups at a connect for keys that can still be down after a lost connection. Only with
-/// `--only key_up_standby`: it turns the Apple TV off. No person is needed.
+/// Which ends with no begin wake the Apple TV in standby. The driver sends such ends at a
+/// connect for keys and seeks that can still be active after a lost connection, and holds the
+/// ends that wake it while it sleeps. Expected: only the key ups of Menu and Home wake it. Only
+/// with `--only key_up_standby`: it turns the Apple TV off. No person is needed.
 pub async fn key_up_standby(ctx: &mut Ctx) -> Check {
     if ctx.opt.no_power {
         return Err(Fail::skip("--no-power"));
@@ -2014,25 +2015,59 @@ pub async fn key_up_standby(ctx: &mut Ctx) -> Check {
     mp_command(ctx, "off", json!({})).await?;
     ctx.client.wait_text(&mp, "state", 15, "OFF").await?;
     wait_power(ctx, false, 10).await?;
-    // tvOS ignores input for about 5 s after the sleep command.
-    ctx.client.listen(8).await?;
-    for key in HOLD_KEYS {
+    let mut woke = Vec::new();
+    let mut seen = Vec::new();
+    // Each end goes alone: sleep, send it, watch for 6 s.
+    for end in HOLD_KEYS
+        .iter()
+        .map(|&k| Some(k))
+        .chain([None, None])
+        .enumerate()
+    {
+        let (i, key) = end;
+        if i > 0 {
+            mp_command(ctx, "off", json!({})).await?;
+            ctx.client.wait_text(&mp, "state", 15, "OFF").await?;
+        }
+        wait_power(ctx, false, 10).await?;
+        // tvOS ignores input for about 5 s after the sleep command.
+        ctx.client.listen(8).await?;
         let o = oracle(ctx)?;
-        o.key_up(key)
-            .await
-            .map_err(|e| Fail::new(format!("key up of {key:?}: {e}")))?;
-        ctx.client.listen_ms(300).await?;
-    }
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        let awake = oracle(ctx)?.power().await?.is_on();
-        ensure!(!awake, "a key up with no key down woke the Apple TV");
-        ctx.client.listen_ms(500).await?;
+        let name = match key {
+            Some(k) => format!("key up of {k:?}"),
+            None if i == HOLD_KEYS.len() => "end of fast forward".to_owned(),
+            None => "end of rewind".to_owned(),
+        };
+        let sent = match key {
+            Some(k) => o.key_up(k).await,
+            None => o.seek_end(i > HOLD_KEYS.len()).await,
+        };
+        if let Err(e) = sent {
+            seen.push(format!("{name}: not sent: {e}"));
+            continue;
+        }
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let mut awake = false;
+        while Instant::now() < deadline && !awake {
+            ctx.client.listen_ms(500).await?;
+            awake = oracle(ctx)?.power().await?.is_on();
+        }
+        seen.push(format!("{name}: {}", if awake { "woke" } else { "asleep" }));
+        if awake {
+            woke.push(name);
+        }
     }
     turn_on(ctx).await?;
+    let seen = seen.join("; ");
+    let expected = ["key up of Menu", "key up of Home"];
+    ensure!(
+        woke == expected,
+        "ends that woke the Apple TV: {}; expected: {}. All: {seen}",
+        woke.join(", "),
+        expected.join(", ")
+    );
     Ok(format!(
-        "{} key ups with no key down in standby: the Apple TV stays asleep",
-        HOLD_KEYS.len()
+        "only the key ups of Menu and Home woke the Apple TV. All: {seen}"
     ))
 }
 
