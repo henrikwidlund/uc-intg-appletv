@@ -28,6 +28,8 @@ their notes only on GitHub.
 - `UC_API_MSG_TRACING` shows the messages only with a debug log level.
 - A stop request while the driver starts stops it cleanly after the start.
 - The driver runs on the integration library of Unfolded Circle.
+- The driver for the Remote is one static program. It does not depend on the system libraries
+  of the Remote.
 - Images that the Apple TV sends without a URL are scaled and kept in the folder `artwork`, up
   to 100 MB. `UC_ARTWORK_CACHE_SIZE_MB` sets another limit. Only JPEG, PNG, WebP and GIF images
   are shown.

@@ -25,16 +25,9 @@ env:
   CARGO_TERM_COLOR: always
   APP_NAME: uc-intg-appletv
   ARTIFACT_PREFIX: uc-intg-appletv-rs
-  TARGET: aarch64-unknown-linux-gnu
-  TARGET_ID: aarch64_unknown_linux_gnu
-  TARGET_TRIPLE: aarch64-none-linux-gnu
-  SDK_URL: https://github.com/unfoldedcircle/ucr2-toolchain/releases/download/v1.0.1/ucr2-aarch64-toolchain-1.0.1-noqt.tar.gz
-  # SHA-256 of the file at SDK_URL. Update it together with SDK_URL.
-  SDK_SHA256: 9307f0006d7dbc49e2ab6a2040f4633cd48318f6a5598cdc3b54af2cf417b7ef
-  SDK_NAME: aarch64-buildroot-linux-gnu_sdk-buildroot
-  SYSROOT_NAME: aarch64-buildroot-linux-gnu
-  # Must match the linker in .cargo/config.toml.
-  LINKER: ucr2-aarch64-none-linux-gnu-gcc
+  # The Remote build is a static musl binary: it does not depend on the C library of the
+  # firmware and needs no toolchain download.
+  TARGET: aarch64-unknown-linux-musl
 
 jobs:
   # A tag needs a section in CHANGELOG.md: it is the text of the release. Checked first, so a
@@ -92,10 +85,14 @@ jobs:
     needs: changelog
     # The changelog job runs only for tags. Without it, the build runs too.
     if: ${{ !failure() && !cancelled() }}
-    runs-on: ubuntu-24.04
+    # Native arm64 build: no cross toolchain.
+    runs-on: ubuntu-26.04-arm
     # A step that hangs fails the job at this limit, not at the 6 hour default.
     timeout-minutes: 30
     env:
+      # The CPU of the Remote. Only for this job: the arm64 Linux binary of the native job must run
+      # on older arm64 CPUs too.
+      RUSTFLAGS: -C target-cpu=cortex-a55
       # The pushed tag on tag runs, else empty. The Build step sets it to the version of the
       # Remote package for build.rs.
       UC_VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
@@ -146,37 +143,12 @@ jobs:
       - name: Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: ${{ env.TARGET }}
+          # Separate from the native arm64 job, which has other flags.
+          key: remote-${{ env.TARGET }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Install the Remote toolchain
-        run: |
-          # A connect over 30 s, or a download slower than 100 kB/s for 60 s, stops, so a stalled transfer fails early.
-          curl -sSfL --proto =https --proto-redir =https --retry 3 --connect-timeout 30 --speed-limit 100000 --speed-time 60 -o "$RUNNER_TEMP/sdk.tar.gz" "$SDK_URL"
-          echo "$SDK_SHA256  $RUNNER_TEMP/sdk.tar.gz" | sha256sum --check
-          tar -xzf "$RUNNER_TEMP/sdk.tar.gz"
-          rm "$RUNNER_TEMP/sdk.tar.gz"
-          ./${{ env.SDK_NAME }}/relocate-sdk.sh
-          # Remove a symlink that breaks the cargo build. If /usr becomes a real directory, rm fails
-          # and shows that the SDK changed.
-          rm ./${{ env.SDK_NAME }}/usr
-
-      - name: Configure the linker
-        run: |
-          mkdir -p ~/.cargo/bin/
-          cat >~/.cargo/bin/${{ env.LINKER }} <<EOL
-          #!/bin/bash
-          \$GITHUB_WORKSPACE/${{ env.SDK_NAME }}/bin/${{ env.TARGET_TRIPLE }}-gcc --sysroot=\$GITHUB_WORKSPACE/${{ env.SDK_NAME }}/${{ env.SYSROOT_NAME }}/sysroot "\$@"
-          EOL
-          chmod +x ~/.cargo/bin/${{ env.LINKER }}
-          ${{ env.LINKER }} --version
 
       - name: Build
         run: |
-          export SDK=$GITHUB_WORKSPACE/${{ env.SDK_NAME }}
-          export CC_${{ env.TARGET_ID }}=$SDK/bin/${{ env.TARGET_TRIPLE }}-gcc
-          export CXX_${{ env.TARGET_ID }}=$SDK/bin/${{ env.TARGET_TRIPLE }}-g++
-          export AR_${{ env.TARGET_ID }}=$SDK/bin/${{ env.TARGET_TRIPLE }}-ar
           # build.rs uses UC_VERSION, so the binary has the same version as driver.json.
           export UC_VERSION="$VERSION"
           cargo build --locked --release --target=${{ env.TARGET }}
@@ -213,7 +185,6 @@ jobs:
       matrix:
         include:
           # Linux uses musl: the binary has no libc dependency and runs on any distribution.
-          # The gnu arm64 target is not used, because .cargo/config.toml sets the Remote linker for it.
           - os: linux
             arch: amd64
             runner: ubuntu-latest
@@ -260,12 +231,6 @@ jobs:
 
       - name: Install Rust
         run: rustup update stable && rustup default stable && rustup target add ${{ matrix.target }}
-
-      - name: Use the system linker for build scripts
-        # .cargo/config.toml sets the Remote linker for aarch64-unknown-linux-gnu. Build scripts
-        # are built for the host, which is this target on an arm64 Linux runner.
-        if: matrix.target == 'aarch64-unknown-linux-musl'
-        run: echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=cc" >> "$GITHUB_ENV"
 
       - name: Set the release date
         shell: bash
