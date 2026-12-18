@@ -161,7 +161,7 @@ For the driver, with _Change the log level_ when you run the setup again with _A
 
 The driver can also run on a computer as an external integration. The Remote finds it with mDNS.
 
-Each release has binaries for Linux, macOS and Windows, for amd64 and arm64.
+Each release has binaries for Linux and Windows, for amd64 and arm64.
 The Linux binaries are static and run on any distribution.
 Unpack the archive and start `uc-intg-appletv` (`uc-intg-appletv.exe` on Windows).
 To build and run it from the source code:
@@ -436,7 +436,7 @@ The release build for the Remote is a static binary for `aarch64-unknown-linux-m
 an arm64 Linux host with `RUSTFLAGS="-C target-cpu=cortex-a55"`, the CPU of the Remote. It needs
 no toolchain download. See `.github/workflows/build.yml`.
 A tag like `v1.2.3` creates a GitHub release with the archive
-for the Remote and binaries for Linux, macOS and Windows, for amd64 and arm64.
+for the Remote and binaries for Linux and Windows, for amd64 and arm64.
 A tag with `-`, like `v1.2.3-beta.1`, creates a pre-release.
 Push the tag with git and let the workflow create the release. Do not publish the release in
 the GitHub release page: a published release takes no new files, so the workflow cannot add them.
@@ -497,8 +497,8 @@ cargo audit
 cargo audit --file tools/remote-sim/Cargo.lock
 ```
 
-These are the checks of CI. CI also runs the tests on the computer targets of the release, except
-macOS, and `cargo check` with the minimum Rust version (`rust-version` in `Cargo.toml`).
+These are the checks of CI. CI also runs the tests on the computer targets of the release, and
+`cargo check` with the minimum Rust version (`rust-version` in `Cargo.toml`).
 CI sets `RUSTFLAGS="-D warnings"` for all steps, so a compiler warning also fails the test and
 coverage steps there.
 

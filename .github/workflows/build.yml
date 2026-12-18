@@ -1,4 +1,4 @@
-# Build the driver for the Remote and package it as a custom integration.
+# Build the driver for the Remote and for computers. A tag also makes the GitHub release.
 name: Build & Release
 
 on:
