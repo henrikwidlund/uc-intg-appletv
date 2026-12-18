@@ -2640,7 +2640,7 @@ dependencies = [
 [[package]]
 name = "ucr-integration"
 version = "0.1.0"
-source = "git+https://github.com/unfoldedcircle/integration-rust-sdk?rev=bccb6af6817ffa1a1919bad900ae477f8f506dec#bccb6af6817ffa1a1919bad900ae477f8f506dec"
+source = "git+https://github.com/unfoldedcircle/integration-rust-sdk?rev=a27ce7a47fd7652c90cc3dc92a66b20e8fbf1fa0#a27ce7a47fd7652c90cc3dc92a66b20e8fbf1fa0"
 dependencies = [
  "base64",
  "bytes",
@@ -2670,7 +2670,7 @@ dependencies = [
 [[package]]
 name = "ucr-integration-testing"
 version = "0.1.0"
-source = "git+https://github.com/unfoldedcircle/integration-rust-sdk?rev=bccb6af6817ffa1a1919bad900ae477f8f506dec#bccb6af6817ffa1a1919bad900ae477f8f506dec"
+source = "git+https://github.com/unfoldedcircle/integration-rust-sdk?rev=a27ce7a47fd7652c90cc3dc92a66b20e8fbf1fa0#a27ce7a47fd7652c90cc3dc92a66b20e8fbf1fa0"
 dependencies = [
  "futures-util",
  "serde_json",

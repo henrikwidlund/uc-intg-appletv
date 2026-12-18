@@ -22,7 +22,7 @@ uc_api = { git = "https://github.com/unfoldedcircle/api-model-rs", tag = "v0.24.
 ratv = { git = "https://github.com/henrikwidlund/ratv", rev = "22bfecca685efd964741bf55c94824f57378973c", features = ["opus"] }
 # The Integration API server, the log output and the artwork store. A commit of `main`: no
 # release has the crate yet.
-ucr-integration = { git = "https://github.com/unfoldedcircle/integration-rust-sdk", rev = "bccb6af6817ffa1a1919bad900ae477f8f506dec", default-features = false, features = ["artwork", "logging"] }
+ucr-integration = { git = "https://github.com/unfoldedcircle/integration-rust-sdk", rev = "a27ce7a47fd7652c90cc3dc92a66b20e8fbf1fa0", default-features = false, features = ["artwork", "logging"] }
 
 bytes = "1.12"
 futures = { version = "0.3", default-features = false, features = ["std"] }
@@ -49,9 +49,9 @@ log = "0.4"
 
 [dev-dependencies]
 # Plays the Remote in tests of the driver on ucr-integration.
-ucr-integration-testing = { git = "https://github.com/unfoldedcircle/integration-rust-sdk", rev = "bccb6af6817ffa1a1919bad900ae477f8f506dec" }
+ucr-integration-testing = { git = "https://github.com/unfoldedcircle/integration-rust-sdk", rev = "a27ce7a47fd7652c90cc3dc92a66b20e8fbf1fa0" }
 # `SetupScript` gives a test a handle without a running driver, for its artwork store.
-ucr-integration = { git = "https://github.com/unfoldedcircle/integration-rust-sdk", rev = "bccb6af6817ffa1a1919bad900ae477f8f506dec", default-features = false, features = ["testing"] }
+ucr-integration = { git = "https://github.com/unfoldedcircle/integration-rust-sdk", rev = "a27ce7a47fd7652c90cc3dc92a66b20e8fbf1fa0", default-features = false, features = ["testing"] }
 # Paused time in tests.
 tokio = { version = "1.54", features = ["rt", "test-util"] }
 # Counts the allocations of the calling thread in the `alloc_` tests. It sets the global allocator
