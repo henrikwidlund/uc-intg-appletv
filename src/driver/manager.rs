@@ -10,10 +10,13 @@
 //! ([`ConfigChanged`]) and waits for the write, so the store has them before the manager reads
 //! the next change.
 //!
-//! Each device has one actor and one [`DeviceLink`], from when it is added until it is removed.
-//! A changed device keeps its actor: the actor gets the new configuration. The link marks the
-//! device in the [`LostPairings`] of the setup flow while the device rejects the credentials;
-//! the manager removes the mark of a removed device.
+//! A device has at most one running actor and one [`DeviceLink`] at a time, from when it is added
+//! until it is removed. After a panic of the link, the old actor can still be stopping, see
+//! [`crate::panics`]. A changed device keeps its actor, if it has one: the actor gets the new
+//! configuration. The link marks the device in the [`LostPairings`] of the setup flow while the
+//! device rejects the credentials; the manager removes the mark of a removed device.
+//!
+//! For a panic of the actor, the link or the manager, see [`crate::panics`].
 //!
 //! A setup write that has the stored values from before keeps the found values in memory, for
 //! example after a failed write: the manager stores them again. A setup keeps the values that
@@ -35,18 +38,22 @@
 
 use crate::config_store::DeviceConfig;
 use crate::device::{
-    ActorStart, AppleTvActor, ConfigChanged, DeviceAddr, DeviceCache, DeviceContext, DeviceEvent,
-    DeviceMsg,
+    ActorStart, AppleTvActor, ConfigChanged, DeviceAddr, DeviceCache, DeviceContext, DeviceMsg,
+    DeviceStatus,
 };
 use crate::driver::handlers::{MediaPlayerHandler, RemoteHandler, SelectHandler};
-use crate::driver::link::{DeviceLink, Entities};
-use crate::driver::lost_pairing::{LostPairings, PairingMark};
+use crate::driver::link::{DeviceLink, Entities, connection};
+use crate::driver::lost_pairing::LostPairings;
 use crate::driver::voice::SiriVoice;
 use crate::entities::{
     EntityKind, SelectKind, SensorKind, media_player, remote, select, sensor, voice,
 };
+use crate::panics::{
+    PanicReport, Panicked, Part, RESTART_WINDOW, RESTARTS, Restarts, abort_on_panic,
+};
+use futures::future::LocalBoxFuture;
 use futures::{FutureExt, Stream, StreamExt};
-use log::{info, warn};
+use log::{error, info, warn};
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::IpAddr;
@@ -57,7 +64,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::{AbortHandle, JoinHandle};
 use ucr_integration::config::{DeviceChange, DeviceChanges, DeviceStore};
 use ucr_integration::entity::NoCommands;
-use ucr_integration::{DeviceHandle, Error, IntegrationHandle, Wanted};
+use ucr_integration::{DeviceConnection, DeviceHandle, Error, IntegrationHandle, Wanted};
 
 /// The longest wait at the driver stop for the device actors to stop, see
 /// [`ManagerTask::stop`]. Long enough for the lost ends that the actors send at their stop on a
@@ -65,12 +72,17 @@ use ucr_integration::{DeviceHandle, Error, IntegrationHandle, Wanted};
 /// the wait of the library for the Remote connections.
 pub const STOP_WAIT: Duration = Duration::from_secs(1);
 
-/// Starts a device actor and returns its address.
-pub type StartActor = Box<dyn Fn(ActorStart) -> DeviceAddr>;
+/// Makes a device actor that reads its messages from the receiver. Returns the future of its
+/// loop, which the manager runs with [`PanicReport::spawn_local`].
+pub type MakeActor =
+    Box<dyn Fn(ActorStart, mpsc::UnboundedReceiver<DeviceMsg>) -> LocalBoxFuture<'static, ()>>;
 
-/// Starts an [`AppleTvActor`].
-pub fn start_apple_tv(start: ActorStart) -> DeviceAddr {
-    AppleTvActor::new(start).start()
+/// Makes an [`AppleTvActor`].
+pub fn make_apple_tv(
+    start: ActorStart,
+    rx: mpsc::UnboundedReceiver<DeviceMsg>,
+) -> LocalBoxFuture<'static, ()> {
+    Box::pin(AppleTvActor::new(start).into_task(rx))
 }
 
 /// The values of a device that its actor finds on the network.
@@ -184,20 +196,29 @@ async fn store_learned(
     }
 }
 
-/// One configured Apple TV.
-struct Device {
-    /// The key that the actor got: a [`ConfigChanged`] from the actor of a removed device with
-    /// the same key has another key instance.
+/// The actor and the link of a device, made by [`Manager::run_device`].
+struct Run {
+    /// The key instance that the actor and the link got: a [`ConfigChanged`] or a [`Panicked`]
+    /// from the actor or link of a removed or restarted device with the same key has another
+    /// key instance.
     key: Arc<str>,
-    cfg: DeviceConfig,
     /// Number of [`DeviceMsg::UpdateConfig`] messages sent to the actor.
     cfg_version: u64,
-    /// The address of the actor.
+    link: AbortHandle,
+}
+
+/// One configured Apple TV.
+struct Device {
+    cfg: DeviceConfig,
+    /// The address of the actor. The handlers of the entities have clones of it.
     actor: DeviceAddr,
     handle: DeviceHandle,
     entities: Entities,
-    /// The link of the actor.
-    link: AbortHandle,
+    /// `None` after the device was given up, see [`crate::panics`]. Also `None` during a
+    /// restart.
+    run: Option<Run>,
+    /// The restarts after a panic, see [`Manager::panicked`].
+    restarts: Restarts,
 }
 
 impl Device {
@@ -209,13 +230,27 @@ impl Device {
     /// Use `cfg` and send it to the actor.
     fn update_config(&mut self, cfg: DeviceConfig) {
         self.cfg = cfg;
-        self.cfg_version += 1;
+        if let Some(run) = &mut self.run {
+            run.cfg_version += 1;
+        }
         self.send(DeviceMsg::UpdateConfig(self.cfg.clone()));
+    }
+
+    /// Stop the link and the actor of [`Self::run`], which then is `None`. The cache file
+    /// stays.
+    fn end_run(&mut self) {
+        if let Some(run) = self.run.take() {
+            run.link.abort();
+        }
+        self.send(DeviceMsg::Stop {
+            remove_cache: false,
+            done: None,
+        });
     }
 
     /// Stop the link and the actor, which deletes its cache file.
     fn stop(&self) {
-        self.link.abort();
+        self.abort_link();
         self.send(DeviceMsg::Stop {
             remove_cache: true,
             done: None,
@@ -227,12 +262,18 @@ impl Device {
     /// [`DeviceMsg::Stop`].
     fn stop_kept(&self) -> oneshot::Receiver<Infallible> {
         let (done, stopped) = oneshot::channel();
-        self.link.abort();
+        self.abort_link();
         self.send(DeviceMsg::Stop {
             remove_cache: false,
             done: Some(done),
         });
         stopped
+    }
+
+    fn abort_link(&self) {
+        if let Some(run) = &self.run {
+            run.link.abort();
+        }
     }
 }
 
@@ -267,7 +308,8 @@ impl ManagerTask {
 /// [`STOP_WAIT`] in all.
 async fn wait_stopped(task: JoinHandle<Stopping>) {
     let ended = async {
-        // An error: the manager panicked, and it stopped no actor.
+        // An error: the task of the manager was canceled, and it stopped no actor. A panic of
+        // the manager ends the driver.
         if let Ok(stopping) = task.await {
             all_stopped(stopping).await;
         }
@@ -319,6 +361,17 @@ impl ManagerHost {
         }
         answer.await.unwrap_or_default()
     }
+
+    /// The address of the actor of the device with `key`, as its handlers have it.
+    pub(crate) async fn actor(&self, key: &str) -> Option<DeviceAddr> {
+        let (reply, answer) = oneshot::channel();
+        let key = key.to_owned();
+        let read: Inspect = Box::new(move |manager| {
+            let _ = reply.send(manager.devices.get(key.as_str()).map(|d| d.actor.clone()));
+        });
+        self.requests.send(read).ok()?;
+        answer.await.ok().flatten()
+    }
 }
 
 /// The configured devices, see the module docs.
@@ -327,19 +380,22 @@ pub struct Manager {
     ctx: Arc<DeviceContext>,
     devices: HashMap<Arc<str>, Device>,
     changes: DeviceChanges<DeviceConfig>,
-    start_actor: StartActor,
+    make_actor: MakeActor,
     configs: mpsc::UnboundedSender<ConfigChanged>,
     configs_rx: mpsc::UnboundedReceiver<ConfigChanged>,
+    /// The panics of the actors and links.
+    panics: mpsc::UnboundedSender<Panicked>,
+    panics_rx: mpsc::UnboundedReceiver<Panicked>,
     store: DeviceStore<DeviceConfig>,
     /// The devices that rejected the credentials, shared with the setup flow.
     lost: LostPairings,
 }
 
-// The manager runs as a local task: `StartActor` is not `Send`.
+// The manager runs as a local task: `MakeActor` is not `Send`.
 #[allow(clippy::future_not_send)]
 impl Manager {
-    /// A manager with the devices of `store`, each with its saved cache. `start_actor` starts
-    /// each device actor, see [`start_apple_tv`]. The links mark the devices that rejected the
+    /// A manager with the devices of `store`, each with its saved cache. `make_actor` makes
+    /// each device actor, see [`make_apple_tv`]. The links mark the devices that rejected the
     /// credentials in `lost`.
     ///
     /// # Errors
@@ -349,10 +405,11 @@ impl Manager {
         integration: IntegrationHandle,
         ctx: Arc<DeviceContext>,
         store: DeviceStore<DeviceConfig>,
-        start_actor: StartActor,
+        make_actor: MakeActor,
         lost: LostPairings,
     ) -> Result<Self, Error> {
         let (configs, configs_rx) = mpsc::unbounded_channel();
+        let (panics, panics_rx) = mpsc::unbounded_channel();
         // The first changes are the stored devices. Later changes, also those while the
         // devices are added below, come as changes of this list.
         let mut changes = store.changes();
@@ -366,9 +423,11 @@ impl Manager {
             ctx,
             devices: HashMap::with_capacity(devices.len()),
             changes,
-            start_actor,
+            make_actor,
             configs,
             configs_rx,
+            panics,
+            panics_rx,
             store,
             lost,
         };
@@ -385,8 +444,8 @@ impl Manager {
     }
 
     /// Run the manager as a local task: follow the stored devices and handle the configurations
-    /// of the actors, until [`ManagerTask::stop`] or until a library call fails after the stop of
-    /// the driver.
+    /// and panics of the actors, until [`ManagerTask::stop`] or until a library call fails after
+    /// the stop of the driver. A panic of the manager ends the driver: all devices need it.
     pub fn spawn(self) -> ManagerTask {
         self.spawn_reading(futures::stream::pending())
     }
@@ -408,7 +467,8 @@ impl Manager {
                 std::future::pending::<()>().await;
             }
         };
-        let task = tokio::task::spawn_local(self.serve(reads, ended));
+        let serve = self.serve(reads, ended);
+        let task = tokio::task::spawn_local(abort_on_panic("device manager", serve));
         ManagerTask { task, shutdown }
     }
 
@@ -426,6 +486,7 @@ impl Manager {
                 // configurations that the actors found come before a later change.
                 biased;
                 () = &mut shutdown => break,
+                Some(panicked) = self.panics_rx.recv() => self.panicked(panicked).await,
                 Some(changed) = self.configs_rx.recv() => self.config_changed(changed).await,
                 Some(change) = self.changes.next() => self.store_changed(change).await,
                 read = reads.next() => match read {
@@ -486,65 +547,80 @@ impl Manager {
         // No message when only kept values differ from the stored device, for example a found
         // address of a device with a manual address after the manager stored a found name: the
         // actor has them.
+        let restart = cfg != device.cfg && device.run.is_none();
         if cfg != device.cfg {
             info!("[{}] configuration changed", cfg.name);
-            device.update_config(cfg);
+            if restart {
+                // The device has no actor: a new one starts with the new configuration and
+                // with new restarts.
+                device.cfg = cfg;
+                device.restarts = Restarts::default();
+            } else {
+                device.update_config(cfg);
+            }
         }
+        let mut result = if restart {
+            info!("[{}] starting the device again", device.cfg.name);
+            self.restart(&key).await
+        } else {
+            Ok(())
+        };
         if store {
             self.store_learned(&key, &stored).await;
         }
         if renamed && let Some(device) = self.devices.get(key.as_str()) {
-            redefine(&device.entities, &device.cfg, self.ctx.press_and_hold).await?;
+            let renamed = redefine(&device.entities, &device.cfg, self.ctx.press_and_hold).await;
+            // The first error.
+            result = result.and(renamed);
         }
-        Ok(())
+        result
     }
 
     /// Add a device with a new actor that starts with `cache`.
     ///
     /// # Errors
     ///
-    /// An error of the library. Then the device is not added and its actor is stopped.
+    /// An error of the library. Then the device is not added, and no actor runs.
     async fn add(&mut self, cfg: DeviceConfig, cache: DeviceCache) -> Result<(), Error> {
         let handle = self.integration.add_device(cfg.key.as_str()).await?;
         // Right after the device was added, before its entities: a Remote can start to use the
         // device as soon as it has an entity.
         let wanted = handle.wanted();
-        let key: Arc<str> = cfg.key.as_str().into();
-        let (addr, events) = self.start(key.clone(), cfg.clone(), cache);
-        let entities = match add_entities(&handle, &cfg, &addr, self.ctx.press_and_hold).await {
+        // Commands wait in the queue until the actor runs.
+        let (tx, rx) = mpsc::unbounded_channel();
+        let actor = DeviceAddr::new(tx);
+        let entities = match add_entities(&handle, &cfg, &actor, self.ctx.press_and_hold).await {
             Ok(entities) => entities,
             Err(e) => {
-                addr.do_send(DeviceMsg::Stop {
-                    remove_cache: false,
-                    done: None,
-                });
                 let _ = handle.remove().await;
                 return Err(e);
             }
         };
-        let mark = self.lost.mark(key.clone());
-        let link = spawn_link(&handle, wanted, &entities, addr.clone(), events, mark);
-        let device = Device {
-            key: key.clone(),
+        let mut device = Device {
             cfg,
-            cfg_version: 0,
-            actor: addr,
+            actor,
             handle,
             entities,
-            link,
+            run: None,
+            restarts: Restarts::default(),
         };
-        self.devices.insert(key, device);
+        device.run = Some(self.run_device(&device, wanted, rx, cache));
+        self.devices.insert(device.cfg.key.as_str().into(), device);
         Ok(())
     }
 
     /// Remove a device: stop its actor, which deletes its cache file, remove its mark in
     /// [`LostPairings`], remove it from the library, and remove its images from the artwork
-    /// store. A key that is not configured changes nothing.
+    /// store. The manager deletes the cache file of a device without an actor. A key that is
+    /// not configured changes nothing.
     async fn remove(&mut self, key: &str) -> Result<(), Error> {
-        let Some(device) = self.devices.remove(key) else {
+        let Some((key_instance, device)) = self.devices.remove_entry(key) else {
             return Ok(());
         };
         device.stop();
+        if device.run.is_none() {
+            self.ctx.store.remove_cache(key_instance);
+        }
         // The stopped link does not run again, so it cannot set the mark after this.
         self.lost.remove(key);
         let removed = device.handle.remove().await;
@@ -555,24 +631,119 @@ impl Manager {
         removed
     }
 
-    /// Start an actor that starts with `cache`. Returns its address and the receiver of its
-    /// events, for [`spawn_link`].
-    fn start(
+    /// Start an actor and a link for `device`, with a new key instance. The actor reads `rx`,
+    /// the receiver of [`Device::actor`], and starts with `cache`. Take `wanted` as
+    /// [`DeviceLink::new`] says. A panic of the actor or the link goes to [`Self::panicked`].
+    fn run_device(
         &self,
-        key: Arc<str>,
-        cfg: DeviceConfig,
+        device: &Device,
+        wanted: Wanted,
+        rx: mpsc::UnboundedReceiver<DeviceMsg>,
         cache: DeviceCache,
-    ) -> (DeviceAddr, mpsc::UnboundedReceiver<DeviceEvent>) {
+    ) -> Run {
+        let key: Arc<str> = device.cfg.key.as_str().into();
         let (events, events_rx) = mpsc::unbounded_channel();
-        let addr = (self.start_actor)(ActorStart {
-            key,
-            cfg,
+        let start = ActorStart {
+            key: key.clone(),
+            cfg: device.cfg.clone(),
             cache,
             ctx: self.ctx.clone(),
             events,
             configs: self.configs.clone(),
-        });
-        (addr, events_rx)
+        };
+        let actor = (self.make_actor)(start, rx);
+        self.panic_report(&key).spawn_local(Part::Actor, actor);
+        let link = DeviceLink::new(
+            device.handle.clone(),
+            wanted,
+            device.entities.clone(),
+            device.actor.clone(),
+            events_rx,
+            self.lost.mark(key.clone()),
+        );
+        let link = self.panic_report(&key).spawn_local(Part::Link, link.run());
+        Run {
+            key,
+            cfg_version: 0,
+            link,
+        }
+    }
+
+    /// The report of the panics of the actor or link that gets the key instance `key`.
+    fn panic_report(&self, key: &Arc<str>) -> PanicReport {
+        PanicReport::new(key.clone(), self.panics.clone())
+    }
+
+    /// The actor or the link of a device panicked: stop what is left of both, and restart the
+    /// device with a new actor and link. At most [`RESTARTS`] restarts in [`RESTART_WINDOW`];
+    /// after a panic past that limit, the device stays unreachable until a setup changes it,
+    /// see [`Self::updated`], or the driver restarts.
+    async fn panicked(&mut self, panicked: Panicked) -> Result<(), Error> {
+        let Panicked { key, part } = panicked;
+        // From the actor or link of a removed device, or of one that was restarted. A device
+        // without an actor has stopped both already: the other one can panic at its stop.
+        let Some(device) = self
+            .devices
+            .get_mut(&*key)
+            .filter(|d| d.run.as_ref().is_some_and(|r| Arc::ptr_eq(&r.key, &key)))
+        else {
+            return Ok(());
+        };
+        // On the sender of the old actor, before the restart points the address to the new one.
+        device.end_run();
+        // The new link sets the mark again from the status of the new actor. A device that is
+        // not restarted has no link that clears it.
+        self.lost.remove(&key);
+        let minutes = RESTART_WINDOW.as_secs() / 60;
+        let Some(count) = device.restarts.add(tokio::time::Instant::now()) else {
+            error!(
+                "[{}] the {part} panicked after {RESTARTS} restarts in {minutes} min: the device \
+                 stays unreachable until a setup changes it or the driver restarts",
+                device.cfg.name
+            );
+            // The cache can be what makes the actor panic at its start.
+            self.ctx.store.remove_cache(key.clone());
+            return device
+                .handle
+                .set_connection(DeviceConnection::Unreachable)
+                .await;
+        };
+        error!(
+            "[{}] the {part} panicked: restarting the device, restart {count} of {RESTARTS} in \
+             {minutes} min",
+            device.cfg.name
+        );
+        self.restart(&key).await
+    }
+
+    /// Start a new actor and link for the device with `key`, with the configuration in memory
+    /// and the cache file, see [`Self::run_device`]. The entities stay, and the address of their
+    /// handlers sends to the new actor. Stop the old actor and link first.
+    async fn restart(&mut self, key: &str) -> Result<(), Error> {
+        let Some(device) = self.devices.get(key) else {
+            return Ok(());
+        };
+        debug_assert!(device.run.is_none(), "the old actor and link are stopped");
+        // From here on, messages wait in the queue of the new actor.
+        let (tx, rx) = mpsc::unbounded_channel();
+        device.actor.repoint(tx);
+        let cache = self.ctx.store.load_cache(key).await.unwrap_or_default();
+        let wanted = device.handle.wanted();
+        let shown = connection(DeviceStatus::Disconnected, wanted.get());
+        let run = self.run_device(device, wanted, rx, cache);
+        let Some(device) = self.devices.get_mut(key) else {
+            return Ok(());
+        };
+        device.run = Some(run);
+        // The new actor sends no status at its start, so the library still shows the connection
+        // of the old link. The old connection is closed or closing: after a panic of the link,
+        // the send of its lost ends at the stop can keep it open while the new actor connects.
+        // The new link runs only after this call starts, and shows `Connected` only after a
+        // connect and `CONNECTED_HOLD`; a failed connect shows the same `Unreachable`.
+        match shown {
+            Some(shown) => device.handle.set_connection(shown).await,
+            None => Ok(()),
+        }
     }
 
     /// Take the values that the device found on the network, and store them.
@@ -580,11 +751,11 @@ impl Manager {
         let ConfigChanged { key, cfg, version } = changed;
         // From the actor of a removed device, or from an actor that did not handle the last
         // `UpdateConfig` yet: it has old values.
-        let Some(device) = self
-            .devices
-            .get_mut(&*key)
-            .filter(|d| Arc::ptr_eq(&d.key, &key) && d.cfg_version == version)
-        else {
+        let Some(device) = self.devices.get_mut(&*key).filter(|d| {
+            d.run
+                .as_ref()
+                .is_some_and(|r| Arc::ptr_eq(&r.key, &key) && r.cfg_version == version)
+        }) else {
             return Ok(());
         };
         if same_learned(&device.cfg, &cfg) {
@@ -627,19 +798,6 @@ impl Manager {
         let values = Learned::of(&device.cfg);
         store_learned(&self.store, key, &device.cfg.pairing_id, before, values).await;
     }
-}
-
-/// Run the link of the actor at `addr` on a local task.
-fn spawn_link(
-    handle: &DeviceHandle,
-    wanted: Wanted,
-    entities: &Entities,
-    addr: DeviceAddr,
-    events: mpsc::UnboundedReceiver<DeviceEvent>,
-    mark: PairingMark,
-) -> AbortHandle {
-    let link = DeviceLink::new(handle.clone(), wanted, entities.clone(), addr, events, mark);
-    tokio::task::spawn_local(link.run()).abort_handle()
 }
 
 /// Add the entities of the device of `cfg`, one of each [`EntityKind`], with handlers that
@@ -733,14 +891,14 @@ pub(crate) mod tests {
     use super::*;
     use crate::config_store::tests::{device, test_dir};
     use crate::config_store::{FileStore, SiriMode, device_key, open_devices};
-    use crate::device::{DeviceStatus, SiriEvent, local, save_cache_now};
+    use crate::device::{DEVICE_STOPPED, DeviceEvent, SiriEvent, local, panic_msg, save_cache_now};
     use crate::entities::media_player::PlayerChange;
     use crate::entities::voice::VOICE_SAMPLE_RATE;
     use crate::entities::{Change, entity_name};
     use crate::setup::{Network, Ratv, apple_tv_flow};
     use crate::test_support::{PNG, TestDriver, WAIT_LIMIT, until, until_async, until_with};
     use serde_json::{Value, json};
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::path::PathBuf;
     use std::rc::Rc;
     use ucr_integration::artwork::ArtworkSource;
@@ -754,6 +912,10 @@ pub(crate) mod tests {
         rx: mpsc::UnboundedReceiver<DeviceMsg>,
         events: mpsc::UnboundedSender<DeviceEvent>,
         pub(crate) configs: mpsc::UnboundedSender<ConfigChanged>,
+        /// Makes the task of the fake actor panic, see [`fake_panic`].
+        trigger: Option<oneshot::Sender<()>>,
+        /// Ends when the task of the fake actor has ended.
+        ended: Option<oneshot::Receiver<Infallible>>,
     }
 
     impl Started {
@@ -788,34 +950,55 @@ pub(crate) mod tests {
 
     pub(crate) type Actors = Rc<RefCell<Vec<Started>>>;
 
-    /// Starts fake actors and keeps them in the returned list.
-    pub(crate) fn fake_actors() -> (Actors, StartActor) {
+    /// Makes fake actors and keeps them in the returned list.
+    pub(crate) fn fake_actors() -> (Actors, MakeActor) {
         let actors = Actors::default();
         let list = actors.clone();
-        let start: StartActor = Box::new(move |start: ActorStart| {
-            let (tx, rx) = mpsc::unbounded_channel();
+        let make: MakeActor = Box::new(move |start: ActorStart, rx| {
+            let (trigger, triggered) = oneshot::channel::<()>();
+            let (done, ended) = oneshot::channel::<Infallible>();
             list.borrow_mut().push(Started {
                 key: start.key,
                 cache: serde_json::to_value(&start.cache).expect("json"),
                 rx,
                 events: start.events,
                 configs: start.configs,
+                trigger: Some(trigger),
+                ended: Some(ended),
             });
-            DeviceAddr::new(tx)
+            // Ends without a panic when the test drops `trigger`.
+            let run = async move {
+                let _done = done;
+                assert!(triggered.await.is_err(), "test panic of the actor");
+            };
+            Box::pin(run)
         });
-        (actors, start)
+        (actors, make)
     }
 
-    /// Starts real device actors and keeps their addresses in the returned list.
-    fn real_actors() -> (Rc<RefCell<Vec<DeviceAddr>>>, StartActor) {
-        let started = Rc::new(RefCell::new(Vec::new()));
-        let list = started.clone();
-        let start: StartActor = Box::new(move |start: ActorStart| {
-            let addr = start_apple_tv(start);
-            list.borrow_mut().push(addr.clone());
-            addr
+    /// Makes the task of the fake actor `index` of `actors` panic. The returned future ends after
+    /// the task has ended and the panic was reported.
+    fn fake_panic(actors: &Actors, index: usize) -> impl Future<Output = ()> + use<> {
+        let mut actors = actors.borrow_mut();
+        let fake = &mut actors[index];
+        let trigger = fake.trigger.take().expect("the actor did not panic before");
+        let ended = fake.ended.take().expect("the actor did not panic before");
+        async move {
+            let _ = trigger.send(());
+            // The report is sent in the same poll of the task as the end.
+            let _ = ended.await;
+        }
+    }
+
+    /// Makes real device actors and counts them.
+    fn real_actors() -> (Rc<Cell<usize>>, MakeActor) {
+        let count = Rc::new(Cell::new(0));
+        let counter = count.clone();
+        let actors: MakeActor = Box::new(move |start: ActorStart, rx| {
+            counter.set(counter.get() + 1);
+            make_apple_tv(start, rx)
         });
-        (started, start)
+        (count, actors)
     }
 
     /// A second device.
@@ -873,13 +1056,13 @@ pub(crate) mod tests {
             name: &str,
             devices: &[&DeviceConfig],
             files: &[(&str, &str)],
-            start: StartActor,
+            make: MakeActor,
         ) -> Self {
             let network = Ratv {
                 client_name: "test".into(),
             };
             let name = format!("manager-{name}");
-            Self::start_with(&name, devices, files, start, network).await
+            Self::start_with(&name, devices, files, make, network).await
         }
 
         /// Writes `devices` to `config.json` in a new directory for `name`, then starts a
@@ -890,7 +1073,7 @@ pub(crate) mod tests {
             name: &str,
             devices: &[&DeviceConfig],
             files: &[(&str, &str)],
-            start: StartActor,
+            make: MakeActor,
             network: impl Network,
         ) -> Self {
             // Boxed: the future is large.
@@ -898,7 +1081,7 @@ pub(crate) mod tests {
                 name,
                 devices,
                 files,
-                start,
+                make,
                 network,
                 false,
                 async |_| {},
@@ -914,7 +1097,7 @@ pub(crate) mod tests {
             name: &str,
             devices: &[&DeviceConfig],
             files: &[(&str, &str)],
-            start: StartActor,
+            make: MakeActor,
             network: impl Network,
             press_and_hold: bool,
             hook: impl AsyncFnOnce(&DeviceStore<DeviceConfig>),
@@ -941,7 +1124,7 @@ pub(crate) mod tests {
                 driver.handle().clone(),
                 ctx,
                 store.clone(),
-                start,
+                make,
                 pairings.clone(),
             )
             .await
@@ -1240,10 +1423,10 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn removed_device_has_no_cache_after_a_late_save() {
         local(async {
-            let (started, start) = real_actors();
+            let (_, start) = real_actors();
             let cfg = device();
             let running = Running::start("remove", &[&cfg], &[], start).await;
-            let actor = started.borrow()[0].clone();
+            let actor = running.host.actor(&cfg.key).await.expect("the device");
             actor.do_send(save_cache_now());
             running.devices.remove(&cfg.key).await.expect("removed");
             let cache = running.dir.join(format!("cache_{}.json", cfg.key));
@@ -1395,6 +1578,354 @@ pub(crate) mod tests {
             assert_eq!(Some(cfg.clone()), running.device(&cfg.key).await);
             running.files.flush().await;
             assert_eq!(vec![cfg], running.devices.all());
+            running.stop([]).await;
+        })
+        .await;
+    }
+
+    /// A command of the Remote for the media player of `cfg`, answered by the fake actor whose
+    /// messages `rx` receives. Returns the code of the answer.
+    async fn command_reaches(
+        remote: &mut RemoteSimulator,
+        cfg: &DeviceConfig,
+        rx: &mut mpsc::UnboundedReceiver<DeviceMsg>,
+    ) -> Value {
+        let player = EntityKind::MediaPlayer.entity_id(&cfg.key);
+        let data = json!({ "entity_id": player, "cmd_id": "play_pause" });
+        let (answer, ()) = tokio::join!(remote.request("entity_command", Some(data)), async {
+            let msg = tokio::time::timeout(WAIT_LIMIT, rx.recv());
+            let Ok(Some(DeviceMsg::Command(_, reply))) = msg.await else {
+                panic!("the command reaches the actor");
+            };
+            let _ = reply.send(Ok(()));
+        });
+        answer.expect("an answer")["code"].clone()
+    }
+
+    /// The receiver of the messages of the fake actor `index`. Its queue in `actors` is empty
+    /// after this.
+    fn take_rx(actors: &Actors, index: usize) -> mpsc::UnboundedReceiver<DeviceMsg> {
+        let (_, mut rx) = mpsc::unbounded_channel();
+        std::mem::swap(&mut rx, &mut actors.borrow_mut()[index].rx);
+        rx
+    }
+
+    /// A panic of the actor restarts the device: the old actor stops and keeps its cache file,
+    /// a new actor starts with the cache and a new link connects it. The entities show the lost
+    /// connection, and the commands of the Remote reach the new actor. Values that the old actor
+    /// found are not used.
+    #[tokio::test]
+    async fn a_panic_of_the_actor_restarts_the_device() {
+        local(async {
+            let (actors, start) = fake_actors();
+            let cfg = device();
+            let cache = format!("cache_{}.json", cfg.key);
+            let text = r#"{"apps":[{"bundle_id":"com.example.app","name":"Cached App"}],"airplay_devices":[]}"#;
+            let running = Running::start("actor-panic", &[&cfg], &[(&cache, text)], start).await;
+            let mut remote = running.driver.remote().await;
+            let player = EntityKind::MediaPlayer.entity_id(&cfg.key);
+            subscribe(&mut remote, &[&player]).await;
+            until("the connect", || {
+                actors.borrow_mut()[0].messages() == ["Connect"]
+            })
+            .await;
+            actors.borrow()[0].status(DeviceStatus::Connected, false);
+            let playing = PlayerChange {
+                state: Some(ucr_integration::entity::MediaPlayerState::Playing),
+                ..PlayerChange::default()
+            };
+            let events = actors.borrow()[0].events.clone();
+            events
+                .send(DeviceEvent::Change(Change::MediaPlayer(playing)))
+                .expect("the link runs");
+            until_async(
+                "the playing state",
+                async || state(&mut remote, &player).await,
+                |s| *s == "PLAYING",
+            )
+            .await;
+
+            fake_panic(&actors, 0).await;
+            until("the new actor", || actors.borrow().len() == 2).await;
+            assert_eq!(vec!["Stop(false)"], actors.borrow_mut()[0].messages());
+            assert_eq!("Cached App", actors.borrow()[1].cache["apps"][0]["name"]);
+            assert!(!Arc::ptr_eq(&actors.borrow()[0].key, &actors.borrow()[1].key));
+            until("the connect of the new actor", || {
+                actors.borrow_mut()[1].messages() == ["Connect"]
+            })
+            .await;
+            until_async(
+                "the unavailable state",
+                async || state(&mut remote, &player).await,
+                |s| *s == "UNAVAILABLE",
+            )
+            .await;
+            let mut rx = take_rx(&actors, 1);
+            assert_eq!(200, command_reaches(&mut remote, &cfg, &mut rx).await);
+
+            // The configuration of the old actor is dropped, the one of the new actor is taken.
+            let found = |name: &str| DeviceConfig {
+                name: name.into(),
+                ..cfg.clone()
+            };
+            let configs = actors.borrow()[0].configs.clone();
+            let send = |index: usize, name: &str| {
+                let changed = ConfigChanged {
+                    key: actors.borrow()[index].key.clone(),
+                    cfg: found(name),
+                    version: 0,
+                };
+                configs.send(changed).expect("the manager runs");
+            };
+            send(1, "New");
+            until("the stored name", || {
+                running.devices.get(&cfg.key).expect("stored").name == "New"
+            })
+            .await;
+            send(0, "Old");
+            // The manager handles the configuration before this read.
+            let memory = running.device(&cfg.key).await.expect("device");
+            assert_eq!("New", memory.name);
+            running.stop([remote]).await;
+        })
+        .await;
+    }
+
+    /// A panic of a real actor restarts the device. The address that the manager and the
+    /// handlers hold sends to the new actor.
+    #[tokio::test]
+    async fn a_panic_of_a_real_actor_restarts_the_device() {
+        local(async {
+            let (made, start) = real_actors();
+            let cfg = device();
+            let running = Running::start("real-panic", &[&cfg], &[], start).await;
+            let shared = running.host.actor(&cfg.key).await.expect("the device");
+            shared.do_send(panic_msg());
+            until("the new actor", || made.get() == 2).await;
+            shared
+                .send(save_cache_now())
+                .await
+                .expect("the new actor answers");
+            assert!(shared.connected());
+            running.stop([]).await;
+        })
+        .await;
+    }
+
+    /// A panic removes the mark of rejected credentials. A rejected status of the new actor
+    /// sets it again.
+    #[tokio::test]
+    async fn a_panic_removes_the_lost_pairing_mark() {
+        local(async {
+            let (actors, start) = fake_actors();
+            let cfg = device();
+            let running = Running::start("panic-lost", &[&cfg], &[], start).await;
+            let mut remote = running.driver.remote().await;
+            let player = EntityKind::MediaPlayer.entity_id(&cfg.key);
+            subscribe(&mut remote, &[&player]).await;
+            until("the connect", || {
+                actors.borrow_mut()[0].messages() == ["Connect"]
+            })
+            .await;
+            actors.borrow()[0].status(DeviceStatus::AuthError, true);
+            until("the mark", || running.lost.contains(&cfg.key)).await;
+            fake_panic(&actors, 0).await;
+            until("the new actor", || actors.borrow().len() == 2).await;
+            until("no mark", || !running.lost.contains(&cfg.key)).await;
+            actors.borrow()[1].status(DeviceStatus::AuthError, true);
+            until("the mark again", || running.lost.contains(&cfg.key)).await;
+            running.stop([remote]).await;
+        })
+        .await;
+    }
+
+    /// Without a Remote that wants the device, a restart starts no connect. Messages that are
+    /// sent while the restart runs wait for the new actor.
+    #[tokio::test]
+    async fn messages_during_a_restart_reach_the_new_actor() {
+        local(async {
+            let (actors, start) = fake_actors();
+            let cfg = device();
+            let running = Running::start("restart-queue", &[&cfg], &[], start).await;
+            let addr = running.host.actor(&cfg.key).await.expect("the device");
+            fake_panic(&actors, 0).await;
+            // Each message goes to the old actor before the restart points the address to the
+            // new one, and to the new one after that.
+            // The loop runs while the manager waits in `load_cache` for the flush of the file
+            // writer: `RunUntil` polls this future before the tasks of the `LocalSet`.
+            let mut sent = 0;
+            let markers = async {
+                while actors.borrow().len() == 1 {
+                    sent += 1;
+                    let marker = DeviceConfig {
+                        name: format!("m{sent}"),
+                        ..cfg.clone()
+                    };
+                    addr.do_send(DeviceMsg::UpdateConfig(marker));
+                    tokio::task::yield_now().await;
+                }
+            };
+            tokio::time::timeout(WAIT_LIMIT, markers)
+                .await
+                .expect("the new actor in time");
+            let old = actors.borrow_mut()[0].messages();
+            let new = actors.borrow_mut()[1].messages();
+            assert!(old.contains(&"Stop(false)".to_owned()), "{old:?}");
+            assert!(
+                !new.is_empty(),
+                "sent while the new actor was not made: {new:?}"
+            );
+            assert!(
+                new.iter().all(|m| m.starts_with("UpdateConfig(m")),
+                "no connect: {new:?}"
+            );
+            assert_eq!(sent, old.len() - 1 + new.len(), "{old:?} {new:?}");
+            running.stop([]).await;
+        })
+        .await;
+    }
+
+    /// A panic of the link also restarts the device, and a later panic of the old actor is
+    /// ignored. After [`RESTARTS`] restarts in [`RESTART_WINDOW`], the next panic leaves the
+    /// device unreachable: no new actor, a command fails, and a panic of the stopped actor is
+    /// ignored. A setup that changes the device starts it again, with new restarts.
+    #[tokio::test]
+    async fn the_fourth_panic_in_the_window_leaves_the_device_unreachable() {
+        local(async {
+            let (actors, start) = fake_actors();
+            let cfg = device();
+            let cache = format!("cache_{}.json", cfg.key);
+            let text = r#"{"apps":[],"airplay_devices":[]}"#;
+            let running = Running::start("panic-limit", &[&cfg], &[(&cache, text)], start).await;
+            let mut remote = running.driver.remote().await;
+            let player = EntityKind::MediaPlayer.entity_id(&cfg.key);
+            subscribe(&mut remote, &[&player]).await;
+            for index in 0..RESTARTS {
+                until("the connect", || {
+                    actors.borrow_mut()[index].messages() == ["Connect"]
+                })
+                .await;
+                if index == 1 {
+                    let events = actors.borrow()[index].events.clone();
+                    events.send(DeviceEvent::Panic).expect("the link runs");
+                } else {
+                    fake_panic(&actors, index).await;
+                }
+                until("the new actor", || actors.borrow().len() == index + 2).await;
+                assert_eq!(vec!["Stop(false)"], actors.borrow_mut()[index].messages());
+            }
+            let last = RESTARTS;
+            until("the connect", || {
+                actors.borrow_mut()[last].messages() == ["Connect"]
+            })
+            .await;
+            // A late panic of the old actor after the restart for its link is ignored.
+            fake_panic(&actors, 1).await;
+            // The manager handles the panic before this read.
+            running.host.devices().await;
+            assert_eq!(RESTARTS + 1, actors.borrow().len(), "no restart");
+            assert_eq!(Vec::<String>::new(), actors.borrow_mut()[last].messages());
+
+            // The last actor connects and plays: the panic after the limit makes the entities
+            // unavailable.
+            actors.borrow()[last].status(DeviceStatus::Connected, false);
+            let playing = PlayerChange {
+                state: Some(ucr_integration::entity::MediaPlayerState::Playing),
+                ..PlayerChange::default()
+            };
+            let events = actors.borrow()[last].events.clone();
+            events
+                .send(DeviceEvent::Change(Change::MediaPlayer(playing)))
+                .expect("the link runs");
+            until_async(
+                "the playing state",
+                async || state(&mut remote, &player).await,
+                |s| *s == "PLAYING",
+            )
+            .await;
+            events.send(DeviceEvent::Panic).expect("the link runs");
+            until("the stop of the last actor", || {
+                actors.borrow_mut()[last].messages() == ["Stop(false)"]
+            })
+            .await;
+            assert_eq!(RESTARTS + 1, actors.borrow().len(), "no restart");
+            // A panic of the actor at its stop is ignored: no second stop.
+            fake_panic(&actors, last).await;
+            running.host.devices().await;
+            assert_eq!(Vec::<String>::new(), actors.borrow_mut()[last].messages());
+            until_async(
+                "the unavailable state",
+                async || state(&mut remote, &player).await,
+                |s| *s == "UNAVAILABLE",
+            )
+            .await;
+            // The cache file is deleted.
+            running.files.flush().await;
+            assert!(!running.dir.join(&cache).exists());
+            // A real actor has ended after the stop.
+            actors.borrow_mut()[last].rx.close();
+            let data = json!({ "entity_id": player, "cmd_id": "play_pause" });
+            let answer = remote.request("entity_command", Some(data)).await;
+            let answer = answer.expect("an answer");
+            assert_eq!(503, answer["code"], "{answer}");
+            assert!(answer.to_string().contains(DEVICE_STOPPED), "{answer}");
+
+            let renamed = DeviceConfig {
+                name: "Kitchen".into(),
+                ..cfg.clone()
+            };
+            running
+                .devices
+                .add_or_update(renamed)
+                .await
+                .expect("stored");
+            until("the started device", || {
+                actors.borrow().len() == RESTARTS + 2
+            })
+            .await;
+            until("the connect of the started device", || {
+                actors.borrow_mut()[RESTARTS + 1].messages() == ["Connect"]
+            })
+            .await;
+            let mut rx = take_rx(&actors, RESTARTS + 1);
+            assert_eq!(200, command_reaches(&mut remote, &cfg, &mut rx).await);
+            // The restarts start again.
+            fake_panic(&actors, RESTARTS + 1).await;
+            until("a restart", || actors.borrow().len() == RESTARTS + 3).await;
+            running.stop([remote]).await;
+        })
+        .await;
+    }
+
+    /// A device that failed has no cache file. Its removal deletes a cache file that the old
+    /// actor saved late: it has no actor that does it.
+    #[tokio::test]
+    async fn a_failed_device_has_no_cache() {
+        local(async {
+            let (actors, start) = fake_actors();
+            let cfg = device();
+            let cache = format!("cache_{}.json", cfg.key);
+            let text = r#"{"apps":[],"airplay_devices":[]}"#;
+            let running = Running::start("failed-remove", &[&cfg], &[(&cache, text)], start).await;
+            for index in 0..=RESTARTS {
+                fake_panic(&actors, index).await;
+                running.host.devices().await;
+            }
+            assert_eq!(RESTARTS + 1, actors.borrow().len(), "no restart");
+            let path = running.dir.join(&cache);
+            running.files.flush().await;
+            assert!(!path.exists(), "deleted at the failure");
+            std::fs::write(&path, text).expect("a late save");
+            running.devices.remove(&cfg.key).await.expect("removed");
+            until_async(
+                "the removal",
+                async || {
+                    running.files.flush().await;
+                    path.exists()
+                },
+                |exists| !exists,
+            )
+            .await;
             running.stop([]).await;
         })
         .await;
@@ -1605,7 +2136,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn the_driver_stop_stops_each_actor() {
         local(async {
-            let (addrs, start) = real_actors();
+            let (made, start) = real_actors();
             let (a, b) = (device(), other());
             let Running {
                 driver,
@@ -1615,8 +2146,11 @@ pub(crate) mod tests {
                 manager,
                 ..
             } = Running::start("shutdown", &[&a, &b], &[], start).await;
-            let addrs = addrs.borrow().clone();
-            assert_eq!(2, addrs.len());
+            assert_eq!(2, made.get());
+            let mut addrs = Vec::new();
+            for cfg in [&a, &b] {
+                addrs.push(host.actor(&cfg.key).await.expect("the device"));
+            }
             for addr in &addrs {
                 addr.do_send(save_cache_now());
             }

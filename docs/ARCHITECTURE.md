@@ -35,7 +35,8 @@ flowchart LR
     mgr -- "add devices and entities" --> lib
     mgr -- "start" --> lnk
     mgr -- "start, Stop, UpdateConfig" --> dev
-    dev -- "ConfigChanged" --> mgr
+    dev -- "ConfigChanged, Panicked" --> mgr
+    lnk -- "Panicked" --> mgr
     cmd -- "Command, Browse" --> dev
     vh -- "VoiceStart, VoiceAbort,<br/>audio (queue of the session)" --> dev
     dev -- "DeviceEvent:<br/>Change, Status" --> lnk
@@ -72,8 +73,9 @@ flowchart LR
   setup flow reads.
 - The command handlers (`driver/handlers.rs`) parse each command of the library and send it to
   the actor. The voice handler (`driver/voice.rs`) relays a voice session to Siri in the actor.
-  Both hold the address of the actor of their device (`DeviceAddr`): a device has one actor from
-  when it is added until it is removed.
+  Both hold the address of the actor of their device (`DeviceAddr`). A device has at most one
+  running actor and one link at a time, from when it is added until it is removed. After a
+  panic of the link, the old actor can still be stopping. See [Panics](#panics).
 - The tasks of the driver run on one thread (Tokio `current_thread` and a `LocalSet`). Each device
   actor is a Tokio task on that thread (`device/actor/ctx.rs`). It handles one message, or the
   callback of one ended future or timer or of one stream item, at a time. It schedules them as
@@ -109,6 +111,14 @@ connections, the device manager sends `Stop` to each device actor and waits up t
 Apple TV, see the press-and-hold section. Without this, the runtime would drop the actors
 without their stop. Then the queued caches are written. A second Ctrl-C or SIGTERM during the
 stop ends the driver at once.
+
+### Panics
+
+The library catches a panic of a command, setup, browse or voice handler. A panic of the actor or
+the link of a device restarts the device, at most 3 times in 10 minutes; then the device stays
+unreachable until a setup changes it or the driver restarts. A panic of the device manager or of
+the cache file writer stops the driver, and the Remote starts it again. The details are in the
+module docs of `src/panics.rs`.
 
 ## Setup pages
 
@@ -224,11 +234,12 @@ stateDiagram-v2
   the pasted list; each device is checked like a device of `config.json` (`DeviceConfig::check`).
   Invalid text shows the page again. The text is not logged.
 - After a store change, the manager changes the devices. A new device gets a new actor with
-  empty lists. A changed device keeps its actor and its lists and gets the new configuration
-  (`UpdateConfig`). While a connection is wanted, the actor connects again when the pairing
-  id, the credentials, the address or the device ids changed. A removed device's actor stops
-  and deletes its cache file, and the device and its entities are removed from the library.
-  Entities that stay keep their state and their subscriptions.
+  empty lists. A changed device keeps its actor, if it has one (see [Panics](#panics)), and its
+  lists, and gets the new configuration (`UpdateConfig`). While a connection is wanted, the
+  actor connects again when the pairing id, the credentials, the address or the device ids
+  changed. A removed device's actor, if it has one (see [Panics](#panics)), stops and deletes
+  its cache file, and the device and its entities are removed from the library. Entities that
+  stay keep their state and their subscriptions.
 - With a manual address, the store keeps the entered address. An address that the actor finds
   for such a device stays only in memory, until a setup changes the address or the manual
   address setting, or until the driver stops. A setup write that changes neither keeps the
@@ -467,8 +478,8 @@ sequenceDiagram
 - Each exit of a kept hold goes through one method (`end_hold`), and its doc lists them: the
   release (also before a new hold), a `Disconnect` while connected, a close of the connection
   (lost, a `Disconnect` while a connect runs, a reconnect for a new configuration), and the stop
-  of the actor (device removed, or the driver stops; the device manager sends `Stop` in both
-  cases). The points below describe each exit.
+  of the actor (device removed, the driver stops, or its link panicked; the device manager
+  sends `Stop` in each case). The points below describe each exit.
 - At a `Disconnect` while connected (for example at standby), the actor ends a kept hold as a
   release does, before it waits for the command lock, while the connection is still open. The
   library sends its release on another path, and it can come after the close. The end of a fast

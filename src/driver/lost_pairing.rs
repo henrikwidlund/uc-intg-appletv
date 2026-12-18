@@ -7,7 +7,8 @@
 //!
 //! The link of a device sets the mark of the device from each status of its actor. The setup
 //! reads the marks while it builds a page: without a wait and without I/O. The device manager
-//! removes the mark of a removed device.
+//! removes the mark of a removed device, and of a device whose actor or link panicked, see
+//! [`crate::panics`].
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -31,7 +32,8 @@ impl LostPairings {
         }
     }
 
-    /// Remove the mark of a removed device. Its link must not run anymore.
+    /// Remove the mark of a removed device, or of a device whose actor or link panicked. Its
+    /// link must not run anymore.
     pub fn remove(&self, key: &str) {
         self.keys().remove(key);
     }

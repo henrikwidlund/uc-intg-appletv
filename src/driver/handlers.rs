@@ -531,7 +531,7 @@ mod tests {
 
     /// A command that the Remote may send again is answered OK when the Apple TV was not
     /// connected or did not answer in time. Other errors keep their status code. A command for
-    /// a stopped actor is not found.
+    /// a stopped actor gets 503.
     #[tokio::test]
     async fn an_error_to_send_again_is_answered_ok() {
         let (tx, mut actor) = mpsc::unbounded_channel();
@@ -563,7 +563,7 @@ mod tests {
             json!({}),
         )
         .await;
-        assert_eq!(404, answer["code"], "{answer}");
+        assert_eq!(503, answer["code"], "{answer}");
         assert!(answer.to_string().contains(DEVICE_STOPPED), "{answer}");
         stop(driver, remote).await;
     }
@@ -629,7 +629,7 @@ mod tests {
             .request("browse_media", Some(data))
             .await
             .expect("an answer");
-        assert_eq!(404, answer["code"], "{answer}");
+        assert_eq!(503, answer["code"], "{answer}");
         assert!(answer.to_string().contains(DEVICE_STOPPED), "{answer}");
         stop(driver, remote).await;
     }

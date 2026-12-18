@@ -10,6 +10,7 @@
 
 use crate::device::DeviceCache;
 use crate::logging::is_one_line;
+use crate::panics::abort_on_panic;
 use log::{error, warn};
 use ratv::{Credentials, ExposeSecret};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -266,7 +267,7 @@ enum Job {
 
 /// Writes the cache files of the devices. One task does the writes in
 /// the order they were queued, so the caller does not wait for the disk. Write errors are
-/// logged.
+/// logged. A panic of the task ends the driver, see [`abort_on_panic`].
 ///
 /// The task ends when the last clone is dropped, after the queued jobs. Wait for them with
 /// [`Self::flush`] before the driver ends.
@@ -281,7 +282,10 @@ impl FileStore {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         let dir: Arc<Path> = dir.into().into();
         let (jobs, rx) = mpsc::unbounded_channel();
-        tokio::spawn(write_files(dir.clone(), rx));
+        tokio::spawn(abort_on_panic(
+            "cache file writer",
+            write_files(dir.clone(), rx),
+        ));
         Self { dir, jobs }
     }
 

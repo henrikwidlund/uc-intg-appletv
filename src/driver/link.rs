@@ -218,6 +218,8 @@ impl DeviceLink {
                     self.device.set_connection(connection).await?;
                 }
             }
+            #[cfg(test)]
+            DeviceEvent::Panic => panic!("test panic of the link"),
         }
         Ok(())
     }
@@ -242,11 +244,14 @@ impl DeviceLink {
 mod tests {
     use super::*;
     use crate::config_store::DeviceConfig;
+    use crate::device::local;
     use crate::driver::lost_pairing::LostPairings;
     use crate::entities::media_player::{PlayerChange, Position};
     use crate::entities::{EntityKind, media_player, remote, select, sensor, voice};
+    use crate::panics::{PanicReport, Part};
     use crate::test_support::{TestDriver, WAIT_LIMIT, until};
     use serde_json::{Value, json};
+    use std::sync::Arc;
     use ucr_integration::entity::{
         CommandError, EntityKind as LibKind, MediaPlayerState as S, MediaPlayerUpdate, NoCommands,
         RemoteState, SelectUpdate, SensorUpdate, VoiceAssistantState,
@@ -502,6 +507,39 @@ mod tests {
         tokio::time::sleep(QUIET).await;
         assert!(link.actor.idle());
         stop(driver, [remote, second]).await;
+    }
+
+    /// A panic of the link ends its task and is reported with the key of the device.
+    #[tokio::test]
+    async fn a_panic_of_the_link_is_reported() {
+        local(async {
+            let cfg = device();
+            let driver = TestDriver::start().await;
+            let (device, wanted, entities) = add_device(&driver, &cfg).await;
+            let (actor, _rx) = mpsc::unbounded_channel();
+            let (events, events_rx) = mpsc::unbounded_channel();
+            let pairing = LostPairings::default().mark(cfg.key.as_str().into());
+            let link = DeviceLink::new(
+                device,
+                wanted,
+                entities,
+                DeviceAddr::new(actor),
+                events_rx,
+                pairing,
+            );
+            let key: Arc<str> = cfg.key.as_str().into();
+            let (tx, mut panics) = mpsc::unbounded_channel();
+            PanicReport::new(key.clone(), tx).spawn_local(Part::Link, link.run());
+            events.send(DeviceEvent::Panic).expect("the link runs");
+            let panicked = tokio::time::timeout(WAIT_LIMIT, panics.recv())
+                .await
+                .expect("a report in time")
+                .expect("a report");
+            assert!(Arc::ptr_eq(&key, &panicked.key));
+            assert_eq!(Part::Link, panicked.part);
+            stop(driver, []).await;
+        })
+        .await;
     }
 
     /// `Connecting` and a disconnect that was asked for keep the states. A lost connection makes

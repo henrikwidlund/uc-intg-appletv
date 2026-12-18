@@ -14,6 +14,7 @@ mod driver;
 mod entities;
 mod errors;
 mod logging;
+mod panics;
 #[cfg(test)]
 mod send_checks;
 mod setup;
@@ -108,7 +109,7 @@ async fn run() -> io::Result<()> {
         integration.handle(),
         ctx,
         devices,
-        Box::new(manager::start_apple_tv),
+        Box::new(manager::make_apple_tv),
         lost_pairings,
     )
     .await

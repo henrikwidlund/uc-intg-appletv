@@ -19,8 +19,8 @@ use crate::config_store::DeviceConfig;
 use crate::device::commands::Seek;
 use crate::device::state::{AppInfo, Dirty, ItemArtwork, Power, Snapshot};
 use crate::device::{
-    ActorStart, ConfigChanged, DeviceAddr, DeviceContext, DeviceEvent, DeviceMsg, DeviceStatus,
-    browse, discovery, now,
+    ActorStart, ConfigChanged, DeviceContext, DeviceEvent, DeviceMsg, DeviceStatus, browse,
+    discovery, now,
 };
 use crate::entities::{self, EntityKind};
 use artwork::ArtworkFetchState;
@@ -649,11 +649,13 @@ fn recv(
 }
 
 impl AppleTvActor {
-    /// Start the actor as a task on the current thread. Needs a [`tokio::task::LocalSet`].
-    pub fn start(self) -> DeviceAddr {
-        let (tx, rx) = mpsc::unbounded_channel();
-        tokio::task::spawn_local(self.run(rx));
-        DeviceAddr::new(tx)
+    /// The future of the actor loop, which reads the messages of `rx`. Run it as a task on the
+    /// current thread, see `PanicReport::spawn_local`.
+    pub fn into_task(
+        self,
+        rx: mpsc::UnboundedReceiver<DeviceMsg>,
+    ) -> impl Future<Output = ()> + 'static {
+        self.run(rx)
     }
 
     /// The actor loop. It schedules as actix does, see the table in the `ctx` module. It
@@ -748,9 +750,9 @@ impl AppleTvActor {
         self.emit(Dirty::ALL);
     }
 
-    /// Runs at the end of the actor loop: after [`DeviceMsg::Stop`] (the device is removed, or
-    /// the driver stops, see `driver::manager::ManagerTask::stop`), or when all addresses are
-    /// dropped and no future is left.
+    /// Runs at the end of the actor loop: after [`DeviceMsg::Stop`] (the device is removed, the
+    /// driver stops, see `driver::manager::ManagerTask::stop`, or its link panicked), or when
+    /// all addresses are dropped and no future is left.
     fn stopped(&mut self, ctx: &mut Ctx<Self>) {
         // Before the close, which drops the handle: the lost ends are sent on a clone of it.
         self.end_hold(HoldExit::Stop, ctx);

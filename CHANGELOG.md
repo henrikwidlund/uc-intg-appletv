@@ -20,6 +20,10 @@ their notes only on GitHub.
 
 ### Changed
 
+- A failure in the driver for one Apple TV ends only the connection to that Apple TV, and the
+  driver connects it again, at most 3 times in 10 minutes. Then it stays unavailable until its
+  setup is changed or the driver restarts. A failure in a command, a setup page or a Siri
+  session gives an error on the Remote, and the driver keeps running.
 - Clearer texts on the setup pages.
 - A log level choice in _Advanced setup_ replaces the _Debug log_ checkbox. A debug log that
   was on must be chosen again.

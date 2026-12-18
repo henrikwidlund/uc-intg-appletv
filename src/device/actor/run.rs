@@ -231,18 +231,18 @@ impl AppleTvActor {
     /// after the reconnect. ratv sends keys over Companion when it is open, so this happens only
     /// without Companion.
     ///
-    /// At the stop of the actor ([`HoldExit::Stop`]: the device is removed, or the driver
-    /// stops), the actor and its futures are dropped, so no queued run and no later connection
-    /// sends anything. The hold ends as at a close. The ends that the run with the command lock
-    /// may be sending, see [`Self::sending`], go into [`Self::lost_ends`] too: the stop drops
-    /// that run, for example the run of a key hold that was released just before and has not
-    /// sent its key up yet. With a handle, all of [`Self::lost_ends`] is sent once in a task of
-    /// its own, see [`send_lost_ends_at_stop`]: also the end of a seek hold that was released
-    /// just before. Its clone of the handle keeps the connection open until it ends. Each call
-    /// has the timeout of ratv. The result is only logged. The `done` channel of the stop
-    /// message ends with that task, so the driver stop can wait for it. In standby, or while
-    /// the power state is read, the ends that can wake the Apple TV are not sent and are lost,
-    /// see [`Self::take_lost_ends`]: a wake at the stop would turn the Apple TV on for no reason.
+    /// At the stop of the actor ([`HoldExit::Stop`]: the device is removed, the driver stops, or
+    /// its link panicked), the actor and its futures are dropped, so no queued run and no later
+    /// connection sends anything. The hold ends as at a close. The ends that the run with the
+    /// command lock may be sending, see [`Self::sending`], go into [`Self::lost_ends`] too: the
+    /// stop drops that run, for example the run of a key hold that was released just before and has
+    /// not sent its key up yet. With a handle, all of [`Self::lost_ends`] is sent once in a task of
+    /// its own, see [`send_lost_ends_at_stop`]: also the end of a seek hold that was released just
+    /// before. Its clone of the handle keeps the connection open until it ends. Each call has the
+    /// timeout of ratv. The result is only logged. The `done` channel of the stop message ends with
+    /// that task, so the driver stop can wait for it. In standby, or while the power state is read,
+    /// the ends that can wake the Apple TV are not sent and are lost, see [`Self::take_lost_ends`]:
+    /// a wake at the stop would turn the Apple TV on for no reason.
     ///
     /// A send of lost ends stops after the first call that timed out, see [`send_lost_ends`].
     /// A command waits at most one request timeout for its own send of lost ends. The first
@@ -758,8 +758,8 @@ pub(super) enum HoldExit {
     ///
     /// [`Disconnect`]: crate::device::DeviceMsg::Disconnect
     Close,
-    /// The actor stops: the device is removed, or the driver stops. In both cases the device
-    /// manager sends [`Stop`].
+    /// The actor stops: the device is removed, the driver stops, or its link panicked. In each
+    /// case the device manager sends [`Stop`].
     ///
     /// [`Stop`]: crate::device::DeviceMsg::Stop
     Stop,

@@ -10,7 +10,9 @@ pub mod discovery;
 pub mod state;
 
 #[cfg(test)]
-pub(crate) use actor::tests::{TestFn, connecting_actor, local, save_cache_now, waiting_commands};
+pub(crate) use actor::tests::{
+    TestFn, connecting_actor, local, panic_msg, save_cache_now, waiting_commands,
+};
 pub use actor::{AppleTvActor, DeviceCache};
 pub use commands::Seek;
 
@@ -20,8 +22,8 @@ use crate::entities::{Change, EntityKind};
 use crate::errors::ServiceError;
 use bytes::Bytes;
 use std::convert::Infallible;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::sync::{mpsc, oneshot};
 use ucr_integration::artwork::ArtworkStore;
 use ucr_integration::media::{BrowseResult, Paging};
@@ -48,8 +50,8 @@ pub const fn pairing_not_valid(e: &ratv::Error) -> bool {
     e.is_auth() || e.is_other_device()
 }
 
-/// Text of the error for a request to a device actor that has stopped: the device was removed.
-pub const DEVICE_STOPPED: &str = "The Apple TV was removed.";
+/// Text of the error for a request to a device actor that has stopped. See [`crate::panics`].
+pub const DEVICE_STOPPED: &str = "The Apple TV is not available.";
 
 /// Current time in MRP time, for playback positions.
 pub fn now() -> f64 {
@@ -87,6 +89,9 @@ pub enum DeviceEvent {
         /// [`DeviceStatus::AuthError`]. `false` when another device has the address.
         rejected: bool,
     },
+    /// Makes the link panic.
+    #[cfg(test)]
+    Panic,
 }
 
 /// The device found new values on the network: the configuration changed and must be saved.
@@ -293,21 +298,25 @@ impl Request for Browse {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeviceStopped;
 
-/// Address of a device actor. Clones send to the same actor. The channel has no limit, so a
-/// message is queued at once.
+/// Address of a device actor. Clones share the address: when the device manager restarts the
+/// device, after a panic or for a setup of a device that failed, it points the address to the
+/// new actor, see [`Self::repoint`]. The channel has no limit, so a message is queued at once.
 #[derive(Clone)]
 pub struct DeviceAddr {
-    tx: mpsc::UnboundedSender<DeviceMsg>,
+    tx: Arc<Mutex<mpsc::UnboundedSender<DeviceMsg>>>,
 }
 
 impl DeviceAddr {
-    pub(crate) const fn new(tx: mpsc::UnboundedSender<DeviceMsg>) -> Self {
-        Self { tx }
+    pub(crate) fn new(tx: mpsc::UnboundedSender<DeviceMsg>) -> Self {
+        Self {
+            tx: Arc::new(Mutex::new(tx)),
+        }
     }
 
     /// Queue a message. It is dropped if the actor has stopped.
     pub fn do_send(&self, msg: impl Into<DeviceMsg>) {
-        let _ = self.tx.send(msg.into());
+        let msg = msg.into();
+        let _ = self.sender().send(msg);
     }
 
     /// Queue a message now and return its answer. The message is queued before the returned
@@ -317,14 +326,27 @@ impl DeviceAddr {
         msg: M,
     ) -> impl Future<Output = Result<M::Reply, DeviceStopped>> + use<M> {
         let (reply, answer) = oneshot::channel();
+        let msg = msg.into_msg(reply);
         // A stopped actor drops the message, and with it the reply channel.
-        let _ = self.tx.send(msg.into_msg(reply));
+        let _ = self.sender().send(msg);
         async move { answer.await.map_err(|_| DeviceStopped) }
+    }
+
+    /// Send the messages of this address and of each clone to `tx`. Messages that were sent
+    /// before stay with the old receiver.
+    pub(crate) fn repoint(&self, tx: mpsc::UnboundedSender<DeviceMsg>) {
+        *self.sender() = tx;
+    }
+
+    /// The sender of the actor. Nothing panics while the lock is held, so a poisoned lock is
+    /// used as it is.
+    fn sender(&self) -> MutexGuard<'_, mpsc::UnboundedSender<DeviceMsg>> {
+        self.tx.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// `false` when the actor has stopped.
     #[cfg(test)]
     pub(crate) fn connected(&self) -> bool {
-        !self.tx.is_closed()
+        !self.sender().is_closed()
     }
 }

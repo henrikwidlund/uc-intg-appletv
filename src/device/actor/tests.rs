@@ -6,7 +6,8 @@
 use super::ctx::tests::ready_rx;
 use super::*;
 use crate::config_store::{FileStore, SiriMode};
-use crate::device::{Command, Request, SiriEvent};
+use crate::device::{Command, DeviceAddr, Request, SiriEvent};
+use crate::panics::{PanicReport, Part};
 use crate::test_support::{WAIT_LIMIT, artwork_store, until, until_async_within};
 use ratv::mrp::PlaybackState;
 use serde_json::Value;
@@ -104,6 +105,40 @@ async fn alloc_position_emit() {
     .await;
 }
 
+/// Makes the actor panic, see [`Run`].
+fn panic_now(_: &mut AppleTvActor) {
+    panic!("test panic of the actor");
+}
+
+/// A message that makes the actor panic.
+pub(crate) fn panic_msg() -> DeviceMsg {
+    DeviceMsg::Run(Box::new(|act, _| panic_now(act)))
+}
+
+/// A panic of the actor ends its task and is reported with its key. Its address then sends
+/// nothing, and a message that waits for an answer gets an error.
+#[tokio::test]
+async fn a_panic_of_the_actor_is_reported() {
+    local(async {
+        let actor = new_actor("panic", no_link());
+        let key = actor.key.clone();
+        let (tx, mut panics) = mpsc::unbounded_channel();
+        let (addr_tx, rx) = mpsc::unbounded_channel();
+        let addr = DeviceAddr::new(addr_tx);
+        PanicReport::new(key.clone(), tx).spawn_local(Part::Actor, actor.into_task(rx));
+        let answer = addr.send(Run(panic_now));
+        assert!(answer.await.is_err(), "no answer after the panic");
+        let panicked = tokio::time::timeout(WAIT_LIMIT, panics.recv())
+            .await
+            .expect("a report in time")
+            .expect("a report");
+        assert!(Arc::ptr_eq(&key, &panicked.key));
+        assert_eq!(Part::Actor, panicked.part);
+        assert!(!addr.connected(), "the actor has ended");
+    })
+    .await;
+}
+
 /// A channel to the link that drops all device events.
 fn no_link() -> mpsc::UnboundedSender<DeviceEvent> {
     mpsc::unbounded_channel().0
@@ -120,9 +155,11 @@ enum Seen {
 /// once.
 fn take_seen(events: &mut mpsc::UnboundedReceiver<DeviceEvent>) -> Vec<Seen> {
     let mut seen: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
-        .map(|msg| match msg {
-            DeviceEvent::Status { status, wanted, .. } => Seen::Status(status, wanted),
-            DeviceEvent::Change(_) => Seen::Changes,
+        .filter_map(|msg| match msg {
+            DeviceEvent::Status { status, wanted, .. } => Some(Seen::Status(status, wanted)),
+            DeviceEvent::Change(_) => Some(Seen::Changes),
+            // An actor does not send it: only tests send it to a link.
+            DeviceEvent::Panic => None,
         })
         .collect();
     seen.dedup_by(|a, b| *a == Seen::Changes && *b == Seen::Changes);
@@ -166,7 +203,7 @@ async fn status_tells_whether_the_connection_is_wanted() {
         let statuses: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
             .filter_map(|msg| match msg {
                 DeviceEvent::Status { status, wanted, .. } => Some((status, wanted)),
-                DeviceEvent::Change(_) => None,
+                DeviceEvent::Change(_) | DeviceEvent::Panic => None,
             })
             .collect();
         assert_eq!(
@@ -207,7 +244,7 @@ async fn pairing_error_tells_whether_the_credentials_were_rejected() {
                         wanted,
                         rejected,
                     } => Some((status, wanted, rejected)),
-                    DeviceEvent::Change(_) => None,
+                    DeviceEvent::Change(_) | DeviceEvent::Panic => None,
                 })
                 .collect();
             let last = statuses.pop();
@@ -334,7 +371,9 @@ pub(crate) async fn waiting_commands(actor: &DeviceAddr) -> usize {
 
 /// [`idle_actor`] that sends its events to `link`. Configurations to save are dropped.
 pub(super) fn idle_actor_with(name: &str, link: mpsc::UnboundedSender<DeviceEvent>) -> DeviceAddr {
-    new_actor(name, link).start()
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::task::spawn_local(new_actor(name, link).into_task(rx));
+    DeviceAddr::new(tx)
 }
 
 /// An actor that is not started.
