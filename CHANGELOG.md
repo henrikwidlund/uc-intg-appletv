@@ -59,6 +59,8 @@ their notes only on GitHub.
   the limit.
 - `stop_send` is not supported without `UC_PRESS_AND_HOLD`.
 - When many commands still wait for the Apple TV, a new command is refused with an error.
+- The setup shows a page while it connects to the Apple TV. It ends with an error if the Apple
+  TV does not answer in time.
 - An unknown button name in `send_cmd` or `send_cmd_sequence` is answered as not
   supported.
 - The power button of the Remote sends the toggle command of the remote entity.

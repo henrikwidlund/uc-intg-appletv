@@ -26,6 +26,7 @@ use log::{info, warn};
 use ratv::discovery::{Address, Device};
 use ratv::{Credentials, Endpoints, PairOptions, PinPrompt};
 use std::net::IpAddr;
+use std::time::Duration;
 use tracing::Instrument;
 use ucr_integration::Text;
 use ucr_integration::config::DeviceStore;
@@ -46,6 +47,10 @@ const PAIR: &str = "pair";
 /// What the user does for a device that rejected the credentials. The choice of a configured
 /// device shows it after the name of the device.
 const PAIR_AGAIN: &str = "Pair again";
+/// How long the start of a pairing may take, until the Apple TV shows the PIN. With the default
+/// options of ratv (5 s for each step), a pairing start ends with a ratv error after about 15 s
+/// at most. This limit is longer, for a start that ratv does not end.
+const PAIR_TIME_LIMIT: Duration = Duration::from_secs(30);
 
 /// Finds and pairs Apple TVs. [`Ratv`] does it on the network. Only this module and its tests
 /// can build a [`Found`].
@@ -69,6 +74,12 @@ pub trait Network: Send + Sync + 'static {
     /// Start the pairing.
     fn pair(&self, found: &Found)
     -> impl Future<Output = Result<Self::Prompt, ratv::Error>> + Send;
+
+    /// How long [`pair`](Self::pair) may take. If it takes longer, the setup ends with a timeout
+    /// error.
+    fn pair_time_limit(&self) -> Duration {
+        PAIR_TIME_LIMIT
+    }
 
     /// Send the PIN and end the pairing.
     fn finish(
@@ -544,17 +555,24 @@ pub struct AppleTvSetup<N = Ratv> {
 
 impl<N: Network> AppleTvSetup<N> {
     /// Start the pairing, ask for the PIN and end the pairing. The pairing ends when the
-    /// returned future is dropped, for example when the setup is aborted.
+    /// returned future is dropped, for example when the setup is aborted. While the pairing
+    /// starts, a page shows that the driver connects to the Apple TV. A start that takes longer
+    /// than [`Network::pair_time_limit`] fails with a timeout.
     async fn pair_with(&self, ui: &mut SetupUi, found: &Found) -> Result<Credentials, SetupError> {
         let endpoints = &found.endpoints;
         let at = endpoints.companion.or(endpoints.airplay);
         info!("pairing with {} ({}) at {at:?}", found.name, found.model);
-        let prompt = self
-            .network
-            .pair(found)
-            .instrument(setup_span())
-            .await
-            .map_err(|e| pairing_failed(&e))?;
+        let page = Confirmation::new(format!("Connecting to {}", found.name)).id("connect");
+        let start = self.network.pair(found).instrument(setup_span());
+        let limit = self.network.pair_time_limit();
+        let Ok(started) = ui
+            .wait_for(page, tokio::time::timeout(limit, start))
+            .await?
+        else {
+            warn!("pairing did not start within {limit:?}");
+            return Err(setup_error(&ratv::Error::Timeout));
+        };
+        let prompt = started.map_err(|e| pairing_failed(&e))?;
         let values = ui.ask(pages::pin(&found.name)).await?;
         let (pin, _) = ask_until_valid(ui, values, |values| {
             let pin = values.get("pin").map_or("", str::trim);

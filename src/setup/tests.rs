@@ -790,7 +790,13 @@ struct FakeNetwork {
     pins: Mutex<Vec<String>>,
     /// Each end of a pairing fails.
     fail_finish: AtomicBool,
+    /// A start of a pairing has a time limit of [`SHORT_PAIR_LIMIT`].
+    short_pair_limit: AtomicBool,
 }
+
+/// A time limit to start a pairing for tests. Above the page delay of the library, so that the
+/// page is shown first.
+const SHORT_PAIR_LIMIT: Duration = Duration::from_secs(1);
 
 impl Network for Arc<FakeNetwork> {
     type Prompt = ();
@@ -841,6 +847,14 @@ impl Network for Arc<FakeNetwork> {
         } else {
             Ok(new_credentials())
         })
+    }
+
+    fn pair_time_limit(&self) -> Duration {
+        if self.short_pair_limit.load(Ordering::Relaxed) {
+            SHORT_PAIR_LIMIT
+        } else {
+            PAIR_TIME_LIMIT
+        }
     }
 }
 
@@ -999,6 +1013,8 @@ const ADDRESS: &str = "IP address of the Apple TV";
 const ONLY_CONFIGURED: &str = "No new device found";
 const CHOICE: &str = "Choose your Apple TV";
 const PIN: &str = "Enter the PIN";
+/// The page while the pairing with [`new_found`] starts.
+const CONNECTING: &str = "Connecting to Bedroom";
 const DEVICE: &str = "Apple TV settings";
 const MENU: &str = "What do you want to do?";
 /// The options page of [`device`], with its name.
@@ -1844,16 +1860,35 @@ async fn abort_stops_the_pairing() {
         let mut session = start(&mut remote, false).await;
         page(&mut session, CHOICE).await;
         let key = device_key(&new_found().id);
-        session
-            .answer(json!({ "uc.choice": key }))
-            .await
-            .expect("sent");
-        until("the start of the pairing", || {
-            setup.network.pairs.load(Ordering::Relaxed) == 1
-        })
-        .await;
+        let connecting = answer(&mut session, json!({ "uc.choice": key }), CONNECTING).await;
+        assert!(connecting.is_confirmation(), "{connecting:?}");
+        assert_eq!(1, setup.network.pairs.load(Ordering::Relaxed));
         session.abort().await.expect("abort");
         until("the end of the pairing", || flag.load(Ordering::Relaxed)).await;
+        assert_eq!(Vec::<DeviceConfig>::new(), setup.stored());
+    })
+    .await;
+}
+
+/// A pairing that does not start in time ends the setup with a timeout and is dropped.
+#[tokio::test]
+async fn a_pairing_that_does_not_start_in_time_ends_the_setup() {
+    local(async {
+        let setup = Setup::start("pairing-limit", &[], vec![new_found()]).await;
+        let flag = Arc::new(AtomicBool::new(false));
+        setup.set_pairing(Pairing::Pending(flag.clone()));
+        setup
+            .network
+            .short_pair_limit
+            .store(true, Ordering::Relaxed);
+        let mut remote = setup.remote().await;
+        let mut session = start(&mut remote, false).await;
+        page(&mut session, CHOICE).await;
+        let key = device_key(&new_found().id);
+        answer(&mut session, json!({ "uc.choice": key }), CONNECTING).await;
+        let result = session.expect_result().await.expect("a result");
+        assert_eq!(SetupResult::Failed("TIMEOUT".into()), result);
+        assert!(flag.load(Ordering::Relaxed));
         assert_eq!(Vec::<DeviceConfig>::new(), setup.stored());
     })
     .await;

@@ -152,6 +152,7 @@ stateDiagram-v2
     Menu --> Advanced: add, reset (advanced)
     Menu --> Options: configure_device
     Menu --> Pin: pair (advanced)
+    Menu --> Done: pair (advanced) not found, failed or timed out
     Menu --> LogLevel: log_level (advanced)
     Menu --> Backup: backup (advanced)
     Menu --> Restore: restore (advanced)
@@ -163,9 +164,11 @@ stateDiagram-v2
     Scan --> Done: scan failed
     Address --> Address: empty or invalid address, none found, or only configured ones (add)
     Address --> Pin: one Apple TV at the address
+    Address --> Done: pairing failed or timed out
     Address --> Choice: Apple TVs found
     Address --> Done: scan failed
     Choice --> Pin: pairing started
+    Choice --> Done: pairing failed or timed out
     Pin --> Device: PIN checked
     Device --> Done: stored
     Pin --> Done: pair, stored
@@ -183,6 +186,8 @@ stateDiagram-v2
   `siri_mode`) do not.
 - `locales/en_US.json` gives own English texts for some library pages, with the keys of the
   library. Other languages keep the library texts.
+- While pairing starts, the page "Connecting to <name>" is shown. A start that takes longer than
+  `Network::pair_time_limit` (30 s) ends the setup with a timeout error.
 - The PIN page is shown only when pairing could start. A pairing error ends the setup with an
   error. The driver refuses an empty PIN or one with a non-digit and shows the page again.
 - The own action `pair` first searches for the configured device (`Network::find`). If it is
