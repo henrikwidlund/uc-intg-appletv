@@ -49,11 +49,21 @@ const PAIR: &str = "pair";
 const PAIR_AGAIN: &str = "Pair again";
 /// How long the start of a pairing may take, until the Apple TV shows the PIN. With the default
 /// options of ratv (5 s for each step), a pairing start ends with a ratv error after about 15 s
-/// at most. This limit is longer, for a start that ratv does not end.
+/// at most. This limit is longer, for a start that ratv does not end. After a wrong PIN, the
+/// starts that are tried again all begin within [`PAIR_RETRY_LIMIT`], and the last one ends
+/// about 15 s later at most.
 const PAIR_TIME_LIMIT: Duration = Duration::from_secs(30);
 
 /// How many wrong PINs a setup accepts. The last one ends the setup.
 const MAX_WRONG_PINS: usize = 3;
+
+/// How long the driver tries to start a new pairing after a wrong PIN: no start begins later.
+/// Right after a wrong PIN, the Apple TV refuses a new pairing for a short time (1 s in a device
+/// test with tvOS 27).
+const PAIR_RETRY_LIMIT: Duration = Duration::from_secs(10);
+
+/// The wait between two starts of a pairing that failed for a short time.
+const PAIR_RETRY_STEP: Duration = Duration::from_secs(1);
 
 /// Finds and pairs Apple TVs. [`Ratv`] does it on the network. Only this module and its tests
 /// can build a [`Found`].
@@ -78,10 +88,22 @@ pub trait Network: Send + Sync + 'static {
     fn pair(&self, found: &Found)
     -> impl Future<Output = Result<Self::Prompt, ratv::Error>> + Send;
 
-    /// How long [`pair`](Self::pair) may take. If it takes longer, the setup ends with a timeout
-    /// error.
+    /// How long the start of a pairing may take in all, with the starts that are tried again
+    /// after a wrong PIN. If it takes longer, the setup ends with a timeout error.
     fn pair_time_limit(&self) -> Duration {
         PAIR_TIME_LIMIT
+    }
+
+    /// The wait between two starts of a pairing after a wrong PIN, while the Apple TV refuses
+    /// them for a short time.
+    fn pair_retry_step(&self) -> Duration {
+        PAIR_RETRY_STEP
+    }
+
+    /// How long the starts of a pairing are tried again after a wrong PIN, see
+    /// [`PAIR_RETRY_LIMIT`].
+    fn pair_retry_limit(&self) -> Duration {
+        PAIR_RETRY_LIMIT
     }
 
     /// Send the PIN and end the pairing.
@@ -570,7 +592,7 @@ impl<N: Network> AppleTvSetup<N> {
         info!("pairing with {} ({}) at {at:?}", found.name, found.model);
         let mut wrong = 0;
         loop {
-            let prompt = self.start_pairing(ui, found).await?;
+            let prompt = self.start_pairing(ui, found, wrong > 0).await?;
             let values = if wrong == 0 {
                 ui.ask(pages::pin(&found.name)).await?
             } else {
@@ -602,15 +624,36 @@ impl<N: Network> AppleTvSetup<N> {
     }
 
     /// Start a pairing: the Apple TV shows a PIN. While the pairing starts, a page shows that the
-    /// driver connects to the Apple TV. A start that takes longer than
-    /// [`Network::pair_time_limit`] fails with a timeout.
+    /// driver connects to the Apple TV. With `after_wrong_pin`, a start that fails for a short
+    /// time (refused by the Apple TV or a network error, see [`ratv::Error::is_transient`]) is
+    /// tried again. No start begins later than [`Network::pair_retry_limit`] after the first. A
+    /// start that takes longer than [`Network::pair_time_limit`] in all fails with a timeout.
     async fn start_pairing(
         &self,
         ui: &mut SetupUi,
         found: &Found,
+        after_wrong_pin: bool,
     ) -> Result<N::Prompt, SetupError> {
         let page = Confirmation::new(format!("Connecting to {}", found.name)).id("connect");
-        let start = self.network.pair(found).instrument(setup_span());
+        let step = self.network.pair_retry_step();
+        let retry_limit = self.network.pair_retry_limit();
+        let start = async {
+            let last_start = tokio::time::Instant::now() + retry_limit;
+            loop {
+                match self.network.pair(found).await {
+                    Err(e)
+                        if after_wrong_pin
+                            && e.is_transient()
+                            && tokio::time::Instant::now() + step <= last_start =>
+                    {
+                        info!("pairing start failed, again in {step:?}: {e}");
+                        tokio::time::sleep(step).await;
+                    }
+                    result => return result,
+                }
+            }
+        }
+        .instrument(setup_span());
         let limit = self.network.pair_time_limit();
         let Ok(started) = ui
             .wait_for(page, tokio::time::timeout(limit, start))

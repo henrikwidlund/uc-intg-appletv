@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use ucr_integration::i18n::Args;
-use ucr_integration_testing::{RemoteSimulator, SetupPage, SetupResult, SetupSession};
+use ucr_integration_testing::{RemoteSimulator, SetupPage, SetupResult, SetupSession, SetupStep};
 
 #[test]
 fn pin_error_refuses_empty_and_non_digit_pins() {
@@ -772,6 +772,8 @@ enum Pairing {
     Pending(Arc<AtomicBool>),
     /// Fails with a timeout.
     Fail,
+    /// Fails with an error that is not transient: another device answers.
+    OtherDevice,
 }
 
 /// Apple TVs for the flow, without a network.
@@ -792,6 +794,8 @@ struct FakeNetwork {
     fail_finish: AtomicBool,
     /// The number of ends of a pairing that fail next with a wrong PIN.
     wrong_pins: AtomicUsize,
+    /// The number of starts of a pairing that the Apple TV refuses next for a short time.
+    refusals: AtomicUsize,
     /// A start of a pairing has a time limit of [`SHORT_PAIR_LIMIT`].
     short_pair_limit: AtomicBool,
 }
@@ -799,6 +803,12 @@ struct FakeNetwork {
 /// A time limit to start a pairing for tests. Above the page delay of the library, so that the
 /// page is shown first.
 const SHORT_PAIR_LIMIT: Duration = Duration::from_secs(1);
+
+/// A short wait between starts of a pairing, so that the tests run fast.
+const SHORT_RETRY_STEP: Duration = Duration::from_millis(1);
+
+/// How long the starts of a pairing are tried again after a wrong PIN, for tests.
+const SHORT_RETRY_LIMIT: Duration = Duration::from_millis(300);
 
 impl Network for Arc<FakeNetwork> {
     type Prompt = ();
@@ -828,6 +838,15 @@ impl Network for Arc<FakeNetwork> {
     async fn pair(&self, _: &Found) -> Result<(), ratv::Error> {
         let pairing = self.pairing.lock().expect("lock").clone();
         self.pairs.fetch_add(1, Ordering::Relaxed);
+        if self
+            .refusals
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Err(ratv::Error::Hap(ratv_hap::Error::Device(
+                ratv_hap::DeviceError::Backoff(Some(1)),
+            )));
+        }
         match pairing {
             Pairing::Ok => Ok(()),
             Pairing::Pending(flag) => {
@@ -835,6 +854,7 @@ impl Network for Arc<FakeNetwork> {
                 std::future::pending().await
             }
             Pairing::Fail => Err(ratv::Error::Timeout),
+            Pairing::OtherDevice => Err(ratv::Error::Hap(ratv_hap::Error::UnknownAccessory)),
         }
     }
 
@@ -865,6 +885,14 @@ impl Network for Arc<FakeNetwork> {
         } else {
             PAIR_TIME_LIMIT
         }
+    }
+
+    fn pair_retry_step(&self) -> Duration {
+        SHORT_RETRY_STEP
+    }
+
+    fn pair_retry_limit(&self) -> Duration {
+        SHORT_RETRY_LIMIT
     }
 }
 
@@ -976,6 +1004,15 @@ async fn page(setup: &mut SetupSession<'_>, title: &str) -> SetupPage {
 async fn answer(setup: &mut SetupSession<'_>, values: Value, title: &str) -> SetupPage {
     setup.answer(values).await.expect("answered");
     page(setup, title).await
+}
+
+/// The next step, after the [`CONNECTING`] page if it shows. The library shows that page only
+/// when a pairing start takes longer than its page delay, which depends on the load.
+async fn after_connect(setup: &mut SetupSession<'_>) -> SetupStep {
+    match setup.next().await.expect("a step") {
+        SetupStep::Page(page) if page.title() == CONNECTING => setup.next().await.expect("a step"),
+        step => step,
+    }
 }
 
 /// Answers the page and returns the result of the setup.
@@ -1950,8 +1987,9 @@ async fn pin_is_checked_and_keeps_a_leading_zero() {
     .await;
 }
 
-/// A wrong PIN starts a new pairing and shows the PIN page again with an error. The last of
-/// [`MAX_WRONG_PINS`] wrong PINs ends the setup.
+/// A wrong PIN starts a new pairing and shows the PIN page again with an error. A new start that
+/// the Apple TV refuses for a short time is tried again. The last of [`MAX_WRONG_PINS`] wrong
+/// PINs ends the setup.
 #[tokio::test]
 async fn wrong_pin_pairs_again_up_to_the_limit() {
     local(async {
@@ -1960,13 +1998,22 @@ async fn wrong_pin_pairs_again_up_to_the_limit() {
         let key = device_key(&new_found().id);
         let pairs = || setup.network.pairs.load(Ordering::Relaxed);
 
+        // The Apple TV refuses the first two new starts after the wrong PIN.
         setup.network.wrong_pins.store(1, Ordering::Relaxed);
         let mut session = start(&mut remote, false).await;
         to_pin_page(&mut session, &key).await;
         assert_eq!(1, pairs());
-        let again = answer(&mut session, json!({ "pin": "1111" }), PIN).await;
+        setup.network.refusals.store(2, Ordering::Relaxed);
+        session
+            .answer(json!({ "pin": "1111" }))
+            .await
+            .expect("answered");
+        let SetupStep::Page(again) = after_connect(&mut session).await else {
+            panic!("no PIN page");
+        };
+        assert_eq!(PIN, again.title());
         assert_eq!(Some(error_texts::NEW_PIN), again.error_message());
-        assert_eq!(2, pairs());
+        assert_eq!(4, pairs());
         answer(&mut session, json!({ "pin": "2222" }), DEVICE).await;
         assert_eq!(
             ["1111", "2222"],
@@ -1985,8 +2032,46 @@ async fn wrong_pin_pairs_again_up_to_the_limit() {
         }
         let result = last(&mut session, json!({ "pin": "1111" })).await;
         assert_eq!(SetupResult::Failed("AUTHORIZATION_ERROR".into()), result);
-        assert_eq!(2 + MAX_WRONG_PINS, pairs());
+        assert_eq!(4 + MAX_WRONG_PINS, pairs());
         assert_eq!(Vec::<DeviceConfig>::new(), setup.stored());
+
+        // A refused first start ends the setup: only a start after a wrong PIN is tried again.
+        setup.network.refusals.store(1, Ordering::Relaxed);
+        let mut session = start(&mut remote, false).await;
+        page(&mut session, CHOICE).await;
+        let result = last(&mut session, json!({ "uc.choice": key })).await;
+        assert_eq!(SetupResult::Failed("AUTHORIZATION_ERROR".into()), result);
+        setup.network.refusals.store(0, Ordering::Relaxed);
+
+        // Starts that the Apple TV refuses until the retry limit end the setup.
+        setup.network.wrong_pins.store(1, Ordering::Relaxed);
+        let mut session = start(&mut remote, false).await;
+        to_pin_page(&mut session, &key).await;
+        let before = pairs();
+        setup.network.refusals.store(usize::MAX, Ordering::Relaxed);
+        session
+            .answer(json!({ "pin": "1111" }))
+            .await
+            .expect("answered");
+        let result = after_connect(&mut session).await;
+        assert_eq!(
+            SetupStep::Done(SetupResult::Failed("AUTHORIZATION_ERROR".into())),
+            result
+        );
+        let tries = pairs() - before;
+        assert!(tries >= 2, "{tries} starts");
+        setup.network.refusals.store(0, Ordering::Relaxed);
+
+        // A start error that is not transient is not tried again.
+        setup.network.wrong_pins.store(1, Ordering::Relaxed);
+        let mut session = start(&mut remote, false).await;
+        to_pin_page(&mut session, &key).await;
+        let before = pairs();
+        setup.set_pairing(Pairing::OtherDevice);
+        let result = last(&mut session, json!({ "pin": "1111" })).await;
+        assert_eq!(SetupResult::Failed("AUTHORIZATION_ERROR".into()), result);
+        assert_eq!(1, pairs() - before);
+        setup.set_pairing(Pairing::Ok);
 
         // Another error after a wrong PIN ends the setup.
         setup.network.wrong_pins.store(1, Ordering::Relaxed);

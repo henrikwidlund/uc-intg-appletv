@@ -193,8 +193,10 @@ stateDiagram-v2
   `Network::pair_time_limit` (30 s) ends the setup with a timeout error.
 - The PIN page is shown only when pairing could start. After a wrong PIN, the Apple TV shows a
   new PIN for the next pairing. So a wrong PIN starts a new pairing and shows the PIN page again
-  with an error. The third wrong PIN, or another pairing error or timeout, ends the setup with an
-  error. The driver refuses an empty PIN or one with a non-digit and shows the page again.
+  with an error. Right after a wrong PIN, the Apple TV refuses a new pairing for a short time:
+  the driver tries the start again each second, for up to 10 s. The third wrong PIN, or another
+  pairing error or timeout, ends the setup with an error. The driver refuses an empty PIN or one
+  with a non-digit and shows the page again.
 - The own action `pair` first searches for the configured device (`Network::find`). If it is
   not found, the setup ends with an error.
 - The choice of a configured device marks a device that rejected the credentials:

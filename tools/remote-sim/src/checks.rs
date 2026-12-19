@@ -417,15 +417,19 @@ pub async fn pair_driver(ctx: &mut Ctx) -> Check {
     let wrong = ctx.opt.wrong_pin;
     pair_flow(ctx, wrong).await?;
     Ok(if wrong {
-        "a wrong PIN shows the PIN page again with a new PIN, then the driver paired".into()
+        "each wrong PIN shows the PIN page again with a new PIN, then the driver paired".into()
     } else {
         "driver paired".into()
     })
 }
 
+/// Wrong PINs that `--wrong-pin` sends before the right one. The driver accepts 3 in all, so
+/// the third would end the setup.
+const WRONG_PINS: usize = 2;
+
 /// One setup flow up to the end. The PIN is read from the terminal. With `wrong`, the wrong
-/// PIN 0000 goes first: the PIN page must show again with an error, and the Apple TV shows a
-/// new PIN.
+/// PIN 0000 goes first [`WRONG_PINS`] times: each time the PIN page must show again with an
+/// error, and the Apple TV shows a new PIN.
 async fn pair_flow(ctx: &mut Ctx, wrong: bool) -> Result<(), Fail> {
     let mut page = if let Some(address) = ctx.opt.address {
         start_address_page(ctx).await?;
@@ -448,15 +452,20 @@ async fn pair_flow(ctx: &mut Ctx, wrong: bool) -> Result<(), Fail> {
         "PIN page: {page}"
     );
     if wrong {
-        crate::out("Sending the wrong PIN 0000. A PIN shows on the Apple TV: do not type it.");
-        ctx.client.answer(json!({ "pin": "0000" })).await?;
-        let again = ctx.client.next_page(30).await?;
-        ensure!(
-            field_ids(&again).contains(&"pin".to_owned())
-                && again.to_string().contains("Enter the new PIN"),
-            "no PIN page with an error after the wrong PIN: {again}"
-        );
-        crate::out("The PIN page shows again. The Apple TV shows a new PIN.");
+        for n in 1..=WRONG_PINS {
+            crate::out(format!(
+                "Sending the wrong PIN 0000 ({n} of {WRONG_PINS}). A PIN shows on the Apple TV: \
+                 do not type it."
+            ));
+            ctx.client.answer(json!({ "pin": "0000" })).await?;
+            let again = ctx.client.next_page(30).await?;
+            ensure!(
+                field_ids(&again).contains(&"pin".to_owned())
+                    && again.to_string().contains("Enter the new PIN"),
+                "no PIN page with an error after wrong PIN {n}: {again}"
+            );
+            crate::out("The PIN page shows again. The Apple TV shows a new PIN.");
+        }
     }
     crate::out("Type the PIN shown on the Apple TV and press Enter:");
     let pin = read_pin(ctx).await?;

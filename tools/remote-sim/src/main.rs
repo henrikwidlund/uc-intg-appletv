@@ -19,7 +19,9 @@
 //! - `remote-sim pair-driver <address> [--config <path>] [--driver <path>] [--no-build] [--port
 //!   <port>] [--wrong-pin]`: pair the driver through its setup flow and save its `config.json` as
 //!   `--config`. An old file is kept as `<config>.old-<unix time>`. With `--wrong-pin` it first
-//!   sends the PIN 0000 and expects the setup to end with an error.
+//!   sends the wrong PIN 0000 two times and expects the PIN page again each time.
+//! - `remote-sim pin-retry <address> [--credentials <path>]`: probe what tvOS does after a wrong
+//!   PIN, see the README.
 //! - `remote-sim <address> [--config <path>] [--driver <path>] [--credentials <path>] [--only a,b]
 //!   [--skip a,b] [--no-power] [--no-build] [--port <port>] [--siri-hold]`
 //!
@@ -308,7 +310,8 @@ pub struct Options {
     /// dimmed Siri overlay on the Apple TV, which blocks navigation until Siri and then Back
     /// twice are pressed. It is for testing that.
     pub siri_hold: bool,
-    /// `pair-driver` sends the wrong PIN 0000 first and expects the PIN page again.
+    /// `pair-driver` sends the wrong PIN 0000 two times first and expects the PIN page again each
+    /// time.
     pub wrong_pin: bool,
     pub port: u16,
     /// The address that the driver listens on and the tool connects to.
