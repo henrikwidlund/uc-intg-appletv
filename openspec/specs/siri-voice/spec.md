@@ -153,10 +153,9 @@ and wait for the MRP connect, at most 10 s. Auto SHALL wait for the MRP join as 
 ### Requirement: Error texts of a session
 A session SHALL end with `SERVICE_UNAVAILABLE` when Siri is off on the Apple TV, when the Apple TV
 does not start to listen, when the connection closes while the session waits for the connect (also
-for a requested disconnect or a new configuration), and when the device has stopped. A session
-without audio SHALL end with `UNEXPECTED_ERROR` and `no audio from the Remote`, unless it was
-replaced or aborted. Other errors of Siri, also a close during its start, SHALL give
-`UNEXPECTED_ERROR`.
+for a requested disconnect or a new configuration) or while Siri starts, and when the device has
+stopped. A session without audio SHALL end with `UNEXPECTED_ERROR` and `no audio from the Remote`,
+unless it was replaced or aborted. Other errors of Siri SHALL give `UNEXPECTED_ERROR`.
 
 #### Scenario: A stopped device
 - **WHEN** the device of the voice entity stops during a session
@@ -165,6 +164,12 @@ replaced or aborted. Other errors of Siri, also a close during its start, SHALL 
 
 #### Scenario: A close during the start of Siri
 - **WHEN** the connection closes while Siri starts
+- **THEN** the session ends with `SERVICE_UNAVAILABLE` and the text
+  `The connection to the Apple TV closed before Siri started.`
+- **AND** the log has the warning `[<name>] Siri failed: <error>`
+
+#### Scenario: A close after the start of Siri
+- **WHEN** the connection closes after Siri has started, while audio is sent or Siri ends
 - **THEN** the session ends with `UNEXPECTED_ERROR` and the text of the error
 - **AND** the log has the warning `[<name>] Siri failed: <error>`
 
@@ -205,7 +210,8 @@ and a session without audio as `[<name>] Siri session <id>: no audio from the Re
 ### Requirement: A close before the Siri start has its own text
 When the connection closes while a session waits for the connect, the session SHALL end with
 `The connection to the Apple TV closed before Siri started.` and the log SHALL have
-`[<name>] Siri session <id> not started: connection closed`.
+`[<name>] Siri session <id> not started: connection closed`. A close while Siri starts SHALL end
+the session with the same text.
 
 #### Scenario: A disconnect before the start
 - **WHEN** the Remote asks to disconnect, or a new configuration needs a reconnect, while a session

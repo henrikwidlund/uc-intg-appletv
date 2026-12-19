@@ -14,4 +14,4 @@
 
 ## Workflow follow-up
 
-- Archive after the commit on `main`.
+- Archived after commit `3bd7b7a` on `main`; no pull request implements it.
