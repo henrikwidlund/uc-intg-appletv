@@ -357,7 +357,10 @@ impl AppleTvActor {
                     self.cfg.name, self.s.prev_item_lasted
                 );
                 let dirty = self.s.keep_short_item_artwork();
-                if let Some(ShownArtwork::Image(image)) = self.s.shown_artwork() {
+                // An image seen before for this item stays remembered.
+                if let Some(ShownArtwork::Image(image)) = self.s.shown_artwork()
+                    && self.item_art.get(item_key).is_none()
+                {
                     self.item_art.remember(item_key, image.clone());
                 }
                 self.emit(dirty);
@@ -399,10 +402,12 @@ impl AppleTvActor {
     }
 
     /// The rule for an item that waits for its fetch (`ArtworkFetchState::WaitsForMrp`). Until
-    /// the fetch, the item counts as an item without an image: the image seen before for this
-    /// item shows, else the image of a short item before (see `Snapshot::keep_artwork`), else
-    /// none. `item_key` is the item key. Returns [`Dirty::ARTWORK`] for a change that the
-    /// caller must send. An image seen before for the item is sent here.
+    /// the fetch, the item counts as an item without an image, in the order of a fetch that
+    /// finds no image: an image of this item stays, else the image of a short item before
+    /// (see `Snapshot::keep_artwork`) shows, else the image seen before for this item, else
+    /// none. The image of the short item is not remembered for this item: the fetch can still
+    /// find an image. `item_key` is the item key. Returns [`Dirty::ARTWORK`] for a change that
+    /// the caller must send. An image seen before for the item is sent here.
     #[must_use]
     fn wait_for_mrp_artwork(&mut self, keyed: bool, item_key: u64) -> Dirty {
         if self.mrp_first {
@@ -417,7 +422,7 @@ impl AppleTvActor {
                 self.cfg.name
             );
         }
-        if self.show_cached(keyed, item_key) {
+        if !self.s.keep_artwork() && self.show_cached(keyed, item_key) {
             Dirty::NONE
         } else {
             self.s.keep_short_item_artwork()
@@ -622,11 +627,10 @@ mod tests {
                     play(act, 2);
                     let key = act.s.item_key();
                     act.item_art.remember(key, seen);
-                    // The image of a short item before could show. The image of this item
-                    // comes first.
+                    // The item before was long, so its image does not stay.
                     act.s.cover = Cover::of("http://old", 1);
-                    act.s.prev_item_lasted = Some(Duration::from_millis(500));
-                    assert!(act.s.keep_artwork());
+                    act.s.prev_item_lasted = Some(Duration::from_millis(60_000));
+                    assert!(!act.s.keep_artwork());
                     assert_eq!(Dirty::NONE, act.wait_for_mrp_artwork(true, key));
                     assert_eq!(None, act.s.artwork_hold());
                     (
@@ -668,6 +672,47 @@ mod tests {
             let old = Some("http://old".into());
             assert_eq!((Dirty::NONE, old, Some(ArtworkHold::ShortItem)), short);
             assert_eq!((Dirty::NONE, Some("http://this".into()), None), own);
+        })
+        .await;
+    }
+
+    /// An item after a short item, with an image seen before for this item: the image of the
+    /// short item shows, while the item waits and after a fetch that finds no image. The image
+    /// seen before stays remembered for this item.
+    #[tokio::test]
+    async fn short_item_comes_before_the_cached_image() {
+        local(async {
+            let actor = idle_actor("art-short-cached");
+            let (image, logo) = (artwork("art").await, artwork("logo").await);
+            let (seen, short) = (image.clone(), logo.clone());
+            let (waits, fetched) = actor
+                .send(RunCtx(move |act: &mut AppleTvActor, ctx: &mut Ctx<_>| {
+                    let mut run = |fetch: bool| {
+                        play(act, 2);
+                        let key = act.s.item_key();
+                        act.item_art.remember(key, seen.clone());
+                        act.s.cover = Cover::of(short.clone(), 1);
+                        act.s.prev_item_lasted = Some(Duration::from_millis(500));
+                        if fetch {
+                            let running = fetch_now(act, None);
+                            act.artwork_fetched(ctx, running, Ok(None));
+                        } else {
+                            assert_eq!(Dirty::ARTWORK, act.wait_for_mrp_artwork(true, key));
+                        }
+                        (
+                            act.s.shown_artwork().cloned(),
+                            act.s.artwork_hold(),
+                            act.item_art.get(key).cloned(),
+                        )
+                    };
+                    (run(false), run(true))
+                }))
+                .await
+                .expect("send");
+            let shown = Some(ShownArtwork::Image(logo));
+            let hold = Some(ArtworkHold::ShortItem);
+            assert_eq!((shown.clone(), hold, Some(image.clone())), waits);
+            assert_eq!((shown, hold, Some(image)), fetched);
         })
         .await;
     }
@@ -1476,7 +1521,7 @@ mod tests {
     }
 
     /// A fetch without an image for an item after a short item keeps the image of that item
-    /// and remembers it for this item.
+    /// and remembers it for this item, which has no image seen before.
     #[tokio::test]
     async fn no_image_after_a_short_item_keeps_its_image() {
         local(async {

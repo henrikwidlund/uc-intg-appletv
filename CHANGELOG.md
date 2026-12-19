@@ -103,6 +103,9 @@ their notes only on GitHub.
 - A second Siri press right after the first one could fail with "no audio".
 - After the Home Screen, the Remote sometimes showed an app that did not play.
 - The image of the item before could stay with a new item.
+- A channel logo that showed for a moment before a program stays while the image of the
+  program waits to be fetched, as it does when the fetch finds no image. The program keeps its
+  own image for the next time it plays.
 
 ## [0.0.4-pre04] - 2026-12-11
 
