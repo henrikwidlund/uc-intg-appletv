@@ -310,7 +310,7 @@ mod tests {
     /// again with the same state gets no new time. With a length, `PLAYING` gets a new time each
     /// time.
     #[test]
-    fn a_position_that_is_not_counted_on_gets_no_new_time() {
+    fn a_position_the_remote_does_not_count_from_gets_no_new_time() {
         let zero = |state| full(state, Some(0), 0, None);
         for state_now in [S::Off, S::Standby, S::Paused, S::Buffering, S::Unavailable] {
             let mut filter = filter_after(state(state_now));
@@ -345,7 +345,7 @@ mod tests {
     /// A pair with a time from which the Remote does not keep counting is not sent with a new time
     /// for the same position.
     #[test]
-    fn a_pair_that_is_not_counted_on_is_not_sent_with_a_new_time() {
+    fn a_pair_the_remote_does_not_count_from_is_not_sent_with_a_new_time() {
         let with = |state, position, secs| full(state, Some(300), position, Some(secs));
         for state_now in [S::Off, S::Standby, S::Paused, S::Buffering, S::Unavailable] {
             let mut filter = filter_after(with(state_now, 90, 0.0));
