@@ -134,6 +134,8 @@ impl Driver {
         let mut command = Command::new(&self.bin);
         command
             .env("UC_CONFIG_HOME", &self.dir)
+            // The checks read the cache files of the driver in this folder.
+            .env("UC_DATA_HOME", &self.dir)
             .env("UC_INTEGRATION_INTERFACE", self.interface.to_string())
             .env("UC_INTEGRATION_HTTP_PORT", self.port.to_string())
             .env("UC_DISABLE_MDNS_PUBLISH", "true");

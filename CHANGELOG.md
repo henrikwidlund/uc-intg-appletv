@@ -62,6 +62,10 @@ their notes only on GitHub.
 - The setup shows a page while it connects to the Apple TV. It ends with an error if the Apple
   TV does not answer in time.
 - When nothing plays, the media player shows the name of the app as its title.
+- The device cache files are kept in the data folder of the driver. Existing cache files move
+  there at the first start.
+- Only the newest few copies of a configuration file that could not be read are kept. Their
+  names show the time in UTC.
 - An unknown button name in `send_cmd` or `send_cmd_sequence` is answered as not
   supported.
 - The power button of the Remote sends the toggle command of the remote entity.

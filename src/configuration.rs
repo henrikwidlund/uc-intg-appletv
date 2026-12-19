@@ -29,6 +29,9 @@ pub struct Settings {
     /// Directory for the configuration files: `UC_CONFIG_HOME` when set and not empty, or else the
     /// working directory. The Remote sets the variable.
     pub config_home: PathBuf,
+    /// Directory for the cache files: `UC_DATA_HOME` when set and not empty, or else
+    /// [`Self::config_home`]. The Remote sets the variable.
+    pub data_home: PathBuf,
     /// Name shown on the Apple TV for pairing and connections.
     pub client_name: String,
     /// Control characters were removed from `UC_CLIENT_NAME`. White space at the ends does not
@@ -53,6 +56,7 @@ impl Settings {
 
         Self {
             config_home: ucr_integration::config::config_dir(),
+            data_home: ucr_integration::config::data_dir(),
             client_name,
             client_name_changed,
             press_and_hold: env_switch(env::var(ENV_PRESS_AND_HOLD).ok().as_deref()),

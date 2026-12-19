@@ -41,6 +41,10 @@ jobs:
             exit 1
           fi
 
+      # Each Rust source file has an SPDX-License-Identifier line.
+      - name: SPDX header check
+        run: tools/spdx-check.sh
+
       - name: Install Rust
         run: rustup toolchain install && rustup component add rustfmt clippy
 

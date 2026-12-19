@@ -84,7 +84,8 @@ async fn run() -> io::Result<()> {
         .await
         .inspect_err(|e| error!("Cannot read the configured devices: {e}"))
         .map_err(io::Error::other)?;
-    let store = FileStore::new(settings.config_home.clone());
+    config_store::move_caches(&settings.config_home, &settings.data_home);
+    let store = FileStore::new(settings.data_home);
 
     let network = Ratv {
         client_name: settings.client_name.clone(),

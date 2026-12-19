@@ -180,8 +180,8 @@ The driver reads these environment variables:
 
 | Variable                   | Default              | Description                                                                 |
 |----------------------------|----------------------|-----------------------------------------------------------------------------|
-| `UC_CONFIG_HOME`           | working directory    | Folder for the configuration and cache files.                               |
-| `UC_DATA_HOME`             | `UC_CONFIG_HOME`     | Folder for the image cache, in its folder `artwork`.                        |
+| `UC_CONFIG_HOME`           | working directory    | Folder for the configuration files.                                         |
+| `UC_DATA_HOME`             | `UC_CONFIG_HOME`     | Folder for the cache files, and the image cache in its folder `artwork`.    |
 | `UC_INTEGRATION_INTERFACE` | all IPv4 addresses   | IP address to listen on.                                                    |
 | `UC_INTEGRATION_HTTP_PORT` | `9090`               | WebSocket port. Also the port of the images, see below.                     |
 | `UC_ARTWORK_CACHE_SIZE_MB` | `16`                 | Size limit of the image cache in MB. `0`: at most 8 MiB, in memory only.    |
@@ -228,16 +228,18 @@ runs once. It is off by default: the Remote sends a tap at the press of a physic
 the hold.
 
 `config.json` contains the pairing keys. On Linux and macOS, only the owner can read it.
-The folder also holds `log_level.json` (a log level that was chosen in the setup) and the cache
-files. The images are kept in the folder `artwork` of `UC_DATA_HOME`. The images that were not
-used for the longest time are removed at the size limit. A `config.json` that cannot be read, or
-that has a device without a valid identifier, key or pairing key (for example a key that does
-not belong to its identifier), is moved to `config.json.bad-<time>` with an error in the log.
-The driver then starts without devices. A device whose key an earlier device has is skipped.
-Another value of a device that cannot be used, for example an unknown _Siri protocol_ from a
-newer version, takes its default with a warning in the log. A name that cannot be used is
-replaced by the identifier. A known identifier that cannot be used is dropped. Fields that the
-driver does not know are kept.
+The folder also holds `log_level.json` (a log level that was chosen in the setup). The cache files
+of the devices are in `UC_DATA_HOME`, and the images in its folder `artwork`. At the start, the
+driver moves cache files of earlier versions from `UC_CONFIG_HOME` to `UC_DATA_HOME`. The images
+that were not used for the longest time are removed at the size limit. A `config.json` that cannot
+be read, or that has a device without a valid identifier, key or pairing key (for example a key that
+does not belong to its identifier), is moved to `config.json.bad-<time>` with an error in the log.
+The time is in UTC, for example `20261219T101500Z`. Only the newest 3 of these files are kept. The
+driver then starts without devices. A device whose key an earlier device has is skipped. Another
+value of a device that cannot be used, for example an unknown _Siri protocol_ from a newer version,
+takes its default with a warning in the log. A name that cannot be used is replaced by the
+identifier. A known identifier that cannot be used is dropped. Fields that the driver does not know
+are kept.
 A `log_level.json` that cannot be read is ignored with a warning in the log. A `settings.json`
 from an earlier version is not used and can be deleted.
 

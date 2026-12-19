@@ -86,7 +86,8 @@ flowchart LR
 - Each actor sends its `DeviceEvent`s on the channel of its link, and its `ConfigChanged` on the
   channel of the manager.
 - `config.json` holds the devices and pairing keys. A `cache_<device>.json` file per device
-  holds the app list and the audio outputs. The library writes each file (`ConfigStore`).
+  holds the app list and the audio outputs, in the data directory of the library
+  (`config::data_dir`). The library writes each file (`ConfigStore`).
 - `FileStore` in `config_store` writes the cache files on one task, so the actors do not wait
   for the disk.
 - The library writes the log (`ucr_integration::logging`). `main` starts it and names the log

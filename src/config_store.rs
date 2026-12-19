@@ -11,7 +11,8 @@
 use crate::device::DeviceCache;
 use crate::logging::is_one_line;
 use crate::panics::abort_on_panic;
-use log::{error, warn};
+use jiff::Timestamp;
+use log::{error, info, warn};
 use ratv::{Credentials, ExposeSecret};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
@@ -20,7 +21,6 @@ use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot};
 use ucr_integration::config::{ConfigError, ConfigStore, DeviceStore};
 
@@ -286,8 +286,9 @@ fn fnv1a(data: &[u8]) -> u64 {
 /// Open the configured devices in `config.json` of `dir`. A missing file gives an empty list.
 ///
 /// A file that cannot be read, or that has a device that the [`Deserialize`] implementation
-/// of [`DeviceConfig`] refuses, is moved to `config.json.bad-<unix time>`, so the next save does
-/// not overwrite it. Then the list starts empty.
+/// of [`DeviceConfig`] refuses, is moved to a new file from [`bad_path`], so the next save does
+/// not overwrite it. Then the list starts empty. Only the newest [`BAD_KEEP`] moved files are
+/// kept.
 ///
 /// # Errors
 ///
@@ -299,15 +300,85 @@ pub async fn open_devices(dir: &Path) -> Result<DeviceStore<DeviceConfig>, Confi
         Ok(store) => return Ok(store),
         Err(e) => e.to_string(),
     };
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let bad = dir.join(format!("{CONFIG_FILE}.bad-{secs}"));
+    let bad = bad_path(dir, Timestamp::now());
     match fs::rename(&path, &bad) {
-        Ok(()) => error!("{msg}. The file was moved to {}", bad.display()),
+        Ok(()) => {
+            error!("{msg}. The file was moved to {}", bad.display());
+            remove_old_bad_files(dir, &bad);
+        }
         Err(re) => error!("{msg}. Could not move the file to {}: {re}", bad.display()),
     }
     DeviceStore::with(ConfigStore::at(path)).await
+}
+
+/// Number of moved `config.json` files to keep. [`open_devices`] deletes the oldest.
+const BAD_KEEP: usize = 3;
+
+/// A free path in `dir` for a moved `config.json`: `config.json.bad-` and the UTC time `at`, for
+/// example `config.json.bad-20261219T101500Z`. When this name is taken, `-1`, `-2` and so on are
+/// added.
+fn bad_path(dir: &Path, at: Timestamp) -> PathBuf {
+    let time = at.strftime("%Y%m%dT%H%M%SZ");
+    let mut path = dir.join(format!("{CONFIG_FILE}.bad-{time}"));
+    let mut n = 0_u32;
+    while fs::symlink_metadata(&path).is_ok() {
+        n += 1;
+        path = dir.join(format!("{CONFIG_FILE}.bad-{time}-{n}"));
+    }
+    path
+}
+
+/// Whether `name` is the name of a moved `config.json`.
+fn is_bad_file(name: &str) -> bool {
+    name.strip_prefix(CONFIG_FILE)
+        .is_some_and(|rest| rest.starts_with(".bad-"))
+}
+
+/// Deletes the oldest moved `config.json` files in `dir`, so that [`BAD_KEEP`] are left. `kept`,
+/// the file of this move, is never deleted, also when a wrong clock gave it an old time.
+///
+/// The names sort by time. Earlier versions put the Unix time in seconds in the name. These names
+/// start with `1` until 2033, so they sort before the UTC times, which start with `2`.
+fn remove_old_bad_files(dir: &Path, kept: &Path) {
+    let kept = kept.file_name();
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            warn!(
+                "Cannot list {} to delete old moved files: {e}",
+                dir.display()
+            );
+            return;
+        }
+    };
+    let mut bad: Vec<_> = entries
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name().into_string().ok()?;
+            if !is_bad_file(&name) || kept == Some(name.as_ref()) {
+                return None;
+            }
+            let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+            Some((name, is_dir))
+        })
+        .collect();
+    let Some(old) = (bad.len() + 1).checked_sub(BAD_KEEP).filter(|&n| n > 0) else {
+        return;
+    };
+    bad.sort_unstable();
+    for (name, is_dir) in &bad[..old] {
+        let path = dir.join(name);
+        // A read error of a directory named `config.json` moves the directory.
+        let removed = if *is_dir {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        };
+        match removed {
+            Ok(()) => info!("Deleted the old moved file {}", path.display()),
+            Err(e) => warn!("Cannot delete the old moved file {}: {e}", path.display()),
+        }
+    }
 }
 
 /// Protocol for the Siri audio. The id in the setup page is the name in snake case.
@@ -418,6 +489,58 @@ impl FileStore {
 /// The store of the cache file of the device with `key`.
 fn cache_store(dir: &Path, key: &str) -> ConfigStore<DeviceCache> {
     ConfigStore::at(dir.join(format!("cache_{key}.json")))
+}
+
+/// Whether `name` is the name of a cache file, see [`cache_store`].
+fn is_cache_file(name: &str) -> bool {
+    name.strip_prefix("cache_")
+        .and_then(|rest| rest.strip_suffix(".json"))
+        .is_some_and(|key| !key.is_empty())
+}
+
+/// Moves the cache files in `from` to `to`, the directory of the caches. Earlier versions kept
+/// them with `config.json`. A file that `to` has already stays in `from`. Errors are logged; the
+/// device then fills its cache again.
+pub fn move_caches(from: &Path, to: &Path) {
+    if from == to {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(from) else {
+        return;
+    };
+    // The same directory under two names.
+    if let (Ok(a), Ok(b)) = (fs::canonicalize(from), fs::canonicalize(to))
+        && a == b
+    {
+        return;
+    }
+    let mut dir_made = false;
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name();
+        if !name.to_str().is_some_and(is_cache_file) {
+            continue;
+        }
+        let target = to.join(&name);
+        if fs::symlink_metadata(&target).is_ok() {
+            continue;
+        }
+        if !dir_made {
+            if let Err(e) = fs::create_dir_all(to) {
+                warn!("Cannot make the cache folder {}: {e}", to.display());
+                return;
+            }
+            dir_made = true;
+        }
+        let source = entry.path();
+        match fs::rename(&source, &target) {
+            Ok(()) => info!("Moved {} to {}", source.display(), target.display()),
+            Err(e) => warn!(
+                "Cannot move {} to {}: {e}",
+                source.display(),
+                target.display()
+            ),
+        }
+    }
 }
 
 /// Runs the jobs of a [`FileStore`] in order, until the last store is dropped.
@@ -788,6 +911,145 @@ pub(crate) mod tests {
             assert_eq!(text.as_bytes(), fs::read(&bad[0]).expect("read"));
             fs::remove_dir_all(&dir).expect("cleanup");
         }
+    }
+
+    /// The name has the UTC time. A taken name gets a number.
+    #[test]
+    fn bad_path_has_the_utc_time() {
+        let dir = test_dir("bad-path");
+        let at: Timestamp = "2026-12-19T10:15:00.7+02:00".parse().expect("time");
+        let first = bad_path(&dir, at);
+        assert_eq!(dir.join("config.json.bad-20261219T081500Z"), first);
+        fs::write(&first, b"").expect("write");
+        let second = bad_path(&dir, at);
+        assert_eq!(dir.join("config.json.bad-20261219T081500Z-1"), second);
+        fs::create_dir(&second).expect("dir");
+        assert_eq!(
+            dir.join("config.json.bad-20261219T081500Z-2"),
+            bad_path(&dir, at)
+        );
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// A move keeps the newest 3 moved files, also those with the Unix time of earlier versions,
+    /// and deletes the others. Other files stay.
+    #[tokio::test]
+    async fn only_the_newest_bad_files_are_kept() {
+        let dir = test_dir("bad-keep");
+        let old_dir = dir.join("config.json.bad-1600000000");
+        fs::create_dir_all(old_dir.join("inner")).expect("dir");
+        for name in [
+            "config.json.bad-1766000000",
+            "config.json.bad-20200101T000000Z",
+            "config.json.bad-20200101T000000Z-1",
+            "config.json.bak",
+            "cache_KEY.json",
+        ] {
+            fs::write(dir.join(name), b"x").expect("write");
+        }
+        fs::write(dir.join(CONFIG_FILE), b"[").expect("write");
+        let store = open_devices(&dir).await.expect("open");
+        assert!(store.is_empty());
+
+        let names = sorted_names(&dir);
+        assert_eq!(5, names.len(), "{names:?}");
+        assert_eq!(
+            [
+                "cache_KEY.json",
+                "config.json.bad-20200101T000000Z",
+                "config.json.bad-20200101T000000Z-1",
+            ],
+            names[..3]
+        );
+        // The file of this move.
+        assert!(names[3].starts_with("config.json.bad-2"), "{names:?}");
+        assert_eq!(
+            b"[",
+            fs::read(dir.join(&names[3])).expect("read").as_slice()
+        );
+        assert_eq!("config.json.bak", names[4]);
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// The file of this move stays, also when a wrong clock gave it the oldest name.
+    #[test]
+    fn the_moved_file_is_kept() {
+        let dir = test_dir("bad-kept");
+        let names = [
+            "config.json.bad-19700101T000000Z",
+            "config.json.bad-20260101T000000Z",
+            "config.json.bad-20260102T000000Z",
+            "config.json.bad-20260103T000000Z",
+        ];
+        for name in names {
+            fs::write(dir.join(name), b"x").expect("write");
+        }
+        remove_old_bad_files(&dir, &dir.join(names[0]));
+        assert_eq!([names[0], names[2], names[3]], sorted_names(&dir)[..]);
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// The names of the files in `dir`, sorted.
+    fn sorted_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .expect("read dir")
+            .map(|e| e.expect("entry").file_name().into_string().expect("name"))
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    /// The names that [`cache_store`] gives are cache file names for [`move_caches`].
+    #[test]
+    fn cache_file_names() {
+        for id in ["AA:BB:CC:DD:EE:FF", "UUID-1", ""] {
+            let store = cache_store(Path::new("dir"), &device_key(id));
+            let name = store.path().file_name().and_then(|n| n.to_str());
+            assert!(name.is_some_and(is_cache_file), "{name:?}");
+        }
+        for name in [
+            "cache_.json",
+            "cache_A.json.tmp",
+            "config.json",
+            "Cache_A.json",
+        ] {
+            assert!(!is_cache_file(name), "{name}");
+        }
+    }
+
+    /// The caches of earlier versions move to the cache folder, which is made when it is missing.
+    /// A cache that the folder has already, and other files, stay.
+    #[test]
+    fn caches_move_to_the_cache_folder() {
+        let dir = test_dir("move-caches");
+        let to = dir.join("data");
+        for name in [
+            "cache_A.json",
+            "cache_B.json",
+            "cache_C.json.tmp",
+            CONFIG_FILE,
+        ] {
+            fs::write(dir.join(name), b"old").expect("write");
+        }
+        // The same folder under another name: nothing moves.
+        fs::create_dir(dir.join("sub")).expect("dir");
+        move_caches(&dir, &dir.join("sub/.."));
+        assert!(dir.join("cache_A.json").exists());
+
+        move_caches(&dir, &to);
+        let read = |path: PathBuf| fs::read(path).expect("read");
+        assert_eq!(b"old", read(to.join("cache_A.json")).as_slice());
+        assert!(!dir.join("cache_A.json").exists());
+        fs::write(dir.join("cache_A.json"), b"older").expect("write");
+        move_caches(&dir, &to);
+        assert_eq!(b"older", read(dir.join("cache_A.json")).as_slice());
+        assert_eq!(b"old", read(to.join("cache_A.json")).as_slice());
+        assert!(dir.join("cache_C.json.tmp").exists());
+        assert!(dir.join(CONFIG_FILE).exists());
+        assert!(!to.join(CONFIG_FILE).exists());
+        // A missing folder to move from does nothing.
+        move_caches(&dir.join("missing"), &to);
+        fs::remove_dir_all(&dir).expect("cleanup");
     }
 
     // The `#[proptest]` macro writes paths that the lint finds too long.

@@ -165,6 +165,19 @@ jobs:
           echo "$VERSION" > $GITHUB_WORKSPACE/artifacts/version.txt
           tar czvf "$GITHUB_WORKSPACE/$ARTIFACT_NAME.tar.gz" -C "$GITHUB_WORKSPACE/artifacts" .
 
+      # Reads the archive back, so that a broken or incomplete archive is not uploaded.
+      - name: Check the archive
+        run: |
+          archive="$GITHUB_WORKSPACE/$ARTIFACT_NAME.tar.gz"
+          tools/archive-check.sh "$archive" \
+            bin/driver driver.json LICENSE THIRD-PARTY-LICENSES.md version.txt
+          # The Remote reads the version from driver.json.
+          if ! tar -xzOf "$archive" ./driver.json \
+            | jq -e --arg version "${VERSION#v}" '.version == $version' >/dev/null; then
+            echo "::error::driver.json in the archive does not have the version ${VERSION#v}"
+            exit 1
+          fi
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ env.ARTIFACT_NAME }}
@@ -264,6 +277,20 @@ jobs:
           else
             tar czvf "${NAME}.tar.gz" -C pack .
           fi
+
+      # Reads the archive back, so that a broken or incomplete archive is not uploaded.
+      - name: Check the archive
+        shell: bash
+        env:
+          NAME: uc-intg-appletv-${{ matrix.os }}-${{ matrix.arch }}
+          BIN_EXT: ${{ matrix.bin_ext }}
+        run: |
+          archive="${NAME}.tar.gz"
+          if [ "${{ matrix.os }}" = "windows" ]; then
+            archive="${NAME}.zip"
+          fi
+          bash tools/archive-check.sh "$archive" \
+            "${{ env.APP_NAME }}${BIN_EXT}" LICENSE THIRD-PARTY-LICENSES.md
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
