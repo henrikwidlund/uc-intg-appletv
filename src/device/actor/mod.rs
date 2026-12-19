@@ -9,6 +9,7 @@
 mod artwork;
 mod connect;
 mod ctx;
+mod holds;
 mod playing;
 mod reconnect;
 mod run;
@@ -29,13 +30,13 @@ use connect::Link;
 pub(crate) use ctx::Ctx;
 use ctx::SpawnHandle;
 use futures::Stream;
+use holds::{HoldBook, HoldExit};
 use log::{debug, info};
 use playing::HomeClear;
 use ratv::companion::{AttentionState, Event};
 use ratv::mrp::{NowPlaying, Volume};
 use ratv::{AppleTv, Endpoints, Protocol};
 use reconnect::Reconnect;
-use run::{Held, HoldExit, LostEnds, QueuedEnds};
 use serde::{Deserialize, Serialize};
 use siri::{SiriDrop, SiriFlags, SiriSession, siri_available};
 use std::collections::VecDeque;
@@ -297,36 +298,9 @@ pub struct AppleTvActor {
     np: Option<watch::Receiver<NowPlaying>>,
     volume: Option<watch::Receiver<Volume>>,
     seek: Option<Seek>,
-    /// What the hold of a button of the remote entity runs. Each exit of the hold ends it, see
-    /// [`Self::end_hold`].
-    held: Option<Held>,
-    /// The id given to the last hold that started a run (a seek, a repeat or a key hold); a
-    /// hold whose start failed also uses one. Its run carries the id, see `run::Start::hold`.
-    /// The first id is 1.
-    last_hold: u64,
-    /// The value of [`Self::last_hold`] at the last close of the connection. The begin of a hold
-    /// with an id up to this one is not sent.
-    dropped_holds: u64,
-    /// Keys that can still be down and seeks that can still run on the device: the run of a key
-    /// hold failed after it may have sent the key down, a seek hold was released, a lost end
-    /// failed, or the connection closed while a key hold or seek hold was kept. The device
-    /// keeps such a key down also after a reconnect, until this pairing sends its key up. The
-    /// next command, or the connect when no command comes, sends each key up or seek end once,
-    /// see [`Self::release_lost_ends`]. An end that may not have reached the Apple TV stays in
-    /// the set, see `run::may_go_on`. Ends are added through [`Self::keep_lost_ends`], except at
-    /// a close, at a stop and for a released seek hold, see [`Self::end_hold`]. The end of a
-    /// released seek hold first waits in [`Self::queued_ends`]. In standby, and while the
-    /// power state is read, the key ups that can wake the Apple TV stay in the set, see
-    /// `run::WakeEnds`.
-    lost_ends: LostEnds,
-    /// The ends of released seek holds that wait behind the begin of their hold, see
-    /// [`Self::queue_seek_end`]. A close or a stop moves them into [`Self::lost_ends`].
-    queued_ends: QueuedEnds,
-    /// The ends that the run or send with the command lock may be sending now: the lost ends
-    /// that it took, and the key of a key hold. A stop drops that run, so the stop sends them
-    /// once more, see [`Self::end_hold`]. Each run or send with the lock sets it, and its end
-    /// clears it, see `run::AppleTvActor::lost_ends_sent`.
-    sending: LostEnds,
+    /// The kept hold, the hold ids, the lost ends and the count of the commands that wait. A
+    /// new command is refused at [`MAX_WAITING_CMDS`] waiting commands.
+    holds: HoldBook,
     siri: Option<SiriSession>,
     /// Flags of each Siri session whose future runs, also after the actor let go of it. A
     /// [`DeviceMsg::VoiceAbort`] finds its session here.
@@ -335,9 +309,6 @@ pub struct AppleTvActor {
     siri_lock: Arc<tokio::sync::Mutex<()>>,
     /// Commands run one after the other.
     cmd_lock: Arc<tokio::sync::Mutex<()>>,
-    /// Commands without the lock that wait for the connect or for `cmd_lock`. A new command is
-    /// refused at [`MAX_WAITING_CMDS`].
-    waiting_cmds: usize,
     /// Counter of stops, see `Self::stop_runs` for what adds one. A change stops the long
     /// remote runs that run or wait, and the repeat or the held key of the run of a hold.
     stop: watch::Sender<u64>,
@@ -362,7 +333,7 @@ pub struct AppleTvActor {
     /// `companion_gen` of the Companion connection whose power state is being read: ratv did
     /// not know it, and the request has no answer yet. Ends with the answer or an attention
     /// event, with the last failed try, with a read that finds no open Companion, and with a
-    /// new Companion connection. See `run::PowerRead`. An input of the rule for held lost
+    /// new Companion connection. See `holds::PowerRead`. An input of the rule for held lost
     /// ends: each write goes through `run::AppleTvActor::with_wake_rule`.
     power_pending: Option<u64>,
     /// [`Self::generation`] at the start of the running [`Self::refresh`]. `None` if none runs.
@@ -440,12 +411,7 @@ impl AppleTvActor {
             np: None,
             volume: None,
             seek: None,
-            held: None,
-            last_hold: 0,
-            dropped_holds: 0,
-            lost_ends: LostEnds::default(),
-            queued_ends: QueuedEnds::default(),
-            sending: LostEnds::default(),
+            holds: HoldBook::default(),
             siri: None,
             siri_running: Vec::new(),
             siri_lock: Arc::default(),
@@ -468,7 +434,6 @@ impl AppleTvActor {
             expected_power: None,
             command_timeouts: VecDeque::with_capacity(MAX_COMMAND_TIMEOUTS),
             cmd_lock: Arc::default(),
-            waiting_cmds: 0,
             stop: watch::Sender::new(0),
             timers: Timers::default(),
             apps_fetched: None,

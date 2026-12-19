@@ -365,7 +365,7 @@ pub(crate) async fn connecting_actor(name: &str) -> DeviceAddr {
 
 /// The number of commands that wait for a connect or for the command before.
 pub(crate) async fn waiting_commands(actor: &DeviceAddr) -> usize {
-    let waiting = Run(|act: &mut AppleTvActor| act.waiting_cmds);
+    let waiting = Run(|act: &mut AppleTvActor| act.holds.waiting());
     actor.send(waiting).await.expect("send")
 }
 

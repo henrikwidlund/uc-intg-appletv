@@ -159,7 +159,7 @@ impl AppleTvActor {
 
     /// The read of the power state has ended without an answer. When no attention event of this
     /// Companion connection came, its power state is unknown, and the held lost ends go out, see
-    /// `run::WakeEnds::of`.
+    /// `holds::WakeEnds::of`.
     pub(super) fn power_read_failed(&mut self, ctx: &mut Ctx<Self>) {
         self.with_wake_rule(ctx, |act| act.power_pending = None);
     }

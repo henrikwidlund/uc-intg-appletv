@@ -504,7 +504,10 @@ sequenceDiagram
   release (also before a new hold), a `Disconnect` while connected, a close of the connection
   (lost, a `Disconnect` while a connect runs, a reconnect for a new configuration), and the stop
   of the actor (device removed, the driver stops, or its link panicked; the device manager
-  sends `Stop` in each case). The points below describe each exit.
+  sends `Stop` in each case). The points below describe each exit. The state of the holds (the
+  kept hold, the hold ids, the lost ends and the count of the waiting commands) is one type
+  without IO (`HoldBook` in `device/actor/holds.rs`), tested with property tests. The actor
+  gives it the inputs and runs what it gives back.
 - At a `Disconnect` while connected (for example at standby), the actor ends a kept hold as a
   release does, before it waits for the command lock, while the connection is still open. The
   library sends its release on another path, and it can come after the close. The end of a fast
@@ -537,9 +540,9 @@ sequenceDiagram
 - A key whose key up may not have reached the Apple TV stays down there, also after a reconnect, and
   key presses of other clients do not end it. Only a key up from the same pairing ends it. A fast
   forward or rewind can also go on after the connection is gone. So the actor keeps these ends in a
-  set of lost ends (`lost_ends`): the key at a close with a key hold kept, and when the run of a key
-  hold fails after it may have sent the key down; the seek end at the release, after the begin, and
-  at a close with a seek hold kept. The next command sends each lost end (key up, end of fast
+  set of lost ends (in `HoldBook`): the key at a close with a key hold kept, and when the run of a
+  key hold fails after it may have sent the key down; the seek end at the release, after the begin,
+  and at a close with a seek hold kept. The next command sends each lost end (key up, end of fast
   forward, end of rewind) before its own calls, in a fixed order. At a connect the actor also waits
   for the command lock and sends them, for when no command comes. After an end that worked, it is
   forgotten. An extra key up or seek end does nothing on the device. The lost ends go out under the
@@ -551,8 +554,8 @@ sequenceDiagram
   connection is the same.
 - In standby, the key up of `Menu` or `Home` wakes the Apple TV, also without its key down. The key
   ups of the other keys and the seek ends do not. So while Companion reports standby, these two ends
-  stay in the set and the other ends go out as usual (`WakeEnds`, applied in `take_lost_ends`, which
-  each send of lost ends uses). The rule takes the power state only from the current Companion
+  stay in the set and the other ends go out as usual (`WakeEnds`, applied in each take of lost ends
+  for a send, a run or the stop). The rule takes the power state only from the current Companion
   connection: a state of an older connection counts as unknown. Each change of its inputs goes
   through one method (`with_wake_rule`): when the change ends the hold, the actor sends the held
   ends under the command lock. Two changes do not: a new Companion connection at a connect, which

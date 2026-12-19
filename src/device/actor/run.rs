@@ -4,10 +4,10 @@
 //! Commands of the Remote: checks, the command queue, the run and the retry.
 
 use super::connect::{JoinWait, connect_ended};
-use super::{
-    AppleTvActor, COMMAND_MAX_WAIT, Ctx, IntoSpan, MAX_WAITING_CMDS, PAIRING_INVALID,
-    SEND_AGAIN_DELAY,
+use super::holds::{
+    Held, HoldExit, HoldId, LostEnd, LostEnds, PowerRead, WakeEnds, releases_on_newer_handle,
 };
+use super::{AppleTvActor, COMMAND_MAX_WAIT, Ctx, IntoSpan, PAIRING_INVALID, SEND_AGAIN_DELAY};
 use crate::device::commands::{Call, Planner, RunError, Seek, Sender, check_listed, exec_all};
 use crate::device::state::{Dirty, Power};
 use crate::device::{Command, DeviceStatus, HoldCommand};
@@ -49,10 +49,6 @@ impl AppleTvActor {
     }
 }
 
-/// The text of a command that is refused because too many commands wait, see
-/// [`AppleTvActor::refuse_full_queue`].
-const QUEUE_FULL: &str = "Too many commands are waiting for the Apple TV";
-
 /// Room for the calls of a run with one call for each action. With a delay, a sleep comes
 /// before each action except the first.
 const fn plan_capacity(actions: usize, repeat: usize, delay: bool) -> usize {
@@ -88,15 +84,12 @@ impl AppleTvActor {
         // Unlisted shuffle or repeat, and a command for a full queue, are answered before a
         // connect starts.
         self.refuse_unlisted(&run)?;
-        self.refuse_full_queue()?;
+        self.holds.admit()?;
         self.connect_for_command(ctx);
         // After the start of a connect, which can close an old connection first.
         let hold = match queued {
             Queued::Command => None,
-            Queued::HoldBegin => {
-                self.last_hold += 1;
-                Some(self.last_hold)
-            }
+            Queued::HoldBegin => Some(self.holds.new_hold()),
         };
         self.start_run(kind, name, run, hold, ctx)
     }
@@ -129,7 +122,7 @@ impl AppleTvActor {
         }
     }
 
-    /// Start the hold of a button with `action`, see [`HoldKind`]. [`Self::held`] keeps what
+    /// Start the hold of a button with `action`, see [`HoldKind`]. [`Self::holds`] keeps what
     /// the release must end, if the hold started. A hold that is kept gets an id, and its run
     /// carries the id: the run is not sent after a close of the connection, see
     /// [`Self::end_hold`].
@@ -152,7 +145,7 @@ impl AppleTvActor {
             HoldKind::Seek(seek) => {
                 let run = remote::RemoteRun::once(action);
                 self.queue_command(Command::remote(name, run), Queued::HoldBegin, ctx)?;
-                self.held = Some(Held::Seek(seek));
+                self.holds.keep(Held::Seek(seek));
                 Ok(())
             }
             HoldKind::Repeat { pause } => {
@@ -161,9 +154,9 @@ impl AppleTvActor {
                 let start =
                     self.queue_command(Command::remote(name, run), Queued::HoldBegin, ctx)?;
                 // The epoch of the repeat of the run itself: the next stop ends the repeat.
-                self.held = start
-                    .until_stop
-                    .map(|UntilStop { epoch, .. }| Held::Repeat { epoch });
+                if let Some(UntilStop { epoch, .. }) = start.until_stop {
+                    self.holds.keep(Held::Repeat { epoch });
+                }
                 Ok(())
             }
         }
@@ -171,7 +164,7 @@ impl AppleTvActor {
 
     /// Start the hold of a key with a long press, see [`HoldKind::Key`]. The run sends the key
     /// down, waits for the next stop, sends the key up and then frees the command lock, see
-    /// [`Phase::KeyDown`]. The run owns the held key, so [`Self::held`] keeps only its epoch
+    /// [`Phase::KeyDown`]. The run owns the held key, so [`Self::holds`] keeps only its epoch
     /// and the key.
     fn hold_key(
         &mut self,
@@ -182,9 +175,9 @@ impl AppleTvActor {
         let run = remote::RemoteRun::once(Action::KeyDown(key));
         let start = self.queue_command(Command::remote(name, run), Queued::HoldBegin, ctx)?;
         // The epoch of the run itself: the next stop releases the key.
-        self.held = start
-            .until_stop
-            .map(|UntilStop { epoch, .. }| Held::Key { epoch, key });
+        if let Some(UntilStop { epoch, .. }) = start.until_stop {
+            self.holds.keep(Held::Key { epoch, key });
+        }
         Ok(())
     }
 
@@ -195,22 +188,23 @@ impl AppleTvActor {
     }
 
     /// End the kept hold of a button, see [`Held`], at `exit`. Each exit of a hold goes through
-    /// here, and nothing else takes [`Self::held`]. Does nothing to the hold when nothing is
-    /// kept: the hold ran once, it did not start, or it ended before.
+    /// here, and nothing else ends the kept hold of [`Self::holds`]: this runs what
+    /// [`HoldBook::end`] gives. Does nothing to the hold when nothing is kept: the hold ran once,
+    /// it did not start, or it ended before.
     ///
     /// Each end that a hold leaves on the device, the key up of a key hold and the end of a
-    /// fast forward or rewind, goes out through [`Self::lost_ends`] when the run of the hold
-    /// cannot send it. The end of a seek hold always goes this way.
+    /// fast forward or rewind, goes out through the lost ends ([`HoldBook::lost`]) when the run of
+    /// the hold cannot send it. The end of a seek hold always goes this way.
     ///
     /// While connected or connecting ([`HoldExit::Release`], [`HoldExit::Disconnect`]):
-    /// - Repeat or key hold: its run is stopped, see [`Self::stop_hold_run`]. The run stops its
+    /// - Repeat or key hold: its run is stopped, see [`HoldEnd::stop_run`]. The run stops its
     ///   repeat, or sends the key up.
     /// - Seek hold: its end waits behind the begin, see [`Self::queue_seek_end`], and then goes
-    ///   into [`Self::lost_ends`], which are sent at once. So the end is never skipped, it is not
-    ///   planned and does not turn the Apple TV on, and an end that may not have reached the Apple
-    ///   TV stays in the set. When the begin was not sent, the end does nothing on the device. As
-    ///   the planner does for an end action, it clears [`Self::seek`] when that is the same seek,
-    ///   see [`Self::seek_end_waited`].
+    ///   into the lost ends, which are sent at once. So the end is never skipped, it is not planned
+    ///   and does not turn the Apple TV on, and an end that may not have reached the Apple TV stays
+    ///   in the set. When the begin was not sent, the end does nothing on the device. As the
+    ///   planner does for an end action, it clears [`Self::seek`] when that is the same seek, see
+    ///   [`Self::seek_end_waited`].
     ///
     /// It starts no connect, and it does not change whether a connection is wanted: the release
     /// also comes when the Remote is gone. A [`Disconnect`] while connected ends the hold before
@@ -223,17 +217,17 @@ impl AppleTvActor {
     ///   that still waits for a connect or for the command before it, and a run that waits to be
     ///   sent again. So no fast forward or rewind begins after its hold was forgotten.
     /// - A kept fast forward or rewind can still run on the Apple TV after the close. Its end goes
-    ///   into [`Self::lost_ends`], so the next connection sends it. So do the seek ends that still
-    ///   wait behind their begin, see [`Self::queued_ends`].
+    ///   into the lost ends, so the next connection sends it. So do the seek ends that still wait
+    ///   behind their begin, see [`HoldBook::queued`].
     /// - The repeat of a kept run is stopped. That run holds a clone of the handle, which keeps the
     ///   connection open.
     /// - The run of a kept key hold is stopped too: it holds the key of ratv, which also keeps the
     ///   connection of its protocol open. The run then sends the key up. After a lost connection
     ///   that fails, and the run ends with one warning in the log. At a reconnect for a new
     ///   configuration, the run still has its clone of the handle: the key up is sent on that
-    ///   connection, which closes after the run. In both cases the key goes into
-    ///   [`Self::lost_ends`], so the next connection sends its key up once more. An extra key up
-    ///   does nothing on the device.
+    ///   connection, which closes after the run. In both cases the key goes into the lost ends, so
+    ///   the next connection sends its key up once more. An extra key up does nothing on the
+    ///   device.
     ///
     /// Over MRP, ratv gives `Ok` for the key up when it is only queued. After a silent loss of
     /// the connection, the run then ends with `Ok`, the key is not kept, and it can stay down
@@ -243,73 +237,54 @@ impl AppleTvActor {
     /// At the stop of the actor ([`HoldExit::Stop`]: the device is removed, the driver stops, or
     /// its link panicked), the actor and its futures are dropped, so no queued run and no later
     /// connection sends anything. The hold ends as at a close. The ends that the run with the
-    /// command lock may be sending, see [`Self::sending`], go into [`Self::lost_ends`] too: the
+    /// command lock may be sending, see [`HoldBook::sending`], go into the lost ends too: the
     /// stop drops that run, for example the run of a key hold that was released just before and has
-    /// not sent its key up yet. With a handle, all of [`Self::lost_ends`] is sent once in a task of
+    /// not sent its key up yet. With a handle, all of the lost ends are sent once in a task of
     /// its own, see [`send_lost_ends_at_stop`]: also the end of a seek hold that was released just
     /// before. Its clone of the handle keeps the connection open until it ends. Each call has the
     /// timeout of ratv. The result is only logged. The `done` channel of the stop message ends with
     /// that task, so the driver stop can wait for it. In standby, or while the power state is read,
-    /// the ends that can wake the Apple TV are not sent and are lost, see [`Self::take_lost_ends`]:
-    /// a wake at the stop would turn the Apple TV on for no reason.
+    /// the ends that can wake the Apple TV are not sent and are lost, see
+    /// [`HoldEnd::send_at_stop`]: a wake at the stop would turn the Apple TV on for no reason.
     ///
     /// A send of lost ends stops after the first call that timed out, see [`send_lost_ends`].
     /// A command waits at most one request timeout for its own send of lost ends. The first
     /// command after a connect can also wait for the send at the connect.
     ///
     /// [`Disconnect`]: crate::device::DeviceMsg::Disconnect
+    /// [`HoldBook::end`]: super::holds::HoldBook::end
+    /// [`HoldBook::lost`]: super::holds::HoldBook::lost
+    /// [`HoldBook::queued`]: super::holds::HoldBook::queued
+    /// [`HoldBook::sending`]: super::holds::HoldBook::sending
+    /// [`HoldEnd::stop_run`]: super::holds::HoldEnd::stop_run
+    /// [`HoldEnd::send_at_stop`]: super::holds::HoldEnd::send_at_stop
     pub(super) fn end_hold(&mut self, exit: HoldExit, ctx: &mut Ctx<Self>) {
-        let held = self.held.take();
-        match exit {
-            HoldExit::Release | HoldExit::Disconnect => match held {
-                None => {}
-                Some(Held::Seek(seek)) => self.queue_seek_end(seek, ctx),
-                Some(Held::Repeat { epoch } | Held::Key { epoch, .. }) => {
-                    self.stop_hold_run(epoch);
-                }
-            },
-            HoldExit::Close | HoldExit::Stop => {
-                self.drop_held(held);
-                if exit == HoldExit::Stop {
-                    self.lost_ends.add_all(self.sending.take());
-                    if let Some(lost) = self.take_lost_ends() {
-                        send_lost_ends_at_stop(lost, self.stop_done.take());
-                    }
-                }
-            }
+        // The stop count before the end: the stop of the run of the hold comes after it.
+        let stops = *self.stop.borrow();
+        let wake = self.wake_ends();
+        let end = self.holds.end(exit, stops, wake, self.tv.is_some());
+        if end.stop_run {
+            self.stop_runs();
+        }
+        if let Some((hold, seek)) = end.seek_end {
+            self.queue_seek_end(hold, seek, ctx);
+        }
+        if let Some(lost) = end.send_at_stop.and_then(|ends| self.lost_send(ends)) {
+            send_lost_ends_at_stop(lost, self.stop_done.take());
         }
     }
 
-    /// Forget `held` at a close or a stop, see [`Self::end_hold`].
-    fn drop_held(&mut self, held: Option<Held>) {
-        self.dropped_holds = self.last_hold;
-        // Not through `keep_lost_ends`: the handle is dropped right after, so the next connect
-        // sends the ends. The ends that wait behind their begin are moved into the lost ends
-        // too: the begin is not sent after this.
-        self.lost_ends.add_all(self.queued_ends.take());
-        let Some(held) = held else {
-            return;
-        };
-        if let Held::Repeat { epoch } | Held::Key { epoch, .. } = held {
-            self.stop_hold_run(epoch);
-        }
-        if let Some(end) = held.lost_end() {
-            self.lost_ends.add(end);
-        }
-    }
-
-    /// Send the end of `seek`, the seek of the last hold, after the begin of that hold. It
-    /// waits for the connect and then for the command lock, as a command does, so it comes
+    /// Send the end of `seek`, the seek of the last hold `hold`, after the begin of that hold.
+    /// It waits for the connect and then for the command lock, as a command does, so it comes
     /// after the begin and after the commands before it. It counts as a waiting command, but it
-    /// is never refused, see [`MAX_WAITING_CMDS`]. Until then it is in [`Self::queued_ends`], not
-    /// in [`Self::lost_ends`]: so no run sends it before the begin. Then it goes into
-    /// [`Self::lost_ends`], and all lost ends are sent, see [`Self::send_lost_ends_locked`]. After
-    /// a close it is already there.
-    fn queue_seek_end(&mut self, seek: Seek, ctx: &mut Ctx<Self>) {
-        // The kept hold is the last one: a new hold ends the kept one first.
-        let hold = self.last_hold;
-        self.queued_ends.add(seek);
-        self.waiting_cmds += 1;
+    /// is never refused, see [`MAX_WAITING_CMDS`]. Until then it is in [`HoldBook::queued`], not
+    /// in the lost ends: so no run sends it before the begin. Then it goes into the lost ends,
+    /// and all lost ends are sent, see [`Self::send_lost_ends_locked`]. After a close it is
+    /// already there.
+    ///
+    /// [`HoldBook::queued`]: super::holds::HoldBook::queued
+    /// [`MAX_WAITING_CMDS`]: super::MAX_WAITING_CMDS
+    fn queue_seek_end(&self, hold: HoldId, seek: Seek, ctx: &mut Ctx<Self>) {
         let connecting = self.running_connect();
         let lock = self.cmd_lock.clone();
         let wait = async move {
@@ -317,46 +292,34 @@ impl AppleTvActor {
             lock.lock_owned().await
         };
         ctx.spawn(wait, move |guard, act, ctx| {
-            act.waiting_cmds -= 1;
             act.seek_end_waited(hold, seek);
             act.send_lost_ends_locked(guard, ctx);
         });
     }
 
     /// The end of `seek` of the hold with the id `hold` has waited behind its begin: move it
-    /// from [`Self::queued_ends`] into [`Self::lost_ends`]. After a close that dropped the hold,
-    /// the close has moved it already, and an end that waits is of a later hold.
+    /// from [`HoldBook::queued`] into the lost ends, see [`HoldBook::seek_end_waited`].
     ///
     /// The end is not planned, so it clears [`Self::seek`] here when that is the same seek, as
     /// the planner does for an end action. Otherwise the retry of a missing protocol sees a
     /// busy device, and the next playback command plans one more end.
-    fn seek_end_waited(&mut self, hold: u64, seek: Seek) {
-        if hold > self.dropped_holds && self.queued_ends.remove(seek) {
-            self.lost_ends.add(LostEnd::of_seek(seek));
-            if self.seek == Some(seek) {
-                self.seek = None;
-            }
+    ///
+    /// [`HoldBook::queued`]: super::holds::HoldBook::queued
+    /// [`HoldBook::seek_end_waited`]: super::holds::HoldBook::seek_end_waited
+    fn seek_end_waited(&mut self, hold: HoldId, seek: Seek) {
+        if self.holds.seek_end_waited(hold, seek) && self.seek == Some(seek) {
+            self.seek = None;
         }
     }
 
-    /// Stop the repeat or the held key of the run of a hold that started at the stop count
-    /// `epoch`. A run that has not sent its calls once yet still sends them: it then does not
-    /// repeat, or it sends the key up at once after the key down. After a later stop the run
-    /// has left this phase, and another long run can run: it is not stopped.
-    fn stop_hold_run(&self, epoch: u64) {
-        if *self.stop.borrow() == epoch {
-            self.stop_runs();
-        }
-    }
-
-    /// Send the ends of [`Self::lost_ends`] under the command lock: at a connect, on a newer
-    /// handle, or when the hold of the wake ends ends. It waits for the command lock.
-    /// A command that gets the lock first sends the ends before its own calls, see
-    /// [`Self::run_command`]. Without ends to send it does nothing. A timeout counts as one of a
-    /// command, see [`Self::command_timed_out`]. The ends that can wake the Apple TV are left
-    /// out while they are held, see [`Self::take_lost_ends`].
+    /// Send the lost ends under the command lock: at a connect, on a newer handle, or when the
+    /// hold of the wake ends ends. It waits for the command lock. A command that gets the lock
+    /// first sends the ends before its own calls, see [`Self::run_command`]. Without ends to send
+    /// it does nothing. A timeout counts as one of a command, see [`Self::command_timed_out`].
+    /// The ends that can wake the Apple TV are left out while they are held, see
+    /// [`Self::take_lost_ends`].
     pub(super) fn release_lost_ends(&self, ctx: &mut Ctx<Self>) {
-        if self.lost_ends.to_send(self.wake_ends()).is_empty() {
+        if !self.holds.has_to_send(self.wake_ends()) {
             return;
         }
         let lock = self.cmd_lock.clone();
@@ -365,10 +328,10 @@ impl AppleTvActor {
         });
     }
 
-    /// Send the ends of [`Self::lost_ends`] with the command lock in `guard`, which is freed
-    /// after the kept ends are back, see [`LostSent::kept`]. Without lost ends or without a
-    /// handle it does nothing: a command sent them already, or the connection closed. It also
-    /// does nothing when all of them are held, see [`Self::take_lost_ends`].
+    /// Send the lost ends with the command lock in `guard`, which is freed after the kept ends
+    /// are back, see [`LostSent::kept`]. Without lost ends or without a handle it does nothing: a
+    /// command sent them already, or the connection closed. It also does nothing when all of
+    /// them are held, see [`Self::take_lost_ends`].
     fn send_lost_ends_locked(
         &mut self,
         guard: tokio::sync::OwnedMutexGuard<()>,
@@ -378,57 +341,67 @@ impl AppleTvActor {
         let Some(lost) = self.take_lost_ends() else {
             return;
         };
-        self.sending = lost.ends;
         let send = async move { (send_lost_ends(Some(lost)).await, guard) };
         ctx.spawn(send, move |(sent, _guard), act, ctx| {
             act.lost_ends_sent(sent, generation, ctx);
         });
     }
 
-    /// Add `ends` to [`Self::lost_ends`]. Each add goes through here, except the ones at a close,
-    /// at a stop and of a seek end after its begin, see [`Self::end_hold`]. `generation` is the
-    /// [`Self::generation`] of the handle that did not send the ends, or that took the key down.
+    /// At the end of a run or send with the command lock: add `ends` to the lost ends, and clear
+    /// [`HoldBook::sending`], see [`HoldBook::sent`]. Each add goes through here, except the ones
+    /// at a close, at a stop and of a seek end after its begin, see [`Self::end_hold`].
+    /// `generation` is the [`Self::generation`] of the handle that did not send the ends, or that
+    /// took the key down.
     ///
     /// A connect after that handle may have found the set without these ends and sent nothing.
     /// So with a newer handle, the ends are sent now, see [`Self::release_lost_ends`]. On the
     /// same handle, or without a handle, they wait for the next command or connect: an end that
     /// failed on a live handle is not tried again at once, which would repeat without end.
+    ///
+    /// [`HoldBook::sending`]: super::holds::HoldBook::sending
+    /// [`HoldBook::sent`]: super::holds::HoldBook::sent
     fn keep_lost_ends(&mut self, ends: LostEnds, generation: u64, ctx: &mut Ctx<Self>) {
-        if ends.is_empty() {
-            return;
-        }
-        self.lost_ends.add_all(ends);
-        if releases_on_newer_handle(self.tv.is_some(), self.generation, generation) {
+        let newer = releases_on_newer_handle(self.tv.is_some(), self.generation, generation);
+        if self.holds.sent(ends, newer) {
             self.release_lost_ends(ctx);
         }
     }
 
     /// After [`send_lost_ends`] on the handle of `generation`, at the end of a run or send with
-    /// the command lock, which clears [`Self::sending`]: count a timeout as one of a
-    /// command when the handle is still the current one, as at the end of a run, and put back
-    /// the ends that are kept, see [`LostSent::kept`].
+    /// the command lock: count a timeout as one of a command when the handle is still the current
+    /// one, as at the end of a run, and put back the ends that are kept, see [`LostSent::kept`]
+    /// and [`Self::keep_lost_ends`].
     fn lost_ends_sent(&mut self, sent: LostSent, generation: u64, ctx: &mut Ctx<Self>) {
-        // The run or send with the command lock has ended.
-        self.sending = LostEnds::default();
         if sent.timed_out && self.generation == generation {
             self.command_timed_out(ctx);
         }
+        // The run or send with the command lock has ended.
         self.keep_lost_ends(sent.kept, generation, ctx);
     }
 
-    /// What sending the ends of [`Self::lost_ends`] needs. The ends are then taken from the
-    /// set. In standby, or while the power state is read, the ends that can wake the Apple TV
-    /// stay in the set, see [`Self::wake_ends`]. `None` without ends to send, or without a
-    /// handle: the ends are then kept. Each send of lost ends takes them through here.
+    /// What sending the lost ends with the command lock needs, see [`HoldBook::take_for_send`].
+    /// The ends are then taken from the set. In standby, or while the power state is read, the
+    /// ends that can wake the Apple TV stay in the set, see [`Self::wake_ends`]. `None` without
+    /// ends to send, or without a handle: the ends are then kept. A run takes them with
+    /// [`HoldBook::take_for_run`], the stop of the actor with [`HoldBook::end`], each other send
+    /// of lost ends through here.
+    ///
+    /// [`HoldBook::take_for_send`]: super::holds::HoldBook::take_for_send
+    /// [`HoldBook::take_for_run`]: super::holds::HoldBook::take_for_run
+    /// [`HoldBook::end`]: super::holds::HoldBook::end
     fn take_lost_ends(&mut self) -> Option<LostSend> {
         let wake = self.wake_ends();
-        if self.lost_ends.to_send(wake).is_empty() {
-            return None;
-        }
-        let tv = self.tv.clone()?;
+        let ends = self.holds.take_for_send(wake, self.tv.is_some())?;
+        self.lost_send(ends)
+    }
+
+    /// What sending `ends` needs: the handle and the device name. `None` without a handle.
+    fn lost_send(&self, ends: LostEnds) -> Option<LostSend> {
+        // The book takes ends only with a handle: without one, they would be lost.
+        debug_assert!(self.tv.is_some(), "ends taken without a handle");
         Some(LostSend {
-            tv,
-            ends: self.lost_ends.take_to_send(wake),
+            tv: self.tv.clone()?,
+            ends,
             name: self.cfg.name.clone(),
         })
     }
@@ -494,7 +467,7 @@ impl AppleTvActor {
     /// the plan then refuses the call.
     fn refuse_unlisted(&self, run: &remote::RemoteRun) -> Result<(), ServiceError> {
         check_listed(&run.actions, || {
-            let live = self.waiting_cmds == 0
+            let live = self.holds.waiting() == 0
                 && self.cmd_lock.try_lock().is_ok()
                 && self
                     .tv
@@ -505,19 +478,6 @@ impl AppleTvActor {
                 .filter(|_| live)
                 .map(watch::Receiver::borrow)
         })
-    }
-
-    /// Refuse a command when [`MAX_WAITING_CMDS`] commands wait. The commands that wait stay,
-    /// and the refused one changes nothing: it stops no run and starts no connect. The handler
-    /// logs the refusal. A command that would run at once is never refused: it runs at once only
-    /// when no command waits. A refused hold still ends the kept hold first, as its release
-    /// does, see [`Self::hold`].
-    fn refuse_full_queue(&self) -> Result<(), ServiceError> {
-        if self.waiting_cmds < MAX_WAITING_CMDS {
-            Ok(())
-        } else {
-            Err(ServiceError::ServiceUnavailable(QUEUE_FULL.into()))
-        }
     }
 
     /// Start a connect for a command if there is no connection and no connect runs. The core
@@ -547,7 +507,7 @@ impl AppleTvActor {
         kind: EntityKind,
         name: &'static str,
         run: remote::RemoteRun,
-        hold_id: Option<u64>,
+        hold_id: Option<HoldId>,
         ctx: &mut Ctx<Self>,
     ) -> Result<Start, ServiceError> {
         // A command can come right after the Remote wakes up, while the connect still runs.
@@ -574,14 +534,14 @@ impl AppleTvActor {
         // Plan after the command before has ended, so toggles see its result.
         // A command that gets the lock here, while connected, counts as running: a later
         // `Disconnect` waits for it. Only when no command waits, so the order stays.
-        let held = if self.waiting_cmds == 0 && self.status == DeviceStatus::Connected {
+        let held = if self.holds.waiting() == 0 && self.status == DeviceStatus::Connected {
             self.cmd_lock.clone().try_lock_owned().ok()
         } else {
             None
         };
         let at_once = held.is_some();
         if !at_once {
-            self.waiting_cmds += 1;
+            self.holds.wait_started();
         }
         let lock = self.cmd_lock.clone();
         let stop = self.stop.subscribe();
@@ -599,7 +559,7 @@ impl AppleTvActor {
         );
         ctx.spawn(fut, move |guard, act, ctx| {
             if !at_once {
-                act.waiting_cmds -= 1;
+                act.holds.wait_ended();
             }
             let Some(guard) = guard else {
                 let reason = Skip::Stopped;
@@ -630,7 +590,7 @@ impl AppleTvActor {
     fn skip_reason(&self, start: Start) -> Option<Skip> {
         if start.epoch.is_some_and(|e| *self.stop.borrow() != e) {
             Some(Skip::Stopped)
-        } else if start.hold.is_some_and(|id| id <= self.dropped_holds) {
+        } else if start.hold.is_some_and(|id| self.holds.is_dropped(id)) {
             Some(Skip::HoldDropped)
         } else if !start.running && start.disconnects != self.disconnect_count() {
             Some(Skip::Disconnect)
@@ -741,282 +701,19 @@ impl AppleTvActor {
     }
 }
 
-/// What the hold of a button of the remote entity runs, for its release.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Held {
-    /// Fast forward or rewind.
-    Seek(Seek),
-    /// A run that sends its last call again and again, see
-    /// [`remote::RemoteRun::repeat_pause`]. `epoch` is the stop count at its start: the next
-    /// stop ends its repeat.
-    Repeat { epoch: u64 },
-    /// A run that keeps `key` down, see [`Phase::KeyDown`]. `epoch` is the stop count at its
-    /// start: the next stop lets the run send the key up.
-    Key { epoch: u64, key: Key },
-}
-
-impl Held {
-    /// What the hold leaves running on the device when its connection is gone: the key of a
-    /// key hold, or the end of a seek. `None` for a repeat hold.
-    const fn lost_end(self) -> Option<LostEnd> {
-        match self {
-            Self::Key { key, .. } => Some(LostEnd::Key(key)),
-            Self::Seek(seek) => Some(LostEnd::of_seek(seek)),
-            Self::Repeat { .. } => None,
-        }
-    }
-}
-
-/// Where a kept hold ends, see [`AppleTvActor::end_hold`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum HoldExit {
-    /// The release of the library, or a new hold.
-    Release,
-    /// A [`Disconnect`] while connected, before its wait for the command lock.
-    ///
-    /// [`Disconnect`]: crate::device::DeviceMsg::Disconnect
-    Disconnect,
-    /// The connection closes: it is lost, a [`Disconnect`] comes while a connect runs, or a
-    /// new configuration needs a reconnect.
-    ///
-    /// [`Disconnect`]: crate::device::DeviceMsg::Disconnect
-    Close,
-    /// The actor stops: the device is removed, the driver stops, or its link panicked. In each
-    /// case the device manager sends [`Stop`].
-    ///
-    /// [`Stop`]: crate::device::DeviceMsg::Stop
-    Stop,
-}
-
 /// What a queued run is, see [`AppleTvActor::queue_command`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Queued {
     /// A command.
     Command,
     /// The begin of a hold that is kept. It gets a new hold id, see [`Start::hold`] and
-    /// [`AppleTvActor::last_hold`].
+    /// [`HoldBook::new_hold`].
+    ///
+    /// [`HoldBook::new_hold`]: super::holds::HoldBook::new_hold
     HoldBegin,
 }
 
-/// What a hold can leave running on the device after its connection is gone: a key that is
-/// down ([`HoldKind::Key`]), or a fast forward or rewind ([`HoldKind::Seek`]). See
-/// [`AppleTvActor::lost_ends`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum LostEnd {
-    /// The key up of the key.
-    Key(Key),
-    /// The end of a fast forward.
-    FastForward,
-    /// The end of a rewind.
-    Rewind,
-}
-
-impl LostEnd {
-    /// The end of `seek`.
-    const fn of_seek(seek: Seek) -> Self {
-        match seek {
-            Seek::FastForward => Self::FastForward,
-            Seek::Rewind => Self::Rewind,
-        }
-    }
-}
-
-impl std::fmt::Display for LostEnd {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Key(key) => write!(f, "key up of {key:?}"),
-            Self::FastForward => f.write_str("end of fast forward"),
-            Self::Rewind => f.write_str("end of rewind"),
-        }
-    }
-}
-
-/// A set of [`LostEnd`], one bit each: the keys that a hold can keep down and the two seek
-/// ends.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct LostEnds(u16);
-
-impl LostEnds {
-    /// The ends of the set, in the order in which they are sent. The index is the bit of the
-    /// end.
-    const ALL: [LostEnd; 10] = [
-        LostEnd::Key(Key::Up),
-        LostEnd::Key(Key::Down),
-        LostEnd::Key(Key::Left),
-        LostEnd::Key(Key::Right),
-        LostEnd::Key(Key::Select),
-        LostEnd::Key(Key::Menu),
-        LostEnd::Key(Key::Home),
-        LostEnd::Key(Key::PlayPause),
-        LostEnd::FastForward,
-        LostEnd::Rewind,
-    ];
-
-    /// The bit of `end`, if the set can hold it.
-    const fn bit(end: LostEnd) -> Option<u16> {
-        let index = match end {
-            LostEnd::Key(Key::Up) => 0,
-            LostEnd::Key(Key::Down) => 1,
-            LostEnd::Key(Key::Left) => 2,
-            LostEnd::Key(Key::Right) => 3,
-            LostEnd::Key(Key::Select) => 4,
-            LostEnd::Key(Key::Menu) => 5,
-            LostEnd::Key(Key::Home) => 6,
-            LostEnd::Key(Key::PlayPause) => 7,
-            LostEnd::FastForward => 8,
-            LostEnd::Rewind => 9,
-            LostEnd::Key(_) => return None,
-        };
-        Some(1 << index)
-    }
-
-    /// Add `end`. A key that no hold keeps down is left out.
-    pub(super) const fn add(&mut self, end: LostEnd) {
-        debug_assert!(Self::bit(end).is_some(), "no hold keeps this key down");
-        if let Some(bit) = Self::bit(end) {
-            self.0 |= bit;
-        }
-    }
-
-    /// Add all ends of `other`.
-    pub(super) const fn add_all(&mut self, other: Self) {
-        self.0 |= other.0;
-    }
-
-    pub(super) const fn is_empty(self) -> bool {
-        self.0 == 0
-    }
-
-    /// Take all ends, which leaves the set empty.
-    pub(super) const fn take(&mut self) -> Self {
-        let all = *self;
-        self.0 = 0;
-        all
-    }
-
-    /// The bits of the ends that can wake the Apple TV: the key ups of `Menu` and `Home`. In
-    /// standby, the Apple TV wakes at a key up of one of these keys, also without its key down.
-    /// The key ups of the other keys and the seek ends do not wake it.
-    const WAKE: u16 = match (
-        Self::bit(LostEnd::Key(Key::Menu)),
-        Self::bit(LostEnd::Key(Key::Home)),
-    ) {
-        (Some(menu), Some(home)) => menu | home,
-        _ => panic!("the set holds Menu and Home"),
-    };
-
-    /// The ends of the set that go out with `wake`: all ends, or all ends but the ones that can
-    /// wake the Apple TV, see [`WakeEnds`].
-    const fn to_send(self, wake: WakeEnds) -> Self {
-        match wake {
-            WakeEnds::Send => self,
-            WakeEnds::Hold => Self(self.0 & !Self::WAKE),
-        }
-    }
-
-    /// Take the ends that go out with `wake`, see [`Self::to_send`]. The others stay in the set.
-    const fn take_to_send(&mut self, wake: WakeEnds) -> Self {
-        let send = self.to_send(wake);
-        self.0 &= !send.0;
-        send
-    }
-
-    /// The ends of the set, in the order of [`Self::ALL`].
-    fn iter(self) -> impl Iterator<Item = LostEnd> {
-        Self::ALL
-            .into_iter()
-            .enumerate()
-            .filter(move |&(index, _)| (self.0 >> index) & 1 != 0)
-            .map(|(_, end)| end)
-    }
-}
-
-/// Whether the power state of the current Companion connection is still being read, see
-/// [`AppleTvActor::power_pending`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PowerRead {
-    /// The request has no answer yet.
-    Pending,
-    /// The state is known, the read failed, or no read runs, for example without Companion.
-    Done,
-}
-
-/// Whether the lost ends that can wake the Apple TV go out, see [`LostEnds::to_send`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WakeEnds {
-    /// Send them with the other ends.
-    Send,
-    /// Keep them in the set: the Apple TV is in standby, or its power state is still being
-    /// read, and the key up could wake it. They go out when it wakes, when the read ends
-    /// without standby, or when Companion is lost, see [`AppleTvActor::with_wake_rule`].
-    Hold,
-}
-
-impl WakeEnds {
-    /// The rule for the power state `power` and its `read`. Standby holds the ends, and so does
-    /// an unknown state while it is read. An unknown state after the read sends them: the read
-    /// failed, or there is no Companion, so the state can stay unknown. A key that stays down on
-    /// an awake Apple TV is worse than a wake from standby.
-    const fn of(power: Power, read: PowerRead) -> Self {
-        match (power, read) {
-            (Power::Off, _) | (Power::Unknown, PowerRead::Pending) => Self::Hold,
-            (Power::On, _) | (Power::Unknown, PowerRead::Done) => Self::Send,
-        }
-    }
-
-    /// Whether a change from this rule to `after` ends the hold, so the held ends go out.
-    const fn ends_hold(self, after: Self) -> bool {
-        matches!((self, after), (Self::Hold, Self::Send))
-    }
-}
-
-/// Seek ends that wait behind the begin of their hold, see [`AppleTvActor::queue_seek_end`].
-/// A count for each end: the ends of two holds of the same seek can wait at the same time.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct QueuedEnds {
-    fast_forward: u16,
-    rewind: u16,
-}
-
-impl QueuedEnds {
-    /// The count of the end of `seek`.
-    const fn count(&mut self, seek: Seek) -> &mut u16 {
-        match seek {
-            Seek::FastForward => &mut self.fast_forward,
-            Seek::Rewind => &mut self.rewind,
-        }
-    }
-
-    const fn add(&mut self, seek: Seek) {
-        let count = self.count(seek);
-        *count = count.saturating_add(1);
-    }
-
-    /// Remove one end of `seek`. `false` when none waits: a close took it.
-    const fn remove(&mut self, seek: Seek) -> bool {
-        let count = self.count(seek);
-        if *count == 0 {
-            return false;
-        }
-        *count -= 1;
-        true
-    }
-
-    /// Take all ends, as a set, which leaves none waiting.
-    fn take(&mut self) -> LostEnds {
-        let mut ends = LostEnds::default();
-        if self.fast_forward > 0 {
-            ends.add(LostEnd::FastForward);
-        }
-        if self.rewind > 0 {
-            ends.add(LostEnd::Rewind);
-        }
-        *self = Self::default();
-        ends
-    }
-}
-
-/// What sending lost ends needs, see [`AppleTvActor::take_lost_ends`].
+/// What sending lost ends needs, see [`AppleTvActor::lost_send`].
 struct LostSend {
     tv: AppleTv,
     ends: LostEnds,
@@ -1164,16 +861,6 @@ fn send_lost_ends_at_stop(lost: LostSend, done: Option<oneshot::Sender<Infallibl
     });
 }
 
-/// The ends that a run with the command lock may be sending, see [`AppleTvActor::sending`]:
-/// the lost ends that it took (`lost`), and the key of a key hold (`held`, see [`run_end`]).
-fn sending_ends(lost: Option<&LostSend>, held: Option<LostEnd>) -> LostEnds {
-    let mut ends = lost.map_or_else(LostEnds::default, |lost| lost.ends);
-    if let Some(end) = held {
-        ends.add(end);
-    }
-    ends
-}
-
 /// Log the result of sending a lost end. After most errors the end stays in the set, see
 /// [`may_go_on`].
 fn log_lost_end(name: &str, end: LostEnd, result: &Result<(), ratv::Error>) {
@@ -1183,17 +870,10 @@ fn log_lost_end(name: &str, end: LostEnd, result: &Result<(), ratv::Error>) {
     }
 }
 
-/// Lost ends that a run on the handle of `used` put back are sent at once only when a newer
-/// handle exists (`generation` is newer and `handle`): its connect may have missed them. See
-/// [`AppleTvActor::keep_lost_ends`].
-const fn releases_on_newer_handle(handle: bool, generation: u64, used: u64) -> bool {
-    handle && generation != used
-}
-
 /// Whether a key can still be down, or a seek can still run, on the device after a call that
 /// ended with `result`. The call is the run of a key hold, which may have sent the key down, or
-/// the send of a lost end. Each path that keeps an end in [`AppleTvActor::lost_ends`] decides
-/// with this.
+/// the send of a lost end. Each path that keeps an end in the lost ends ([`HoldBook::lost`])
+/// decides with this.
 ///
 /// The error decides, through its [`ServiceError`] (see `From<ratv::Error>`):
 /// - Kept: an error after which the request may not have reached the Apple TV: not sent, connection
@@ -1207,6 +887,8 @@ const fn releases_on_newer_handle(handle: bool, generation: u64, used: u64) -> b
 ///
 /// Also not kept when the key down was not sent (`start_unsent`, see [`ExecEnd::unsent`]): the
 /// key is then not down.
+///
+/// [`HoldBook::lost`]: super::holds::HoldBook::lost
 const fn may_go_on<T>(result: &Result<T, ServiceError>, start_unsent: bool) -> bool {
     match result {
         Err(e) => !e.is_refusal() && !start_unsent,
@@ -1229,9 +911,11 @@ struct Start {
     /// What the run does after its calls, for the run of a repeat hold or a key hold, see
     /// [`UntilStop::of`].
     until_stop: Option<UntilStop>,
-    /// The id of the kept hold that the run begins, see [`AppleTvActor::last_hold`]. `None`
-    /// for a run that begins no kept hold.
-    hold: Option<u64>,
+    /// The id of the kept hold that the run begins, see [`HoldBook::new_hold`]. `None` for a run
+    /// that begins no kept hold.
+    ///
+    /// [`HoldBook::new_hold`]: super::holds::HoldBook::new_hold
+    hold: Option<HoldId>,
     disconnects: u64,
     again: bool,
     /// Its run started while connected. A [`Disconnect`] waits for it and does not skip it:
@@ -1517,12 +1201,14 @@ impl AppleTvActor {
     /// Sets [`RunEnd::first_error`] if nothing of a first try was sent (no connection, or see
     /// [`exec_all`]), a new connection can help and there is time left. That error is then
     /// logged at info, not warn.
-    /// With a handle, the ends of [`Self::lost_ends`] are sent before the calls, except the ones
-    /// that are held, see [`Self::take_lost_ends`]. A timeout of these sends counts like one of
-    /// the calls, see [`Self::command_timed_out`]. A key hold that fails after it may have sent
-    /// the key down adds its key to [`Self::lost_ends`], see [`run_end`] and [`may_go_on`]. That
-    /// key and the kept lost ends, see [`LostSent::kept`], are added at the end of the run, see
+    /// With a handle, the lost ends are sent before the calls, except the ones that are held,
+    /// see [`HoldBook::take_for_run`]. A timeout of these sends counts like one of the calls, see
+    /// [`Self::command_timed_out`]. A key hold that fails after it may have sent the key down
+    /// adds its key to the lost ends, see [`run_end`] and [`may_go_on`]. That key and the kept
+    /// lost ends, see [`LostSent::kept`], are added at the end of the run, see
     /// [`Self::keep_lost_ends`].
+    ///
+    /// [`HoldBook::take_for_run`]: super::holds::HoldBook::take_for_run
     fn run_command<C>(
         &mut self,
         name: &'static str,
@@ -1563,8 +1249,11 @@ impl AppleTvActor {
         };
         let until_stop = start.until_stop;
         let held = run_end(&run, start, prepared.is_ok());
-        let lost = self.take_lost_ends();
-        self.sending = sending_ends(lost.as_ref(), held);
+        let wake = self.wake_ends();
+        let lost = self
+            .holds
+            .take_for_run(wake, self.tv.is_some(), held)
+            .and_then(|ends| self.lost_send(ends));
         let fut = async move {
             let sent = send_lost_ends(lost).await;
             let end = exec_prepared(prepared, no_tv, until_stop, stop, epoch).await;
@@ -1637,6 +1326,9 @@ impl AppleTvActor {
 
 #[cfg(test)]
 mod tests {
+    use super::super::MAX_WAITING_CMDS;
+    use super::super::holds::tests::{ends, lost};
+    use super::super::holds::{HoldBook, QUEUE_FULL};
     use super::*;
     use crate::device::actor::tests::{
         LONG, Run, RunCtx, Slot, Step, command, connected_with_running_command, connecting_actor,
@@ -2130,7 +1822,7 @@ mod tests {
             actor.send(cmd()).await.unwrap().expect("accepted");
             let state = actor.send(Run(|act: &mut AppleTvActor| {
                 (
-                    act.waiting_cmds,
+                    act.holds.waiting(),
                     act.cmd_lock.clone().try_lock_owned().is_ok(),
                 )
             }));
@@ -2157,7 +1849,7 @@ mod tests {
         actor
             .send(Run(|act: &mut AppleTvActor| {
                 (
-                    act.waiting_cmds,
+                    act.holds.waiting(),
                     act.cmd_lock.clone().try_lock_owned().is_ok(),
                 )
             }))
@@ -2498,7 +2190,9 @@ mod tests {
     /// What the actor keeps for the release, and its stop count.
     async fn hold_state(actor: &DeviceAddr) -> (Option<Held>, u64) {
         actor
-            .send(Run(|act: &mut AppleTvActor| (act.held, *act.stop.borrow())))
+            .send(Run(|act: &mut AppleTvActor| {
+                (act.holds.held(), *act.stop.borrow())
+            }))
             .await
             .unwrap()
     }
@@ -2507,8 +2201,7 @@ mod tests {
     async fn seek_ends(actor: &DeviceAddr) -> (LostEnds, LostEnds) {
         actor
             .send(Run(|act: &mut AppleTvActor| {
-                let mut queued = act.queued_ends;
-                (queued.take(), act.lost_ends)
+                (act.holds.queued_ends(), act.holds.lost())
             }))
             .await
             .unwrap()
@@ -3093,7 +2786,7 @@ mod tests {
         let state = async || {
             let status = status_and_want(actor).await;
             let lost = actor
-                .send(Run(|act: &mut AppleTvActor| act.lost_ends))
+                .send(Run(|act: &mut AppleTvActor| act.holds.lost()))
                 .await
                 .unwrap();
             (status, lost)
@@ -3107,7 +2800,7 @@ mod tests {
     /// The start values of the begin of the last hold, as `start_run` gives them.
     fn begin_start(act: &AppleTvActor) -> Start {
         Start {
-            hold: Some(act.last_hold),
+            hold: Some(act.holds.last_hold()),
             ..Start::queued(None, act.disconnect_count())
         }
     }
@@ -3152,7 +2845,7 @@ mod tests {
             let actor = idle_actor("hold-begin-skip");
             let begin = actor
                 .send(Run(|act: &mut AppleTvActor| {
-                    act.last_hold += 1;
+                    act.holds.new_hold();
                     begin_start(act)
                 }))
                 .await
@@ -3186,50 +2879,6 @@ mod tests {
         .await;
     }
 
-    /// A seek end that waited behind its begin goes into the lost ends. It has no skip check,
-    /// so a `Disconnect` before does not drop it. After a close that dropped its hold, the close
-    /// has moved it: an end of a later hold that waits is not taken.
-    #[tokio::test(start_paused = true)]
-    async fn seek_end_that_waited_goes_into_the_lost_ends() {
-        local(async {
-            let actor = idle_actor("seek-end-waited");
-            let state = actor
-                .send(RunCtx(
-                    |act: &mut AppleTvActor, ctx: &mut Ctx<AppleTvActor>| {
-                        act.last_hold = 1;
-                        act.queued_ends.add(Seek::Rewind);
-                        act.disconnects.fetch_add(1, Ordering::Relaxed);
-                        act.seek_end_waited(1, Seek::Rewind);
-                        let waited = (act.queued_ends, act.lost_ends.take());
-                        act.queued_ends.add(Seek::Rewind);
-                        close_hold(act, ctx);
-                        let closed = act.lost_ends.take();
-                        act.last_hold = 2;
-                        act.queued_ends.add(Seek::Rewind);
-                        act.seek_end_waited(1, Seek::Rewind);
-                        let older = (act.queued_ends, act.lost_ends);
-                        act.seek_end_waited(2, Seek::Rewind);
-                        let later = (act.queued_ends, act.lost_ends);
-                        (waited, closed, older, later)
-                    },
-                ))
-                .await
-                .unwrap();
-            let rewind = ends(&[LostEnd::Rewind]);
-            let one = {
-                let mut queued = QueuedEnds::default();
-                queued.add(Seek::Rewind);
-                queued
-            };
-            let none = QueuedEnds::default();
-            assert_eq!((none, rewind), state.0, "waited");
-            assert_eq!(rewind, state.1, "close");
-            assert_eq!((one, LostEnds::default()), state.2, "older hold");
-            assert_eq!((none, rewind), state.3, "later hold");
-        })
-        .await;
-    }
-
     /// A seek end that leaves the queue clears the active seek when it is the same seek, as the
     /// planner does for an end action. Another active seek stays.
     #[tokio::test(start_paused = true)]
@@ -3238,14 +2887,18 @@ mod tests {
             let actor = idle_actor("seek-end-clears-seek");
             let seeks = actor
                 .send(Run(|act: &mut AppleTvActor| {
-                    act.last_hold = 1;
+                    let end_waited = |act: &mut AppleTvActor| {
+                        act.holds.new_hold();
+                        act.holds.keep(Held::Seek(Seek::Rewind));
+                        let end = act.holds.end(HoldExit::Release, 0, WakeEnds::Send, false);
+                        let (hold, seek) = end.seek_end.expect("a seek end");
+                        act.seek_end_waited(hold, seek);
+                    };
                     act.seek = Some(Seek::Rewind);
-                    act.queued_ends.add(Seek::Rewind);
-                    act.seek_end_waited(1, Seek::Rewind);
+                    end_waited(act);
                     let same = act.seek;
                     act.seek = Some(Seek::FastForward);
-                    act.queued_ends.add(Seek::Rewind);
-                    act.seek_end_waited(1, Seek::Rewind);
+                    end_waited(act);
                     (same, act.seek)
                 }))
                 .await
@@ -3253,26 +2906,6 @@ mod tests {
             assert_eq!((None, Some(Seek::FastForward)), seeks);
         })
         .await;
-    }
-
-    /// Each hold counts its own seek end: two ends of the same seek wait, and each leaves once.
-    /// A take gives the set and leaves none.
-    #[test]
-    fn queued_ends_count_each_hold() {
-        let mut queued = QueuedEnds::default();
-        queued.add(Seek::FastForward);
-        queued.add(Seek::FastForward);
-        assert!(queued.remove(Seek::FastForward));
-        assert!(!queued.remove(Seek::Rewind), "none waits");
-        assert_eq!(ends(&[LostEnd::FastForward]), queued.take());
-        assert_eq!(QueuedEnds::default(), queued);
-        assert!(!queued.remove(Seek::FastForward), "taken");
-        queued.add(Seek::FastForward);
-        queued.add(Seek::Rewind);
-        assert_eq!(
-            ends(&[LostEnd::FastForward, LostEnd::Rewind]),
-            queued.take()
-        );
     }
 
     /// The release of a seek hold comes while another run holds the command lock, and a
@@ -3309,46 +2942,11 @@ mod tests {
         .await;
     }
 
-    /// A set of `ends`.
-    fn ends(ends: &[LostEnd]) -> LostEnds {
-        let mut set = LostEnds::default();
-        for &end in ends {
-            set.add(end);
-        }
-        set
-    }
-
     /// Lost ends of which `kept` failed, without a timeout.
     const fn failed(kept: LostEnds) -> LostSent {
         LostSent {
             kept,
             timed_out: false,
-        }
-    }
-
-    /// A set of the key ups of `keys`.
-    fn lost(keys: &[Key]) -> LostEnds {
-        let mut set = LostEnds::default();
-        for &key in keys {
-            set.add(LostEnd::Key(key));
-        }
-        set
-    }
-
-    /// Standby holds the ends that can wake the Apple TV, and so does an unknown power state
-    /// while it is read. Awake, or unknown after the read, sends them.
-    #[test]
-    fn wake_ends_held_in_standby_and_while_the_power_is_read() {
-        use PowerRead::{Done, Pending};
-        for (power, read, want) in [
-            (Power::Off, Done, WakeEnds::Hold),
-            (Power::Off, Pending, WakeEnds::Hold),
-            (Power::Unknown, Pending, WakeEnds::Hold),
-            (Power::Unknown, Done, WakeEnds::Send),
-            (Power::On, Done, WakeEnds::Send),
-            (Power::On, Pending, WakeEnds::Send),
-        ] {
-            assert_eq!(want, WakeEnds::of(power, read), "{power:?} {read:?}");
         }
     }
 
@@ -3428,45 +3026,6 @@ mod tests {
         .await;
     }
 
-    /// In standby, the key ups of Menu and Home stay in the set, and each other end is taken.
-    /// Awake, all ends are taken.
-    #[test]
-    fn standby_holds_only_the_key_ups_that_wake() {
-        let wake = lost(&[Key::Menu, Key::Home]);
-        let all = ends(&LostEnds::ALL);
-        let others = LostEnds(all.0 & !wake.0);
-        assert_eq!(8, others.iter().count());
-
-        assert_eq!(others, all.to_send(WakeEnds::Hold));
-        assert_eq!(all, all.to_send(WakeEnds::Send));
-
-        let mut set = all;
-        assert_eq!(others, set.take_to_send(WakeEnds::Hold));
-        assert_eq!(wake, set, "held");
-        assert_eq!(LostEnds::default(), set.take_to_send(WakeEnds::Hold));
-        assert_eq!(wake, set, "still held");
-        assert_eq!(wake, set.take_to_send(WakeEnds::Send));
-        assert!(set.is_empty());
-
-        // Only wake keys: nothing goes out in standby.
-        assert!(wake.to_send(WakeEnds::Hold).is_empty());
-    }
-
-    /// Only a change from Hold to Send ends the hold: a change between Send states, or into
-    /// Hold, sends nothing.
-    #[test]
-    fn only_a_change_from_hold_to_send_ends_the_hold() {
-        let (hold, send) = (WakeEnds::Hold, WakeEnds::Send);
-        for (before, after, ends) in [
-            (hold, send, true),
-            (hold, hold, false),
-            (send, send, false),
-            (send, hold, false),
-        ] {
-            assert_eq!(ends, before.ends_hold(after), "{before:?} -> {after:?}");
-        }
-    }
-
     /// A close with a kept key hold or seek hold keeps its end, for the next connection. A
     /// close after the release of a key hold, or with a repeat hold, keeps nothing. After the
     /// release of a seek hold, its end waits behind the begin: the close keeps it too.
@@ -3507,7 +3066,7 @@ mod tests {
                 let after_close = actor
                     .send(RunCtx(|act: &mut AppleTvActor, ctx: &mut Ctx<_>| {
                         close_hold(act, ctx);
-                        act.lost_ends
+                        act.holds.lost()
                     }))
                     .await
                     .unwrap();
@@ -3534,7 +3093,7 @@ mod tests {
                 .send(RunCtx(
                     |act: &mut AppleTvActor, ctx: &mut Ctx<AppleTvActor>| {
                         close_hold(act, ctx);
-                        let after_close = act.lost_ends;
+                        let after_close = act.holds.lost();
                         let exec = ExecEnd::of(Err(ServiceError::NotConnected), false);
                         let generation = act.generation;
                         act.lost_ends_after_run(
@@ -3544,41 +3103,12 @@ mod tests {
                             generation,
                             ctx,
                         );
-                        (after_close, act.lost_ends)
+                        (after_close, act.holds.lost())
                     },
                 ))
                 .await
                 .unwrap();
             assert_eq!((LostEnds::default(), lost(&[Key::Up])), kept);
-        })
-        .await;
-    }
-
-    /// Two lost keys are both kept: a close with a kept key hold, then a failed key hold of
-    /// another key. Keys that a run did not send are put back.
-    #[tokio::test(start_paused = true)]
-    async fn two_lost_ends_are_both_kept() {
-        local(async {
-            let actor = idle_actor("lost-keys-two");
-            joining(&actor).await;
-            hold(&actor, Action::Press(Key::Up))
-                .await
-                .expect("accepted");
-            let kept = actor
-                .send(RunCtx(
-                    |act: &mut AppleTvActor, ctx: &mut Ctx<AppleTvActor>| {
-                        close_hold(act, ctx);
-                        let exec = ExecEnd::of(Err(ServiceError::NotConnected), false);
-                        let generation = act.generation;
-                        let home = failed(lost(&[Key::Home]));
-                        let down = Some(LostEnd::Key(Key::Down));
-                        act.lost_ends_after_run(home, down, &exec, generation, ctx);
-                        act.lost_ends
-                    },
-                ))
-                .await
-                .unwrap();
-            assert_eq!(lost(&[Key::Up, Key::Down, Key::Home]), kept);
         })
         .await;
     }
@@ -3593,7 +3123,7 @@ mod tests {
             actor
                 .send(RunCtx(
                     |act: &mut AppleTvActor, ctx: &mut Ctx<AppleTvActor>| {
-                        act.lost_ends = ends(&[LostEnd::Key(Key::Up), LostEnd::Rewind]);
+                        *act.holds.lost_mut() = ends(&[LostEnd::Key(Key::Up), LostEnd::Rewind]);
                         act.release_lost_ends(ctx);
                     },
                 ))
@@ -3604,7 +3134,7 @@ mod tests {
                 actor
                     .send(Run(|act: &mut AppleTvActor| {
                         let free = act.cmd_lock.clone().try_lock_owned().is_ok();
-                        (free, act.take_lost_ends().is_none(), act.lost_ends)
+                        (free, act.take_lost_ends().is_none(), act.holds.lost())
                     }))
                     .await
                     .unwrap()
@@ -3614,23 +3144,6 @@ mod tests {
             assert_eq!((true, true, kept), end);
         })
         .await;
-    }
-
-    /// Ends that a run on an older handle puts back are sent at once on the newer handle: its
-    /// connect may have found the set without them. Ends put back on the same handle wait for
-    /// the next command or connect, so an end that fails does not repeat without end. Without
-    /// a handle, the next connect sends them.
-    #[test]
-    fn put_back_keys_are_sent_at_once_only_on_a_newer_handle() {
-        assert!(
-            releases_on_newer_handle(true, 3, 2),
-            "reconnect during the run"
-        );
-        assert!(
-            !releases_on_newer_handle(true, 2, 2),
-            "same handle: no loop"
-        );
-        assert!(!releases_on_newer_handle(false, 3, 2), "no handle");
     }
 
     /// A put back without a handle keeps the ends and holds no command lock: the next connect
@@ -3646,7 +3159,7 @@ mod tests {
                         act.generation += 1;
                         act.keep_lost_ends(lost(&[Key::Left]), older, ctx);
                         act.keep_lost_ends(LostEnds::default(), older, ctx);
-                        act.lost_ends
+                        act.holds.lost()
                     },
                 ))
                 .await
@@ -3657,121 +3170,57 @@ mod tests {
         .await;
     }
 
-    /// What [`AppleTvActor::end_hold`] leaves: the kept hold, the stops it added, the lost
-    /// ends, the seek ends that wait behind their begin, the waiting commands, and the dropped
-    /// hold ids.
-    type HoldEnded = (Option<Held>, u64, LostEnds, LostEnds, usize, u64);
-
-    /// Each exit ends each kind of kept hold. With the connection open, a repeat or key hold
-    /// gets its stop, and the end of a seek hold waits behind the begin. At a close or a stop,
-    /// the hold is forgotten, and a key hold or seek hold keeps its end with the lost ends from
-    /// before. Without a handle, the stop sends nothing, so the ends stay in the set: with a
-    /// handle, this set is what the stop sends.
+    /// At each exit, with each kind of kept hold and with none, the actor stops the run when the
+    /// book says so, and its book ends in the same state as the book alone. Without a seek end,
+    /// no command waits after the exit. Other tests cover the wait of a seek
+    /// end, see `release_ends_the_seek_of_a_hold` and `stop_covers_a_seek_end_that_waits`.
     #[tokio::test(start_paused = true)]
-    async fn end_hold_per_exit_and_kind() {
-        let before = lost(&[Key::Left]);
-        let none = LostEnds::default();
-        let rewind = ends(&[LostEnd::Rewind]);
-        let open = || (None, 1, before, none, 0, 0);
-        let seek_waits = || (None, 0, before, rewind, 1, 0);
-        let mut kept_up = before;
-        kept_up.add(LostEnd::Key(Key::Up));
-        let mut kept_rewind = before;
-        kept_rewind.add(LostEnd::Rewind);
-        let closed = |stops, lost| (None, stops, lost, none, 0, 2);
-        let cases: [(HoldExit, [HoldEnded; 3]); 4] = [
-            (HoldExit::Release, [open(), open(), seek_waits()]),
-            (HoldExit::Disconnect, [open(), open(), seek_waits()]),
-            (
-                HoldExit::Close,
-                [
-                    closed(1, kept_up),
-                    closed(1, before),
-                    closed(0, kept_rewind),
-                ],
-            ),
-            (
-                HoldExit::Stop,
-                [
-                    closed(1, kept_up),
-                    closed(1, before),
-                    closed(0, kept_rewind),
-                ],
-            ),
+    async fn end_hold_runs_what_the_book_gives() {
+        let exits = [
+            HoldExit::Release,
+            HoldExit::Disconnect,
+            HoldExit::Close,
+            HoldExit::Stop,
         ];
         local(async {
-            for (index, (exit, want)) in cases.into_iter().enumerate() {
-                for (kind, want) in want.into_iter().enumerate() {
+            for (index, exit) in exits.into_iter().enumerate() {
+                for kind in 0..4 {
                     let actor = idle_actor(&format!("end-hold-{index}-{kind}"));
                     joining(&actor).await;
-                    let ended = actor
+                    let (want, got) = actor
                         .send(RunCtx(
                             move |act: &mut AppleTvActor, ctx: &mut Ctx<AppleTvActor>| {
                                 let epoch = *act.stop.borrow();
-                                act.last_hold = 2;
-                                act.lost_ends = before;
-                                act.held = Some(match kind {
-                                    0 => Held::Key {
+                                act.holds.new_hold();
+                                *act.holds.lost_mut() = lost(&[Key::Left]);
+                                let held = match kind {
+                                    0 => Some(Held::Key {
                                         epoch,
                                         key: Key::Up,
-                                    },
-                                    1 => Held::Repeat { epoch },
-                                    _ => Held::Seek(Seek::Rewind),
-                                });
+                                    }),
+                                    1 => Some(Held::Repeat { epoch }),
+                                    2 => Some(Held::Seek(Seek::Rewind)),
+                                    _ => None,
+                                };
+                                if let Some(held) = held {
+                                    act.holds.keep(held);
+                                }
+                                let mut book = act.holds.clone();
+                                let wake = act.wake_ends();
+                                let end = book.end(exit, epoch, wake, act.tv.is_some());
                                 act.end_hold(exit, ctx);
-                                let mut queued = act.queued_ends;
-                                (
-                                    act.held,
-                                    *act.stop.borrow() - epoch,
-                                    act.lost_ends,
-                                    queued.take(),
-                                    act.waiting_cmds,
-                                    act.dropped_holds,
-                                )
+                                let stops = *act.stop.borrow() - epoch;
+                                ((book, u64::from(end.stop_run)), (act.holds.clone(), stops))
                             },
                         ))
                         .await
                         .unwrap();
-                    assert_eq!(want, ended, "{exit:?}, kind {kind}");
+                    assert_eq!(want, got, "{exit:?}, kind {kind}");
+                    let seek_end = kind == 2 && index < 2;
+                    if !seek_end {
+                        assert_eq!((0, true), queue(&actor).await, "{exit:?}: no run");
+                    }
                 }
-            }
-        })
-        .await;
-    }
-
-    /// Without a kept hold, each exit ends nothing. A close or a stop still drops the ids of
-    /// the holds up to now.
-    #[tokio::test(start_paused = true)]
-    async fn end_hold_without_a_hold_ends_nothing() {
-        local(async {
-            let exits = [
-                HoldExit::Release,
-                HoldExit::Disconnect,
-                HoldExit::Close,
-                HoldExit::Stop,
-            ];
-            for (index, exit) in exits.into_iter().enumerate() {
-                let actor = idle_actor(&format!("end-hold-none-{index}"));
-                joining(&actor).await;
-                let ended = actor
-                    .send(RunCtx(
-                        move |act: &mut AppleTvActor, ctx: &mut Ctx<AppleTvActor>| {
-                            let epoch = *act.stop.borrow();
-                            act.last_hold = 2;
-                            act.end_hold(exit, ctx);
-                            (*act.stop.borrow() - epoch, act.lost_ends, act.dropped_holds)
-                        },
-                    ))
-                    .await
-                    .unwrap();
-                let dropped = if matches!(exit, HoldExit::Close | HoldExit::Stop) {
-                    2
-                } else {
-                    0
-                };
-                let want = (0, LostEnds::default(), dropped);
-                assert_eq!(want, ended, "{exit:?}");
-                assert_eq!((0, true), queue(&actor).await, "{exit:?}: no run");
             }
         })
         .await;
@@ -3806,55 +3255,10 @@ mod tests {
         .await;
     }
 
-    /// A stop sends the ends that the run with the command lock may be sending, as the stop
-    /// drops that run. Without a handle they stay in the lost ends. A close leaves them with
-    /// the run, which goes on. The end of a run or send clears them.
-    #[tokio::test(start_paused = true)]
-    async fn stop_covers_the_ends_that_a_run_sends() {
-        let sending = ends(&[LostEnd::Key(Key::Up), LostEnd::FastForward]);
-        let none = LostEnds::default();
-        let cases = [
-            (HoldExit::Close, (none, sending)),
-            (HoldExit::Stop, (sending, none)),
-        ];
-        local(async {
-            for (index, (exit, want)) in cases.into_iter().enumerate() {
-                let actor = idle_actor(&format!("stop-sending-{index}"));
-                let got = actor
-                    .send(RunCtx(
-                        move |act: &mut AppleTvActor, ctx: &mut Ctx<AppleTvActor>| {
-                            act.sending = sending;
-                            act.end_hold(exit, ctx);
-                            (act.lost_ends, act.sending)
-                        },
-                    ))
-                    .await
-                    .unwrap();
-                assert_eq!(want, got, "{exit:?}");
-            }
-            let actor = idle_actor("stop-sending-ended");
-            let left = actor
-                .send(RunCtx(
-                    move |act: &mut AppleTvActor, ctx: &mut Ctx<AppleTvActor>| {
-                        act.sending = sending;
-                        let generation = act.generation;
-                        act.lost_ends_sent(LostSent::default(), generation, ctx);
-                        act.sending
-                    },
-                ))
-                .await
-                .unwrap();
-            assert_eq!(none, left);
-        })
-        .await;
-        let key = LostEnd::Key(Key::Select);
-        assert_eq!(none, sending_ends(None, None));
-        assert_eq!(ends(&[key]), sending_ends(None, Some(key)), "the held key");
-    }
-
     /// A timeout of a lost end counts as a command timeout when the handle is still the one
     /// that sent it, at the end of a run and after the sends of a connect. On an older handle,
-    /// or without a timeout, it does not count.
+    /// or without a timeout, it does not count. The end of the send clears the ends that are
+    /// being sent.
     #[tokio::test(start_paused = true)]
     async fn lost_end_timeouts_count_on_the_same_handle() {
         local(async {
@@ -3869,8 +3273,11 @@ mod tests {
                         let exec = ExecEnd::of(Ok(true), false);
                         let generation = act.generation;
                         let mut counts = Vec::with_capacity(4);
+                        let key = Some(LostEnd::Key(Key::Down));
+                        let _ = act.holds.take_for_run(WakeEnds::Send, false, key);
                         act.lost_ends_sent(timed_out, generation, ctx);
                         counts.push(act.command_timeouts.len());
+                        let sending = act.holds.sending();
                         act.lost_ends_after_run(timed_out, None, &exec, generation, ctx);
                         counts.push(act.command_timeouts.len());
                         act.lost_ends_after_run(failed(lost(&[])), None, &exec, generation, ctx);
@@ -3878,12 +3285,12 @@ mod tests {
                         act.generation += 1;
                         act.lost_ends_sent(timed_out, generation, ctx);
                         counts.push(act.command_timeouts.len());
-                        counts
+                        (counts, sending)
                     },
                 ))
                 .await
                 .unwrap();
-            assert_eq!(vec![1, 2, 2, 2], counts);
+            assert_eq!((vec![1, 2, 2, 2], LostEnds::default()), counts);
         })
         .await;
     }
@@ -3937,54 +3344,6 @@ mod tests {
         assert_eq!(all.iter().collect::<Vec<_>>(), calls, "each end is tried");
     }
 
-    /// Each end has its own bit: each key that a hold keeps down, and the end of each seek hold.
-    /// The set gives its ends in a fixed order and is empty after a take.
-    #[test]
-    fn lost_ends_set() {
-        for (index, end) in LostEnds::ALL.into_iter().enumerate() {
-            assert_eq!(Some(1 << index), LostEnds::bit(end), "{end:?}");
-            match end {
-                LostEnd::Key(key) => {
-                    let action = if key == Key::PlayPause {
-                        Action::PlayPauseKey
-                    } else {
-                        Action::Press(key)
-                    };
-                    assert_eq!(HoldKind::Key(key), HoldKind::of(&action), "{key:?}");
-                }
-                LostEnd::FastForward | LostEnd::Rewind => {
-                    let begin = if end == LostEnd::FastForward {
-                        Action::FastForwardBegin
-                    } else {
-                        Action::RewindBegin
-                    };
-                    let HoldKind::Seek(seek) = HoldKind::of(&begin) else {
-                        panic!("{begin:?} is no seek hold");
-                    };
-                    assert_eq!(end, LostEnd::of_seek(seek), "{end:?}");
-                }
-            }
-        }
-        let mut set = ends(&[
-            LostEnd::Rewind,
-            LostEnd::Key(Key::PlayPause),
-            LostEnd::Key(Key::Up),
-            LostEnd::Key(Key::Up),
-        ]);
-        assert!(!set.is_empty());
-        let taken = set.take();
-        assert!(set.is_empty());
-        assert_eq!(
-            vec![
-                LostEnd::Key(Key::Up),
-                LostEnd::Key(Key::PlayPause),
-                LostEnd::Rewind
-            ],
-            taken.iter().collect::<Vec<_>>()
-        );
-        assert_eq!(None, LostEnds::bit(LostEnd::Key(Key::VolumeUp)));
-    }
-
     /// Each key that an advertised command keeps down at a hold has a bit in the set of lost
     /// ends, and each key of the set has such a command.
     #[test]
@@ -4006,11 +3365,12 @@ mod tests {
     #[test]
     fn run_end_gives_the_key_of_a_key_hold() {
         let start = Start::queued(None, 0);
+        let id = HoldBook::default().new_hold();
         let ff_end = remote::RemoteRun::once(Action::FastForwardEnd);
         let key_down = remote::RemoteRun::once(Action::KeyDown(Key::Up));
         let key_hold = Start {
             until_stop: UntilStop::of(&key_down, 0),
-            hold: Some(1),
+            hold: Some(id),
             ..start
         };
         assert_eq!(
@@ -4020,7 +3380,7 @@ mod tests {
         assert_eq!(None, run_end(&key_down, key_hold, false), "not planned");
         let begin = remote::RemoteRun::once(Action::FastForwardBegin);
         let begin_run = Start {
-            hold: Some(1),
+            hold: Some(id),
             ..start
         };
         assert_eq!(None, run_end(&begin, begin_run, true), "begin");
@@ -4082,7 +3442,7 @@ mod tests {
     }
 
     /// Only a key hold that failed after it may have sent the key down leaves the key down. A
-    /// refusal keeps nothing.
+    /// refusal keeps nothing. The key joins the lost ends that the run kept.
     #[tokio::test(start_paused = true)]
     async fn end_kept_after_a_failed_run_of_a_hold() {
         local(async {
@@ -4112,13 +3472,28 @@ mod tests {
                                 generation,
                                 ctx,
                             );
-                            act.lost_ends.take()
+                            act.holds.lost_mut().take()
                         },
                     ))
                     .await
                     .unwrap();
                 assert_eq!(kept, after, "{what}");
             }
+            let both = actor
+                .send(RunCtx(
+                    move |act: &mut AppleTvActor, ctx: &mut Ctx<AppleTvActor>| {
+                        let generation = act.generation;
+                        let home = LostSent {
+                            kept: lost(&[Key::Home]),
+                            timed_out: false,
+                        };
+                        act.lost_ends_after_run(home, up, &failed(false), generation, ctx);
+                        act.holds.lost_mut().take()
+                    },
+                ))
+                .await
+                .unwrap();
+            assert_eq!(lost(&[Key::Up, Key::Home]), both, "with kept ends");
         })
         .await;
     }
