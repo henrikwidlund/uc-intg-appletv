@@ -133,6 +133,7 @@ fn runs(only: &[String], skip: &[String], stopped: bool, name: &str) -> bool {
 
 const USAGE: &str = "Usage:
   remote-sim pair <address> [--credentials <path>]
+  remote-sim pin-retry <address> [--credentials <path>]
   remote-sim pair-driver <address> [--config <path>] [--driver <path>] [--no-build]
              [--port <port>] [--wrong-pin]
   remote-sim <address> [--config <path>] [--driver <path>] [--credentials <path>]
@@ -291,6 +292,7 @@ fn repo_bin() -> PathBuf {
 
 pub struct Options {
     pub pair: bool,
+    pub pin_retry: bool,
     pub pair_driver: bool,
     pub address: Option<IpAddr>,
     /// `config.json` of the driver with the pairing to use.
@@ -929,6 +931,7 @@ fn parse_from(args: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut args = args.peekable();
     let mut opt = Options {
         pair: false,
+        pin_retry: false,
         pair_driver: false,
         address: None,
         config: PathBuf::from("config.json"),
@@ -944,10 +947,11 @@ fn parse_from(args: impl Iterator<Item = String>) -> Result<Options, String> {
     };
     match args.peek().map(String::as_str) {
         Some("pair") => opt.pair = true,
+        Some("pin-retry") => opt.pin_retry = true,
         Some("pair-driver") => opt.pair_driver = true,
         _ => {}
     }
-    if opt.pair || opt.pair_driver {
+    if opt.pair || opt.pin_retry || opt.pair_driver {
         args.next();
     }
     while let Some(arg) = args.next() {
@@ -1063,6 +1067,16 @@ async fn main() {
     if opt.pair {
         if let Err(e) = oracle::pair(address, &opt.credentials).await {
             exit(format_args!("pairing failed: {e}"));
+        }
+        return;
+    }
+    if opt.pin_retry {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let results = repo_root().join(format!("test-results/pin-retry-{stamp}.txt"));
+        if let Err(e) = oracle::pin_retry(address, &opt.credentials, &results).await {
+            exit(format_args!("pin-retry failed: {e}"));
         }
         return;
     }

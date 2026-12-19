@@ -112,6 +112,105 @@ pub async fn pair(address: IpAddr, file: &Path) -> Result<(), Fail> {
     Ok(())
 }
 
+/// Probe what tvOS does after a wrong PIN. It starts a pairing, sends a wrong PIN, and starts a
+/// new pairing at once, again each second while the Apple TV refuses it, for up to 120 s. The
+/// owner answers what the Apple TV shows. The new pairing is saved to `file`. Each line goes to
+/// the terminal and to `results`.
+pub async fn pin_retry(address: IpAddr, file: &Path, results: &Path) -> Result<(), Fail> {
+    let mut lines = Vec::new();
+    let mut log = |text: String| {
+        crate::out(&text);
+        lines.push(text);
+    };
+    let ep = endpoints(address).await?;
+    let mut options = PairOptions::default();
+    options.name = NAME.into();
+    let start = std::time::Instant::now();
+    let prompt = ratv::pair(&ep, &options).await?;
+    let first = read_answer(
+        "Type the PIN shown on the Apple TV and press Enter. It is not sent: the probe sends a \
+         wrong PIN.",
+    )
+    .await?;
+    log(format!("first PIN on the Apple TV: {first}"));
+    let wrong = if first == "0000" { "1111" } else { "0000" };
+    let sent = std::time::Instant::now();
+    let error = match prompt.finish(wrong).await {
+        Ok(_) => return Err(Fail::new(format!("the wrong PIN {wrong} paired"))),
+        Err(e) => e,
+    };
+    log(format!(
+        "wrong PIN {wrong}: answer after {} ms: {error} ({error:?})",
+        sent.elapsed().as_millis()
+    ));
+    let screen = read_answer(
+        "What does the Apple TV show now? Type p + Enter: the PIN screen is still there. \
+         Type e + Enter: an error. Type g + Enter: the screen is gone. Or type other text + Enter.",
+    )
+    .await?;
+    log(format!("Apple TV after the wrong PIN: {screen}"));
+    let again = std::time::Instant::now();
+    let mut tries = 0u32;
+    let prompt = loop {
+        tries += 1;
+        match ratv::pair(&ep, &options).await {
+            Ok(prompt) => break prompt,
+            Err(e) if e.is_transient() && again.elapsed() < Duration::from_secs(120) => {
+                log(format!(
+                    "new pairing try {tries} after {} ms: {e} ({e:?})",
+                    again.elapsed().as_millis()
+                ));
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            Err(e) => {
+                log(format!("new pairing try {tries} failed: {e} ({e:?})"));
+                write_results(results, &lines)?;
+                return Err(e.into());
+            }
+        }
+    };
+    log(format!(
+        "new pairing shows a PIN after {} ms and {tries} tries",
+        again.elapsed().as_millis()
+    ));
+    let second =
+        read_answer("Type the PIN shown on the Apple TV now and press Enter. It is sent.").await?;
+    let same = if second == first { "the same" } else { "a new" };
+    log(format!("second PIN: {second}: {same} PIN"));
+    match prompt.finish(&second).await {
+        Ok(credentials) => {
+            write_private(file, credentials.to_secret_string().expose_secret())?;
+            log(format!(
+                "second PIN accepted, {} ms after the start; saved to {}",
+                start.elapsed().as_millis(),
+                file.display()
+            ));
+        }
+        Err(e) => log(format!("second PIN refused: {e} ({e:?})")),
+    }
+    write_results(results, &lines)?;
+    crate::out(format_args!("Results in {}", results.display()));
+    Ok(())
+}
+
+/// One line from the terminal, without spaces at the ends, after `question`.
+async fn read_answer(question: &str) -> Result<String, Fail> {
+    crate::out(question);
+    let mut line = String::new();
+    BufReader::new(tokio::io::stdin())
+        .read_line(&mut line)
+        .await?;
+    Ok(line.trim().to_owned())
+}
+
+fn write_results(file: &Path, lines: &[String]) -> Result<(), Fail> {
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(file, lines.join("\n") + "\n")?;
+    Ok(())
+}
+
 /// Write a file that only the owner can read and write. On unix a new file is made with mode
 /// 600, and a file that is there gets mode 600 before the text is written.
 pub fn write_private(file: &Path, text: &str) -> Result<(), Fail> {

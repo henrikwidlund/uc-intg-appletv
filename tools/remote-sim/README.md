@@ -23,6 +23,12 @@ tools/remote-sim/target/debug/remote-sim pair 192.168.1.20
 tools/remote-sim/target/debug/remote-sim 192.168.1.20
 ```
 
+`pin-retry <address>` probes what tvOS does after a wrong PIN. It starts a pairing and asks for
+the PIN that the Apple TV shows, but sends a wrong one. Then it asks what the Apple TV shows, and
+starts a new pairing at once, again each second while the Apple TV refuses it, for up to 120 s.
+It asks for the new PIN and sends it. The new pairing replaces the file of `--credentials`. The
+results go to `test-results/pin-retry-<time>.txt`.
+
 Before each run and before `pair-driver`, remote-sim builds the driver with
 `cargo build --release --locked` and starts the binary that cargo names. This also works when
 `CARGO_TARGET_DIR` is set. A failed build stops the run.
