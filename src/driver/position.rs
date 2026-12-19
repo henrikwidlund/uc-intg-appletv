@@ -5,8 +5,8 @@
 //! nothing new, so that the library does not send it.
 //!
 //! The actor sends the position as a pair: the position in whole seconds and the time at which
-//! the Apple TV was at that position. While playing with a length, the Remote counts on from the
-//! pair. Each pair that the actor builds from one MRP value has the same start (time minus
+//! the Apple TV was at that position. While playing with a length, the Remote keeps counting from
+//! the pair. Each pair that the actor builds from one MRP value has the same start (time minus
 //! position), so it is not sent again.
 
 use crate::entities::media_player::{PlayerChange, Position, with_position};
@@ -47,19 +47,20 @@ pub struct PositionFilter {
 
 impl PositionFilter {
     /// True if `position` gives the Remotes nothing new. Each Remote has the shown pair and
-    /// counts on from it while `PLAYING` with a length. The position is not new if `state` and
+    /// keeps counting from it while `PLAYING` with a length. The position is not new if `state` and
     /// `duration` are the known ones or `None`, and:
     /// - the position and the time are those of the shown pair.
-    /// - while `PLAYING` with a length (counted on), with a time: the position starts at the same
-    ///   time as the shown one (time minus position is the same, see [`same_start`]). The Remote
-    ///   counts on to the same values.
-    /// - while not counted on (a state that is not `PLAYING`, or a length of 0 or no length), with
-    ///   or without a time: the position is the shown position. A new time changes nothing.
+    /// - while `PLAYING` with a length (the Remote keeps counting), with a time: the position
+    ///   starts at the same time as the shown one (time minus position is the same, see
+    ///   [`same_start`]). The Remote keeps counting to the same values.
+    /// - while the Remote does not keep counting (a state that is not `PLAYING`, or a length of 0
+    ///   or no length), with or without a time: the position is the shown position. A new time
+    ///   changes nothing.
     /// - while `PLAYING` with a length of 0 or no length, with a time: also a position that starts
     ///   at the same time as the shown one, as the Apple TV can send new values with the same start
     ///   for live content.
     ///
-    /// A new state or length always sends the pair: the Remote counts on from the time of the
+    /// A new state or length always sends the pair: the Remote keeps counting from the time of the
     /// pair, so the time must be fresh with the new state or length. Without a known state, only
     /// the same position and time are not new.
     /// After [`Self::forget_pair`] or a clear of the media, each position is new.
@@ -285,7 +286,7 @@ mod tests {
     }
 
     /// A pair with a new state or length is sent, also with the same position and time or the
-    /// same start, so that the Remote counts on from a fresh time, see
+    /// same start, so that the Remote keeps counting from a fresh time, see
     /// [`PositionFilter::same_position`].
     #[test]
     fn a_state_change_with_the_same_start_still_sends_the_pair() {
@@ -304,9 +305,10 @@ mod tests {
         }
     }
 
-    /// A position without a time that is not counted on (a state that is not `PLAYING`, or
-    /// `PLAYING` with a length of 0 or no length) goes out once. The same position again with the
-    /// same state gets no new time. With a length, `PLAYING` gets a new time each time.
+    /// A position without a time from which the Remote does not keep counting (a state that is not
+    /// `PLAYING`, or `PLAYING` with a length of 0 or no length) goes out once. The same position
+    /// again with the same state gets no new time. With a length, `PLAYING` gets a new time each
+    /// time.
     #[test]
     fn a_position_that_is_not_counted_on_gets_no_new_time() {
         let zero = |state| full(state, Some(0), 0, None);
@@ -327,21 +329,21 @@ mod tests {
         assert!(sends_pair(&mut filter, zero(S::Paused)));
         let moved = apply(&mut filter, pair(5, None));
         assert!(moved[POSITION_UPDATED_AT].is_string());
-        // `PLAYING` with a length of 0, as for live content: not counted on.
+        // `PLAYING` with a length of 0, as for live content: the Remote does not keep counting.
         assert!(sends_pair(&mut filter, zero(S::Playing)));
         assert!(!sends_pair(&mut filter, zero(S::Playing)));
         let no_length = || full(S::Playing, None, 0, None);
         let mut without_length = filter_after(state(S::Playing));
         assert!(sends_pair(&mut without_length, no_length()));
         assert!(!sends_pair(&mut without_length, no_length()));
-        // `PLAYING` with a length: the Remote counts on, so the position gets the time of now.
+        // `PLAYING` with a length: the Remote keeps counting, so the position gets the time of now.
         let with_length = || full(S::Playing, Some(300), 0, None);
         assert!(sends_pair(&mut filter, with_length()));
         assert!(sends_pair(&mut filter, with_length()));
     }
 
-    /// A pair with a time that is not counted on is not sent with a new time for the same
-    /// position.
+    /// A pair with a time from which the Remote does not keep counting is not sent with a new time
+    /// for the same position.
     #[test]
     fn a_pair_that_is_not_counted_on_is_not_sent_with_a_new_time() {
         let with = |state, position, secs| full(state, Some(300), position, Some(secs));
@@ -407,8 +409,8 @@ mod tests {
             assert_eq!(json!(position), left[MEDIA_POSITION], "{secs}");
             assert_eq!(json!(time_after(secs)), left[POSITION_UPDATED_AT]);
         }
-        // Not `PLAYING`: the Remote does not count on, so a new position with the same start is
-        // new.
+        // Not `PLAYING`: the Remote does not keep counting, so a new position with the same start
+        // is new.
         let mut paused = first();
         paused.apply(state(S::Paused));
         assert!(sends_pair(&mut paused, playing(S::Paused, 90, 5.0)));

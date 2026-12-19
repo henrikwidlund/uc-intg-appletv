@@ -400,7 +400,8 @@ pub enum SiriMode {
     /// Companion, as the iPhone remote sends it. MRP if Companion is not connected.
     #[default]
     Auto,
-    /// MRP only. Some devices with tvOS 27 record but do not hear this audio.
+    /// MRP only. tvOS 27.2 and 27.2.1 record but do not hear this audio; tvOS 26.6.1 and 27.3
+    /// hear it.
     Mrp,
 }
 

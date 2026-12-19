@@ -58,8 +58,9 @@ async fn run() -> io::Result<()> {
         "ratv",
         "ucr_integration",
     ]);
-    // Catches Ctrl-C and SIGTERM from here on, also while the driver starts. After the logger, so
-    // that a failure to listen for a signal is logged.
+    // On Unix, catches Ctrl-C and SIGTERM from here on, also while the driver starts; elsewhere
+    // Ctrl-C is caught once the driver waits for it. After the logger, so that a failure to listen
+    // for a signal is logged.
     let signal = ShutdownSignal::new();
     let settings = Settings::from_env();
     info!("Starting {} {APP_VERSION}", env!("CARGO_PKG_NAME"));

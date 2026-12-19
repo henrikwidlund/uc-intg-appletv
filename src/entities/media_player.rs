@@ -297,9 +297,9 @@ fn metadata(s: &Snapshot, update: lib::MediaPlayerUpdate) -> lib::MediaPlayerUpd
 const COCOA_EPOCH_SECS: f64 = 978_307_200.0;
 
 /// Position in whole seconds, rounded down, at `now` (MRP time), and the MRP time at which the
-/// Apple TV was at that position. The Remote counts on from this pair while playing with a length
-/// (`media_duration` above 0). Calls with the same snapshot give the same pair while the position
-/// stays in the same whole second.
+/// Apple TV was at that position. The Remote keeps counting from this pair while playing with a
+/// length (`media_duration` above 0). Calls with the same snapshot give the same pair while the
+/// position stays in the same whole second.
 ///
 /// A timestamp after `now` counts as `now`, as in [`ratv::mrp::position`].
 ///

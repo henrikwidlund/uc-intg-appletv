@@ -295,6 +295,8 @@ pub struct Snapshot {
     /// Id of the last account chosen through the driver. The Apple TV does not report it.
     pub current_account: Option<String>,
     /// Bundle id of the app opened through the driver. Shown until another app plays media.
+    /// It is also dropped 1.5 s after the last screen change or a connect that finds no player,
+    /// when the launch was more than 5 s before: another screen may then be in front.
     pub launched_app: Option<String>,
     /// AirPlay devices on the network that can join the group: (uid, name).
     pub airplay_devices: Vec<(String, String)>,
@@ -329,7 +331,7 @@ impl Snapshot {
         let item_changed =
             self.title != np.title || self.artist != np.artist || self.album != np.album;
         if item_changed {
-            // The Remote shows, or counts on from, the position of the item before: send the
+            // The Remote shows, or keeps counting from, the position of the item before: send the
             // position.
             d |= Dirty::POSITION;
             self.item_seq = self.item_seq.wrapping_add(1);
@@ -488,7 +490,7 @@ impl Snapshot {
             self.prev_item_lasted = self.item_started.map(|t| started - t);
             self.item_started = Some(started);
             self.title = title.flatten().cloned();
-            // The Remote shows, or counts on from, the position of the item before: send the
+            // The Remote shows, or keeps counting from, the position of the item before: send the
             // position.
             d |= Dirty::METADATA | Dirty::POSITION | self.clear_item_fields();
         }
@@ -1413,7 +1415,7 @@ mod tests {
         assert_eq!(Some(110.0), s.position(1050.0));
         assert_eq!(Some(300.0), s.duration);
 
-        // Playing again: the position counts on from the pause.
+        // Playing again: the position keeps counting from the pause.
         comp.state = Some(PlaybackState::Playing);
         comp.rate = Some(1.0);
         s.update_companion_now_playing_at(&comp, 1060.0);

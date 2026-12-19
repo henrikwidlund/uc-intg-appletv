@@ -104,9 +104,10 @@ flowchart LR
 - `tools/remote-sim` runs the driver against a simulated Remote for tests.
 
 Stop: at Ctrl-C (SIGINT) or, on Unix, SIGTERM, the library closes each Remote connection with the
-WebSocket close code 1001, ends the mDNS announcement and waits up to 5 s for the connections. The
-driver catches the signals from its start on (`ShutdownSignal`): a signal while the driver starts
-stops it when the start is done. After the library has released the held buttons and closed the
+WebSocket close code 1001, ends the mDNS announcement and waits up to 5 s for the connections. On
+Unix, the driver catches the signals from its start on (`ShutdownSignal`); elsewhere Ctrl-C is
+caught once the driver waits for it. A signal that is caught while the driver starts stops it when
+the start is done. After the library has released the held buttons and closed the
 connections, the device manager sends `Stop` to each device actor and waits up to 1 s for them
 (`STOP_WAIT` in `driver/manager.rs`): each actor ends what a held button left running on the
 Apple TV, see the press-and-hold section. Without this, the runtime would drop the actors
@@ -126,7 +127,7 @@ module docs of `src/panics.rs`.
 The setup runs on `DeviceSetupFlow` of the library. `AppleTvSetup` in `src/setup/mod.rs` gives it
 the Apple TV steps: the search, the pairing with the PIN page, the page with the device options,
 and the own actions of the menu. The library shows the common pages: the advanced setup page,
-the address page, the "No device found" and "No new device found" pages, the choice of the found
+the address page, the `No device found` and `No new device found` pages, the choice of the found
 Apple TV, the menu, the choice of a configured device, and the backup, restore and log level
 pages. It removes a device, and it stores the devices in the `DeviceStore`. The Remote shows the
 intro page, from `resources/driver.json`.
@@ -189,14 +190,16 @@ stateDiagram-v2
   `siri_mode`) do not.
 - `locales/en_US.json` gives own English texts for some library pages, with the keys of the
   library. Other languages keep the library texts.
-- While pairing starts, the page "Connecting to <name>" is shown. A start that takes longer than
+- While pairing starts, the page `Connecting to <name>` is shown. A start that takes longer than
   `Network::pair_time_limit` (30 s) ends the setup with a timeout error.
-- The PIN page is shown only when pairing could start. After a wrong PIN, the Apple TV shows a
-  new PIN for the next pairing. So a wrong PIN starts a new pairing and shows the PIN page again
-  with an error. Right after a wrong PIN, the Apple TV refuses a new pairing for a short time:
-  the driver tries the start again each second, for up to 10 s. The third wrong PIN, or another
-  pairing error or timeout, ends the setup with an error. The driver refuses an empty PIN or one
-  with a non-digit and shows the page again.
+- The PIN page is shown only when pairing could start. After a wrong PIN, the Apple TV shows a new
+  PIN for the next pairing. So a wrong PIN starts a new pairing and shows the PIN page again with an
+  error. Right after a wrong PIN, the Apple TV refuses a new pairing for a short time: the driver
+  tries the start again each second, for up to 10 s. Only an error for which
+  `ratv::Error::is_transient` is true is tried again, and never at the first start of a setup. The
+  30 s limit covers all tries. The third wrong PIN, or another pairing error or timeout, ends the
+  setup with an error. The driver refuses an empty PIN or one with a non-digit and shows the page
+  again.
 - The own action `pair` first searches for the configured device (`Network::find`). If it is
   not found, the setup ends with an error.
 - The choice of a configured device marks a device that rejected the credentials:
@@ -224,9 +227,9 @@ stateDiagram-v2
   an optional IP address and the Siri mode.
   The list hides the Apple TVs of other configured devices. When the device itself is not
   found, the list ends with a selected item that keeps the ids. When the search finds no Apple TV
-  that can be linked, the page has no list; the other options are saved in each case. The Apple
-  TV of the device itself keeps the stored ids; another Apple TV gives its ids. The address
-  follows the address rule.
+  other than those of other configured devices, the page has no list; the other options are saved
+  in each case. The Apple TV of the device itself keeps the stored ids; another Apple TV gives its
+  ids. The address follows the address rule.
 - `DeviceSetup::merge` keeps what an actor found and stored while a setup ran, where the setup
   did not change it, when the library stores a device in place of the stored device with its id.
   A restore does not merge. The rules are in the doc of `merged` in `src/setup/mod.rs`.
@@ -475,9 +478,8 @@ sequenceDiagram
   before them; a further command is refused with an error. The end of a fast forward or rewind
   hold is never refused.
 - A command for an Apple TV that is not connected starts a connect, and its run waits for it in
-  the background. If the command still fails at once because there is no connection, it is
-  answered OK and is not sent. The log says why. A pairing that is not valid and a command that
-  is not supported keep their error.
+  the background. After a pairing error no connect starts, and the command gets the pairing
+  error. A command that is not supported keeps its error.
 - A long remote run is a `send_cmd` or a `send_cmd_sequence` with more than one press or a
   hold. A new command for the device ends the long runs that run or wait (`stop_runs`). The new
   command then runs. A single command always runs to its end. A voice session does not end a
@@ -675,12 +677,13 @@ sequenceDiagram
   connect and the MRP join as described in Device connection.
 - ratv allows one Siri session. A session waits up to 15 s (`SIRI_WAIT`) for the one before to
   end (`siri_lock`). Up to 256 chunks (`SIRI_QUEUE`) wait to be sent to Siri. No chunk is
-  dropped: while the queue is full, the handler waits, and the audio queue of the library fills.
+  dropped when the queue is full: the handler waits, and the audio queue of the library fills.
   When that one is full too, the library ends the session with an error.
-- Siri ends at the end of the audio, when no audio comes for 10 s (`SIRI_AUDIO_TIMEOUT`), when
-  the Apple TV ends Siri, or when the session is replaced or aborted. A replaced session first
-  sends the audio in its queue. A session without audio gives the error "no audio from the
-  Remote".
+- Siri ends at the end of the audio, when no audio comes for 10 s (`SIRI_AUDIO_TIMEOUT`), when the
+  Apple TV ends Siri, or when the session is replaced or aborted. Until the abort of a replaced
+  session arrives (`SiriGuard` sends `VoiceAbort`), the session sends the audio in its queue. Then
+  it drops the audio that still waits there. A session without audio gives the error
+  `no audio from the Remote`, unless it was replaced or aborted.
 - A `Disconnect` or a reconnect for a new configuration during the wait before the start gives
   the error `SIRI_CLOSED`. A pairing error gives `PAIRING_INVALID`.
 
@@ -704,8 +707,12 @@ sequenceDiagram
 - ratv reports changes through watch channels and events. `AppleTvActor` updates its `Snapshot`
   and marks what changed with `Dirty` flags. `emit` builds the changes of the entities that the
   flags touch (`entities::change`) and sends one `DeviceEvent::Change` per entity, in a row.
-- The actor also reads the lists of apps, accounts and AirPlay devices every 5 minutes, and reads
-  the state again at a `Connect` while it is connected.
+- After the power state at each new Companion connection, and then every 5 minutes
+  (`POLL_INTERVAL`), the actor reads the accounts while Companion is open. It reads the apps only
+  when the last read is 270 s old or older (`poll_due`). The AirPlay scan runs at each connect
+  and each poll, with the same 270 s rule, only while MRP is open and no scan runs.
+- The actor reads the state again at a `Connect` while it is connected, and when the Apple TV
+  wakes from a sleep seen on the same Companion connection.
 - The link sends the changes of each entity to the library (`EntityHandle::update`). The changes
   of the media player first go through the position pre-filter (`PositionFilter::apply` in
   `driver/position.rs`).
@@ -716,16 +723,16 @@ sequenceDiagram
 - The library answers `get_entity_states` at once, with the subscribed entities. After the Remote
   read the entity states once, a new subscription sends the state of each newly subscribed
   entity. Lists of entities and entity states are in entity id order.
-- The Remote counts on from the last position and `media_position_updated_at` while playing
+- The Remote keeps counting from the last position and `media_position_updated_at` while playing
   with a length (`media_duration` above 0), also in standby. The actor sends the position in
   whole seconds, rounded down. While playing, its time is the time at which the Apple TV was at
   that second, so values in the same second give the same pair. A new item also makes the actor
   send the position, also when no position field changed.
 - The pre-filter keeps the last pair that was sent, and the last known state and length. A new state
-  or length always sends the pair, so that the Remote counts on from a current time. With the same
-  state and length (or left out), it leaves out a pair equal to the sent pair, and also a position
-  that gives the Remote nothing new (`same_position`):
-  - Playing with a length (the Remote counts on): a pair with the same start (time minus
+  or length always sends the pair, so that the Remote keeps counting from a current time. With the
+  same state and length (or left out), it leaves out a pair equal to the sent pair, and also a
+  position that gives the Remote nothing new (`same_position`):
+  - Playing with a length (the Remote keeps counting): a pair with the same start (time minus
     position, up to 1 ms apart) as the sent pair.
   - Not playing, or playing with a length of 0 or no length (live content): the same position,
     with or without a time. While playing, also a pair with the same start.
@@ -736,8 +743,8 @@ sequenceDiagram
   a time, and the library adds a time only when the position or the state changed.
 - The pre-filter gives the pair to the library with `MediaPlayerUpdate::position_at`. The library
   sends the time in UTC with milliseconds, cut off, such as `2026-12-11T10:00:00.250Z`.
-- The library keeps the pair as it was sent and does not count it on. It sends that pair each time
-  it sends the kept state (the answer of `get_entity_states`, a new subscription, the missed
-  changes). After its wake the Remote can show that old pair as the current position. So the link
-  forgets the sent pair at each wake (`Wanted::woken`) and at each `Connected` (`PositionFilter::forget_pair`): the
-  next pair of the actor then reaches the Remotes.
+- The library keeps the pair as it was sent and does not move its position forward. It sends that
+  pair each time it sends the kept state (the answer of `get_entity_states`, a new subscription,
+  the missed changes). After its wake the Remote can show that old pair as the current position.
+  So the link forgets the sent pair at each wake (`Wanted::woken`) and at each `Connected`
+  (`PositionFilter::forget_pair`): the next pair of the actor then reaches the Remotes.
