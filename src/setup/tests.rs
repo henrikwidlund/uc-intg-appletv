@@ -790,6 +790,8 @@ struct FakeNetwork {
     pins: Mutex<Vec<String>>,
     /// Each end of a pairing fails.
     fail_finish: AtomicBool,
+    /// The number of ends of a pairing that fail next with a wrong PIN.
+    wrong_pins: AtomicUsize,
     /// A start of a pairing has a time limit of [`SHORT_PAIR_LIMIT`].
     short_pair_limit: AtomicBool,
 }
@@ -842,7 +844,15 @@ impl Network for Arc<FakeNetwork> {
         pin: &str,
     ) -> impl Future<Output = Result<Credentials, ratv::Error>> + Send {
         self.pins.lock().expect("lock").push(pin.to_owned());
-        std::future::ready(if self.fail_finish.load(Ordering::Relaxed) {
+        let wrong = self
+            .wrong_pins
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .is_ok();
+        std::future::ready(if wrong {
+            Err(ratv::Error::Hap(ratv_hap::Error::Device(
+                ratv_hap::DeviceError::Authentication,
+            )))
+        } else if self.fail_finish.load(Ordering::Relaxed) {
             Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset).into())
         } else {
             Ok(new_credentials())
@@ -1936,6 +1946,65 @@ async fn pin_is_checked_and_keeps_a_leading_zero() {
             ["0123"],
             setup.network.pins.lock().expect("lock").as_slice()
         );
+    })
+    .await;
+}
+
+/// A wrong PIN starts a new pairing and shows the PIN page again with an error. The last of
+/// [`MAX_WRONG_PINS`] wrong PINs ends the setup.
+#[tokio::test]
+async fn wrong_pin_pairs_again_up_to_the_limit() {
+    local(async {
+        let setup = Setup::start("wrong_pin", &[], vec![new_found()]).await;
+        let mut remote = setup.remote().await;
+        let key = device_key(&new_found().id);
+        let pairs = || setup.network.pairs.load(Ordering::Relaxed);
+
+        setup.network.wrong_pins.store(1, Ordering::Relaxed);
+        let mut session = start(&mut remote, false).await;
+        to_pin_page(&mut session, &key).await;
+        assert_eq!(1, pairs());
+        let again = answer(&mut session, json!({ "pin": "1111" }), PIN).await;
+        assert_eq!(Some(error_texts::NEW_PIN), again.error_message());
+        assert_eq!(2, pairs());
+        answer(&mut session, json!({ "pin": "2222" }), DEVICE).await;
+        assert_eq!(
+            ["1111", "2222"],
+            setup.network.pins.lock().expect("lock").as_slice()
+        );
+        session.abort().await.expect("abort");
+
+        setup
+            .network
+            .wrong_pins
+            .store(MAX_WRONG_PINS, Ordering::Relaxed);
+        let mut session = start(&mut remote, false).await;
+        to_pin_page(&mut session, &key).await;
+        for _ in 1..MAX_WRONG_PINS {
+            answer(&mut session, json!({ "pin": "1111" }), PIN).await;
+        }
+        let result = last(&mut session, json!({ "pin": "1111" })).await;
+        assert_eq!(SetupResult::Failed("AUTHORIZATION_ERROR".into()), result);
+        assert_eq!(2 + MAX_WRONG_PINS, pairs());
+        assert_eq!(Vec::<DeviceConfig>::new(), setup.stored());
+
+        // Another error after a wrong PIN ends the setup.
+        setup.network.wrong_pins.store(1, Ordering::Relaxed);
+        setup.network.fail_finish.store(true, Ordering::Relaxed);
+        let mut session = start(&mut remote, false).await;
+        to_pin_page(&mut session, &key).await;
+        answer(&mut session, json!({ "pin": "1111" }), PIN).await;
+        let result = last(&mut session, json!({ "pin": "2222" })).await;
+        assert_eq!(SetupResult::Failed("CONNECTION_REFUSED".into()), result);
+        setup.network.fail_finish.store(false, Ordering::Relaxed);
+
+        // An abort on the second PIN page stores nothing.
+        setup.network.wrong_pins.store(1, Ordering::Relaxed);
+        let mut session = start(&mut remote, false).await;
+        to_pin_page(&mut session, &key).await;
+        answer(&mut session, json!({ "pin": "1111" }), PIN).await;
+        session.abort().await.expect("abort");
+        assert_eq!(Vec::<DeviceConfig>::new(), setup.stored());
     })
     .await;
 }

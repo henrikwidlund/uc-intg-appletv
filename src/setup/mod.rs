@@ -52,6 +52,9 @@ const PAIR_AGAIN: &str = "Pair again";
 /// at most. This limit is longer, for a start that ratv does not end.
 const PAIR_TIME_LIMIT: Duration = Duration::from_secs(30);
 
+/// How many wrong PINs a setup accepts. The last one ends the setup.
+const MAX_WRONG_PINS: usize = 3;
+
 /// Finds and pairs Apple TVs. [`Ratv`] does it on the network. Only this module and its tests
 /// can build a [`Found`].
 pub trait Network: Send + Sync + 'static {
@@ -491,6 +494,8 @@ fn setup_span() -> tracing::Span {
 /// Texts of the setup errors, for the user.
 mod error_texts {
     pub const WRONG_PIN: &str = "The Apple TV did not accept the PIN.";
+    pub const NEW_PIN: &str =
+        "The Apple TV did not accept the PIN. Enter the new PIN that it shows now.";
     pub const OTHER_DEVICE: &str =
         "Another device answered at the address of the Apple TV. Search again.";
     pub const PAIRING_FAILED: &str = "The pairing with the Apple TV failed. Try again later.";
@@ -555,13 +560,55 @@ pub struct AppleTvSetup<N = Ratv> {
 
 impl<N: Network> AppleTvSetup<N> {
     /// Start the pairing, ask for the PIN and end the pairing. The pairing ends when the
-    /// returned future is dropped, for example when the setup is aborted. While the pairing
-    /// starts, a page shows that the driver connects to the Apple TV. A start that takes longer
-    /// than [`Network::pair_time_limit`] fails with a timeout.
+    /// returned future is dropped, for example when the setup is aborted. A wrong PIN starts a
+    /// new pairing, because the Apple TV closes its PIN dialog and shows a new PIN for the next
+    /// pairing. The PIN page then shows again, until the last of [`MAX_WRONG_PINS`] wrong PINs ends
+    /// the setup.
     async fn pair_with(&self, ui: &mut SetupUi, found: &Found) -> Result<Credentials, SetupError> {
         let endpoints = &found.endpoints;
         let at = endpoints.companion.or(endpoints.airplay);
         info!("pairing with {} ({}) at {at:?}", found.name, found.model);
+        let mut wrong = 0;
+        loop {
+            let prompt = self.start_pairing(ui, found).await?;
+            let values = if wrong == 0 {
+                ui.ask(pages::pin(&found.name)).await?
+            } else {
+                // The last asked form is the PIN page: no other form is asked in between.
+                ui.ask_again(error_texts::NEW_PIN).await?
+            };
+            let (pin, _) = ask_until_valid(ui, values, |values| {
+                let pin = values.get("pin").map_or("", str::trim);
+                pin_error(pin).map_or_else(|| Ok(pin.to_owned()), Err)
+            })
+            .await?;
+            match self
+                .network
+                .finish(prompt, &pin)
+                .instrument(setup_span())
+                .await
+            {
+                Ok(credentials) => {
+                    info!("paired with {}", found.name);
+                    return Ok(credentials);
+                }
+                Err(e) if e.is_auth() && wrong + 1 < MAX_WRONG_PINS => {
+                    wrong += 1;
+                    info!("wrong PIN {wrong} of {MAX_WRONG_PINS}, pairing again: {e}");
+                }
+                Err(e) => return Err(pairing_failed(&e)),
+            }
+        }
+    }
+
+    /// Start a pairing: the Apple TV shows a PIN. While the pairing starts, a page shows that the
+    /// driver connects to the Apple TV. A start that takes longer than
+    /// [`Network::pair_time_limit`] fails with a timeout.
+    async fn start_pairing(
+        &self,
+        ui: &mut SetupUi,
+        found: &Found,
+    ) -> Result<N::Prompt, SetupError> {
         let page = Confirmation::new(format!("Connecting to {}", found.name)).id("connect");
         let start = self.network.pair(found).instrument(setup_span());
         let limit = self.network.pair_time_limit();
@@ -572,21 +619,7 @@ impl<N: Network> AppleTvSetup<N> {
             warn!("pairing did not start within {limit:?}");
             return Err(setup_error(&ratv::Error::Timeout));
         };
-        let prompt = started.map_err(|e| pairing_failed(&e))?;
-        let values = ui.ask(pages::pin(&found.name)).await?;
-        let (pin, _) = ask_until_valid(ui, values, |values| {
-            let pin = values.get("pin").map_or("", str::trim);
-            pin_error(pin).map_or_else(|| Ok(pin.to_owned()), Err)
-        })
-        .await?;
-        let credentials = self
-            .network
-            .finish(prompt, &pin)
-            .instrument(setup_span())
-            .await
-            .map_err(|e| pairing_failed(&e))?;
-        info!("paired with {}", found.name);
-        Ok(credentials)
+        started.map_err(|e| pairing_failed(&e))
     }
 
     /// Find a configured device and pair it again. It keeps its options, see `paired_config`.

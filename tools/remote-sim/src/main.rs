@@ -308,7 +308,7 @@ pub struct Options {
     /// dimmed Siri overlay on the Apple TV, which blocks navigation until Siri and then Back
     /// twice are pressed. It is for testing that.
     pub siri_hold: bool,
-    /// `pair-driver` sends the wrong PIN 0000 first and expects the setup to fail.
+    /// `pair-driver` sends the wrong PIN 0000 first and expects the PIN page again.
     pub wrong_pin: bool,
     pub port: u16,
     /// The address that the driver listens on and the tool connects to.

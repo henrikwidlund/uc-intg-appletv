@@ -23,6 +23,9 @@ tools/remote-sim/target/debug/remote-sim pair 192.168.1.20
 tools/remote-sim/target/debug/remote-sim 192.168.1.20
 ```
 
+`pair-driver --wrong-pin` sends the wrong PIN 0000 first. The PIN page must show again with an
+error, and the run asks for the new PIN that the Apple TV shows.
+
 `pin-retry <address>` probes what tvOS does after a wrong PIN. It starts a pairing and asks for
 the PIN that the Apple TV shows, but sends a wrong one. Then it asks what the Apple TV shows, and
 starts a new pairing at once, again each second while the Apple TV refuses it, for up to 120 s.

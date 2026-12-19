@@ -170,9 +170,11 @@ stateDiagram-v2
     Address --> Done: scan failed
     Choice --> Pin: pairing started
     Choice --> Done: pairing failed or timed out
+    Pin --> Pin: wrong PIN, new pairing (at most 2 times)
     Pin --> Device: PIN checked
     Device --> Done: stored
     Pin --> Done: pair, stored
+    Pin --> Done: third wrong PIN, pairing failed or timed out
     Options --> Done: stored
     LogLevel --> Done: saved
     Restore --> Done: stored
@@ -189,7 +191,9 @@ stateDiagram-v2
   library. Other languages keep the library texts.
 - While pairing starts, the page "Connecting to <name>" is shown. A start that takes longer than
   `Network::pair_time_limit` (30 s) ends the setup with a timeout error.
-- The PIN page is shown only when pairing could start. A pairing error ends the setup with an
+- The PIN page is shown only when pairing could start. After a wrong PIN, the Apple TV shows a
+  new PIN for the next pairing. So a wrong PIN starts a new pairing and shows the PIN page again
+  with an error. The third wrong PIN, or another pairing error or timeout, ends the setup with an
   error. The driver refuses an empty PIN or one with a non-digit and shows the page again.
 - The own action `pair` first searches for the configured device (`Network::find`). If it is
   not found, the setup ends with an error.
