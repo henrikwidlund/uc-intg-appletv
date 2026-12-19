@@ -7179,6 +7179,165 @@ pub async fn atv_restart(ctx: &mut Ctx) -> Check {
     ))
 }
 
+/// Time the driver connection stays up before the cut in [`conn_lost`], so that its loss is the
+/// loss of a stable connection: `RetryPolicy::stable_after` of `ucr-integration` (30 s), with a
+/// margin.
+const STABLE_WAIT: Duration = Duration::from_secs(32);
+
+/// Driver log line when a stable connection was lost and the driver connects again at once.
+const STABLE_RECONNECT: &str = "connection was stable, reconnecting at once";
+
+/// Driver log lines when a connect failed. In [`conn_lost`], the entities may be unavailable
+/// only after one of them.
+const CONNECT_FAILED: [&str; 3] = [
+    "] connect failed: ",
+    "] not found on the network",
+    "] network not ready",
+];
+
+/// Driver log line when the pairing does not work anymore.
+const PAIRING_NOT_VALID: &str = "pairing is not valid anymore";
+
+/// Longest wait in [`conn_lost`] for a closed line after the network of the Apple TV is back.
+/// The TCP keepalive of ratv finds a dead connection in about 25 s.
+const CLOSE_WAIT: Duration = Duration::from_secs(45);
+
+/// Longest wait in [`conn_lost`] for a full connect after the closed line.
+const REJOIN_WAIT: Duration = Duration::from_secs(120);
+
+/// The owner cuts the network of the Apple TV for a short time while the driver connection is
+/// stable. After the closed line the entities must keep their state while the driver connects
+/// again at once: they may be unavailable only after a connect failed. The driver must connect
+/// again. Only with `--only conn_lost`.
+pub async fn conn_lost(ctx: &mut Ctx) -> Check {
+    if !terminal() {
+        return Err(Fail::skip(NO_TERMINAL));
+    }
+    turn_on(ctx).await?;
+    let ids = entity_ids(ctx).await?;
+    // The driver connection must be up, with both protocols.
+    {
+        let log = driver_log(&ctx.driver, ctx.driver.log_start());
+        let up = log
+            .last_with(&[CONNECTED])
+            .is_some_and(|at| !log.lines_from(at).has_any(&CLOSED));
+        ensure!(
+            up && joined(&log),
+            "the driver is not connected with both protocols"
+        );
+    }
+    let mark = ctx.driver.log_len();
+    crate::out(format_args!(
+        "\n  The sim waits {} s, so that the driver connection is stable.",
+        STABLE_WAIT.as_secs()
+    ));
+    let stable_at = Instant::now() + STABLE_WAIT;
+    let mut tail = LogTail::new(mark);
+    while Instant::now() < stable_at {
+        ctx.client.listen_ms(500).await?;
+        let closed = tail.read(&ctx.driver).lines_with(&CLOSED).join(" | ");
+        ensure!(closed.is_empty(), "closed before the cut: {closed}");
+    }
+    ctx.client.clear_events();
+    let text = "Cut the network of the Apple TV for about 5 s (turn off its Wi-Fi or unplug its \
+                network cable), then connect it again. Keep this computer on the network.";
+    let keys = Ask::Action {
+        done: "the network of the Apple TV is back",
+        skip: SKIP_CHECK,
+    };
+    match ask(ctx, keys, text).await? {
+        Answer::Done => {}
+        Answer::NoTerminal => return Err(Fail::skip(NO_TERMINAL)),
+        Answer::NoInput => return Err(Fail::skip("no cut (no input)")),
+        Answer::Skip | Answer::Yes | Answer::No => return Err(Fail::skip("no cut")),
+    }
+    let back = Instant::now();
+    let close_by = back + CLOSE_WAIT;
+    crate::out(format_args!(
+        "  The sim waits up to {} s for the driver to see the closed connection.",
+        CLOSE_WAIT.as_secs()
+    ));
+    let closed_at = loop {
+        if let Some(at) = tail.read(&ctx.driver).first_with(&CLOSED) {
+            break at;
+        }
+        if Instant::now() >= close_by {
+            let unavailable = ids.iter().any(|id| ctx.client.was_unavailable(id));
+            ensure!(
+                !unavailable,
+                "an entity was UNAVAILABLE without a closed line"
+            );
+            return Err(Fail::skip(format!(
+                "no closed line {} s after the network came back: the connection lived through \
+                 the cut. Cut it for about 30 s to test the reconnect",
+                CLOSE_WAIT.as_secs()
+            )));
+        }
+        ctx.client.listen_ms(200).await?;
+    };
+    let closed_ms = back.elapsed().as_millis();
+    let rejoin_by = Instant::now() + REJOIN_WAIT;
+    let mut full = FullConnect::default();
+    // Whether a connect had failed when an entity was first seen UNAVAILABLE.
+    let mut unavailable: Option<(String, bool)> = None;
+    let joined_ms = loop {
+        let log = tail.read(&ctx.driver).lines_from(closed_at);
+        ensure!(
+            !log.contains(PAIRING_NOT_VALID),
+            "the pairing failed after the cut: {}",
+            log.lines_with(&[PAIRING_NOT_VALID]).join(" | ")
+        );
+        if unavailable.is_none()
+            && let Some(id) = ids.iter().find(|id| ctx.client.was_unavailable(id))
+        {
+            unavailable = Some((id.clone(), log.has_any(&CONNECT_FAILED)));
+        }
+        if let Some(ms) = full.confirmed(joined(&log), back) {
+            break ms;
+        }
+        ensure!(
+            full.waits() || Instant::now() < rejoin_by,
+            "closed {closed_ms} ms after the network came back, no full connect in {} s",
+            REJOIN_WAIT.as_secs()
+        );
+        ctx.client.listen_ms(200).await?;
+    };
+    let log = driver_log(&ctx.driver, mark).lines_from(closed_at);
+    let lines = log.lines_with(&CLOSED).join(" | ");
+    let all_closed = log.contains("] connection closed");
+    ensure!(
+        !all_closed || log.contains(STABLE_RECONNECT),
+        "the loss was not handled as the loss of a stable connection: no {STABLE_RECONNECT:?} \
+         line. Closed: {lines}"
+    );
+    let failed = log.lines_with(&CONNECT_FAILED).join(" | ");
+    let kept = match unavailable {
+        None => "the entities kept their state".to_owned(),
+        Some((id, true)) => format!("{id} UNAVAILABLE after a failed connect: {failed}"),
+        Some((id, false)) => {
+            return Err(Fail::new(format!(
+                "{id} UNAVAILABLE before a connect failed. Closed: {lines}"
+            )));
+        }
+    };
+    ctx.client.refresh_states().await?;
+    let state = wait_available(ctx, 10).await?;
+    let how = if all_closed {
+        "connection closed"
+    } else {
+        "one protocol closed"
+    };
+    // The second connection closed with the cut.
+    let oracle = match reconnect_oracle(ctx).await {
+        Ok(()) => String::new(),
+        Err(e) => format!(", second connection not open again: {e}"),
+    };
+    Ok(format!(
+        "{how} {closed_ms} ms after the network came back ({lines}), full connect after \
+         {joined_ms} ms, {kept}, {state} now{oracle}"
+    ))
+}
+
 /// Bundle id of YouTube.
 const YOUTUBE: &str = "com.google.ios.youtube";
 
