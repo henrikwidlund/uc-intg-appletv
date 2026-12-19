@@ -21,7 +21,6 @@ mod pages;
 use crate::config_store::{DeviceConfig, SiriMode, UnknownFields, device_key};
 use crate::device::discovery;
 use crate::driver::lost_pairing::LostPairings;
-use crate::errors::NOT_SENT;
 use log::{info, warn};
 use ratv::discovery::{Address, Device};
 use ratv::{Credentials, Endpoints, PairOptions, PinPrompt};
@@ -518,11 +517,8 @@ mod error_texts {
     pub const WRONG_PIN: &str = "The Apple TV did not accept the PIN.";
     pub const NEW_PIN: &str =
         "The Apple TV did not accept the PIN. Enter the new PIN that it shows now.";
-    pub const OTHER_DEVICE: &str =
-        "Another device answered at the address of the Apple TV. Search again.";
     pub const PAIRING_FAILED: &str = "The pairing with the Apple TV failed. Try again later.";
     pub const TIMEOUT: &str = "The Apple TV did not answer in time. Make sure it is on.";
-    pub const NOT_READING: &str = "The Apple TV did not read the pairing request. Try again.";
     pub const UNREACHABLE: &str =
         "The Apple TV could not be reached. Make sure it is on and on the same network.";
     pub const NOT_FOUND: &str =
@@ -534,13 +530,10 @@ mod error_texts {
 fn setup_error(e: &ratv::Error) -> SetupError {
     use error_texts as t;
     match e {
-        e if e.is_other_device() => SetupError::authorization(t::OTHER_DEVICE),
         e if e.is_auth() => SetupError::authorization(t::WRONG_PIN),
         ratv::Error::PairingStep { source, .. } => setup_error(source),
         ratv::Error::Hap(_) => SetupError::authorization(t::PAIRING_FAILED),
         ratv::Error::Timeout | ratv::Error::NoAnswer(_) => SetupError::timeout(t::TIMEOUT),
-        // Not sent: like the `ServiceUnavailable` of a command, which has no setup error code.
-        e if e.is_not_reading() => SetupError::other(t::NOT_READING),
         ratv::Error::Io(_) | ratv::Error::NoEndpoints => {
             SetupError::connection_refused(t::UNREACHABLE)
         }
@@ -550,11 +543,7 @@ fn setup_error(e: &ratv::Error) -> SetupError {
 
 /// Log a failed pairing and return its setup error, see [`setup_error`].
 fn pairing_failed(e: &ratv::Error) -> SetupError {
-    if e.is_not_reading() {
-        warn!("pairing failed: {NOT_SENT} ({e})");
-    } else {
-        warn!("pairing failed: {e}");
-    }
+    warn!("pairing failed: {e}");
     setup_error(e)
 }
 

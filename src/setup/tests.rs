@@ -40,22 +40,12 @@ fn setup_errors_have_kind_and_text() {
     // A missing key gives the key as text.
     assert_ne!(Some("setup.error.unexpected"), unexpected.get("en"));
     // Each error is checked as it is and as the cause of a pairing step.
-    let cases: [Case; 14] = [
+    let cases: [Case; 11] = [
         (|| ratv::Error::Timeout, K::Timeout, Text::en(t::TIMEOUT)),
         (
             || ratv::Error::NoAnswer("x"),
             K::Timeout,
             Text::en(t::TIMEOUT),
-        ),
-        (
-            || ratv::Error::SendTimeout("x"),
-            K::Other,
-            Text::en(t::NOT_READING),
-        ),
-        (
-            || ratv::Error::QueueFull,
-            K::Other,
-            Text::en(t::NOT_READING),
         ),
         (
             || ratv::Error::Hap(Hap::BadProof),
@@ -66,11 +56,6 @@ fn setup_errors_have_kind_and_text() {
             || ratv::Error::Hap(Hap::Device(DeviceError::Authentication)),
             K::AuthorizationError,
             Text::en(t::WRONG_PIN),
-        ),
-        (
-            || ratv::Error::Hap(Hap::UnknownAccessory),
-            K::AuthorizationError,
-            Text::en(t::OTHER_DEVICE),
         ),
         (
             || ratv::Error::Hap(Hap::Device(DeviceError::MaxTries)),
@@ -772,8 +757,8 @@ enum Pairing {
     Pending(Arc<AtomicBool>),
     /// Fails with a timeout.
     Fail,
-    /// Fails with an error that is not transient: another device answers.
-    OtherDevice,
+    /// Fails with an error that is not transient: the Apple TV allows no more tries.
+    MaxTries,
 }
 
 /// Apple TVs for the flow, without a network.
@@ -854,7 +839,9 @@ impl Network for Arc<FakeNetwork> {
                 std::future::pending().await
             }
             Pairing::Fail => Err(ratv::Error::Timeout),
-            Pairing::OtherDevice => Err(ratv::Error::Hap(ratv_hap::Error::UnknownAccessory)),
+            Pairing::MaxTries => Err(ratv::Error::Hap(ratv_hap::Error::Device(
+                ratv_hap::DeviceError::MaxTries,
+            ))),
         }
     }
 
@@ -2067,7 +2054,7 @@ async fn wrong_pin_pairs_again_up_to_the_limit() {
         let mut session = start(&mut remote, false).await;
         to_pin_page(&mut session, &key).await;
         let before = pairs();
-        setup.set_pairing(Pairing::OtherDevice);
+        setup.set_pairing(Pairing::MaxTries);
         let result = last(&mut session, json!({ "pin": "1111" })).await;
         assert_eq!(SetupResult::Failed("AUTHORIZATION_ERROR".into()), result);
         assert_eq!(1, pairs() - before);
