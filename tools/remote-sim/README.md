@@ -156,6 +156,12 @@ Some checks in detail:
   cut. It waits up to 90 s for the closed line and up to 30 s for the reconnect to fail, then
   asks you to connect the network again. No entity may be unavailable before a connect failed,
   and the driver must connect again with both protocols. It runs only with `--only conn_lost`.
+- `wrong_creds` starts the driver with a wrong secret key in its copy of `config.json`. The
+  Apple TV must reject it: the driver logs that the pairing is not valid once, tries no new
+  connect for 20 s, answers a command with code 503, and the remove page marks the device with
+  `Pair again`. Then it pairs the device again through `Pair a device again`: type the PIN that
+  the Apple TV shows. The device must connect with the same entities. After a failure it sets the
+  file back. It runs only with `--only wrong_creds`.
 - `key_up_awake` sends a lone key up of Menu and of Home over the second connection, with Music
   paused and on the Home Screen. After each one it asks whether the screen stayed the same. It
   runs only with `--only key_up_awake`.

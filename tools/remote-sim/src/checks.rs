@@ -7380,6 +7380,149 @@ pub async fn conn_lost(ctx: &mut Ctx) -> Check {
     ))
 }
 
+/// Text of a command error while the pairing is not valid.
+const PAIRING_ERROR: &str = "Pairing is not valid, pair the Apple TV again";
+
+/// How long the driver must stay without a new connect after the rejected pairing.
+const NO_RETRY_WAIT: Duration = Duration::from_secs(20);
+
+/// The credentials with another secret key: each hex digit of the key part is changed. `None`
+/// if the text has no key part.
+fn wrong_credentials(credentials: &str) -> Option<String> {
+    let mut parts: Vec<&str> = credentials.split(':').collect();
+    let key = parts.get(1).filter(|k| !k.is_empty())?;
+    let changed: String = key
+        .chars()
+        .map(|c| {
+            c.to_digit(16)
+                .and_then(|d| char::from_digit(d ^ 1, 16))
+                .unwrap_or(c)
+        })
+        .collect();
+    parts[1] = &changed;
+    Some(parts.join(":"))
+}
+
+/// The driver starts with a wrong secret key in its copy of `config.json`. The Apple TV must
+/// reject it: the driver logs [`PAIRING_INVALID`] once, tries no new connect, answers a command
+/// with [`PAIRING_ERROR`], and the remove page marks the device. Then the owner pairs the device
+/// again through _Pair a device again_ with the PIN on the Apple TV, and the device must connect
+/// with the same entities. After a failure, the config file from before is set back. Only with
+/// `--only wrong_creds`.
+pub async fn wrong_creds(ctx: &mut Ctx) -> Check {
+    if !terminal() {
+        return Err(Fail::skip(NO_TERMINAL));
+    }
+    let path = ctx.driver.config_file();
+    let good = tokio::fs::read_to_string(&path).await?;
+    let result = wrong_creds_run(ctx, &good).await;
+    if result.is_err() {
+        ctx.driver.stop().await;
+        crate::oracle::write_private(&path, &good)
+            .map_err(|e| Fail::new(format!("{} not set back: {}", path.display(), e.msg)))?;
+        restart(ctx).await?;
+        subscribe_all(ctx).await?;
+        wait_available(ctx, 30).await?;
+    }
+    result
+}
+
+async fn wrong_creds_run(ctx: &mut Ctx, good: &str) -> Check {
+    let ids = entity_ids(ctx).await?;
+    let device = device_config(ctx)?;
+    let name = device["name"].as_str().unwrap_or_default().to_owned();
+    let wrong = device["credentials"]
+        .as_str()
+        .and_then(wrong_credentials)
+        .ok_or_else(|| Fail::new("no credentials with a key part in config.json"))?;
+    let mut config: Value =
+        serde_json::from_str(good).map_err(|e| Fail::new(format!("config.json: {e}")))?;
+    let entry = config
+        .as_array_mut()
+        .and_then(|a| a.iter_mut().find(|d| d["key"] == ctx.key.as_str()))
+        .ok_or_else(|| Fail::new("the device is not in config.json"))?;
+    entry["credentials"] = Value::String(wrong.clone());
+    ctx.driver.stop().await;
+    let text = serde_json::to_string_pretty(&config).map_err(|e| Fail::new(e.to_string()))?;
+    crate::oracle::write_private(&ctx.driver.config_file(), &text)?;
+    let mark = ctx.driver.log_len();
+    restart(ctx).await?;
+    subscribe_all(ctx).await?;
+    wait_log(ctx, mark, PAIRING_INVALID, 30)
+        .await
+        .map_err(|e| {
+            let failed = driver_log(&ctx.driver, mark)
+                .lines_with(&["connect failed"])
+                .join(" | ");
+            Fail::new(format!("{}. Connect errors: {failed}", e.msg))
+        })?;
+    let rejected = Instant::now();
+    // A command must not start a connect.
+    let remote = ctx.remote();
+    let (response, _) = ctx
+        .client
+        .command("remote", &remote, "send_cmd", json!({ "command": "MENU" }))
+        .await?;
+    let code = response["code"].as_u64().unwrap_or_default();
+    let error = response["msg_data"].to_string();
+    ensure!(
+        code == 503 && error.contains(PAIRING_ERROR),
+        "command while the pairing is not valid: code {code}, {error}"
+    );
+    while rejected.elapsed() < NO_RETRY_WAIT {
+        ctx.client.listen_ms(500).await?;
+    }
+    let log = driver_log(&ctx.driver, mark);
+    let tries = log.lines_with(&[PAIRING_INVALID]).len();
+    ensure!(
+        tries == 1 && !log.has_any(&[CONNECTED]),
+        "{tries} rejected connects in {} s, connected: {}",
+        NO_RETRY_WAIT.as_secs(),
+        log.has_any(&[CONNECTED])
+    );
+    let state = mp_state(ctx);
+    // The remove page lists the configured devices with the mark.
+    let menu = start_advanced_setup(ctx, true).await?;
+    ensure!(
+        field_ids(&menu).contains(&"uc.action".to_owned()),
+        "configuration mode page: {menu}"
+    );
+    ctx.client.answer(json!({ "uc.action": "remove" })).await?;
+    let page = ctx.client.next_page(10).await?;
+    let mark_text = format!("! {name} ({}): Pair again", ctx.key);
+    let marked = page.to_string().contains(&mark_text);
+    abort_open_setup(ctx).await?;
+    ensure!(marked, "no \"{mark_text}\" on the remove page: {page}");
+    // Pair again.
+    let page = menu_action(ctx, "pair", 30).await?;
+    ensure!(
+        field_ids(&page).contains(&"pin".to_owned()),
+        "PIN page: {page}"
+    );
+    crate::out("Type the PIN shown on the Apple TV and press Enter:");
+    let pin = read_pin(ctx).await?;
+    ctx.client.answer(json!({ "pin": pin })).await?;
+    ctx.client.setup_done(30).await?;
+    let after = entity_ids(ctx).await?;
+    ensure!(after == ids, "entities differ after pairing again");
+    let credentials = device_config(ctx)?["credentials"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    ensure!(
+        !credentials.is_empty() && credentials != wrong,
+        "config.json has no new credentials"
+    );
+    subscribe_all(ctx).await?;
+    let now = wait_available(ctx, 30).await?;
+    Ok(format!(
+        "rejected once, no new connect in {} s, command 503, state {state}, remove page marks \
+         the device; paired again, same {} entities, {now} now",
+        NO_RETRY_WAIT.as_secs(),
+        ids.len()
+    ))
+}
+
 /// Bundle id of YouTube.
 const YOUTUBE: &str = "com.google.ios.youtube";
 
@@ -8191,6 +8334,18 @@ mod tests {
     }
 
     #[test]
+    fn wrong_credentials_change_only_the_key() {
+        let credentials = format!("{}:{}:6163:6364", "a".repeat(64), "0f".repeat(32));
+        let wrong = wrong_credentials(&credentials).unwrap();
+        assert_eq!(
+            format!("{}:{}:6163:6364", "a".repeat(64), "1e".repeat(32)),
+            wrong
+        );
+        assert_eq!(None, wrong_credentials(&"a".repeat(64)), "no key part");
+        assert_eq!(None, wrong_credentials("a::c:d"), "empty key");
+    }
+
+    #[test]
     fn secret_part_is_the_start_of_the_secret_key() {
         let ltsk = "b".repeat(64);
         let credentials = format!("{}:{ltsk}:6163:6364", "a".repeat(64));
@@ -8238,6 +8393,7 @@ mod tests {
         let (not_done, not_connected) = NOT_CONNECTED.split_once(": ").unwrap();
         let mut texts = vec![
             ("PAIRING_INVALID", format!("] {PAIRING_INVALID}, "), actor),
+            ("PAIRING_ERROR", format!("\"{PAIRING_ERROR}\""), actor),
             ("NO_PLAYER_CHECK", format!("] {NO_PLAYER_CHECK}, "), actor),
             ("HOME_CLEAR", format!("] {HOME_CLEAR} ("), actor),
             ("WAKE_CLEAR", format!("] {WAKE_CLEAR} ("), actor),
