@@ -684,8 +684,9 @@ sequenceDiagram
   session arrives (`SiriGuard` sends `VoiceAbort`), the session sends the audio in its queue. Then
   it drops the audio that still waits there. A session without audio gives the error
   `no audio from the Remote`, unless it was replaced or aborted.
-- A `Disconnect` or a reconnect for a new configuration during the wait before the start gives
-  the error `SIRI_CLOSED`. A pairing error gives `PAIRING_INVALID`.
+- A `Disconnect` or a reconnect for a new configuration during the wait before the start, and a
+  close of the connection while Siri starts, give the error `SIRI_CLOSED`. A pairing error gives
+  `PAIRING_INVALID`.
 
 ## Browse
 

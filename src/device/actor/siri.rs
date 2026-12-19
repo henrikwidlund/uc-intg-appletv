@@ -27,7 +27,7 @@ const SIRI_QUEUE: usize = 256;
 const SIRI_WAIT: Duration = Duration::from_secs(15);
 /// Text of the error for a Siri session that did not start Siri, because a disconnect or a
 /// reconnect for a new configuration came while it waited for the connect or for the session
-/// before.
+/// before, or whose start of Siri failed on a closed connection.
 const SIRI_CLOSED: &str = "The connection to the Apple TV closed before Siri started.";
 
 pub(super) struct SiriSession {
@@ -118,10 +118,12 @@ enum NoStart {
 }
 
 /// How far a Siri session came, as its future returns it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 enum SiriRun {
     /// Siri was not started.
     NotStarted(NoStart),
+    /// The connection closed while Siri started, with the error of the start.
+    StartClosed(ratv::Error),
     /// Siri was started and has ended, with the number of audio chunks sent to the Apple TV.
     Sent(u32),
 }
@@ -232,7 +234,10 @@ impl AppleTvActor {
             if let Some(no) = no_start() {
                 return Ok(SiriRun::NotStarted(no));
             }
-            let siri = start_siri(&tv, mode).await?;
+            let siri = match start_siri(&tv, mode).await {
+                Ok(siri) => siri,
+                Err(e) => return start_result(e),
+            };
             // The queue closes when this future ends. A handler that is gone drops the sender,
             // which ends the audio.
             let (audio, mut rx) = mpsc::channel(SIRI_QUEUE);
@@ -376,6 +381,16 @@ async fn start_siri(tv: &AppleTv, mode: SiriMode) -> Result<ratv::Siri, ratv::Er
     }
 }
 
+/// Result of a Siri session whose start failed with `e`. A closed connection is
+/// [`SiriRun::StartClosed`]; other errors stay errors.
+const fn start_result(e: ratv::Error) -> Result<SiriRun, ratv::Error> {
+    if e.is_closed() {
+        Ok(SiriRun::StartClosed(e))
+    } else {
+        Err(e)
+    }
+}
+
 /// Result of a Siri session for the Remote. `quiet`: the session was replaced or aborted, so no
 /// audio is not an error. `auth_error`: the connect failed on the pairing, so a missing
 /// connection gets the [`PAIRING_INVALID`] text.
@@ -389,6 +404,11 @@ fn siri_result(
     match run {
         Ok(SiriRun::NotStarted(NoStart::Closed)) => {
             info!("[{name}] Siri session {session_id} not started: connection closed");
+            Err(VoiceError::service_unavailable(SIRI_CLOSED))
+        }
+        // The same code and text as a close before the start.
+        Ok(SiriRun::StartClosed(e)) => {
+            warn!("[{name}] Siri failed: {e}");
             Err(VoiceError::service_unavailable(SIRI_CLOSED))
         }
         // ratv returns `SiriNoAudio` from `finish` when no audio was pushed. No audio is an
@@ -983,6 +1003,39 @@ mod tests {
         );
         assert_eq!(None, event(NoStart::Replaced));
         assert_eq!(None, event(NoStart::Aborted));
+    }
+
+    /// A close while Siri starts has the code and text of a close before the start. Other
+    /// errors of the start keep their result, also a close after the start.
+    #[test]
+    fn siri_start_close_is_unavailable() {
+        let event = |run, auth_error| {
+            siri_result("tv", 1, run, false, auth_error)
+                .err()
+                .map(|e| (e.kind(), e.message().to_owned()))
+        };
+        let closed = Some((VoiceErrorKind::ServiceUnavailable, SIRI_CLOSED.into()));
+        for e in [ratv::Error::Closed, ratv::Error::Disconnected] {
+            assert_eq!(closed, event(start_result(e), false));
+        }
+        assert_eq!(closed, event(start_result(ratv::Error::Closed), true));
+        let no_protocol = ratv::Error::NotConnected;
+        assert_eq!(
+            event(Err(no_protocol(Protocol::Companion)), false),
+            event(start_result(no_protocol(Protocol::Companion)), false)
+        );
+        assert_eq!(
+            Some((VoiceErrorKind::ServiceUnavailable, PAIRING_INVALID.into())),
+            event(start_result(no_protocol(Protocol::Mrp)), true)
+        );
+        assert_eq!(
+            Some(VoiceErrorKind::Unexpected),
+            event(start_result(ratv::Error::Timeout), false).map(|e| e.0)
+        );
+        assert_eq!(
+            Some(VoiceErrorKind::Unexpected),
+            event(Err(ratv::Error::Closed), false).map(|e| e.0)
+        );
     }
 
     /// After a connect that failed on the pairing, a missing connection tells to pair again.

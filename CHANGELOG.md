@@ -100,6 +100,8 @@ their notes only on GitHub.
 
 ### Fixed
 
+- A Siri press while the connection to the Apple TV closes as Siri starts shows the same error as
+  a close before Siri starts.
 - A second Siri press right after the first one could fail with "no audio".
 - After the Home Screen, the Remote sometimes showed an app that did not play.
 - The image of the item before could stay with a new item.
