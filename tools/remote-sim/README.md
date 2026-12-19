@@ -152,10 +152,10 @@ Some checks in detail:
   logs the closed connection, it presses Home: the answer must be OK and the driver must log that
   the Apple TV is not connected. It runs only with `--only atv_restart`.
 - `conn_lost` waits until the driver connection has been up for 32 s, so its loss counts as the
-  loss of a stable connection. Then it asks you to cut the network of the Apple TV for about 5 s.
-  After the closed line, no entity may be unavailable until a connect failed, and the driver must
-  connect again with both protocols. If the connection lives through the cut, the check skips:
-  cut it for about 30 s. It runs only with `--only conn_lost`.
+  loss of a stable connection. Then it asks you to cut the network of the Apple TV and keep it
+  cut. It waits up to 90 s for the closed line and up to 30 s for the reconnect to fail, then
+  asks you to connect the network again. No entity may be unavailable before a connect failed,
+  and the driver must connect again with both protocols. It runs only with `--only conn_lost`.
 - `key_up_awake` sends a lone key up of Menu and of Home over the second connection, with Music
   paused and on the Home Screen. After each one it asks whether the screen stayed the same. It
   runs only with `--only key_up_awake`.
@@ -187,7 +187,7 @@ Some checks ask on the terminal:
 - Whether Siri answered.
 - To open YouTube and start a video (`third_party`).
 - To restart the Apple TV (`atv_restart`).
-- To cut the network of the Apple TV for a short time (`conn_lost`).
+- To cut the network of the Apple TV and to connect it again (`conn_lost`).
 - Whether the TV is left in Siri (`siri_cases`).
 - Whether the screen stayed the same after a lone key up (`key_up_awake`).
 - To choose 1x on the TV when the speed is still not 1x at the end of the `speed`
