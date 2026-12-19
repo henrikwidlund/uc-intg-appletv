@@ -4,6 +4,7 @@
 //! Connection: connect, loss, reconnect and retries of missing protocols.
 
 use super::playing::POLL_INTERVAL;
+use super::reconnect::{NETWORK_RETRY_INTERVAL, retry_window_open};
 use super::siri::siri_available;
 use super::{
     AppleTvActor, COMMAND_TIMEOUT_WINDOW, CONNECT_WAIT, CompanionEvent, Ctx, IntoSpan,
@@ -33,10 +34,6 @@ use ucr_integration::supervisor::RetryPolicy;
 const COMPANION_HEAD_START: Duration = STALL_TIMEOUT;
 /// Longest wait for the first now playing and volume state after a connect.
 const FIRST_STATE_WAIT: Duration = Duration::from_secs(1);
-/// Time between connects while the network is not ready, for example right after wake-up.
-const NETWORK_RETRY_INTERVAL: Duration = Duration::from_millis(50);
-/// Longest time to retry fast while the network is not ready. Then the normal delay is used.
-const NETWORK_RETRY_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// How [`AppleTvActor::on_connected`] got its handle.
 #[derive(Clone, Copy)]
@@ -121,7 +118,7 @@ impl AppleTvActor {
     fn connect_now(&mut self, ctx: &mut Ctx<Self>) {
         debug_assert!(self.timers.connect.is_none() && self.tv.is_none());
         self.set_status(DeviceStatus::Connecting);
-        self.retry_at_once = false;
+        self.retry.connect_started();
         #[cfg(test)]
         {
             self.connects += 1;
@@ -195,7 +192,7 @@ impl AppleTvActor {
     /// a new row of attempts starts at once, see [`Self::connect_anew`]: a Remote wants the
     /// device now. Else the next connect waits, see [`Self::attempt_failed`].
     pub(super) fn connect_failed(&mut self, start: Instant, ctx: &mut Ctx<Self>) {
-        if self.retry_at_once && self.want {
+        if self.retry.take_at_once() && self.want {
             info!(
                 "[{}] connect asked during the failed connect, connecting again",
                 self.cfg.name
@@ -262,7 +259,7 @@ impl AppleTvActor {
         let (join, keep_companion) = self.log_link(link, (now - start).as_millis());
         let join_mrp = join.is_some();
         self.connected_at = Some(now);
-        self.network_retry_end = None;
+        self.retry.connected();
         self.command_timeouts.clear();
 
         let mut dirty = Dirty::CONNECTION;
@@ -596,10 +593,8 @@ impl AppleTvActor {
     /// Start a new row of attempts: stop the reconnect timer, reset the count and connect. The
     /// caller has checked that there is no connection and that no connect runs.
     fn connect_anew(&mut self, ctx: &mut Ctx<Self>) {
-        if let Some(handle) = self.timers.reconnect.take() {
-            ctx.cancel(handle);
-        }
-        self.attempts = 0;
+        self.stop_reconnect(ctx);
+        self.retry.new_row();
         self.connect_now(ctx);
     }
 
@@ -611,12 +606,35 @@ impl AppleTvActor {
             return;
         }
         self.cancel_timers(ctx);
-        self.attempts = self.attempts.saturating_add(1);
-        let wait = reconnect_wait(self.attempts, since.elapsed(), jitter());
+        let now = Instant::now();
+        let wait = self.retry.backoff(since, now, jitter()) - now;
         debug!("[{}] reconnect in {} ms", self.cfg.name, wait.as_millis());
+        self.arm_reconnect(wait, ctx);
+    }
+
+    /// Stop the reconnect timer and end its wait. [`Self::cancel_timers`] does this too.
+    pub(super) fn stop_reconnect(&mut self, ctx: &mut Ctx<Self>) {
+        if let Some(handle) = self.timers.reconnect.take() {
+            ctx.cancel(handle);
+        }
+        self.retry.wait_stopped();
+    }
+
+    /// Start the reconnect timer. No reconnect timer runs: the caller has stopped it, or a connect
+    /// ran.
+    fn arm_reconnect(&mut self, wait: Duration, ctx: &mut Ctx<Self>) {
+        debug_assert!(self.timers.reconnect.is_none());
         self.timers.reconnect = Some(ctx.run_later(wait, |act, ctx| {
             act.timers.reconnect = None;
-            act.connect(ctx);
+            if act.retry.timer_fired() {
+                // The fast retry while the network is not ready. The connection is still
+                // wanted, and no connect runs: a `Disconnect` and each other path that ends the
+                // wait stop this timer.
+                act.connect_now(ctx);
+            } else {
+                // The delay after a failed attempt.
+                act.connect(ctx);
+            }
         }));
     }
 
@@ -624,16 +642,12 @@ impl AppleTvActor {
     /// is over. The status stays `Connecting` during the wait, see
     /// [`Self::waits_network_retry`].
     fn network_retry(&mut self, ctx: &mut Ctx<Self>) -> bool {
-        if !retry_window_open(&mut self.network_retry_end, Instant::now()) {
+        let now = Instant::now();
+        let Some(at) = self.retry.network_down(now) else {
             warn!("[{}] network not ready", self.cfg.name);
             return false;
-        }
-        self.timers.reconnect = Some(ctx.run_later(NETWORK_RETRY_INTERVAL, |act, ctx| {
-            act.timers.reconnect = None;
-            // The connection is still wanted, and no connect runs: a `Disconnect` and each
-            // other path that ends the wait stop this timer.
-            act.connect_now(ctx);
-        }));
+        };
+        self.arm_reconnect(at - now, ctx);
         true
     }
 
@@ -641,9 +655,7 @@ impl AppleTvActor {
     /// [`Self::network_retry`]: the status is `Connecting`, no connect runs, and the reconnect
     /// timer starts the next one. A connect request or a command starts it at once.
     pub(super) fn waits_network_retry(&self) -> bool {
-        self.status == DeviceStatus::Connecting
-            && self.timers.connect.is_none()
-            && self.timers.reconnect.is_some()
+        self.status == DeviceStatus::Connecting && self.retry.waits_network()
     }
 
     /// There is no connection and no connect runs, so a connect can start: the status is
@@ -695,7 +707,7 @@ impl AppleTvActor {
         }
         if self.can_connect() {
             // A running fast network retry keeps its end, so key presses cannot extend it.
-            self.network_retry_end = running_window(self.network_retry_end, Instant::now());
+            self.retry.requested(Instant::now());
             self.connect_anew(ctx);
         }
     }
@@ -705,11 +717,7 @@ impl AppleTvActor {
     /// the next one starts at once, see [`Self::connect_failed`]. An ended fast retry window
     /// for a network that is not ready opens again.
     pub(super) fn start_connect_for_remote(&mut self, ctx: &mut Ctx<Self>) {
-        if self.timers.connect.is_some() {
-            self.retry_at_once = true;
-            self.attempts = 0;
-            self.network_retry_end = running_window(self.network_retry_end, Instant::now());
-        }
+        self.retry.remote_asked(Instant::now());
         self.start_connect(ctx);
     }
 
@@ -1192,17 +1200,6 @@ pub(super) async fn connect_ended(wait: Option<ConnectWait>, join_wait: JoinWait
     let _ = tokio::time::timeout(CONNECT_WAIT, ended).await;
 }
 
-/// The wait before the next connect after `failed` attempts in a row. `elapsed` is the time
-/// since the start of the connect that failed, or since the end of a connection that was not
-/// stable. `sample` is a random number in `0.0..1.0` for the jitter, see [`RetryPolicy::delay`].
-fn reconnect_wait(failed: u32, elapsed: Duration, sample: f64) -> Duration {
-    let policy = RetryPolicy::default();
-    policy
-        .delay(failed, sample)
-        .saturating_sub(elapsed)
-        .max(policy.min_gap())
-}
-
 /// A random number in `0.0..1.0` for [`RetryPolicy::delay`]. The standard library seeds each
 /// `RandomState` anew.
 fn jitter() -> f64 {
@@ -1216,16 +1213,6 @@ fn missing_retry_wait(step: usize) -> Duration {
     MISSING_RETRY_STEPS[step.min(MISSING_RETRY_STEPS.len() - 1)]
 }
 
-/// Start the retry window at the first call. Returns `false` when the window is over.
-fn retry_window_open(end: &mut Option<Instant>, now: Instant) -> bool {
-    now < *end.get_or_insert(now + NETWORK_RETRY_TIMEOUT)
-}
-
-/// The end of a window that still runs, else `None`.
-fn running_window(end: Option<Instant>, now: Instant) -> Option<Instant> {
-    end.filter(|end| now < *end)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1237,27 +1224,6 @@ mod tests {
     use crate::entities::EntityKind;
     use std::collections::VecDeque;
     use std::net::SocketAddr;
-
-    #[test]
-    fn retry_window() {
-        let t0 = Instant::now();
-        let mut end = None;
-        assert!(retry_window_open(&mut end, t0));
-        let first = t0 + NETWORK_RETRY_TIMEOUT;
-        assert_eq!(Some(first), end);
-        // A key press keeps a running window.
-        let press = t0 + Duration::from_millis(100);
-        assert_eq!(Some(first), running_window(end, press));
-        assert!(retry_window_open(&mut end, press));
-        assert!(!retry_window_open(&mut end, first), "window over");
-        assert_eq!(Some(first), end, "the end does not move");
-        // A key press after the end starts a new window.
-        let later = first + Duration::from_secs(1);
-        end = running_window(end, later);
-        assert_eq!(None, end);
-        assert!(retry_window_open(&mut end, later));
-        assert_eq!(Some(later + NETWORK_RETRY_TIMEOUT), end);
-    }
 
     /// What the network retry tests read: the status, the shown status, `want`, the number of
     /// connects started, and whether the reconnect timer and a connect run.
@@ -1451,15 +1417,15 @@ mod tests {
                     if asked {
                         act.dispatch(DeviceMsg::Connect, ctx);
                     }
-                    act.attempts = 3;
+                    act.retry.set_attempts(3);
                     end_connect(act, ctx);
                     act.connect_failed(Instant::now(), ctx);
                     let state = (
                         act.status,
                         act.connects,
-                        act.attempts,
+                        act.retry.attempts(),
                         act.timers.reconnect.is_some(),
-                        act.retry_at_once,
+                        act.retry.at_once(),
                     );
                     act.close(ctx);
                     act.cancel_timers(ctx);
@@ -1482,17 +1448,20 @@ mod tests {
             // does no IO.
             let state = actor.send(RunCtx(|act: &mut AppleTvActor, ctx: &mut Ctx<_>| {
                 act.dispatch(DeviceMsg::Connect, ctx);
-                act.attempts = 3;
+                act.retry.set_attempts(3);
                 act.connect_for_command(ctx);
-                let command = (act.retry_at_once, act.attempts);
+                let command = (act.retry.at_once(), act.retry.attempts());
                 let now = Instant::now();
                 let running = now + Duration::from_secs(10);
-                act.network_retry_end = Some(running);
+                act.retry.set_network_end(Some(running));
                 act.dispatch(DeviceMsg::Connect, ctx);
-                let kept = (act.network_retry_end == Some(running), act.attempts);
-                act.network_retry_end = Some(now);
+                let kept = (
+                    act.retry.network_end() == Some(running),
+                    act.retry.attempts(),
+                );
+                act.retry.set_network_end(Some(now));
                 act.dispatch(DeviceMsg::Connect, ctx);
-                let ended = act.network_retry_end;
+                let ended = act.retry.network_end();
                 act.close(ctx);
                 act.cancel_timers(ctx);
                 (command, kept, ended)
@@ -1649,23 +1618,7 @@ mod tests {
     }
 
     #[test]
-    fn reconnect_waits_follow_the_retry_policy() {
-        let ms = |failed, elapsed, sample| {
-            reconnect_wait(failed, Duration::from_millis(elapsed), sample).as_millis()
-        };
-        let waits: Vec<_> = (1..=8).map(|failed| ms(failed, 0, 0.0)).collect();
-        assert_eq!(
-            vec![500, 1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000],
-            waits
-        );
-        assert_eq!(30_000, ms(u32::MAX, 0, 0.0), "at most the maximum");
-        assert_eq!(400, ms(1, 0, 1.0), "the jitter shortens by up to a fifth");
-        assert_eq!(
-            1500,
-            ms(3, 500, 0.0),
-            "counts from the start of the attempt"
-        );
-        assert_eq!(50, ms(1, 10_000, 0.0), "at least the minimum gap");
+    fn jitter_is_a_sample_for_the_retry_policy() {
         let sample = jitter();
         assert!((0.0..1.0).contains(&sample), "{sample}");
     }
@@ -1718,7 +1671,7 @@ mod tests {
             .send(Run(move |act: &mut AppleTvActor| {
                 act.want = want;
                 act.s.connected = true;
-                act.attempts = 3;
+                act.retry.set_attempts(3);
                 act.set_status(DeviceStatus::Connected);
                 act.connected_at = Instant::now().checked_sub(uptime);
             }))
@@ -1734,7 +1687,7 @@ mod tests {
                     want: act.want,
                     connected: act.s.connected,
                     connects: act.connects,
-                    attempts: act.attempts,
+                    attempts: act.retry.attempts(),
                     timer: act.timers.reconnect.is_some(),
                     seen: Vec::new(),
                 };
@@ -1822,7 +1775,7 @@ mod tests {
                         let state = (
                             act.status,
                             act.connects,
-                            act.attempts,
+                            act.retry.attempts(),
                             act.timers.reconnect.is_some(),
                         );
                         act.close(ctx);

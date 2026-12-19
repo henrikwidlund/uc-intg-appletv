@@ -283,9 +283,12 @@ stateDiagram-v2
 - Reconnect timer: the `RetryPolicy` of the library. 0.5 s after the first failed try, doubled
   for each further one, at most 30 s, shortened at random by up to a fifth. The wait counts from
   the start of the connect that failed, or from the end of a connection that was not stable, and
-  is at least 50 ms. The count starts again at a `Connect` while the device is disconnected or a
-  connect runs, at a command while it is disconnected, and at each connect at once (below). The
-  timer runs only while the device is wanted.
+  is at least 50 ms. The count starts again at a `Connect` or a command while the device is
+  disconnected or waits for the network. It also starts again at a `Connect` while a connect runs
+  or after a pairing error, and at each connect at once (below). The timer runs only while the
+  device is wanted. `Reconnect` in `src/device/actor/reconnect.rs` keeps the
+  count, whether a failed connect starts the next one at once, and the 3 s window below, without
+  IO, timers or clock reads.
 - A `Connect` while a connect runs, for example after the Remote woke: if that connect fails or
   does not find the device, the entities become unavailable and the next connect starts at once
   with a new count. The Remote wants the device now, so it does not wait for the timer. An

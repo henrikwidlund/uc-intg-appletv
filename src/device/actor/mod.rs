@@ -10,6 +10,7 @@ mod artwork;
 mod connect;
 mod ctx;
 mod playing;
+mod reconnect;
 mod run;
 mod siri;
 #[cfg(test)]
@@ -33,6 +34,7 @@ use playing::HomeClear;
 use ratv::companion::{AttentionState, Event};
 use ratv::mrp::{NowPlaying, Volume};
 use ratv::{AppleTv, Endpoints, Protocol};
+use reconnect::Reconnect;
 use run::{Held, HoldExit, LostEnds, QueuedEnds};
 use serde::{Deserialize, Serialize};
 use siri::{SiriDrop, SiriFlags, SiriSession, siri_available};
@@ -253,14 +255,9 @@ pub struct AppleTvActor {
     /// Dropped when the actor has stopped and the send of its lost ends at the stop has ended,
     /// see [`DeviceMsg::Stop`]. Set by that message.
     stop_done: Option<oneshot::Sender<Infallible>>,
-    /// Number of reconnects scheduled since the last connect request or connect at once (after a
-    /// configuration change, timeouts or the loss of a stable connection). Sets the reconnect
-    /// delay, see `connect::AppleTvActor::schedule_reconnect`.
-    attempts: u32,
-    /// A Remote asked for the device while a connect ran, for example after it woke. If that
-    /// connect fails, the next one starts at once with a reset count, see
-    /// `connect::AppleTvActor::connect_failed`. Cleared at the start of each connect.
-    retry_at_once: bool,
+    /// The count of failed attempts, the connect at once after a Remote request during a
+    /// connect, and the fast retries while the network is not ready.
+    retry: Reconnect,
     /// Number of connects started.
     #[cfg(test)]
     connects: u64,
@@ -389,8 +386,6 @@ pub struct AppleTvActor {
     /// Mute and power set by the last commands. Used for toggles until the device reports them.
     expected_mute: Option<bool>,
     expected_power: Option<Power>,
-    /// End of the fast retries while the network is not ready.
-    network_retry_end: Option<Instant>,
     /// Times of the last timeouts of commands and state reads.
     command_timeouts: VecDeque<Instant>,
 }
@@ -430,8 +425,7 @@ impl AppleTvActor {
             shown_want: false,
             remove_cache: false,
             stop_done: None,
-            attempts: 0,
-            retry_at_once: false,
+            retry: Reconnect::default(),
             #[cfg(test)]
             connects: 0,
             connected_at: None,
@@ -472,7 +466,6 @@ impl AppleTvActor {
             missing_network_end: None,
             expected_mute: None,
             expected_power: None,
-            network_retry_end: None,
             command_timeouts: VecDeque::with_capacity(MAX_COMMAND_TIMEOUTS),
             cmd_lock: Arc::default(),
             waiting_cmds: 0,
@@ -599,6 +592,7 @@ impl AppleTvActor {
         // The reconnect timer stays. A running connect and a running try of the missing
         // protocols stop.
         self.timers.cancel_except(ctx, &[Timer::Reconnect]);
+        self.retry.connect_stopped();
         // Dropping the handle closes the connection in the background, after running requests
         // that hold a clone end.
         self.tv = None;
@@ -624,6 +618,7 @@ impl AppleTvActor {
     fn cancel_timers(&mut self, ctx: &mut Ctx<Self>) {
         self.timers
             .cancel_except(ctx, &[Timer::Connect, Timer::MissingTry]);
+        self.retry.wait_stopped();
     }
 }
 
@@ -846,9 +841,7 @@ impl AppleTvActor {
         self.disconnects.fetch_add(1, Ordering::Relaxed);
         // The other timers stop at the end of the wait: a connect that is asked for during the
         // wait keeps the connection and needs them.
-        if let Some(handle) = self.timers.reconnect.take() {
-            ctx.cancel(handle);
-        }
+        self.stop_reconnect(ctx);
         // Without a connection no command is being sent. `close` also stops a running connect.
         if self.status != DeviceStatus::Connected {
             self.disconnect(ctx);
