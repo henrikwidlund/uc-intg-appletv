@@ -902,7 +902,7 @@ pub(crate) mod tests {
     use std::path::PathBuf;
     use std::rc::Rc;
     use ucr_integration::artwork::ArtworkSource;
-    use ucr_integration_testing::RemoteSimulator;
+    use ucr_integration_testing::TestRemote;
 
     /// A fake actor that the manager started.
     pub(crate) struct Started {
@@ -1142,7 +1142,7 @@ pub(crate) mod tests {
             }
         }
 
-        async fn stop(self, remotes: impl IntoIterator<Item = RemoteSimulator>) {
+        async fn stop(self, remotes: impl IntoIterator<Item = TestRemote>) {
             for remote in remotes {
                 remote.close().await;
             }
@@ -1158,13 +1158,13 @@ pub(crate) mod tests {
         }
     }
 
-    async fn request(remote: &mut RemoteSimulator, msg: &str, data: Option<Value>) -> Value {
+    async fn request(remote: &mut TestRemote, msg: &str, data: Option<Value>) -> Value {
         let answer = remote.request(msg, data).await.expect("an answer");
         assert_eq!(200, answer["code"], "{answer}");
         answer["msg_data"].clone()
     }
 
-    async fn subscribe(remote: &mut RemoteSimulator, ids: &[&str]) {
+    async fn subscribe(remote: &mut TestRemote, ids: &[&str]) {
         request(
             remote,
             "subscribe_events",
@@ -1174,7 +1174,7 @@ pub(crate) mod tests {
     }
 
     /// The entity ids and English names of the available entities.
-    async fn available(remote: &mut RemoteSimulator) -> Vec<(String, String)> {
+    async fn available(remote: &mut TestRemote) -> Vec<(String, String)> {
         let data = request(remote, "get_available_entities", None).await;
         data["available_entities"]
             .as_array()
@@ -1189,13 +1189,13 @@ pub(crate) mod tests {
     }
 
     /// The English name of the entity `id`.
-    async fn entity_name_of(remote: &mut RemoteSimulator, id: &str) -> Option<String> {
+    async fn entity_name_of(remote: &mut TestRemote, id: &str) -> Option<String> {
         let entities = available(remote).await;
         entities.into_iter().find(|(e, _)| e == id).map(|e| e.1)
     }
 
     /// The state of an entity, as `get_entity_states` gives it.
-    async fn state(remote: &mut RemoteSimulator, entity_id: &str) -> Value {
+    async fn state(remote: &mut TestRemote, entity_id: &str) -> Value {
         let states = request(remote, "get_entity_states", None).await;
         states
             .as_array()
@@ -1293,7 +1293,7 @@ pub(crate) mod tests {
     }
 
     /// The English name and the features of the entity `id`.
-    async fn name_and_features(remote: &mut RemoteSimulator, id: &str) -> (Value, Value) {
+    async fn name_and_features(remote: &mut TestRemote, id: &str) -> (Value, Value) {
         let data = request(remote, "get_available_entities", None).await;
         let entities = data["available_entities"].as_array().expect("list");
         let entity = entities
@@ -1615,7 +1615,7 @@ pub(crate) mod tests {
     /// A command of the Remote for the media player of `cfg`, answered by the fake actor whose
     /// messages `rx` receives. Returns the code of the answer.
     async fn command_reaches(
-        remote: &mut RemoteSimulator,
+        remote: &mut TestRemote,
         cfg: &DeviceConfig,
         rx: &mut mpsc::UnboundedReceiver<DeviceMsg>,
     ) -> Value {

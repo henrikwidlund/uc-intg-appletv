@@ -62,7 +62,7 @@ Alternatives considered:
 
 - The driver code is about the Apple TV; the Integration API code is shared with other drivers.
 - The common setup pages are translated.
-- Tests of the driver use the Remote simulator of the library (`ucr-integration-testing`).
+- Tests of the driver use the test Remote of the library (`TestRemote` in `ucr-integration-testing`).
 
 **Negative / costs**
 

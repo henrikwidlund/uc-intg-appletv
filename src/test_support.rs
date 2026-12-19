@@ -13,12 +13,12 @@ use tokio::task::JoinHandle;
 use ucr_integration::artwork::{Artwork, ArtworkConfig, ArtworkSource, ArtworkStore};
 use ucr_integration::setup::SetupScript;
 use ucr_integration::{Integration, IntegrationBuilder, IntegrationHandle};
-use ucr_integration_testing::RemoteSimulator;
+use ucr_integration_testing::TestRemote;
 
 /// Time limit of the wait-until loops of the tests: [`until`], [`until_with`], [`until_async`]
 /// and [`until_async_within`]. Also for `timeout(WAIT_LIMIT, ..)` and
 /// `set_read_timeout(Some(WAIT_LIMIT))` where no loop is needed, for each wait for a message of the
-/// Remote simulator of [`TestDriver::remote`], and as a `Duration` limit in real time given to the
+/// test Remote of [`TestDriver::remote`], and as a `Duration` limit in real time given to the
 /// code under test that the test does not expect it to reach. A loaded CI machine with coverage
 /// can be many times slower than a local run. A deadline, a limit in paused time and any other
 /// limit in a `timeout`, a read timeout or an `elapsed() >` check outside an `assert` (a limit that
@@ -182,7 +182,7 @@ async fn wait<T: Debug>(
 /// A driver of `ucr-integration` that runs in the background on a free local port, with the
 /// metadata of `resources/driver.json`. It is not advertised with mDNS.
 ///
-/// Tests with it run in real time: the waits of the Remote simulator and of the library use tokio
+/// Tests with it run in real time: the waits of the test Remote and of the library use tokio
 /// time, so with paused time they can end while real socket IO is still under way.
 pub struct TestDriver {
     addr: SocketAddr,
@@ -215,6 +215,8 @@ impl TestDriver {
             .mdns(false)
             // No image files of a test in the data directory.
             .artwork(ArtworkConfig::new().cache_size_mb(0))
+            // As in `main.rs`: the device actor holds the commands while it connects.
+            .connect_wait(Duration::ZERO)
             .setup_timeout(Duration::ZERO);
         let integration = configure(builder).bind().await.expect("bind the driver");
         let addr = integration.local_addr();
@@ -237,9 +239,9 @@ impl TestDriver {
     }
 
     /// A Remote that is connected and authenticated. Each of its waits for a message ends after
-    /// [`WAIT_LIMIT`]. Only this helper builds a [`RemoteSimulator`], see `wait_limit_tests.rs`.
-    pub async fn remote(&self) -> RemoteSimulator {
-        RemoteSimulator::builder(self.addr)
+    /// [`WAIT_LIMIT`]. Only this helper builds a [`TestRemote`], see `wait_limit_tests.rs`.
+    pub async fn remote(&self) -> TestRemote {
+        TestRemote::builder(self.addr)
             .timeout(WAIT_LIMIT)
             .connect()
             .await

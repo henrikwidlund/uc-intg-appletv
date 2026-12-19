@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use ucr_integration::i18n::Args;
-use ucr_integration_testing::{RemoteSimulator, SetupPage, SetupResult, SetupSession, SetupStep};
+use ucr_integration_testing::{SetupPage, SetupResult, SetupSession, SetupStep, TestRemote};
 
 #[test]
 fn pin_error_refuses_empty_and_non_digit_pins() {
@@ -916,7 +916,7 @@ impl Setup {
         }
     }
 
-    async fn remote(&self) -> RemoteSimulator {
+    async fn remote(&self) -> TestRemote {
         self.running.driver.remote().await
     }
 
@@ -968,7 +968,7 @@ fn found_again() -> Found {
 }
 
 /// Starts a setup. The library shows no first page.
-async fn start(remote: &mut RemoteSimulator, reconfigure: bool) -> SetupSession<'_> {
+async fn start(remote: &mut TestRemote, reconfigure: bool) -> SetupSession<'_> {
     remote
         .start_setup(reconfigure, json!({}))
         .await
@@ -976,7 +976,7 @@ async fn start(remote: &mut RemoteSimulator, reconfigure: bool) -> SetupSession<
 }
 
 /// Starts a setup with "Advanced setup" ticked on the intro page.
-async fn start_expert(remote: &mut RemoteSimulator, reconfigure: bool) -> SetupSession<'_> {
+async fn start_expert(remote: &mut TestRemote, reconfigure: bool) -> SetupSession<'_> {
     remote
         .start_setup(reconfigure, json!({ "uc.expert": "true" }))
         .await
@@ -2402,7 +2402,7 @@ async fn a_lost_pairing_is_marked_on_the_device_page() {
 
 /// Fails when a setup event comes within `time`. Other messages, for example the entities of a
 /// new device, are skipped.
-async fn no_setup_event(remote: &mut RemoteSimulator, time: Duration) {
+async fn no_setup_event(remote: &mut TestRemote, time: Duration) {
     // Own limit: the caller sets the wait time.
     let end = tokio::time::Instant::now() + time;
     while let Ok(message) = tokio::time::timeout_at(end, remote.next_message()).await {

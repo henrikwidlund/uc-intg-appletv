@@ -35,6 +35,7 @@ use log::{error, info, warn};
 use startup::{APP_VERSION, built_info};
 use std::io;
 use std::sync::Arc;
+use std::time::Duration;
 use ucr_integration::artwork::ArtworkConfig;
 use ucr_integration::{Integration, ShutdownSignal};
 
@@ -100,6 +101,11 @@ async fn run() -> io::Result<()> {
         .with_log_level(log);
     let integration = Integration::builder(metadata)
         .setup(flow)
+        // The device actor answers a command at once and holds it while it connects, see
+        // `CONNECT_WAIT` in `device/actor/mod.rs`. A wait in the library would delay the answer
+        // until the link shows `Connected`, which can come up to `CONNECTED_HOLD` after the
+        // connect.
+        .connect_wait(Duration::ZERO)
         .artwork(ArtworkConfig::new().cache_size_mb(ARTWORK_CACHE_MB))
         .bind()
         .await

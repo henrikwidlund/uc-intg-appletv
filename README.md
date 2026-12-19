@@ -589,13 +589,13 @@ the test checks, a time given to the code under test, or a limit of a fake.
 Tests that talk to the driver as a Remote use `TestDriver` in `src/test_support.rs` and run in real
 time.
 
-- Only `TestDriver::remote` builds a Remote simulator. It gives the simulator `WAIT_LIMIT` for each
+- Only `TestDriver::remote` builds a test Remote. It gives the test Remote `WAIT_LIMIT` for each
   wait for a message.
-- `expect_silence` of the simulator waits a fixed time. It needs the label
+- `expect_silence` of the test Remote waits a fixed time. It needs the label
   `// Time for ... that must not come`, as a sleep of that class.
 
 The test `waits_use_the_wait_limit` checks the forms that it can find, the labels of the sleeps
-(not whether the class is right), and where a Remote simulator is built. See
+(not whether the class is right), and where a test Remote is built. See
 `src/wait_limit_tests.rs`.
 
 ### Device tests

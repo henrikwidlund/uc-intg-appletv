@@ -222,16 +222,16 @@ mod tests {
     use std::time::{Duration, Instant};
     use tokio::sync::mpsc;
     use ucr_integration::media::MediaItem;
-    use ucr_integration_testing::RemoteSimulator;
+    use ucr_integration_testing::TestRemote;
 
     /// A driver with the media player, the remote and the repeat select of the test device, with
     /// handlers that send to `actor`, and a Remote. The remote entity has no press-and-hold.
-    async fn driver(actor: DeviceAddr) -> (TestDriver, RemoteSimulator) {
+    async fn driver(actor: DeviceAddr) -> (TestDriver, TestRemote) {
         driver_with(actor, false).await
     }
 
     /// [`driver`], with a remote entity that has press-and-hold if `press_and_hold` is set.
-    async fn driver_with(actor: DeviceAddr, press_and_hold: bool) -> (TestDriver, RemoteSimulator) {
+    async fn driver_with(actor: DeviceAddr, press_and_hold: bool) -> (TestDriver, TestRemote) {
         let driver = TestDriver::start().await;
         let cfg = device();
         let device = driver
@@ -274,7 +274,7 @@ mod tests {
 
     /// Sends an entity command and returns the answer.
     async fn command(
-        remote: &mut RemoteSimulator,
+        remote: &mut TestRemote,
         kind: EntityKind,
         cmd_id: &str,
         params: Value,
@@ -308,7 +308,7 @@ mod tests {
         }
     }
 
-    async fn stop(driver: TestDriver, remote: RemoteSimulator) {
+    async fn stop(driver: TestDriver, remote: TestRemote) {
         remote.close().await;
         driver.stop().await.expect("a clean stop");
     }

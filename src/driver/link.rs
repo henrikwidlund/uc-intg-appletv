@@ -257,7 +257,7 @@ mod tests {
         RemoteState, SelectUpdate, SensorUpdate, VoiceAssistantState,
     };
     use ucr_integration::voice::{VoiceError, VoiceSession};
-    use ucr_integration_testing::RemoteSimulator;
+    use ucr_integration_testing::TestRemote;
 
     /// Time for a message of the link that must not come.
     const QUIET: Duration = Duration::from_millis(300);
@@ -408,7 +408,7 @@ mod tests {
         (driver, link)
     }
 
-    async fn subscribe(remote: &mut RemoteSimulator, ids: &[&str]) {
+    async fn subscribe(remote: &mut TestRemote, ids: &[&str]) {
         let answer = remote
             .request("subscribe_events", Some(json!({ "entity_ids": ids })))
             .await
@@ -416,12 +416,12 @@ mod tests {
         assert_eq!(200, answer["code"], "{answer}");
     }
 
-    async fn event(remote: &mut RemoteSimulator, msg: &str) {
+    async fn event(remote: &mut TestRemote, msg: &str) {
         remote.send_event(msg, None).await.expect("send the event");
     }
 
     /// The attributes of the next `entity_change` of entity `id`.
-    async fn change(remote: &mut RemoteSimulator, id: &str) -> Value {
+    async fn change(remote: &mut TestRemote, id: &str) -> Value {
         loop {
             let event = remote
                 .expect_event("entity_change")
@@ -434,7 +434,7 @@ mod tests {
     }
 
     /// The state of the next `entity_change` of entity `id` that has a state.
-    async fn state(remote: &mut RemoteSimulator, id: &str) -> Value {
+    async fn state(remote: &mut TestRemote, id: &str) -> Value {
         loop {
             let attributes = change(remote, id).await;
             if let Some(state) = attributes.get("state") {
@@ -443,7 +443,7 @@ mod tests {
         }
     }
 
-    async fn stop(driver: TestDriver, remotes: impl IntoIterator<Item = RemoteSimulator>) {
+    async fn stop(driver: TestDriver, remotes: impl IntoIterator<Item = TestRemote>) {
         for remote in remotes {
             remote.close().await;
         }
@@ -789,7 +789,7 @@ mod tests {
             ..PlayerChange::default()
         };
         // The pair at `seconds` is filtered: the next change of the player is the title.
-        let filtered = async |link: &Link, remote: &mut RemoteSimulator, seconds| {
+        let filtered = async |link: &Link, remote: &mut TestRemote, seconds| {
             link.player(playing(seconds));
             link.player(with_title(&format!("Song {seconds}")));
             let left = change(remote, &player).await;

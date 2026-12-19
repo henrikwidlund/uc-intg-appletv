@@ -238,7 +238,7 @@ mod tests {
     use strum::IntoEnumIterator;
     use ucr_integration::entity::VoiceAssistant;
     use ucr_integration::voice::{SampleFormat, VoiceErrorKind};
-    use ucr_integration_testing::RemoteSimulator;
+    use ucr_integration_testing::TestRemote;
 
     const ENTITY: &str = "voice_assistant.test";
 
@@ -340,7 +340,7 @@ mod tests {
     }
 
     /// Sends a `voice_start` with `params` and returns the request id.
-    async fn send_voice_start(remote: &mut RemoteSimulator, params: Value) -> u32 {
+    async fn send_voice_start(remote: &mut TestRemote, params: Value) -> u32 {
         let command = json!({
             "entity_type": "voice_assistant",
             "entity_id": ENTITY,
@@ -354,7 +354,7 @@ mod tests {
     }
 
     /// Checks that the next message is the OK answer to request `id`.
-    async fn ok_answer(remote: &mut RemoteSimulator, id: u32) {
+    async fn ok_answer(remote: &mut TestRemote, id: u32) {
         let answer = remote.next_message().await.unwrap();
         assert_eq!(
             (json!(id), json!(200)),
@@ -364,26 +364,26 @@ mod tests {
     }
 
     /// Sends a `voice_start` for `session_id` and checks the answer.
-    async fn voice_start(remote: &mut RemoteSimulator, session_id: u32) {
+    async fn voice_start(remote: &mut TestRemote, session_id: u32) {
         let id = send_voice_start(remote, json!({ "session_id": session_id })).await;
         ok_answer(remote, id).await;
     }
 
     /// The data of the next assistant event.
-    async fn event(remote: &mut RemoteSimulator) -> Value {
+    async fn event(remote: &mut TestRemote) -> Value {
         let event = remote.expect_event("assistant_event").await.unwrap();
         event["msg_data"].clone()
     }
 
     /// The type of the next assistant event, with the session id.
-    async fn event_type(remote: &mut RemoteSimulator) -> (String, u64) {
+    async fn event_type(remote: &mut TestRemote) -> (String, u64) {
         let data = event(remote).await;
         let kind = data["type"].as_str().unwrap_or_default().to_owned();
         (kind, data["session_id"].as_u64().unwrap_or_default())
     }
 
     /// The code and message of the next assistant event, an error.
-    async fn error_event(remote: &mut RemoteSimulator) -> (String, String) {
+    async fn error_event(remote: &mut TestRemote) -> (String, String) {
         let data = event(remote).await;
         assert_eq!("error", data["type"], "{data}");
         let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
@@ -391,7 +391,7 @@ mod tests {
     }
 
     /// Closes the Remote and stops the driver.
-    async fn stop(driver: TestDriver, remote: RemoteSimulator) {
+    async fn stop(driver: TestDriver, remote: TestRemote) {
         remote.close().await;
         driver.stop().await.expect("a clean stop");
     }
@@ -568,7 +568,7 @@ mod tests {
     /// A session with a full audio queue of one chunk, and a handler that waits for a place in
     /// it for the second chunk. Returns the start and the queue.
     async fn full_queue(
-        remote: &mut RemoteSimulator,
+        remote: &mut TestRemote,
         actor: &mut FakeActor,
         session_id: u32,
     ) -> (VoiceStart, mpsc::Receiver<Bytes>) {

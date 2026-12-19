@@ -108,6 +108,8 @@ their notes only on GitHub.
 - A channel logo that showed for a moment before a program stays while the image of the
   program waits to be fetched, as it does when the fetch finds no image. The program keeps its
   own image for the next time it plays.
+- Right after a setup, the Remote gets all entities of the new Apple TV.
+- A log level of warning or error also applies to the mDNS lines.
 
 ## [0.0.4-pre04] - 2026-12-11
 
