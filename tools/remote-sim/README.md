@@ -151,6 +151,9 @@ Some checks in detail:
 - `atv_restart` asks you to restart the Apple TV and measures the reconnect. After the driver
   logs the closed connection, it presses Home: the answer must be OK and the driver must log that
   the Apple TV is not connected. It runs only with `--only atv_restart`.
+- `key_up_awake` sends a lone key up of Menu and of Home over the second connection, with Music
+  paused and on the Home Screen. After each one it asks whether the screen stayed the same. It
+  runs only with `--only key_up_awake`.
 - `standby` also presses Home while the Remote sleeps: the driver must connect. Then it sends
   standby again and reports whether the connection closes within 5 s. This part never fails.
 - `quick_wake` also needs the driver line that it disconnects after the last standby of the
@@ -180,6 +183,7 @@ Some checks ask on the terminal:
 - To open YouTube and start a video (`third_party`).
 - To restart the Apple TV (`atv_restart`).
 - Whether the TV is left in Siri (`siri_cases`).
+- Whether the screen stayed the same after a lone key up (`key_up_awake`).
 - To choose 1x on the TV when the speed is still not 1x at the end of the `speed`
   check.
 

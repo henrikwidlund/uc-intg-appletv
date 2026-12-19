@@ -2328,6 +2328,91 @@ pub async fn key_up_standby(ctx: &mut Ctx) -> Check {
     ))
 }
 
+/// Whether a lone key up of Menu or Home changes anything on an awake Apple TV. The driver can
+/// send such a key up at a connect, for a key hold that a new command stopped before the key
+/// went down. For each case the tool sets the screen (Music paused, or the Home Screen), sends
+/// the key up over the second connection, waits 4 s and asks the owner whether the screen
+/// changed. Only with `--only key_up_awake`.
+pub async fn key_up_awake(ctx: &mut Ctx) -> Check {
+    use ratv::Key;
+    if !terminal() {
+        return Err(Fail::skip(NO_TERMINAL));
+    }
+    reopen_oracle(ctx).await?;
+    turn_on(ctx).await?;
+    let mp = ctx.mp();
+    let remote = ctx.remote();
+    let mut changed = Vec::new();
+    let mut seen = Vec::new();
+    for (in_music, key) in [
+        (true, Key::Menu),
+        (true, Key::Home),
+        (false, Key::Menu),
+        (false, Key::Home),
+    ] {
+        let scene = if in_music {
+            if let Err(why) = music_plays(ctx, &mp).await? {
+                return Err(Fail::skip(why));
+            }
+            mp_command(ctx, "PAUSE", json!({})).await?;
+            "Music paused"
+        } else {
+            let code = command_code(
+                ctx,
+                "remote",
+                &remote,
+                "send_cmd",
+                json!({ "command": "HOME" }),
+            )
+            .await?;
+            ensure!(code == 200, "HOME: code {code}");
+            "the Home Screen"
+        };
+        // The screen settles after the app opens or the Home Screen shows.
+        ctx.client.listen(3).await?;
+        let before = awake_screen(ctx);
+        oracle(ctx)?
+            .key_up(key)
+            .await
+            .map_err(|e| Fail::new(format!("key up of {key:?} not sent: {e}")))?;
+        ctx.client.listen(4).await?;
+        let after = awake_screen(ctx);
+        let name = format!("{key:?} in {scene}");
+        let text = format!(
+            "A lone key up of {key:?} was sent while the Apple TV showed {scene}. Did the screen \
+             stay the same?"
+        );
+        let keys = Ask::Question {
+            yes: "the screen stayed the same",
+            no: "something changed on the screen",
+            skip: SKIP_CHECK,
+        };
+        match ask(ctx, keys, &text).await? {
+            Answer::Yes => seen.push(format!("{name}: no change ({after})")),
+            Answer::No => {
+                seen.push(format!(
+                    "{name}: changed (before: {before}; after: {after})"
+                ));
+                changed.push(name);
+            }
+            other => return Err(Fail::skip(other.not_done("not answered"))),
+        }
+    }
+    let seen = seen.join("; ");
+    ensure!(
+        changed.is_empty(),
+        "a lone key up changed the screen: {}. All: {seen}",
+        changed.join(", ")
+    );
+    Ok(format!("no lone key up changed the screen. All: {seen}"))
+}
+
+/// What the second connection sees, for [`key_up_awake`].
+fn awake_screen(ctx: &Ctx) -> String {
+    let home = ctx.oracle.as_ref().is_some_and(Oracle::home_screen);
+    format!("{}, Home Screen {home}", oracle_now(ctx))
+}
+
 /// Start of the run plan in the driver debug line `[<device>] <command> -> [<calls>]`, after the
 /// command name.
 const PLAN_START: &str = " -> [";
