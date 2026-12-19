@@ -1091,24 +1091,27 @@ fn volume_mismatches(ctx: &Ctx, oracle: MrpView<'_>, out: &mut Vec<String>) {
 }
 
 /// Compare the title and the app that plays. On the Home Screen with nothing playing, the driver
-/// clears an old paused item: an empty title or source is then accepted. An empty source is also
-/// accepted when the second connection has no title and does not play: ratv may keep the last app
-/// on a connection that was open when nothing started to play, and drop it on a new connection.
+/// clears an old paused item: no media title (see [`media_title`]) or an empty source is then
+/// accepted. An empty source is also accepted when the second connection has no title and does
+/// not play: ratv may keep the last app on a connection that was open when nothing started to
+/// play, and drop it on a new connection.
 fn now_playing_mismatches(ctx: &Ctx, oracle: MrpView<'_>, out: &mut Vec<String>) {
     let c = &ctx.client;
     let mp = ctx.mp();
     let home = oracle.oracle().home_screen();
     let np = oracle.now_playing();
     let shown = c.text(&mp, "media_title");
-    // Like the driver: an episode shows its own title, not the show name.
-    let title = np
-        .subtitle
-        .as_deref()
+    // Like the driver: an episode shows its own title, not the show name. An empty text is no
+    // title.
+    fn text(t: Option<&str>) -> Option<&str> {
+        t.filter(|t| !t.is_empty())
+    }
+    let title = text(np.subtitle.as_deref())
         .filter(|_| np.episode.is_some())
-        .or(np.title.as_deref());
-    if let Some(title) = title.filter(|t| !t.is_empty())
+        .or_else(|| text(np.title.as_deref()));
+    if let Some(title) = title
         && !shown.contains(title)
-        && !(home && cleared(c.attr(&mp, "media_title")))
+        && !(home && no_media_title(c, &mp))
     {
         out.push(format!("media_title {shown:?}, Apple TV {title:?}"));
     }
@@ -1303,6 +1306,22 @@ fn cleared(v: Option<&Value>) -> bool {
     v.is_none_or(|v| v.is_null() || v.as_str() == Some(""))
 }
 
+/// The media title on the driver. Without a media title, the driver shows the app name of the
+/// source as the title: then this returns an empty text.
+fn media_title(c: &Client, mp: &str) -> String {
+    let title = c.text(mp, "media_title");
+    if title == c.text(mp, "source") {
+        String::new()
+    } else {
+        title
+    }
+}
+
+/// True when the driver shows no media title, see [`media_title`].
+fn no_media_title(c: &Client, mp: &str) -> bool {
+    media_title(c, mp).is_empty()
+}
+
 /// Wait up to 5 s until the driver shows no title and no image. Reads the second connection in
 /// each pass. Returns true when the driver cleared both, and false when the Apple TV has an item
 /// or there is no second connection with MRP. Fails after 5 s.
@@ -1313,9 +1332,8 @@ async fn no_old_item(ctx: &mut Ctx) -> Result<bool, Fail> {
         if compare_oracle(ctx).map(MrpView::has_item) != Some(false) {
             return Ok(false);
         }
-        let title = ctx.client.attr(&mp, "media_title");
         let image = ctx.client.attr(&mp, "media_image_url");
-        if cleared(title) && cleared(image) {
+        if no_media_title(&ctx.client, &mp) && cleared(image) {
             return Ok(true);
         }
         ensure!(
@@ -2602,7 +2620,7 @@ fn home_clear_active(ctx: &Ctx) -> bool {
 async fn bring_to_front(ctx: &mut Ctx, standby: bool, app: Option<String>) -> Result<String, Fail> {
     let mp = ctx.mp();
     let app = front_app(ctx, &mp, app)?;
-    let title = ctx.client.text(&mp, "media_title");
+    let title = media_title(&ctx.client, &mp);
     let clear_at_start = standby && home_clear_active(ctx);
     let front_mark = ctx.driver.log_len();
     mp_command(ctx, "select_source", json!({ "source": app })).await?;
@@ -2616,7 +2634,7 @@ async fn bring_to_front(ctx: &mut Ctx, standby: bool, app: Option<String>) -> Re
     if compare_oracle(ctx).map(MrpView::has_item) == Some(false) {
         wait_item_cleared(ctx, &mp, &app, &title).await?;
     }
-    let now = ctx.client.text(&mp, "media_title");
+    let now = media_title(&ctx.client, &mp);
     Ok(if now == title {
         format!("{app} in front")
     } else if title.is_empty() {
@@ -2781,7 +2799,7 @@ async fn wait_item_cleared(ctx: &mut Ctx, mp: &str, app: &str, title: &str) -> R
         if compare_oracle(ctx).map(MrpView::has_item) != Some(false) {
             return Ok(());
         }
-        let no_title = cleared(ctx.client.attr(mp, "media_title"));
+        let no_title = no_media_title(&ctx.client, mp);
         let no_image = cleared(ctx.client.attr(mp, "media_image_url"));
         if no_title && no_image {
             return Err(Fail::skip(if title.is_empty() {
@@ -3015,6 +3033,8 @@ async fn ask_next_content(ctx: &mut Ctx) -> Result<(), Fail> {
 /// [`Client::watch`]: crate::ws::Client::watch
 async fn next_item_position(ctx: &mut Ctx, mp: &str) -> Result<String, Fail> {
     let title = ctx.client.text(mp, "media_title");
+    // The app name is the title without a media title.
+    let app = ctx.client.text(mp, "source");
     let stamp = ctx.client.text(mp, POSITION_UPDATED_AT);
     let before = position(ctx);
     mp_command(ctx, "next", json!({})).await?;
@@ -3022,7 +3042,7 @@ async fn next_item_position(ctx: &mut Ctx, mp: &str) -> Result<String, Fail> {
         attrs
             .get("media_title")
             .and_then(Value::as_str)
-            .is_some_and(|t| !t.is_empty() && t != title)
+            .is_some_and(|t| !t.is_empty() && t != title && t != app)
     };
     let Some(attrs) = ctx.client.wait_change(NEXT_ITEM_SECS, new_title).await? else {
         return Err(Fail::skip(format!(
@@ -3319,7 +3339,7 @@ pub async fn languages(ctx: &mut Ctx) -> Check {
     if !auto && swept_audio == 0 && subtitles == 0 {
         let no_item = match compare_oracle(ctx).map(MrpView::has_item) {
             Some(item) => !item,
-            None => ctx.client.text(&ctx.mp(), "media_title").is_empty(),
+            None => no_media_title(&ctx.client, &ctx.mp()),
         };
         return Err(Fail::skip(if audio == 1 {
             "the video has one audio language and no subtitles"
@@ -4649,7 +4669,7 @@ pub async fn home_playing(ctx: &mut Ctx) -> Check {
     }
     // The app to open again after HOME, not the item that now playing shows after it.
     let app_before = ctx.client.text(&mp, "source");
-    let title_before = ctx.client.text(&mp, "media_title");
+    let title_before = media_title(&ctx.client, &mp);
     let mark = ctx.driver.log_len();
     let start = Instant::now();
     press(ctx, "HOME").await?;
@@ -4659,7 +4679,7 @@ pub async fn home_playing(ctx: &mut Ctx) -> Check {
         // Without a title before HOME, another item cannot be told apart: only the clear counts.
         let left_app = |ctx: &Ctx| {
             let source = ctx.client.text(&mp, "source");
-            let title = ctx.client.text(&mp, "media_title");
+            let title = media_title(&ctx.client, &mp);
             !title_before.is_empty()
                 && mp_state(ctx) != "PLAYING"
                 && (source.is_empty()
@@ -4833,9 +4853,7 @@ async fn wake_home_steps(ctx: &mut Ctx) -> Check {
     ensure_playing(ctx).await?;
     set_play_state(ctx, "PAUSED").await?;
     let mp = ctx.mp();
-    if cleared(ctx.client.attr(&mp, "media_title"))
-        && cleared(ctx.client.attr(&mp, "media_image_url"))
-    {
+    if no_media_title(&ctx.client, &mp) && cleared(ctx.client.attr(&mp, "media_image_url")) {
         return Err(Fail::skip(
             "the driver shows no title and no image before HOME",
         ));
@@ -5060,7 +5078,7 @@ async fn sleep_clear_steps(ctx: &mut Ctx) -> Check {
     ensure_playing(ctx).await?;
     set_play_state(ctx, "PAUSED").await?;
     let mp = ctx.mp();
-    let title = ctx.client.text(&mp, "media_title");
+    let title = media_title(&ctx.client, &mp);
     if title.is_empty() {
         return Err(Fail::skip("the driver shows no title before the sleep"));
     }
@@ -5087,7 +5105,7 @@ async fn sleep_clear_steps(ctx: &mut Ctx) -> Check {
         }
         // tvOS can remove the paused item during the sleep. Then the wake has nothing to clear.
         if wait_log(ctx, mark, WOKE_READ_AGAIN, 10).await.is_ok()
-            && cleared(ctx.client.attr(&mp, "media_title"))
+            && no_media_title(&ctx.client, &mp)
         {
             return Err(Fail::skip(
                 "the Apple TV removed the paused item before the wake: no old item is left to clear",
@@ -5096,16 +5114,22 @@ async fn sleep_clear_steps(ctx: &mut Ctx) -> Check {
         return Err(e);
     }
     wait_log(ctx, mark, WOKE_READ_AGAIN, 10).await?;
-    ctx.client
-        .wait_attr(&mp, "media_title", 5, |v| cleared(Some(v)))
-        .await?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !no_media_title(&ctx.client, &mp) {
+        ensure!(
+            Instant::now() < deadline,
+            "{mp} media_title: no clear in 5 s, last: {:?}",
+            ctx.client.text(&mp, "media_title")
+        );
+        ctx.client.listen_ms(200).await?;
+    }
     let cleared_ms = start.elapsed().as_millis();
     // The answers of the state read and an MRP join must not show the paused item again.
     let hold = Instant::now() + Duration::from_secs(WAKE_HOLD_SECS);
     while Instant::now() < hold {
         ctx.client.listen_ms(200).await?;
         ensure!(
-            cleared(ctx.client.attr(&mp, "media_title")),
+            no_media_title(&ctx.client, &mp),
             "the driver shows {:?} again after the wake clear",
             ctx.client.text(&mp, "media_title")
         );
@@ -7136,7 +7160,8 @@ pub async fn third_party(ctx: &mut Ctx) -> Check {
     let title = ctx
         .client
         .wait_attr(&mp, "media_title", 10, |v| {
-            v.as_str().is_some_and(|t| !t.is_empty())
+            // The app name is the title without a media title.
+            v.as_str().is_some_and(|t| !t.is_empty() && t != youtube)
         })
         .await?;
     let title = title.as_str().unwrap_or_default().to_owned();

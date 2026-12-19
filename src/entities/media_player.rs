@@ -213,6 +213,9 @@ pub fn change(s: &Snapshot, dirty: Dirty, now: f64) -> Option<PlayerChange> {
     }
     if !off && dirty.any(METADATA_GROUPS) {
         change.set(|u| metadata(s, u));
+    } else if !off && dirty.any(APP_GROUPS) && title(s).is_none() {
+        // The title shows the name of the app.
+        change.set(|u| u.title(shown_title(s)));
     }
     // With PLAYBACK, so a resume sends a new timestamp.
     if !off && dirty.any(POSITION_GROUPS) {
@@ -257,6 +260,10 @@ pub fn change(s: &Snapshot, dirty: Dirty, now: f64) -> Option<PlayerChange> {
 /// The groups of the title, artist, album and media type.
 const METADATA_GROUPS: Dirty = Dirty::METADATA.or(Dirty::POWER).or(Dirty::CONNECTION);
 
+/// The groups of the app name that the title shows without a media title, see [`shown_title`].
+/// Used only when no group of [`METADATA_GROUPS`] changed.
+const APP_GROUPS: Dirty = Dirty::APP.or(Dirty::APPS);
+
 /// The groups of the position and the length.
 const POSITION_GROUPS: Dirty = Dirty::POSITION
     .or(Dirty::DURATION)
@@ -270,7 +277,8 @@ const ARTWORK_GROUPS: Dirty = Dirty::ARTWORK.or(Dirty::POWER).or(Dirty::CONNECTI
 /// The groups of the attributes that describe the media.
 const MEDIA_GROUPS: Dirty = METADATA_GROUPS.or(POSITION_GROUPS).or(ARTWORK_GROUPS);
 
-/// A missing text is sent empty: the library cannot clear a single text attribute.
+/// A missing text is sent empty: the library cannot clear a single text attribute. The title
+/// is [`shown_title`].
 fn metadata(s: &Snapshot, update: lib::MediaPlayerUpdate) -> lib::MediaPlayerUpdate {
     // TV shows have the series name as artist.
     let artist = if s.artist.is_some() {
@@ -279,7 +287,7 @@ fn metadata(s: &Snapshot, update: lib::MediaPlayerUpdate) -> lib::MediaPlayerUpd
         &s.series_name
     };
     update
-        .title(title(s).unwrap_or(""))
+        .title(shown_title(s))
         .artist(artist.as_deref().unwrap_or(""))
         .album(s.album.as_deref().unwrap_or(""))
         .media_type(media_type(s).as_ref().map_or("", MediaContentType::as_str))
@@ -349,12 +357,24 @@ fn shuffle_repeat(s: &Snapshot, update: lib::MediaPlayerUpdate) -> lib::MediaPla
     update.repeat(repeat).shuffle(shuffle)
 }
 
-/// Media title. For a TV episode it is the episode title, and the show is the artist.
+/// Media title. For a TV episode it is the episode title, and the show is the artist. An empty
+/// text counts as no title.
 fn title(s: &Snapshot) -> Option<&str> {
-    s.subtitle
-        .as_deref()
+    fn text(t: Option<&str>) -> Option<&str> {
+        t.filter(|t| !t.is_empty())
+    }
+    text(s.subtitle.as_deref())
         .filter(|_| s.episode.is_some())
-        .or(s.title.as_deref())
+        .or_else(|| text(s.title.as_deref()))
+}
+
+/// The title on the Remote: the media title, else the name of the app as in [`current_app`].
+/// Empty without both.
+fn shown_title(s: &Snapshot) -> Cow<'_, str> {
+    title(s)
+        .map(Cow::Borrowed)
+        .or_else(|| current_app(s))
+        .unwrap_or_default()
 }
 
 /// Name of the app in the foreground. For an app in the app list it is the name in
@@ -774,6 +794,126 @@ mod tests {
         assert_eq!(Some("Slow Horses"), title(&s));
         s.episode = Some(1);
         assert_eq!(Some("Failure's Contagious"), title(&s));
+    }
+
+    /// An empty text counts as no title.
+    #[test]
+    fn empty_texts_are_no_title() {
+        let mut s = Snapshot {
+            title: Some(String::new()),
+            subtitle: Some(String::new()),
+            episode: Some(1),
+            ..Snapshot::default()
+        };
+        assert_eq!(None, title(&s));
+        s.title = Some("Slow Horses".into());
+        assert_eq!(Some("Slow Horses"), title(&s));
+    }
+
+    /// Without a media title, the title is the name of the app, as in the source. Each path that
+    /// sends the title uses it: all groups, the metadata, the end of an item and a change of the
+    /// app or of the app list. A media title is not sent again for a change of the app.
+    #[test]
+    fn title_falls_back_to_the_app_name() {
+        let app = |id: &str, name: &str| crate::device::state::AppInfo {
+            bundle_id: id.into(),
+            name: name.into(),
+        };
+        let shown = |s: &Snapshot, dirty| wire(s, dirty, 0.0).get("media_title").cloned();
+        let mut s = Snapshot {
+            connected: true,
+            power: Power::On,
+            apps: vec![app("music", "Music"), app("nrk", "NRK TV")],
+            ..Snapshot::default()
+        };
+        // No app and no media title: empty.
+        assert_eq!(Some(json!("")), shown(&s, Dirty::ALL));
+
+        let mut np = ratv::mrp::NowPlaying::default();
+        np.app = Some("music".into());
+        np.app_name = Some("Music".into());
+        np.title = Some("Song".into());
+        np.state = Some(PlaybackState::Playing);
+        let dirty = s.update_now_playing(&np);
+        assert_eq!(Some(json!("Song")), shown(&s, dirty));
+        assert_eq!(Some(json!("Song")), shown(&s, Dirty::ALL));
+        // A media title is not sent for a change of the app or of the list.
+        assert_eq!(None, shown(&s, Dirty::APP | Dirty::APPS));
+
+        // The item ends, the app stays.
+        np.title = None;
+        np.state = None;
+        let dirty = s.update_now_playing(&np);
+        assert!(!dirty.any(Dirty::APP));
+        assert_eq!(Some(json!("Music")), shown(&s, dirty));
+        assert_eq!(Some(json!("Music")), shown(&s, Dirty::ALL));
+
+        // Another app without a media title.
+        np.app = Some("nrk".into());
+        np.app_name = Some("NRK TV".into());
+        let dirty = s.update_now_playing(&np);
+        assert!(dirty.any(Dirty::APP) && !dirty.any(Dirty::METADATA));
+        assert_eq!(Some(json!("NRK TV")), shown(&s, dirty));
+
+        // An app with the same name comes first: the title has the unique name of the source.
+        let dirty = s.set_apps(vec![
+            app("a.nrk", "NRK TV"),
+            app("music", "Music"),
+            app("nrk", "NRK TV"),
+        ]);
+        let attrs = wire(&s, dirty, 0.0);
+        assert_eq!(Some(&json!("NRK TV (2)")), attrs.get("media_title"));
+        assert_eq!(attrs.get("source"), attrs.get("media_title"));
+
+        // A launched app shows until another app plays.
+        s.launched_app = Some("music".into());
+        assert_eq!(Some(json!("Music")), shown(&s, Dirty::APP));
+
+        // Off: the title is cleared and not sent for a change of the app.
+        s.power = Power::Off;
+        assert_eq!(None, shown(&s, Dirty::APP | Dirty::APPS));
+        assert_eq!(Some(Value::Null), shown(&s, Dirty::ALL));
+    }
+
+    /// Companion data with a new app and no title: the title is the name in the app list.
+    #[test]
+    fn companion_app_change_shows_the_listed_name() {
+        let mut s = Snapshot {
+            connected: true,
+            power: Power::On,
+            apps: vec![crate::device::state::AppInfo {
+                bundle_id: "nrk".into(),
+                name: "NRK TV".into(),
+            }],
+            ..Snapshot::default()
+        };
+        let mut np = ratv::mrp::NowPlaying::default();
+        np.app = Some("nrk".into());
+        np.state = Some(PlaybackState::Paused);
+        let dirty = s.update_companion_now_playing(&np);
+        assert!(dirty.any(Dirty::APP));
+        assert_eq!(None, s.app_name);
+        let attrs = wire(&s, dirty, 0.0);
+        assert_eq!(Some(&json!("NRK TV")), attrs.get("media_title"));
+    }
+
+    /// The Home Screen clear removes the app: the title is empty.
+    #[test]
+    fn home_clear_gives_an_empty_title() {
+        let mut s = Snapshot {
+            connected: true,
+            power: Power::On,
+            ..Snapshot::default()
+        };
+        let mut np = ratv::mrp::NowPlaying::default();
+        np.app = Some("music".into());
+        np.app_name = Some("Music".into());
+        s.update_now_playing(&np);
+        assert_eq!("Music", shown_title(&s));
+        let dirty = s.update_now_playing(&ratv::mrp::NowPlaying::default());
+        let attrs = wire(&s, dirty, 0.0);
+        assert_eq!(Some(&json!("")), attrs.get("media_title"));
+        assert_eq!(Some(&json!("")), attrs.get("source"));
     }
 
     /// The command of the library for `cmd_id` and `params`, as the library parses it.
