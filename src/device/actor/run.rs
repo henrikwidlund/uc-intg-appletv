@@ -4,7 +4,10 @@
 //! Commands of the Remote: checks, the command queue, the run and the retry.
 
 use super::connect::{JoinWait, connect_ended};
-use super::{AppleTvActor, COMMAND_MAX_WAIT, Ctx, IntoSpan, PAIRING_INVALID, SEND_AGAIN_DELAY};
+use super::{
+    AppleTvActor, COMMAND_MAX_WAIT, Ctx, IntoSpan, MAX_WAITING_CMDS, PAIRING_INVALID,
+    SEND_AGAIN_DELAY,
+};
 use crate::device::commands::{Call, Planner, RunError, Seek, Sender, check_listed, exec_all};
 use crate::device::state::{Dirty, Power};
 use crate::device::{Command, DeviceStatus, HoldCommand};
@@ -46,6 +49,10 @@ impl AppleTvActor {
     }
 }
 
+/// The text of a command that is refused because too many commands wait, see
+/// [`AppleTvActor::refuse_full_queue`].
+const QUEUE_FULL: &str = "Too many commands are waiting for the Apple TV";
+
 /// Room for the calls of a run with one call for each action. With a delay, a sleep comes
 /// before each action except the first.
 const fn plan_capacity(actions: usize, repeat: usize, delay: bool) -> usize {
@@ -78,8 +85,10 @@ impl AppleTvActor {
         ctx: &mut Ctx<Self>,
     ) -> Result<Start, ServiceError> {
         let Command { kind, name, run } = msg;
-        // Unlisted shuffle or repeat is answered before a connect starts.
+        // Unlisted shuffle or repeat, and a command for a full queue, are answered before a
+        // connect starts.
         self.refuse_unlisted(&run)?;
+        self.refuse_full_queue()?;
         self.connect_for_command(ctx);
         // After the start of a connect, which can close an old connection first.
         let hold = match queued {
@@ -291,10 +300,11 @@ impl AppleTvActor {
 
     /// Send the end of `seek`, the seek of the last hold, after the begin of that hold. It
     /// waits for the connect and then for the command lock, as a command does, so it comes
-    /// after the begin and after the commands before it. It counts as a waiting command. Until
-    /// then it is in [`Self::queued_ends`], not in [`Self::lost_ends`]: so no run sends it
-    /// before the begin. Then it goes into [`Self::lost_ends`], and all lost ends are sent, see
-    /// [`Self::send_lost_ends_locked`]. After a close it is already there.
+    /// after the begin and after the commands before it. It counts as a waiting command, but it
+    /// is never refused, see [`MAX_WAITING_CMDS`]. Until then it is in [`Self::queued_ends`], not
+    /// in [`Self::lost_ends`]: so no run sends it before the begin. Then it goes into
+    /// [`Self::lost_ends`], and all lost ends are sent, see [`Self::send_lost_ends_locked`]. After
+    /// a close it is already there.
     fn queue_seek_end(&mut self, seek: Seek, ctx: &mut Ctx<Self>) {
         // The kept hold is the last one: a new hold ends the kept one first.
         let hold = self.last_hold;
@@ -495,6 +505,19 @@ impl AppleTvActor {
                 .filter(|_| live)
                 .map(watch::Receiver::borrow)
         })
+    }
+
+    /// Refuse a command when [`MAX_WAITING_CMDS`] commands wait. The commands that wait stay,
+    /// and the refused one changes nothing: it stops no run and starts no connect. The handler
+    /// logs the refusal. A command that would run at once is never refused: it runs at once only
+    /// when no command waits. A refused hold still ends the kept hold first, as its release
+    /// does, see [`Self::hold`].
+    fn refuse_full_queue(&self) -> Result<(), ServiceError> {
+        if self.waiting_cmds < MAX_WAITING_CMDS {
+            Ok(())
+        } else {
+            Err(ServiceError::ServiceUnavailable(QUEUE_FULL.into()))
+        }
     }
 
     /// Start a connect for a command if there is no connection and no connect runs. The core
@@ -2922,6 +2945,52 @@ mod tests {
                 assert_eq!(Ok(()), release, "{name}");
                 assert_eq!((0, true), queue(&actor).await, "{name}: no end");
             }
+        })
+        .await;
+    }
+
+    /// A command while [`MAX_WAITING_CMDS`] commands wait is refused, also the begin of a hold.
+    /// The commands that wait stay, and the refused one stops no run.
+    #[tokio::test(start_paused = true)]
+    async fn command_is_refused_when_the_queue_is_full() {
+        local(async {
+            let actor = connecting_actor("queue-full").await;
+            for i in 0..MAX_WAITING_CMDS {
+                actor.send(key()).await.unwrap().expect("accepted");
+                assert_eq!(i + 1, waiting_commands(&actor).await);
+            }
+            let (_, stops) = hold_state(&actor).await;
+            let refused = Err(ServiceError::ServiceUnavailable(QUEUE_FULL.into()));
+            assert_eq!(refused, actor.send(key()).await.unwrap());
+            assert_eq!(refused, hold(&actor, Action::FastForwardBegin).await);
+            assert_eq!(refused, hold(&actor, Action::Press(Key::Up)).await);
+            assert_eq!(refused, hold(&actor, Action::VolumeUp).await);
+            assert_eq!((None, stops), hold_state(&actor).await, "no hold, no stop");
+            assert_eq!((MAX_WAITING_CMDS, true), queue(&actor).await);
+        })
+        .await;
+    }
+
+    /// The end of a seek hold is never refused: it waits behind its begin, also when that fills
+    /// the queue.
+    #[tokio::test(start_paused = true)]
+    async fn seek_end_waits_beyond_a_full_queue() {
+        local(async {
+            let actor = connecting_actor("queue-full-seek-end").await;
+            for _ in 1..MAX_WAITING_CMDS {
+                actor.send(key()).await.unwrap().expect("accepted");
+            }
+            hold(&actor, Action::FastForwardBegin)
+                .await
+                .expect("accepted");
+            assert_eq!(MAX_WAITING_CMDS, waiting_commands(&actor).await);
+            let release = press_and_hold(&actor, PressAndHold::Release).await;
+            assert_eq!(Ok(()), release);
+            assert_eq!(MAX_WAITING_CMDS + 1, waiting_commands(&actor).await);
+            let (queued, _) = seek_ends(&actor).await;
+            assert!(!queued.is_empty(), "the end waits");
+            let refused = Err(ServiceError::ServiceUnavailable(QUEUE_FULL.into()));
+            assert_eq!(refused, actor.send(key()).await.unwrap());
         })
         .await;
     }

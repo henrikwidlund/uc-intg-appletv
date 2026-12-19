@@ -62,6 +62,10 @@ const DISCONNECT_WAIT: Duration = Duration::from_secs(2);
 /// A command is dropped when it waited longer than this for the connect or for the command
 /// before it. The user does not expect it any more.
 const COMMAND_MAX_WAIT: Duration = Duration::from_secs(10);
+/// The most commands that can wait for the connect or for the command before them. A further
+/// command is refused, so the Apple TV does not get many old presses later. The end of a
+/// fast forward or rewind hold is never refused: it can wait beyond this.
+const MAX_WAITING_CMDS: usize = 8;
 /// Wait before a command that was not sent is sent again, so that the actor has seen the closed
 /// connection first.
 const SEND_AGAIN_DELAY: Duration = Duration::from_millis(200);
@@ -334,7 +338,8 @@ pub struct AppleTvActor {
     siri_lock: Arc<tokio::sync::Mutex<()>>,
     /// Commands run one after the other.
     cmd_lock: Arc<tokio::sync::Mutex<()>>,
-    /// Commands without the lock that wait for the connect or for `cmd_lock`.
+    /// Commands without the lock that wait for the connect or for `cmd_lock`. A new command is
+    /// refused at [`MAX_WAITING_CMDS`].
     waiting_cmds: usize,
     /// Counter of stops, see `Self::stop_runs` for what adds one. A change stops the long
     /// remote runs that run or wait, and the repeat or the held key of the run of a hold.

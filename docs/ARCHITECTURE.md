@@ -456,7 +456,9 @@ sequenceDiagram
   when the actor has accepted the command.
 - The result tells only that the command was accepted. Errors after the result are only logged.
 - Commands run one after the other. A command that waits longer than 10 s for the connect or for
-  the command before it is not sent.
+  the command before it is not sent. At most 8 commands wait for the connect or for the command
+  before them; a further command is refused with an error. The end of a fast forward or rewind
+  hold is never refused.
 - A command for an Apple TV that is not connected starts a connect, and its run waits for it in
   the background. If the command still fails at once because there is no connection, it is
   answered OK and is not sent. The log says why. A pairing that is not valid and a command that
@@ -465,8 +467,8 @@ sequenceDiagram
   hold. A new command for the device ends the long runs that run or wait (`stop_runs`). The new
   command then runs. A single command always runs to its end. A voice session does not end a
   run.
-- A command that the library or the handler refuses is answered at once, before a connect
-  starts, and does not end a run.
+- A command that the library, the handler or the device actor refuses is answered at once,
+  before a connect starts, and does not end a run.
 - Press-and-hold is off by default. `UC_PRESS_AND_HOLD` (`1` or `true`), read once at the start,
   turns it on: the remote entity then has the feature `stop_send`, and the library sends a held
   button as one hold and, when the hold ends for any reason, one release. A `stop_send` while

@@ -58,6 +58,7 @@ their notes only on GitHub.
   gives an error. A `repeat`, `hold` or `delay` of a remote command above its limit is lowered to
   the limit.
 - `stop_send` is not supported without `UC_PRESS_AND_HOLD`.
+- When many commands still wait for the Apple TV, a new command is refused with an error.
 - An unknown button name in `send_cmd` or `send_cmd_sequence` is answered as not
   supported.
 - The power button of the Remote sends the toggle command of the remote entity.

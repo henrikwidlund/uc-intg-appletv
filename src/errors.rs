@@ -93,13 +93,13 @@ impl ServiceError {
     /// OK, and the user must close it. So the answer to such a command is OK, and the log says
     /// why it was not done.
     ///
-    /// An entity command is answered when the device actor accepts it. Two
+    /// An entity command is answered when the device actor accepts it. Three
     /// `ServiceUnavailable` errors come before that answer and are answered as an error: the
-    /// pairing is not valid, and the user must pair again; or the actor has stopped
-    /// ([`Self::from_device_stopped`]). The others come from the run after the
-    /// answer and are only logged: a protocol that is not connected, a command that was not
-    /// sent ([`NOT_SENT`]), an output id that is not known, and a ratv error that has no other
-    /// variant here. The error of a Siri start is not answered through this function.
+    /// pairing is not valid, and the user must pair again; too many commands are waiting for the
+    /// Apple TV; or the actor has stopped ([`Self::from_device_stopped`]). The others come from the
+    /// run after the answer and are only logged: a protocol that is not connected, a command that
+    /// was not sent ([`NOT_SENT`]), an output id that is not known, and a ratv error that has no
+    /// other variant here. The error of a Siri start is not answered through this function.
     pub const fn answers_ok(&self) -> bool {
         // No `_` arm, so a new variant must be added to one of the arms.
         match self {
