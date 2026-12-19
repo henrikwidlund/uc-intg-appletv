@@ -518,6 +518,7 @@ mod error_texts {
     pub const NEW_PIN: &str =
         "The Apple TV did not accept the PIN. Enter the new PIN that it shows now.";
     pub const PAIRING_FAILED: &str = "The pairing with the Apple TV failed. Try again later.";
+    pub const ENDED: &str = "The Apple TV ended the pairing. Try again.";
     pub const TIMEOUT: &str = "The Apple TV did not answer in time. Make sure it is on.";
     pub const UNREACHABLE: &str =
         "The Apple TV could not be reached. Make sure it is on and on the same network.";
@@ -531,6 +532,7 @@ fn setup_error(e: &ratv::Error) -> SetupError {
     use error_texts as t;
     match e {
         e if e.is_auth() => SetupError::authorization(t::WRONG_PIN),
+        e if e.is_closed() => SetupError::other(t::ENDED),
         ratv::Error::PairingStep { source, .. } => setup_error(source),
         ratv::Error::Hap(_) => SetupError::authorization(t::PAIRING_FAILED),
         ratv::Error::Timeout | ratv::Error::NoAnswer(_) => SetupError::timeout(t::TIMEOUT),

@@ -35,6 +35,7 @@ their notes only on GitHub.
 - A failed setup says what went wrong, for example a wrong PIN or an Apple TV that does not
   answer.
 - After a wrong PIN, the setup asks for the new PIN that the Apple TV shows, up to 3 tries.
+- When the Apple TV ends a pairing, the setup says so and asks to try again.
 - A device in `config.json` with a value that cannot be used still loads. The value takes its
   default or is dropped, with a warning in the log. A bad identifier, key or pairing key of a
   device still moves the file to `config.json.bad-<time>`. Fields that the driver does not know

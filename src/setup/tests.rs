@@ -40,7 +40,7 @@ fn setup_errors_have_kind_and_text() {
     // A missing key gives the key as text.
     assert_ne!(Some("setup.error.unexpected"), unexpected.get("en"));
     // Each error is checked as it is and as the cause of a pairing step.
-    let cases: [Case; 11] = [
+    let cases: [Case; 12] = [
         (|| ratv::Error::Timeout, K::Timeout, Text::en(t::TIMEOUT)),
         (
             || ratv::Error::NoAnswer("x"),
@@ -82,8 +82,9 @@ fn setup_errors_have_kind_and_text() {
             K::ConnectionRefused,
             Text::en(t::UNREACHABLE),
         ),
-        (|| ratv::Error::Protocol("x"), K::Other, unexpected.clone()),
-        (|| ratv::Error::Disconnected, K::Other, unexpected),
+        (|| ratv::Error::Disconnected, K::Other, Text::en(t::ENDED)),
+        (|| ratv::Error::Closed, K::Other, Text::en(t::ENDED)),
+        (|| ratv::Error::Protocol("x"), K::Other, unexpected),
     ];
     for (make, kind, text) in cases {
         let step = ratv::Error::PairingStep {
