@@ -497,14 +497,18 @@ rustup toolchain install
 rustup component add rustfmt clippy llvm-tools-preview
 rustup toolchain install "$(tools/fmt-comments.sh --toolchain)" --profile minimal --component rustfmt
 cargo install cargo-llvm-cov cargo-audit cargo-deny
+cargo install --locked --features cli "cargo-about@$(tools/third-party-licenses.sh --version)"
 git config core.hooksPath .githooks
+test "$(sed -nE 's/^FROM rust:([0-9.]+)-.*/\1/p' Dockerfile)" = "$(sed -nE 's/^channel = "(.*)"/\1/p' rust-toolchain.toml)"
 cargo fmt --all --check
 tools/fmt-comments.sh --check
+tools/spdx-check.sh
 cargo clippy --locked --all-targets -- -D warnings
 cargo clippy --locked --all-targets --no-default-features -- -D warnings
 cargo clippy --locked --all-targets --features sensitive-logs -- -D warnings
 cargo test --locked --no-fail-fast
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --document-private-items
+tools/third-party-licenses.sh --check
 cargo fmt --all --check --manifest-path tools/remote-sim/Cargo.toml
 cargo clippy --locked --all-targets --manifest-path tools/remote-sim/Cargo.toml -- -D warnings
 cargo test --locked --manifest-path tools/remote-sim/Cargo.toml --no-fail-fast
@@ -514,12 +518,17 @@ cargo deny check
 cargo deny --manifest-path tools/remote-sim/Cargo.toml check
 cargo audit
 cargo audit --file tools/remote-sim/Cargo.lock
+OPENSPEC_TELEMETRY=0 npx --yes @fission-ai/openspec@2.4.1 validate --changes --strict --no-interactive
+OPENSPEC_TELEMETRY=0 npx --yes @fission-ai/openspec@2.4.1 validate --specs --strict --no-interactive
+python3 tools/openspec-version.py
 ```
 
-These are the checks of CI. CI also runs the tests on the computer targets of the release, and
+These are the checks of CI. The `test` line checks that the Dockerfile and `rust-toolchain.toml`
+name the same Rust version. CI also runs the tests on the computer targets of the release, and
 `cargo check` with the minimum Rust version (`rust-version` in `Cargo.toml`).
 CI sets `RUSTFLAGS="-D warnings"` for all steps, so a compiler warning also fails the test and
-coverage steps there.
+coverage steps there. The OpenSpec checks need Node 22.20 or newer; see
+[docs/workflow.md](docs/workflow.md).
 
 The `sensitive-logs` feature adds trace logs with the full Apple TV messages, and debug logs with
 the fields of MRP messages during Siri. They can hold text input and account names: use it only
@@ -604,6 +613,7 @@ It saves the results to `test-results/manual-test-results-<time>.md`.
 - [SECURITY.md](SECURITY.md): how to report a security problem.
 - [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md): rules for the community.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): how the driver works.
+- [docs/workflow.md](docs/workflow.md): how to plan a change, and where decisions are recorded.
 - [tools/remote-sim/README.md](tools/remote-sim/README.md): device tests without a Remote.
 
 ## Credits

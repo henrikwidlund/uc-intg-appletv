@@ -1,0 +1,107 @@
+schema: spec-driven-with-adr
+
+# Project context — injected into every artifact so authors (human or agent) share it.
+context: |
+  uc-intg-appletv is an integration driver for the Unfolded Circle Remote Two and Remote 3 that
+  controls Apple TV devices. The Remote core, the Remote's own service that talks to the driver,
+  connects to the driver over WebSocket and uses the Integration API
+  (https://github.com/unfoldedcircle/core-api/tree/main/integration-api). The driver talks to each
+  Apple TV with the ratv library (https://github.com/henrikwidlund/ratv, Companion and MRP). The
+  WebSocket server, mDNS, entity state delivery, setup runs, voice runs and the artwork store come
+  from the UC Rust integration library (`ucr-integration`,
+  https://github.com/unfoldedcircle/integration-rust-sdk). In the specs, changes and ADRs, "the
+  library" means this library. The driver's license is MPL-2.0.
+
+  Users are Remote owners: what they see on the Remote (entity states, media info, artwork, setup
+  pages and their texts, how fast a button reacts) is the product. A change that users notice gets
+  a `CHANGELOG.md` entry in the same commit, in short user words.
+
+  The driver runs on the Remote (aarch64 Linux, battery powered, memory shared with the Remote's
+  own services and the UI, logging to the systemd journal) and in Docker or on a server. It must
+  not busy-poll, must bound every queue, buffer and cache, and must not panic or drop a connection
+  because of what a Remote or an Apple TV sends.
+
+  Stack: Rust edition 2024, minimum supported Rust version in `rust-version` of Cargo.toml, the
+  toolchain in rust-toolchain.toml, Tokio, `tracing`, `uc_api` for the wire types. Sans-IO
+  protocol work and generic Apple TV APIs belong in ratv; driver-shaped APIs do not.
+
+  New crates and dependencies need approval first: name each with its license in the proposal; only
+  licenses compatible with MPL-2.0 and accepted by deny.toml are allowed.
+
+  Verification, identical to what CI runs. CI sets `RUSTFLAGS` to `-D warnings`, and
+  `RUSTDOCFLAGS` to `-D warnings` for the doc builds. The checks: the Dockerfile and
+  rust-toolchain.toml name the same Rust version; `cargo fmt --all --check`;
+  `tools/fmt-comments.sh --check`; `tools/spdx-check.sh`; `cargo clippy --locked --all-targets`,
+  also with `--no-default-features` and with `--features sensitive-logs`; `cargo doc --locked
+  --no-deps --document-private-items`; `tools/third-party-licenses.sh --check`; `cargo test
+  --locked --no-fail-fast` on each release target (Linux and Windows); `cargo check --locked
+  --all-targets` with the toolchain of `rust-version` in Cargo.toml; `cargo llvm-cov --locked
+  --all-features --summary-only --ignore-filename-regex '(test_support|send_checks|tests)\.rs'
+  --fail-under-lines 75`; the same fmt, clippy, test and doc checks in tools/remote-sim, which
+  reads driver log texts; `openspec validate --changes --strict --no-interactive` and `openspec
+  validate --specs --strict --no-interactive` with the pinned CLI version (openspec/README.md)
+  and `OPENSPEC_TELEMETRY=0`; `python3 tools/openspec-version.py`, which checks that every
+  command names the pinned OpenSpec version. When a Cargo.toml, a Cargo.lock or deny.toml
+  changes, CI also runs `cargo audit` and `cargo deny check` for the driver and for
+  tools/remote-sim. The commands to run them locally are in README.md, section "Development".
+  Behavior that needs a real Apple TV is tested with tools/remote-sim, which acts as the Remote; a
+  step needs the physical Remote only when nothing else can prove it.
+
+  Never log secrets (pairing keys, PINs, credentials, account names, text input); the
+  `sensitive-logs` feature is for tests only. Never put IP addresses, device names or other
+  details of a test setup into a file that is committed.
+
+  Where things are: durable architecture decisions in docs/adr/ (immutable — supersede, never
+  edit); how the driver works in docs/ARCHITECTURE.md; behavior in openspec/. Commit messages as
+  in CONTRIBUTING.md.
+
+# Per-artifact rules — appended to the matching artifact's instructions.
+rules:
+  proposal:
+    - Name the Integration API messages and the Apple TV protocol messages (Companion, MRP) the
+      change depends on.
+    - Name the tvOS versions the behavior depends on, if any.
+    - Name every new dependency with its license and the feature flag that turns it on, if any.
+    - Say whether the change needs work in ratv or in ucr-integration, and link the issue or pull
+      request there.
+  design:
+    - Open with a Current State Analysis (CSA) measured against a named commit — concrete counts
+      and `file:line` references for what exists today, not estimates.
+    - If the change touches a risky area (the connection to the Apple TV and its reconnect,
+      pairing and the stored keys, standby and wake, the actor and task lifecycle and shutdown,
+      voice audio streaming, files written to the config or data folder), include a Failure Mode
+      Analysis under Risks / Trade-offs, one line per mode in `[Risk] → Mitigation` form.
+    - State every bound the change introduces (queue sizes, timeouts, cache sizes, retry counts)
+      and what happens when it is exceeded.
+    - Under Migration Plan, state the verification target (unit tests, remote-sim against a real
+      Apple TV, or a step on the Remote) and the feature flags it is built with.
+  specs:
+    - Requirements describe behavior a Remote user can observe (entity states and attributes,
+      setup pages, timings, log output); no file paths or internal names.
+    - For an internal refactor with no observable behavior, scenarios may assert a
+      developer-observable outcome. Keep them short.
+    - Add new behavior as its own ADDED requirement instead of lengthening a MODIFIED one, so it
+      is checked against the 500-character limit the `specs` instruction of the schema describes.
+  tasks:
+    - Order phases by dependency, with no shared files between them where possible, so
+      independent phases can run as parallel git-worktree agents. Name each dependency between
+      phases.
+    - Every phase that adds or changes Rust code lists its unit tests; a bug fix lists a test
+      that fails without the fix.
+    - List the remote-sim test for behavior that needs an Apple TV, and the `CHANGELOG.md` entry,
+      as explicit checkboxes.
+
+operations:
+  apply:
+    guidance:
+      - Run the verification lines of the project context before marking a task done; copy the
+        failure output exactly; do not summarize it.
+  archive:
+    guidance:
+      - Archive only after the implementing pull request has merged to `main`, and name the
+        pull request in the archive summary.
+
+# The skills are installed per project and not tracked (`openspec init --scope project`, see
+# openspec/README.md). With this setting `openspec init` and `openspec update` keep that choice
+# and leave this file as it is.
+skillsScope: project

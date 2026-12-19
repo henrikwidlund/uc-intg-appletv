@@ -1,0 +1,46 @@
+# Architecture Decision Records
+
+An **ADR** records _one_ architectural or engineering decision, its context, and its consequences.
+The reasons stay available after the people who made the decision have left the project. When a
+future reader asks "why did we do it this way?", an ADR has the answer, so nobody has to remember
+it.
+
+These are the project's **durable** decisions. They are outside `openspec/` on purpose: a change
+ends when it is archived, a decision does not. The OpenSpec `spec-driven-with-adr` schema writes and
+reviews them here — its design and adr steps follow the `Supersedes:` links to know which ADRs are
+in force. See [docs/workflow.md](../workflow.md) and
+[openspec/README.md](../../openspec/README.md).
+
+## Conventions
+
+- **Path & naming:** `docs/adr/NNNN-short-kebab-slug.md`, `NNNN` zero-padded, increasing, never
+  reused and never renamed after merge (they get linked).
+- **One decision per record.** If it needs two decisions, it needs two ADRs.
+- **Format:** title, a small status/date/supersedes header table, then Context / Decision /
+  Consequences.
+- **Immutable once accepted.** Do not edit an accepted ADR — record a **new** ADR whose
+  `Status` is "accepted, supersedes ADR-NNNN" and whose `Supersedes:` field names the prior one;
+  leave the old file unchanged. ADRs are history.
+- **Keep it short.** An ADR is 10–20 minutes of writing. If it is taking an afternoon, it is
+  probably a change, not an ADR.
+
+## Index
+
+| ADR                            | Title                                                               | Status   |
+| ------------------------------ | ------------------------------------------------------------------- | -------- |
+| [0001](0001-adopt-openspec.md) | Adopt OpenSpec (`spec-driven-with-adr`) as the spec-driven workflow | Accepted |
+| [0002](0002-the-driver-builds-on-the-uc-rust-integration-library.md) | The driver builds on the UC Rust integration library, not on its own Integration API server | Accepted |
+| [0003](0003-each-apple-tv-is-one-actor-task-on-one-thread.md) | Each Apple TV is one actor task on a single-thread runtime | Accepted |
+| [0004](0004-ratv-stays-a-generic-apple-tv-library.md) | ratv stays a generic Apple TV library; driver policy stays in the driver | Accepted |
+| [0005](0005-the-actor-keeps-its-own-connect-loop.md) | The device actor keeps its own connect loop instead of the library Supervisor | Accepted |
+| [0006](0006-companion-connects-first-and-mrp-joins-after.md) | Companion connects first; MRP joins in the background | Accepted |
+| [0007](0007-a-device-connects-while-a-remote-uses-it-or-a-command-needs-it.md) | A device connects only while a Remote uses it or a command needs it | Accepted |
+| [0008](0008-a-panic-restarts-only-its-device.md) | A panic restarts only its device; a panic of shared tasks stops the driver | Accepted |
+| [0009](0009-setup-runs-on-the-library-device-setup-flow.md) | The setup runs on the library device setup flow and device store | Accepted |
+| [0010](0010-the-remote-build-is-a-static-musl-binary.md) | The Remote build is a static musl binary | Accepted |
+| [0011](0011-a-command-is-answered-when-the-device-accepts-it.md) | A command is answered when the device accepts it, not when it ends | Accepted |
+| [0012](0012-press-and-hold-is-off-by-default.md) | Press-and-hold is off by default and turned on with `UC_PRESS_AND_HOLD` | Accepted |
+| [0013](0013-siri-uses-companion-mrp-is-a-fallback.md) | Siri uses Companion; MRP is a fallback and a setting for finding errors | Accepted |
+| [0014](0014-the-media-player-keeps-its-volume-features.md) | The media player keeps its volume features when the Apple TV cannot change the volume | Accepted |
+| [0015](0015-artwork-bytes-go-to-the-library-store-urls-pass-through.md) | Image bytes go to the library artwork store; Apple CDN URLs go to the Remote as they are | Accepted |
+| [0016](0016-the-driver-shows-what-the-apple-tv-reports.md) | The driver shows what the Apple TV reports and does not hide or invent media data | Accepted |

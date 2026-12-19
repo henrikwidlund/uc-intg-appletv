@@ -47,6 +47,7 @@ Describe breaking changes in the PR and explain why they are needed.
 3. In your fork, create a branch from `main` (`git checkout -b mybranch`).
     - Use a name that shows the purpose, for example `githubhandle/bug-description` or `githubhandle/feat-issue_id`.
 4. Make your changes on the branch.
+    - Non-trivial work: plan a change first, see [docs/workflow.md](docs/workflow.md).
     - See [Build](README.md#build) for how to build.
     - Add the changes for users to `CHANGELOG.md` under `[Unreleased]`: one short line each, in
       words that users of the Remote understand.

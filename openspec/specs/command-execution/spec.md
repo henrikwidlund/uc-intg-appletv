@@ -1,0 +1,239 @@
+# command-execution Specification
+
+## Purpose
+
+Defines how the driver takes an entity command for an Apple TV from a Remote, answers it, and
+runs it on the Apple TV: the answer, the order, the limits and the error codes.
+
+## Requirements
+
+### Requirement: A command is answered when the device accepts it
+The driver SHALL answer an entity command for the media player, the remote entity or a select as
+soon as the device accepts it, and SHALL run the command in the background. The answer SHALL NOT
+wait for a connect, for the command before it or for the end of the run. An error that comes
+after the answer SHALL only be written to the log.
+
+#### Scenario: A long button run
+- **WHEN** a Remote sends `send_cmd` with `CURSOR_UP`, `repeat: 20` and `delay: 5000` to a
+  connected Apple TV
+- **THEN** it receives `result` with code 200 before the run ends
+
+#### Scenario: An error after the answer
+- **WHEN** a Remote sends `play_media` with a `queue:` id of an item that is no longer in Up Next
+- **THEN** it receives code 200
+- **AND** the log has an info line that the command was not run, with `Item not in Up Next`
+  (see `media-player`)
+
+### Requirement: Error codes of the answer
+The answer SHALL have code 400 for a bad parameter that the check before the answer finds, 404 for
+an unknown entity, 501 for a command that the driver does not support, and 503 when the pairing is
+not valid, when too many commands wait, or when the device has stopped (removed, or given up after
+too many panics). A bad value that the run finds after the answer, for example an unknown source
+name, SHALL get code 200 and an info line in the log.
+
+#### Scenario: A command the driver does not have
+- **WHEN** a Remote sends the media player command `digit_1`
+- **THEN** it receives code 501 with the text `digit_1`
+- **AND** the log has the info line `digit_1 for <entity_id> not done: Not supported: digit_1`
+
+#### Scenario: A pairing that is not valid
+- **WHEN** a Remote sends a command for an Apple TV that rejected its pairing
+- **THEN** it receives code 503 with the text `Pairing is not valid, pair the Apple TV again`
+
+#### Scenario: A removed device
+- **WHEN** a command reaches the driver after the device of the entity has stopped
+- **THEN** the Remote receives code 503 with the text `The Apple TV is not available.`
+
+### Requirement: A command starts a connect
+A command for an Apple TV that is not connected SHALL start a connect, also when no Remote uses
+the device, and its run SHALL wait for the connect. After a pairing error it starts no connect (see
+`device-connection`).
+
+#### Scenario: A command while disconnected
+- **WHEN** a command comes for an Apple TV that is disconnected
+- **THEN** the driver starts a connect, answers with code 200, and runs the command when the
+  connect has ended
+
+### Requirement: Commands of a device run one at a time in order
+The commands of the entities of one Apple TV SHALL run one at a time, in the order in which they
+came. The calls of a command SHALL be planned only when the command before it has ended, so that
+a toggle sees the result of the command before it.
+
+#### Scenario: Two toggles
+- **WHEN** a Remote sends `toggle` twice to the media player of an Apple TV that is awake
+- **THEN** the first command turns the Apple TV off and the second turns it on
+
+### Requirement: A command that waited too long is dropped
+A command that waited longer than 10 s for the connect or for the command before it SHALL NOT be
+sent. Its log line SHALL have the reason `waited too long`.
+
+#### Scenario: A slow connect
+- **WHEN** a command waits for a connect that has not ended after 10 s
+- **THEN** the command is not sent to the Apple TV
+
+### Requirement: At most 8 commands wait
+When 8 commands of a device wait for the connect or for the command before them, the driver SHALL
+refuse a further command with code 503 and the text
+`Too many commands are waiting for the Apple TV`. A refused command SHALL change nothing: it ends no
+run and starts no connect. Holds have their own rule (see `press-and-hold`).
+
+#### Scenario: A burst of key presses
+- **WHEN** 8 commands wait for a connect and a Remote sends a ninth one
+- **THEN** the ninth command is answered with code 503 and the 8 commands that wait stay queued
+
+### Requirement: A command that was not sent is sent once more
+When nothing of a command was sent, because there was no connection or its first call failed
+before it was sent, the driver SHALL wait 200 ms, wait for a new connect and send the command
+once more. It SHALL do this only when a new connection can help, a Remote still uses the device,
+and less than 10 s passed since the command came, and log
+`[<name>] <command> not sent, sending again`. Later commands SHALL wait for this.
+
+#### Scenario: The connection closed just before the command
+- **WHEN** the first call of a command fails because the connection has closed, and the device is
+  still in use
+- **THEN** the log has the info line `[<name>] <command> not sent, sending again`
+- **AND** the command is sent after the reconnect
+
+### Requirement: A new command ends long remote runs
+A long run is a `send_cmd` or `send_cmd_sequence` with more than one press or with a hold. A new
+command for the device SHALL end each long run that runs or waits, and then run. A new command
+SHALL NOT end a single command. A command that is refused before the answer, and a voice session,
+SHALL NOT end a run. A run that a new command ends SHALL log `[<name>] <command> stopped`.
+
+#### Scenario: A sequence and a new command
+- **WHEN** a `send_cmd_sequence` with 10 presses runs and a Remote sends `play_pause`
+- **THEN** the sequence ends with the info line `[<name>] send_cmd_sequence stopped` in the log,
+  and `play_pause` runs
+
+### Requirement: Commands before a disconnect are not sent
+A command that waits when a Remote asks to disconnect the device, or when a new configuration
+needs a reconnect, SHALL NOT be sent. A command that runs at a requested disconnect has its own
+rule (see `device-connection`).
+
+#### Scenario: A queued command at standby
+- **WHEN** a command waits for the command before it and the Remote asks to disconnect
+- **THEN** the waiting command is not sent, with the log reason `disconnect or new configuration`
+
+### Requirement: Shuffle and repeat that the app does not list are refused
+Shuffle and repeat, from the media player or from their selects, SHALL be refused with code 501
+and the text `The app does not support shuffle` or `The app does not support repeat` when the
+app does not list the command. The check SHALL run only while MRP is open, now playing is known
+and no other command waits or runs; otherwise the command is accepted and an error is only
+logged.
+
+#### Scenario: An app without repeat
+- **WHEN** a Remote sends `repeat` with `ALL` while an app that does not list repeat plays and no
+  other command runs
+- **THEN** it receives code 501 with `The app does not support repeat`
+
+### Requirement: A command wakes the Apple TV first
+Each command other than `on`, `off` and `toggle` SHALL first wake the Apple TV when it is asleep. A
+playback command SHALL first end a fast forward or rewind that runs.
+
+#### Scenario: A key press while the Apple TV is asleep
+- **WHEN** a Remote sends `cursor_up` while the Apple TV is asleep
+- **THEN** the driver wakes the Apple TV and then sends the key
+
+#### Scenario: Play after rewind
+- **WHEN** a Remote sends `rewind` and then `play_pause`
+- **THEN** the driver ends the rewind before it sends play/pause
+
+### Requirement: Log level of command errors
+A command that the driver or the Apple TV refuses as not supported, not valid or not found SHALL be
+logged as `[<name>] <command> not run: <error>` at info level. Other failures SHALL be logged as
+`[<name>] <command> failed: <error>` at warning level, or at info level when the command is sent
+once more. An answer with an error SHALL be logged as `<command> for <entity_id> not done: <error>`,
+at the same levels. Texts from the Remote in a log line are cut (see `logging-and-diagnostics`).
+
+#### Scenario: A refusal
+- **WHEN** the Apple TV refuses a command because the app did not run it
+- **THEN** the log has the info line
+  `[<name>] <command> not run: Not supported: The app did not run the command`
+
+#### Scenario: A failure
+- **WHEN** the first call of a command fails with an error that is not a refusal
+- **THEN** the log has the line `[<name>] <command> failed: <error>`, at info level when the
+  command is sent once more, else at warning level
+
+### Requirement: Log texts of a command that is not sent
+A command that a stop, a disconnect, a new configuration or a long wait keeps from being sent SHALL
+get the info line `[<name>] <command> not sent: <reason>`, with the reason `stopped`,
+`disconnect or new configuration` or `waited too long`. A hold has its own reason (see
+`press-and-hold`).
+
+#### Scenario: The reasons
+- **WHEN** a command is not sent because a new command stopped its run, because a Remote asked to
+  disconnect or a new configuration needs a reconnect, or because it waited longer than 10 s
+- **THEN** the log has the info line `[<name>] <command> not sent: <reason>`, with the reason
+  `stopped`, `disconnect or new configuration` or `waited too long`
+
+### Requirement: A command that is not sent once more is logged
+A command that was not sent and is then not sent once more SHALL get the warning
+`[<name>] <command> failed: <error> (<reason>)`, with the error of the first try and the reason
+`device not wanted` (no Remote uses the device), `no new connection` or `waited too long`. When a
+pairing error keeps a connect from starting, the warning SHALL have the pairing error and no
+reason.
+
+#### Scenario: No send once more
+- **WHEN** a command that was not sent is not sent once more because no Remote uses the device,
+  because no new connection comes, or because it waited too long for the reconnect
+- **THEN** the log has the warning `[<name>] <command> failed: <error> (device not wanted)`,
+  `[<name>] <command> failed: <error> (no new connection)` or
+  `[<name>] <command> failed: <error> (waited too long)`, with the error of the first try
+
+#### Scenario: A pairing error before the send once more
+- **WHEN** a command that was not sent waits to be sent once more and a pairing error keeps a
+  connect from starting
+- **THEN** the log has the warning
+  `[<name>] <command> failed: Service unavailable: Pairing is not valid, pair the Apple TV again`
+
+### Requirement: Error texts in the log
+An error in a log line SHALL read `<kind>: <text>`, with the kind `Bad request`, `Not found`,
+`Service unavailable` or `Not supported`. A missing connection SHALL read
+`Apple TV is not connected`, and a timeout `Timeout`. The Remote SHALL get the text of an error
+without its kind.
+
+#### Scenario: A pairing error in the log and in the answer
+- **WHEN** a command fails before the answer because the pairing is not valid
+- **THEN** the log line has `Service unavailable: Pairing is not valid, pair the Apple TV again`,
+  and the Remote gets `Pairing is not valid, pair the Apple TV again`
+
+### Requirement: A pairing error and a stopped device have fixed texts
+A pairing that is not valid SHALL give the text `Pairing is not valid, pair the Apple TV again`,
+and a device that has stopped `The Apple TV is not available.` A missing connection, a pairing that
+is not valid and a device that has stopped SHALL give the same texts to a command and to a voice
+session.
+
+#### Scenario: A pairing that is not valid or a device that has stopped
+- **WHEN** a command or a voice session fails because the pairing is not valid, or because the
+  device has stopped
+- **THEN** the error text is `Pairing is not valid, pair the Apple TV again` or
+  `The Apple TV is not available.`
+
+### Requirement: Errors of a run have fixed texts
+A run error SHALL read `Service unavailable: <protocol> not connected` when the command needs a
+protocol that is not connected, and `Service unavailable: Apple TV does not read, not sent` when
+the Apple TV does not read.
+
+#### Scenario: A protocol that is not connected
+- **WHEN** a command needs MRP and MRP is not connected
+- **THEN** its log line has `Service unavailable: MRP not connected`
+
+#### Scenario: The Apple TV does not read
+- **WHEN** a command is not sent because the Apple TV does not read
+- **THEN** its log line has `Service unavailable: Apple TV does not read, not sent`
+
+### Requirement: Refusals of a run have fixed texts
+A refusal in a run SHALL read `Not supported: The app does not support <command>` (`shuffle`,
+`repeat` or `playback speed`) when the app does not list the command,
+`Not supported: The app did not run the command` when the app did not run it, and
+`Not supported: The Apple TV refused the command: <error>` for another refusal.
+
+#### Scenario: A command that the app does not list
+- **WHEN** the app does not list a command that the run sends after the answer
+- **THEN** its log line has `Not supported: The app does not support <command>`, where
+  `<command>` is `shuffle`, `repeat` or `playback speed`
+
+#### Scenario: A refusal of the Apple TV
+- **WHEN** the Apple TV refuses a command for another reason than an app that did not run it
+- **THEN** its log line has `Not supported: The Apple TV refused the command: <error>`

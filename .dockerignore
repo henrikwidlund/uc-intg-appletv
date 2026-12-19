@@ -8,6 +8,9 @@ Dockerfile
 test-config/
 tools/
 docs/
+openspec/
+.claude/
+.agents/
 .idea/
 test-results/
 driver.log

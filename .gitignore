@@ -17,3 +17,9 @@ config.json*
 remote-sim-credentials
 # Finder files would set the dirty mark of the version.
 .DS_Store
+# Coding agents: Claude Code worktrees and local settings, and the OpenSpec skills for Claude Code
+# and for tools that use `.agents` (generated with
+# npx @fission-ai/openspec@2.4.1 init --tools <tool> --scope project).
+# For another tool, add its folder to .git/info/exclude.
+/.claude
+/.agents
