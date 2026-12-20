@@ -7,9 +7,11 @@ WORKDIR /src
 ENV CARGO_PROFILE_RELEASE_LTO=thin \
     CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
 # Build the dependencies first. A local build caches this layer until Cargo.toml, Cargo.lock, the
-# build script or the Rust version change.
+# build script or the Rust version change. The empty main uses no dependency, so Cargo would warn
+# about each one: this step allows that lint. The copy of all files below restores Cargo.toml.
 COPY Cargo.toml Cargo.lock build.rs build_version.rs rust-toolchain.toml ./
 RUN mkdir src && echo 'fn main() {}' > src/main.rs && \
+    printf '\n[lints.cargo]\nunused_dependencies = "allow"\n' >> Cargo.toml && \
     cargo build --release --locked
 COPY . .
 # The image has no git data: the release build gives the version and the date. The arguments
