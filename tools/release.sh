@@ -3,9 +3,14 @@
 # given version, commits, tags and pushes main and the tag.
 #
 # Usage: tools/release.sh [--dry-run] 1.2.0   (or v1.2.0, 1.2.0-pre01)
+#        tools/release.sh --check-tag v1.2.0
 #
 # --dry-run shows the change to CHANGELOG.md and changes nothing. The checks
 # of the branch and the working tree only warn.
+#
+# --check-tag only checks the format and the length of a tag and changes
+# nothing. The release and Docker workflows use it, so that a tag pushed by
+# hand gets the same checks.
 #
 # For a stable version, the sections of its pre-releases (1.2.0-*) are merged
 # with [Unreleased] into one section, ordered by heading, and then removed.
@@ -15,21 +20,38 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# In GitHub Actions, the error also shows on the summary page of the run.
 die() {
-    echo "error: $*" >&2
+    if [ "${GITHUB_ACTIONS:-}" = true ]; then
+        echo "::error::$*" >&2
+    else
+        echo "error: $*" >&2
+    fi
     exit 1
 }
 
 dry_run=0
-if [ "${1:-}" = --dry-run ]; then
+check_tag=0
+case "${1:-}" in
+--dry-run)
     dry_run=1
     shift
-fi
-[ $# -eq 1 ] || die "usage: tools/release.sh [--dry-run] <version>"
+    ;;
+--check-tag)
+    check_tag=1
+    shift
+    ;;
+esac
+[ $# -eq 1 ] || die "usage: tools/release.sh [--dry-run] <version> | --check-tag <tag>"
+[ "$check_tag" = 0 ] || [[ "$1" == v* ]] || die "the tag '$1' does not start with v"
 version="${1#v}"
 tag="v$version"
-[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] ||
-    die "'$1' is not a version like 1.2.0 or 1.2.0-pre01"
+# A semantic version without build metadata: no leading zeros in numbers, no empty parts.
+num='(0|[1-9][0-9]*)'
+pre_part="($num|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+[[ "$version" =~ ^$num\.$num\.$num(-$pre_part(\.$pre_part)*)?$ ]] ||
+    die "'$1' is not a semantic version like 1.2.0 or 1.2.0-pre01" \
+        "(no leading zeros, no build metadata)"
 stable=1
 [[ "$version" == *-* ]] && stable=0
 # An install archive allows a version of at most 20 characters. Dev builds add g<hash> (pre-release)
@@ -38,6 +60,7 @@ max_length=$((stable ? 14 : 15))
 [ ${#version} -le $max_length ] ||
     die "'$version' is longer than $max_length characters, so dev builds after it" \
         "do not fit the 20 characters an install archive allows"
+[ "$check_tag" = 0 ] || exit 0
 
 changelog=CHANGELOG.md
 # Stops the release. In a dry run, only warns.

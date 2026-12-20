@@ -452,6 +452,10 @@ Push the tag with git and let the workflow create the release. Do not publish th
 the GitHub release page: a published release takes no new files, so the workflow cannot add them.
 The tag needs a section for its version, without the `v`, in `CHANGELOG.md`, and the section needs
 text. Without it, the build and the GitHub release stop. Docker images are still pushed.
+A tag that is not a version like `v1.2.0` or `v1.2.0-pre01`, or that is too long (see below),
+stops the build, the GitHub release and the Docker images. Both workflows check it with
+`tools/release.sh --check-tag <tag>`. Delete such a tag: while it exists, builds of later commits
+on `main` can fail.
 The commit of the tag must be on `main`. If it is not, nothing is released and no Docker image is
 pushed.
 

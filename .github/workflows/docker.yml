@@ -22,8 +22,8 @@ env:
 
 jobs:
   check:
-    name: Check that the tag commit is on main
-    # Only a commit on main gets an image.
+    name: Check the tag
+    # Only a valid tag on a commit on main gets an image.
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     # A step that hangs fails the job at this limit, not at the 6 hour default.
@@ -34,9 +34,15 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # Full history, for the check below.
+          # Full history, for the check that the tag commit is on main.
           fetch-depth: 0
           persist-credentials: false
+
+      # A tag pushed without tools/release.sh gets the same format and length checks.
+      - name: Check the tag
+        env:
+          TAG: ${{ github.ref_name }}
+        run: tools/release.sh --check-tag "$TAG"
 
       - name: Check that the tag commit is on main
         run: |
