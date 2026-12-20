@@ -487,9 +487,10 @@ sequenceDiagram
 - A command that the library, the handler or the device actor refuses is answered at once,
   before a connect starts, and does not end a run.
 - A skip while the item is paused is sent as a seek to the position plus or minus the interval,
-  at least 0 and at most a known length (ADR 0017): after a pause some apps drop skips but not
-  seeks. ratv does this in `AppleTv::skip` (`ClientOptions::seek_skips_while_paused`, on by
-  default; the driver keeps the default). It also builds fast skips on the last seek target,
+  at least 0 and at most a known length (ADR 0017): after a pause some apps drop the first skip
+  and show no new position for fast skips after it, but a seek moves. ratv does this in
+  `AppleTv::skip` (`ClientOptions::seek_skips_while_paused`, on by default; the driver keeps the
+  default). It also builds fast skips on the last seek target,
   because the Apple TV reports a seek up to about 1 s later; a `SEEK` or chapter select of the
   driver while paused counts as such a seek. While playing, in apps that ratv keeps on the skip,
   and when ratv cannot seek (no position, no seek command or no MRP), the skip is sent as a skip.

@@ -1875,7 +1875,7 @@ dependencies = [
 [[package]]
 name = "ratv"
 version = "0.1.0"
-source = "git+https://github.com/henrikwidlund/ratv?rev=863bc2bb0e846f0c7539cc497a31d6965a263ba8#863bc2bb0e846f0c7539cc497a31d6965a263ba8"
+source = "git+https://github.com/henrikwidlund/ratv?rev=e3fd73327b6d6ffacaa150e56b5668b898188095#e3fd73327b6d6ffacaa150e56b5668b898188095"
 dependencies = [
  "bytes",
  "getrandom",
@@ -1895,7 +1895,7 @@ dependencies = [
 [[package]]
 name = "ratv-airplay"
 version = "0.1.0"
-source = "git+https://github.com/henrikwidlund/ratv?rev=863bc2bb0e846f0c7539cc497a31d6965a263ba8#863bc2bb0e846f0c7539cc497a31d6965a263ba8"
+source = "git+https://github.com/henrikwidlund/ratv?rev=e3fd73327b6d6ffacaa150e56b5668b898188095#e3fd73327b6d6ffacaa150e56b5668b898188095"
 dependencies = [
  "bytes",
  "ratv-codec",
@@ -1906,7 +1906,7 @@ dependencies = [
 [[package]]
 name = "ratv-codec"
 version = "0.1.0"
-source = "git+https://github.com/henrikwidlund/ratv?rev=863bc2bb0e846f0c7539cc497a31d6965a263ba8#863bc2bb0e846f0c7539cc497a31d6965a263ba8"
+source = "git+https://github.com/henrikwidlund/ratv?rev=e3fd73327b6d6ffacaa150e56b5668b898188095#e3fd73327b6d6ffacaa150e56b5668b898188095"
 dependencies = [
  "thiserror",
 ]
@@ -1914,7 +1914,7 @@ dependencies = [
 [[package]]
 name = "ratv-companion"
 version = "0.1.0"
-source = "git+https://github.com/henrikwidlund/ratv?rev=863bc2bb0e846f0c7539cc497a31d6965a263ba8#863bc2bb0e846f0c7539cc497a31d6965a263ba8"
+source = "git+https://github.com/henrikwidlund/ratv?rev=e3fd73327b6d6ffacaa150e56b5668b898188095#e3fd73327b6d6ffacaa150e56b5668b898188095"
 dependencies = [
  "bytes",
  "ratv-codec",
@@ -1925,7 +1925,7 @@ dependencies = [
 [[package]]
 name = "ratv-discovery"
 version = "0.1.0"
-source = "git+https://github.com/henrikwidlund/ratv?rev=863bc2bb0e846f0c7539cc497a31d6965a263ba8#863bc2bb0e846f0c7539cc497a31d6965a263ba8"
+source = "git+https://github.com/henrikwidlund/ratv?rev=e3fd73327b6d6ffacaa150e56b5668b898188095#e3fd73327b6d6ffacaa150e56b5668b898188095"
 dependencies = [
  "thiserror",
 ]
@@ -1933,7 +1933,7 @@ dependencies = [
 [[package]]
 name = "ratv-hap"
 version = "0.1.0"
-source = "git+https://github.com/henrikwidlund/ratv?rev=863bc2bb0e846f0c7539cc497a31d6965a263ba8#863bc2bb0e846f0c7539cc497a31d6965a263ba8"
+source = "git+https://github.com/henrikwidlund/ratv?rev=e3fd73327b6d6ffacaa150e56b5668b898188095#e3fd73327b6d6ffacaa150e56b5668b898188095"
 dependencies = [
  "base16ct",
  "chacha20poly1305",
@@ -1953,7 +1953,7 @@ dependencies = [
 [[package]]
 name = "ratv-mrp"
 version = "0.1.0"
-source = "git+https://github.com/henrikwidlund/ratv?rev=863bc2bb0e846f0c7539cc497a31d6965a263ba8#863bc2bb0e846f0c7539cc497a31d6965a263ba8"
+source = "git+https://github.com/henrikwidlund/ratv?rev=e3fd73327b6d6ffacaa150e56b5668b898188095#e3fd73327b6d6ffacaa150e56b5668b898188095"
 dependencies = [
  "bytes",
  "prost",
