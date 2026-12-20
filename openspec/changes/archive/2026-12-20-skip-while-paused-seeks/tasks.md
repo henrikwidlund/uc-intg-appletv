@@ -15,3 +15,7 @@ Phase 2 depends on phase 1: it describes its behavior. No shared files.
 - [x] 2.1 Add the `CHANGELOG.md` entry: "Skip forward and skip back work while a video is paused. Some apps, such as the Apple TV app, ignored them after a pause.", and the entry for the Screensaver fix of the ratv bump
 - [x] 2.2 Write ADR `docs/adr/0017-a-skip-while-paused-is-a-seek.md`
 - [x] 2.3 Write the `media-player` delta and run `openspec validate --changes --strict`; the archive merges it into `openspec/specs/`
+
+## Workflow follow-up
+
+- Archived after commit `80a6b09` on `main`; no pull request implements it.
