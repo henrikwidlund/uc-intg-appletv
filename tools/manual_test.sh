@@ -589,10 +589,10 @@ step "Apple TV restart and reconnect" \
 "Media player state is shown. The Apple TV is connected." \
 "Restart the Apple TV: Settings > System > Restart (or unplug it). Wait until it is on again
 (about 1 min). Then press Enter here to show the log." \
-"Entities become unavailable. They are available again within about 30 s after the Apple TV
+"Entities become unavailable. They are available again within about 10 s after the Apple TV
 has started.
 After a connection of 30 s or more, the log shows 'reconnecting at once' first. Then it shows
-'reconnect in' while the Apple TV is off, then 'connected'. The waits grow to at most 30000 ms.
+'reconnect in' while the Apple TV is off, then 'connected'. The waits grow to at most 5000 ms.
 The first ones can be 50 ms: the time of a long try counts as part of the wait." \
 "recent_log 'reconnect|connected|closed|not found|WARN|ERROR' 25"
 

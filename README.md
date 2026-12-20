@@ -379,7 +379,7 @@ MRP (Media Remote Protocol) gives most of the playback data.
 - The driver connects again at once when a connection that was up for 30 seconds or more is lost,
   when 3 commands or state reads time out within 60 seconds, and after a new pairing, address or
   device ids. The entities keep their state, and become unavailable only if that connect fails.
-  After that, the wait between tries grows from 0.5 to 30 seconds.
+  After that, the wait between tries grows from 0.5 to 5 seconds.
 
 ### Log format
 

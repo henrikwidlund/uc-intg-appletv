@@ -12,6 +12,11 @@ their notes only on GitHub.
 
 ## [Unreleased]
 
+### Changed
+
+- When the Apple TV cannot be reached, the driver waits at most 5 seconds between tries instead
+  of up to 30 seconds. An Apple TV that comes back is found sooner.
+
 ## [0.0.4-pre05] - 2026-12-20
 
 ### Added

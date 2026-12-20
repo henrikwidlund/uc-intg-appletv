@@ -289,8 +289,9 @@ stateDiagram-v2
     AuthError --> Disconnected: new pairing, address or ids while not wanted
 ```
 
-- Reconnect timer: the `RetryPolicy` of the library. 0.5 s after the first failed try, doubled
-  for each further one, at most 30 s, shortened at random by up to a fifth. The wait counts from
+- Reconnect timer: the `RetryPolicy` of the library with a longest wait of 5 s
+  (`retry_policy` in `src/device/actor/reconnect.rs`). 0.5 s after the first failed try, doubled
+  for each further one, at most 5 s, shortened at random by up to a fifth. The wait counts from
   the start of the connect that failed, or from the end of a connection that was not stable, and
   is at least 50 ms. The count starts again at a `Connect` or a command while the device is
   disconnected or waits for the network. It also starts again at a `Connect` while a connect runs

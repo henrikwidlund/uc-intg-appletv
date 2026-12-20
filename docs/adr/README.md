@@ -32,7 +32,7 @@ in force. See [docs/workflow.md](../workflow.md) and
 | [0002](0002-the-driver-builds-on-the-uc-rust-integration-library.md) | The driver builds on the UC Rust integration library, not on its own Integration API server | Accepted |
 | [0003](0003-each-apple-tv-is-one-actor-task-on-one-thread.md) | Each Apple TV is one actor task on a single-thread runtime | Accepted |
 | [0004](0004-ratv-stays-a-generic-apple-tv-library.md) | ratv stays a generic Apple TV library; driver policy stays in the driver | Accepted |
-| [0005](0005-the-actor-keeps-its-own-connect-loop.md) | The device actor keeps its own connect loop instead of the library Supervisor | Accepted |
+| [0005](0005-the-actor-keeps-its-own-connect-loop.md) | The device actor keeps its own connect loop instead of the library Supervisor | Accepted, longest wait superseded by 0018 |
 | [0006](0006-companion-connects-first-and-mrp-joins-after.md) | Companion connects first; MRP joins in the background | Accepted |
 | [0007](0007-a-device-connects-while-a-remote-uses-it-or-a-command-needs-it.md) | A device connects only while a Remote uses it or a command needs it | Accepted |
 | [0008](0008-a-panic-restarts-only-its-device.md) | A panic restarts only its device; a panic of shared tasks stops the driver | Accepted |
@@ -45,3 +45,4 @@ in force. See [docs/workflow.md](../workflow.md) and
 | [0015](0015-artwork-bytes-go-to-the-library-store-urls-pass-through.md) | Image bytes go to the library artwork store; Apple CDN URLs go to the Remote as they are | Accepted |
 | [0016](0016-the-driver-shows-what-the-apple-tv-reports.md) | The driver shows what the Apple TV reports and does not hide or invent media data | Accepted |
 | [0017](0017-a-skip-while-paused-is-a-seek.md) | A skip while paused is sent as a seek | Accepted |
+| [0018](0018-the-reconnect-wait-is-at-most-5-s.md) | The reconnect wait is at most 5 s | Accepted, supersedes 0005 (longest wait) |

@@ -4,7 +4,7 @@
 //! Connection: connect, loss, reconnect and retries of missing protocols.
 
 use super::playing::POLL_INTERVAL;
-use super::reconnect::{NETWORK_RETRY_INTERVAL, retry_window_open};
+use super::reconnect::{NETWORK_RETRY_INTERVAL, retry_policy, retry_window_open};
 use super::siri::siri_available;
 use super::{
     AppleTvActor, COMMAND_TIMEOUT_WINDOW, CONNECT_WAIT, CompanionEvent, Ctx, IntoSpan,
@@ -27,7 +27,6 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_stream::wrappers::BroadcastStream;
-use ucr_integration::supervisor::RetryPolicy;
 
 /// Time that Companion connects alone. If it takes longer, MRP alone is tried at the same time.
 /// Companion connects in about 30 ms, so a longer time means that a step stalled.
@@ -554,13 +553,13 @@ impl AppleTvActor {
         }
     }
 
-    /// Both protocols closed. A connection that was up for [`RetryPolicy::stable_after`] is made
-    /// again at once, and the entities keep their state through that connect, see
-    /// [`Self::reconnect_now`]. The loss of a connection that was not stable counts as a failed
-    /// attempt: the entities become unavailable, and the next connect waits. Without `want`, it
-    /// is the disconnect.
+    /// Both protocols closed. A connection that was up long enough to count as stable (see
+    /// [`retry_policy`]) is made again at once, and the entities keep their state through that
+    /// connect, see [`Self::reconnect_now`]. The loss of a connection that was not stable counts as
+    /// a failed attempt: the entities become unavailable, and the next connect waits. Without
+    /// `want`, it is the disconnect.
     fn all_protocols_closed(&mut self, ctx: &mut Ctx<Self>) {
-        let policy = RetryPolicy::default();
+        let policy = retry_policy();
         if self
             .connected_at
             .is_some_and(|t| policy.is_stable(t.elapsed()))
@@ -598,9 +597,10 @@ impl AppleTvActor {
         self.connect_now(ctx);
     }
 
-    /// Connect again after the [`RetryPolicy`] delay for the failed attempts in a row, counted
+    /// Connect again after the [`retry_policy`] delay for the failed attempts in a row, counted
     /// with this one. The delay counts from `since`: the start of a connect that failed, or the
-    /// end of a connection that was not stable. The wait is at least [`RetryPolicy::min_gap`].
+    /// end of a connection that was not stable. The wait is at least the
+    /// [`RetryPolicy::min_gap`](ucr_integration::supervisor::RetryPolicy::min_gap) of that policy.
     fn schedule_reconnect(&mut self, since: Instant, ctx: &mut Ctx<Self>) {
         if !self.want {
             return;
@@ -1200,7 +1200,7 @@ pub(super) async fn connect_ended(wait: Option<ConnectWait>, join_wait: JoinWait
     let _ = tokio::time::timeout(CONNECT_WAIT, ended).await;
 }
 
-/// A random number in `0.0..1.0` for [`RetryPolicy::delay`]. The standard library seeds each
+/// A random number in `0.0..1.0` for the delay of [`retry_policy`]. The standard library seeds each
 /// `RandomState` anew.
 fn jitter() -> f64 {
     let random = RandomState::new().build_hasher().finish();
@@ -1714,7 +1714,7 @@ mod tests {
     #[tokio::test]
     async fn reconnect_at_once_keeps_the_entity_state() {
         local(async {
-            let stable = RetryPolicy::default().stable_after();
+            let stable = retry_policy().stable_after();
             assert_eq!(
                 LossState::at_once(),
                 after_loss(
@@ -1800,7 +1800,7 @@ mod tests {
     #[tokio::test]
     async fn network_retry_after_stable_loss_keeps_the_entity_state() {
         local(async {
-            let stable = RetryPolicy::default().stable_after();
+            let stable = retry_policy().stable_after();
             let state = after_loss("stable-loss-network", true, stable, |act, ctx| {
                 act.all_protocols_closed(ctx);
                 end_connect(act, ctx);
@@ -1822,7 +1822,7 @@ mod tests {
     async fn disconnect_and_stable_loss_keep_the_entity_state() {
         local(async {
             use DeviceStatus::{Connecting, Disconnected};
-            let stable = RetryPolicy::default().stable_after();
+            let stable = retry_policy().stable_after();
             let disconnected = LossState {
                 status: Disconnected,
                 shown: Disconnected,
@@ -1883,7 +1883,7 @@ mod tests {
     async fn unstable_loss_waits_and_shows_unavailable() {
         local(async {
             let disconnected = DeviceStatus::Disconnected;
-            let short = RetryPolicy::default()
+            let short = retry_policy()
                 .stable_after()
                 .saturating_sub(Duration::from_secs(1));
             assert_eq!(
@@ -1915,7 +1915,7 @@ mod tests {
     async fn failed_reconnect_after_stable_loss_shows_unavailable() {
         local(async {
             use DeviceStatus::{AuthError, Connecting, Disconnected};
-            let stable = RetryPolicy::default().stable_after();
+            let stable = retry_policy().stable_after();
             let failed = LossState {
                 status: Disconnected,
                 shown: Disconnected,

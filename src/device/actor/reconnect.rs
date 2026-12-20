@@ -16,6 +16,16 @@ use ucr_integration::supervisor::RetryPolicy;
 pub(super) const NETWORK_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 /// Longest time to retry fast while the network is not ready. Then the normal delay is used.
 const NETWORK_RETRY_TIMEOUT: Duration = Duration::from_secs(3);
+/// Longest wait between two connects of a row of failed attempts. Shorter than the library's
+/// default, so that an Apple TV that is back is found again within a few seconds.
+const RECONNECT_MAX_DELAY: Duration = Duration::from_secs(5);
+
+/// The retry policy of the device: the library's default with [`RECONNECT_MAX_DELAY`] as the
+/// longest delay.
+pub(super) fn retry_policy() -> RetryPolicy {
+    let policy = RetryPolicy::default();
+    policy.with_backoff(policy.initial(), RECONNECT_MAX_DELAY)
+}
 
 /// What the actor does for the connection, as far as the reconnect policy needs it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -27,7 +37,7 @@ enum Phase {
     /// it woke. If this connect fails, the next one starts at once with a reset count.
     Connecting { at_once: bool },
     /// The reconnect timer runs. `network`: it is the fast retry while the network is not ready,
-    /// else the [`RetryPolicy`] delay after a failed attempt.
+    /// else the [`retry_policy`] delay after a failed attempt.
     Waiting { network: bool },
 }
 
@@ -105,7 +115,7 @@ impl Reconnect {
     }
 
     /// A connect failed, or a connection that was not stable was lost (`schedule_reconnect`).
-    /// Counts the attempt and returns the time of the next connect: the [`RetryPolicy`] delay
+    /// Counts the attempt and returns the time of the next connect: the [`retry_policy`] delay
     /// for the count, from `since`, and at least [`RetryPolicy::min_gap`] from `now`. `since` is
     /// the start of the connect that failed, or the end of the connection. `sample` is a random
     /// number in `0.0..1.0` for the jitter, see [`RetryPolicy::delay`].
@@ -174,7 +184,7 @@ impl Reconnect {
 /// since the start of the connect that failed, or since the end of a connection that was not
 /// stable. `sample` is a random number in `0.0..1.0` for the jitter, see [`RetryPolicy::delay`].
 fn reconnect_wait(failed: u32, elapsed: Duration, sample: f64) -> Duration {
-    let policy = RetryPolicy::default();
+    let policy = retry_policy();
     policy
         .delay(failed, sample)
         .saturating_sub(elapsed)
@@ -224,10 +234,10 @@ mod tests {
         };
         let waits: Vec<_> = (1..=8).map(|failed| ms(failed, 0, 0.0)).collect();
         assert_eq!(
-            vec![500, 1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000],
+            vec![500, 1_000, 2_000, 4_000, 5_000, 5_000, 5_000, 5_000],
             waits
         );
-        assert_eq!(30_000, ms(u32::MAX, 0, 0.0), "at most the maximum");
+        assert_eq!(5_000, ms(u32::MAX, 0, 0.0), "at most the maximum");
         assert_eq!(400, ms(1, 0, 1.0), "the jitter shortens by up to a fifth");
         assert_eq!(
             1500,
@@ -235,6 +245,12 @@ mod tests {
             "counts from the start of the attempt"
         );
         assert_eq!(50, ms(1, 10_000, 0.0), "at least the minimum gap");
+        let library = RetryPolicy::default();
+        assert_eq!(
+            library,
+            retry_policy().with_backoff(library.initial(), library.max()),
+            "only the maximum is the driver's"
+        );
     }
 
     // The `#[proptest]` macro writes paths that the lint finds too long.
@@ -242,12 +258,12 @@ mod tests {
     mod props {
         use super::super::{
             NETWORK_RETRY_INTERVAL, NETWORK_RETRY_TIMEOUT, Phase, Reconnect, reconnect_wait,
+            retry_policy,
         };
         use proptest::prelude::*;
         use std::time::Duration;
         use test_strategy::proptest;
         use tokio::time::Instant;
-        use ucr_integration::supervisor::RetryPolicy;
 
         /// One event of the actor. The model allows some orders that the actor does not, for
         /// example a connect at once after a `Disconnect`. Each step that does not fit the
@@ -576,7 +592,7 @@ mod tests {
             #[strategy(0u64..60_000)] elapsed_ms: u64,
             #[strategy(sample())] sample: f64,
         ) {
-            let policy = RetryPolicy::default();
+            let policy = retry_policy();
             // Own limit: a base time given to the code under test; `since` up to 60 s before it
             // is then always a valid `Instant`.
             let now = Instant::now() + Duration::from_secs(120);
@@ -620,7 +636,7 @@ mod tests {
             };
             let at = r.backoff(now, now, sample);
             prop_assert_eq!(u32::MAX, r.attempts);
-            prop_assert!(at - now <= RetryPolicy::default().max());
+            prop_assert!(at - now <= retry_policy().max());
         }
     }
 }
