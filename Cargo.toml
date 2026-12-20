@@ -22,7 +22,7 @@ uc_api = { git = "https://github.com/unfoldedcircle/api-model-rs", tag = "v0.24.
 ratv = { git = "https://github.com/henrikwidlund/ratv", rev = "e3fd73327b6d6ffacaa150e56b5668b898188095", features = ["opus"] }
 # The Integration API server, the log output and the artwork store. A commit of `main`: no
 # release has the crate yet.
-ucr-integration = { git = "https://github.com/unfoldedcircle/integration-rust-sdk", rev = "c2158c2feb392fba31bab51d3c9fc446db17302e", default-features = false, features = ["artwork", "logging"] }
+ucr-integration = { git = "https://github.com/unfoldedcircle/integration-rust-sdk", rev = "a28f03b95d2f8e49144001a9521c5233eb4bdfb8", default-features = false, features = ["artwork", "logging"] }
 
 bytes = "1.12"
 futures = { version = "0.3", default-features = false, features = ["std"] }
@@ -51,9 +51,9 @@ log = "0.4"
 # Pairing errors of ratv in setup tests. Same revision as `ratv`.
 ratv-hap = { git = "https://github.com/henrikwidlund/ratv", rev = "e3fd73327b6d6ffacaa150e56b5668b898188095" }
 # Plays the Remote in tests of the driver on ucr-integration.
-ucr-integration-testing = { git = "https://github.com/unfoldedcircle/integration-rust-sdk", rev = "c2158c2feb392fba31bab51d3c9fc446db17302e" }
+ucr-integration-testing = { git = "https://github.com/unfoldedcircle/integration-rust-sdk", rev = "a28f03b95d2f8e49144001a9521c5233eb4bdfb8" }
 # `SetupScript` gives a test a handle without a running driver, for its artwork store.
-ucr-integration = { git = "https://github.com/unfoldedcircle/integration-rust-sdk", rev = "c2158c2feb392fba31bab51d3c9fc446db17302e", default-features = false, features = ["testing"] }
+ucr-integration = { git = "https://github.com/unfoldedcircle/integration-rust-sdk", rev = "a28f03b95d2f8e49144001a9521c5233eb4bdfb8", default-features = false, features = ["testing"] }
 # Paused time in tests.
 tokio = { version = "1.54", features = ["rt", "test-util"] }
 # Counts the allocations of the calling thread in the `alloc_` tests. It sets the global allocator

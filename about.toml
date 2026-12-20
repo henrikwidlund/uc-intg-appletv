@@ -40,7 +40,7 @@ license = "MIT OR Apache-2.0"
 [[ucr-integration.clarify.git]]
 path = "LICENSE-MIT"
 license = "MIT"
-checksum = "8d26de9b5c448df80c148fdc7d40e61d736aa646d50b99b0d6c9080d938a8598"
+checksum = "29cb5ecc18f5cbb074505bf9ca20b3011b9b5d7832f9d4afd0079515c13304f7"
 
 [[ucr-integration.clarify.git]]
 path = "LICENSE-APACHE"
