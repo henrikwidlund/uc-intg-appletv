@@ -100,6 +100,10 @@ their notes only on GitHub.
 
 ### Fixed
 
+- Skip forward and skip back work while a video is paused. Some apps, such as the Apple TV app,
+  ignored them after a pause.
+- The Screensaver command answered with an error after a wait, and could drop the connection to
+  the Apple TV.
 - A Siri press while the connection to the Apple TV closes as Siri starts shows the same error as
   a close before Siri starts.
 - A second Siri press right after the first one could fail with "no audio".

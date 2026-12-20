@@ -5,7 +5,8 @@
 //! and runs the checks over the WebSocket. Some checks ask the owner on the terminal, for example
 //! to start the right video. Without a terminal they skip the question. `third_party`,
 //! `atv_restart`, `conn_lost`, `wrong_creds`, `hold`, `hold_lost`, `unreachable`,
-//! `key_up_standby`, `key_up_awake` and `hold_pace` run only when `--only` names them.
+//! `key_up_standby`, `key_up_awake`, `hold_pace` and `skip_ways` run only when `--only` names
+//! them.
 //!
 //! The driver pairing comes from a `config.json` of the driver: the setup restores it as a
 //! backup. Values are compared with a second connection that has its own pairing, see
@@ -45,7 +46,7 @@ use std::time::{Duration, Instant};
 use ws::Client;
 
 /// All steps in the order of [`run`].
-const STEPS: [&str; 54] = [
+const STEPS: [&str; 55] = [
     "metadata",
     "setup_input",
     "setup",
@@ -98,6 +99,7 @@ const STEPS: [&str; 54] = [
     "key_up_standby",
     "key_up_awake",
     "hold_pace",
+    "skip_ways",
     "restore_power",
     "log",
 ];
@@ -108,7 +110,7 @@ const BASE_STEPS: [&str; 3] = ["setup", "entities", "states"];
 const END_STEPS: [&str; 2] = ["restore_power", "log"];
 
 /// Steps that run only when `--only` names them.
-const OPT_IN_STEPS: [&str; 10] = [
+const OPT_IN_STEPS: [&str; 11] = [
     "third_party",
     "atv_restart",
     "conn_lost",
@@ -119,6 +121,7 @@ const OPT_IN_STEPS: [&str; 10] = [
     "key_up_standby",
     "key_up_awake",
     "hold_pace",
+    "skip_ways",
 ];
 
 /// A step runs if `--only` is empty or names it, or if it is in [`BASE_STEPS`] or
@@ -1437,6 +1440,8 @@ async fn middle_steps(ctx: &mut Ctx) {
     ctx.step("key_up_awake", checks::key_up_awake).await;
     // Seeks in the video and takes about a minute, so only with `--only hold_pace`.
     ctx.step("hold_pace", checks::hold_pace).await;
+    // Pauses and seeks in the video, so only with `--only skip_ways`.
+    ctx.step("skip_ways", checks::skip_ways).await;
 }
 
 #[cfg(test)]

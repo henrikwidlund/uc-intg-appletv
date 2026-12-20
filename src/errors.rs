@@ -147,6 +147,10 @@ impl From<ratv::Error> for ServiceError {
                 "The app does not support {}",
                 command_name(command)
             )),
+            // From a call: nothing was sent, the input is too large for one message.
+            e if e.is_too_large() => {
+                Self::BadRequest("The input is too large to send to the Apple TV".into())
+            }
             ratv::Error::InvalidArgument(_) | ratv::Error::NoTextField | ratv::Error::NoChapter => {
                 Self::BadRequest(e.to_string())
             }
@@ -160,10 +164,6 @@ impl From<ratv::Error> for ServiceError {
             }
             e if e.is_rejected() => {
                 Self::NotSupported(format!("The Apple TV refused the command: {e}"))
-            }
-            // From a call: nothing was sent, the input is too large for one message.
-            e if e.is_too_large() => {
-                Self::BadRequest("The input is too large to send to the Apple TV".into())
             }
             // Only connect and pair return `Io`. Never a bad request.
             ratv::Error::Io(io) => Self::ServiceUnavailable(io.to_string()),
@@ -378,6 +378,14 @@ mod tests {
         assert_eq!(
             ServiceError::BadRequest("invalid rate".into()),
             ratv::Error::InvalidArgument(ratv::Argument::Rate).into()
+        );
+    }
+
+    #[test]
+    fn too_large_text() {
+        assert_eq!(
+            ServiceError::BadRequest("The input is too large to send to the Apple TV".into()),
+            ratv::Error::InvalidArgument(ratv::Argument::MessageSize).into()
         );
     }
 

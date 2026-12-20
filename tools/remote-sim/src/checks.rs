@@ -2247,6 +2247,209 @@ async fn pace_run(ctx: &mut Ctx, interval: f64, pause: Duration) -> Result<Strin
     ))
 }
 
+/// Probe skips as the first command after a pause from playing. The first MRP skip after such
+/// a pause does nothing, and repeated MRP skips move the video without a new position report.
+/// For each round: play, pause, the way, then one MRP skip. The rounds: an MRP skip as control,
+/// `SKIP_FORWARD` of the driver's media player (it seeks while paused), 3 of them 200 ms apart
+/// like a held button, 10 MRP skips 2 s apart followed by one 4 s later, and the driver skip
+/// again right after that round. The match also has rounds for a seek, a Companion skip and the
+/// Right key, for runs that list them. Each play logs the jump from
+/// the last paused position after about 4 s of playback, which shows moves that the report did
+/// not show. Each action is logged with its time since the step start, its result and the
+/// position, rate and state after 0.5, 1, 2 and 4 s. There is no pass rule: the note gives the
+/// numbers. Only with `--only skip_ways`: it pauses and seeks in the video that plays.
+pub async fn skip_ways(ctx: &mut Ctx) -> Check {
+    need_content(ctx, Content::Video, PlaybackSeen::DriverOrOracle).await?;
+    let mrp = oracle_mrp(ctx)?;
+    let np = mrp.now_playing();
+    let interval = np.skip_interval(true);
+    // Starts where the video is: early seeks can land in the promo before the show.
+    // Each round plays about 8 s and moves at most about 4 skips; the repeated MRP skips can
+    // move 12 skips unseen.
+    let need = 5.0 * (10.0 + 4.0 * interval) + 12.0 * interval + 30.0;
+    let at = oracle_position(ctx)?.0;
+    if np.known_duration().is_some_and(|d| d - at < need) {
+        return Err(Fail::skip(format!(
+            "less than {need:.0} s left in the video: go back to an earlier point"
+        )));
+    }
+    let way = match mrp.listed(Command::SkipForward) {
+        Some(false) => "seek or Companion",
+        _ => "skip",
+    };
+    let mut p = Probe {
+        start: Instant::now(),
+        lines: vec![format!("{way} of {interval:.0} s")],
+    };
+    // The first two driver rounds run in a clean state, the last one right after the repeated
+    // MRP skips.
+    for way in [
+        "MRP skip",
+        "driver skip",
+        "3 driver skips 200 ms apart",
+        "MRP skips every 2 s",
+        "driver skip",
+    ] {
+        p.note(format!("round: {way}"));
+        p.play(ctx).await?;
+        p.act(ctx, "pause", ProbeAct::Pause).await?;
+        let pos = p.pos(ctx)?.0;
+        match way {
+            "MRP skip" => p.skip(ctx, way, ProbeAct::Skip(interval)).await?,
+            "seek" => p.skip(ctx, way, ProbeAct::Seek(pos + interval)).await?,
+            "Companion skip" => {
+                p.skip(ctx, way, ProbeAct::CompanionSkip(interval)).await?;
+            }
+            "Right key" => p.skip(ctx, way, ProbeAct::Right).await?,
+            "driver skip" => p.skip(ctx, way, ProbeAct::DriverSkip).await?,
+            "3 driver skips 200 ms apart" => {
+                let start = Instant::now();
+                for i in 0..3 {
+                    if i > 0 {
+                        sleep(Duration::from_millis(200)).await;
+                    }
+                    mp_command(ctx, "SKIP_FORWARD", json!({})).await?;
+                }
+                p.note(format!("{way}: sent in {} ms", start.elapsed().as_millis()));
+                sleep(Duration::from_secs(4)).await;
+                let (end, rate, state) = p.pos(ctx)?;
+                p.note(format!(
+                    "  {way}: {pos:.1} s to {end:.1} s rate {rate:.2} {state:?}"
+                ));
+            }
+            _ => {
+                for _ in 0..10 {
+                    let tick = Instant::now();
+                    let before = p.pos(ctx)?.0;
+                    let result = oracle_mrp(ctx)?.skip(interval).await;
+                    let took = tick.elapsed().as_millis();
+                    sleep(Duration::from_millis(1500).saturating_sub(tick.elapsed())).await;
+                    let moved = p.pos(ctx)?.0 - before;
+                    let result = result.map_or_else(|e| format!(" error {e}"), |()| String::new());
+                    p.note(format!("  2 s skip: {took} ms{result}, moved {moved:.1} s"));
+                    sleep(Duration::from_secs(2).saturating_sub(tick.elapsed())).await;
+                }
+                sleep(Duration::from_secs(2)).await;
+                p.skip(ctx, "MRP skip 4 s later", ProbeAct::Skip(interval))
+                    .await?;
+            }
+        }
+        // A second MRP skip shows whether the first action ended the lock.
+        p.skip(ctx, "MRP skip after it", ProbeAct::Skip(interval))
+            .await?;
+    }
+    p.play(ctx).await?;
+    Ok(p.lines.join("; "))
+}
+
+/// An action of [`skip_ways`] on the second connection.
+#[derive(Clone, Copy)]
+enum ProbeAct {
+    Play,
+    Pause,
+    Skip(f64),
+    Seek(f64),
+    CompanionSkip(f64),
+    Right,
+    /// `SKIP_FORWARD` of the media player of the driver.
+    DriverSkip,
+}
+
+/// Log of [`skip_ways`].
+struct Probe {
+    start: Instant,
+    lines: Vec<String>,
+}
+
+impl Probe {
+    /// Print `text` with the time since the start and keep it for the note.
+    fn note(&mut self, text: String) {
+        let line = format!("{} ms {text}", self.start.elapsed().as_millis());
+        crate::say(format_args!("  skip_ways {line}"));
+        self.lines.push(line);
+    }
+
+    /// Position, rate and playback state on the second connection. The position is NaN and
+    /// the rate 1 when the Apple TV reports no position.
+    fn pos(&self, ctx: &Ctx) -> Result<(f64, f64, Option<PlaybackState>), Fail> {
+        let state = oracle_mrp(ctx)?.playback_state();
+        let (pos, rate) = oracle_position(ctx).unwrap_or((f64::NAN, 1.0));
+        Ok((pos, rate, state))
+    }
+
+    /// Run `action`, log it, then log the position after 0.5, 1, 2 and 4 s. Returns the
+    /// positions after 0.5 s and after 4 s.
+    async fn act(
+        &mut self,
+        ctx: &mut Ctx,
+        name: &str,
+        action: ProbeAct,
+    ) -> Result<(f64, f64), Fail> {
+        let (pos, rate, state) = self.pos(ctx)?;
+        let call = Instant::now();
+        let result = if let ProbeAct::DriverSkip = action {
+            mp_command(ctx, "SKIP_FORWARD", json!({}))
+                .await
+                .map_err(|e| e.msg)
+        } else {
+            let m = oracle_mrp(ctx)?;
+            match action {
+                ProbeAct::Play => m.play().await,
+                ProbeAct::Pause => m.pause().await,
+                ProbeAct::Skip(s) => m.skip(s).await,
+                ProbeAct::Seek(to) => m.seek(to).await,
+                ProbeAct::CompanionSkip(s) => m.companion_skip(s).await,
+                ProbeAct::Right => m.press(ratv::Key::Right).await,
+                ProbeAct::DriverSkip => unreachable!("sent through the driver above"),
+            }
+            .map_err(|e| e.to_string())
+        };
+        let took = call.elapsed().as_millis();
+        let result = result.map_or_else(|e| format!("error {e}"), |()| "ok".to_owned());
+        self.note(format!(
+            "{name}: {result} in {took} ms, before {pos:.1} s rate {rate:.2} {state:?}"
+        ));
+        let (mut first, mut last) = (pos, pos);
+        let mut read = Vec::with_capacity(4);
+        for ms in [500, 1000, 2000, 4000] {
+            let wait = Duration::from_millis(ms).saturating_sub(call.elapsed());
+            sleep(wait).await;
+            let (pos, rate, state) = self.pos(ctx)?;
+            read.push(format!("{ms} ms {pos:.1} s rate {rate:.2} {state:?}"));
+            if ms == 500 {
+                first = pos;
+            }
+            last = pos;
+        }
+        self.note(format!("  after {name}: {}", read.join(", ")));
+        Ok((first, last))
+    }
+
+    /// Run the skip `action` and log how far the position moved beyond normal playback in 4 s.
+    async fn skip(&mut self, ctx: &mut Ctx, name: &str, action: ProbeAct) -> Result<(), Fail> {
+        let (pos, rate, _) = self.pos(ctx)?;
+        let start = Instant::now();
+        let (_, end) = self.act(ctx, name, action).await?;
+        let moved = end - pos - start.elapsed().as_secs_f64() * rate;
+        self.note(format!("  {name}: moved {moved:.1} s"));
+        Ok(())
+    }
+
+    /// Play and log the jump between the last paused position and the position 4 s after the
+    /// play, less the 4 s of playback. A jump shows that the video moved while the
+    /// position report stayed old.
+    async fn play(&mut self, ctx: &mut Ctx) -> Result<(), Fail> {
+        let (before, _, state) = self.pos(ctx)?;
+        let paused = !matches!(state, Some(PlaybackState::Playing));
+        let (_, end) = self.act(ctx, "play", ProbeAct::Play).await?;
+        if paused {
+            // About 4 s of playback until the last read.
+            self.note(format!("  play: jump {:.1} s", end - before - 4.0));
+        }
+        Ok(())
+    }
+}
+
 /// Position and rate of the item on the second connection. The rate is 1 when unknown.
 fn oracle_position(ctx: &Ctx) -> Result<(f64, f64), Fail> {
     let mrp = oracle_mrp(ctx)?;

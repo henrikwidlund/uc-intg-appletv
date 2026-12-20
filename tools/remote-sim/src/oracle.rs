@@ -76,10 +76,12 @@ pub struct Oracle {
     credentials: Credentials,
 }
 
-/// Options of the second connection.
+/// Options of the second connection. Its skips stay skips while paused, so probes see what the
+/// Apple TV does with them.
 fn client_options() -> ClientOptions {
     let mut options = ClientOptions::default();
     options.name = NAME.into();
+    options.seek_skips_while_paused = false;
     options
 }
 
@@ -438,6 +440,30 @@ impl<'a> MrpView<'a> {
     /// Skip `seconds` forward, or back if negative, as the driver does for a skip command.
     pub async fn skip(self, seconds: f64) -> Result<(), ratv::Error> {
         self.0.tv.skip(seconds).await
+    }
+
+    /// Start playback.
+    pub async fn play(self) -> Result<(), ratv::Error> {
+        self.0.tv.play().await
+    }
+
+    /// Pause playback.
+    pub async fn pause(self) -> Result<(), ratv::Error> {
+        self.0.tv.pause().await
+    }
+
+    /// Skip `seconds` over Companion, not MRP. Fails without Companion.
+    pub async fn companion_skip(self, seconds: f64) -> Result<(), ratv::Error> {
+        let Some(c) = self.0.tv.companion() else {
+            return Err(ratv::Error::Closed);
+        };
+        c.media(ratv::companion::MediaControl::SkipBy(seconds))
+            .await
+    }
+
+    /// Press and release `key` over the protocol that ratv chooses.
+    pub async fn press(self, key: ratv::Key) -> Result<(), ratv::Error> {
+        self.0.tv.press(key).await
     }
 
     /// Seek to `position` in seconds.

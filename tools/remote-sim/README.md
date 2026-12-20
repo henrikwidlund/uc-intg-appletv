@@ -322,6 +322,16 @@ skips the position shows, the time of the calls and the time of the last positio
 last call. It needs a video of at least about 2 minutes and has no pass rule. It runs only with
 `--only hold_pace`.
 
+`skip_ways` probes skips as the first command after a pause from playing. For each round it
+plays, pauses, tries the way, then sends one MRP skip. The rounds: an MRP skip, `SKIP_FORWARD`
+of the driver (it seeks while paused), 3 of them 200 ms apart like a held button, 10 MRP skips
+2 s apart and one 4 s later, and the driver skip again right after that. Each play logs the jump
+from the last paused position, which shows moves that the position report did not show. It starts
+where the video is, so it does not land in a promo before the show. It needs about 7 minutes of
+video left with a 10 s skip, more with a longer skip. The second connection sends plain skips,
+also while paused; only the driver rounds seek. It has no pass rule and runs only with `--only
+skip_ways`.
+
 The driver log is in the folder that the run prints. Checks read only the log lines after the last
 driver start or after a point in their step. They look for texts only in lines of the driver itself,
 not in lines of ratv. `debug_log` also counts the debug lines of ratv. The `log` step reads the

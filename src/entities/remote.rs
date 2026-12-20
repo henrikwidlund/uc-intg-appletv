@@ -26,9 +26,9 @@ const MAX_PRESSES: u64 = 200;
 const MAX_DELAY: Duration = Duration::from_secs(5);
 /// Pause after each volume step while a volume button is held.
 const HOLD_VOLUME_PAUSE: Duration = Duration::from_millis(300);
-/// Pause after each skip while a skip button is held. The Apple TV takes skips at any pace, but
-/// the position moves about 0.8 s after a skip, so a shorter pause skips further past the point
-/// where the user lets go. Measured with the `hold_pace` step of remote-sim.
+/// Pause after each skip while a skip button is held. While playing, the Apple TV takes skips at
+/// any pace, but the position moves about 0.8 s after a skip, so a shorter pause skips further past
+/// the point where the user lets go. Measured with the `hold_pace` step of remote-sim.
 const HOLD_SKIP_PAUSE: Duration = Duration::from_millis(200);
 
 /// Media player commands offered as simple commands of the remote.

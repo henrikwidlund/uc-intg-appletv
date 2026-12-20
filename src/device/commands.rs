@@ -128,7 +128,7 @@ impl Planner<'_> {
             Action::RewindEnd => Call::EndRewind,
             Action::Seek(p) => Call::Seek(*p),
             Action::Skip(forward) => {
-                // ratv seeks instead if the app has no skip command.
+                // ratv seeks instead if the app has no skip command, and while paused.
                 if *forward {
                     Call::Skip(skip_interval(s.skip_forward_interval))
                 } else {
