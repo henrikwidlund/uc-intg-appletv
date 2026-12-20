@@ -72,9 +72,9 @@ jobs:
             exit 1
           fi
 
+      # Without an archive, the artifact is named after its file.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-notes
           path: release-notes.md
           if-no-files-found: error
           retention-days: 3
@@ -178,9 +178,9 @@ jobs:
             exit 1
           fi
 
+      # Without an archive, the artifact is named after its file.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ env.ARTIFACT_NAME }}
           path: ${{ env.ARTIFACT_NAME }}.tar.gz
           if-no-files-found: error
           retention-days: 3
@@ -292,9 +292,9 @@ jobs:
           bash tools/archive-check.sh "$archive" \
             "${{ env.APP_NAME }}${BIN_EXT}" LICENSE THIRD-PARTY-LICENSES.md
 
+      # Without an archive, the artifact is named after its file.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: uc-intg-appletv-${{ matrix.os }}-${{ matrix.arch }}
           path: |
             uc-intg-appletv-${{ matrix.os }}-${{ matrix.arch }}.tar.gz
             uc-intg-appletv-${{ matrix.os }}-${{ matrix.arch }}.zip
@@ -316,12 +316,14 @@ jobs:
       attestations: write
     steps:
       # The same artifacts that the release job publishes, without the release notes.
+      # skip-decompress keeps the .zip files whole.
       - name: Download build artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           pattern: ${{ env.APP_NAME }}-*
           merge-multiple: true
+          skip-decompress: true
 
       - name: Attest build provenance
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
@@ -341,14 +343,18 @@ jobs:
     permissions:
       contents: write
     steps:
+      # Each artifact is one file. With merge-multiple, all files land in dist, not in one folder
+      # per artifact.
+      # skip-decompress keeps the .zip files whole.
       - name: Download build artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+          skip-decompress: true
 
-      - name: Collect artifacts
-        run: |
-          # Artifacts are extracted into one directory each.
-          for D in *; do if [ -d "$D" ]; then mv "$D"/* ./; fi; done
-          ls -lah
+      - name: List artifacts
+        run: ls -lah dist
 
       # The release is a draft until all files are uploaded: an immutable release takes no new
       # files after it is published.
@@ -359,10 +365,11 @@ jobs:
           # Tags with a suffix, for example v0.1.0-beta.1, are pre-releases.
           prerelease: ${{ contains(github.ref_name, '-') }}
           # From the changelog job.
-          body_path: release-notes.md
+          body_path: dist/release-notes.md
+          fail_on_unmatched_files: true
           files: |
-            *.tar.gz
-            *.zip
+            dist/*.tar.gz
+            dist/*.zip
 
       - name: Publish release
         env:
