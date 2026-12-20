@@ -12,6 +12,8 @@ their notes only on GitHub.
 
 ## [Unreleased]
 
+## [0.0.4-pre05] - 2026-12-20
+
 ### Added
 
 - The release archives and the Docker image contain the licenses of the third-party software in
@@ -234,7 +236,8 @@ The notes of the pre-releases `0.0.3-pre01` to `0.0.3-pre02` are in the [GitHub 
 - Dependency updates that fix known vulnerabilities.
 - The Docker build leaves out local configuration and pairing credentials.
 
-[Unreleased]: https://github.com/henrikwidlund/uc-intg-appletv/compare/v0.0.4-pre04...HEAD
+[Unreleased]: https://github.com/henrikwidlund/uc-intg-appletv/compare/v0.0.4-pre05...HEAD
+[0.0.4-pre05]: https://github.com/henrikwidlund/uc-intg-appletv/releases/tag/v0.0.4-pre05
 [0.0.4-pre04]: https://github.com/henrikwidlund/uc-intg-appletv/releases/tag/v0.0.4-pre04
 [0.0.4-pre03]: https://github.com/henrikwidlund/uc-intg-appletv/releases/tag/v0.0.4-pre03
 [0.0.4-pre02]: https://github.com/henrikwidlund/uc-intg-appletv/releases/tag/v0.0.4-pre02
