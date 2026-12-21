@@ -11,9 +11,10 @@ in the limits below.
 ### Requirement: Press-and-hold is a switch that is off by default
 Press-and-hold SHALL be on only when the environment variable `UC_PRESS_AND_HOLD` is exactly `1`
 or `true` at the start of the driver, else off. With it on, a held button SHALL come as one hold and
-one release, and the remote entity has `stop_send` (see `remote-entity`); with it off, `stop_send`
-SHALL get code 501. The Remote firmware still sends a tap first when a physical button is pressed
-(unfoldedcircle/remote-ui#127), so with the switch on a held key acts once before the hold.
+one release, and the remote entity has the feature `press_and_hold` (see `remote-entity`); with
+it off, `stop_send` SHALL get code 501. The Remote firmware still sends a tap first when a
+physical button is pressed (unfoldedcircle/remote-ui#127), so with the switch on a held key acts
+once before the hold.
 
 #### Scenario: The switch is off
 - **WHEN** the driver starts without `UC_PRESS_AND_HOLD` and a Remote sends `stop_send` to the
@@ -22,7 +23,7 @@ SHALL get code 501. The Remote firmware still sends a tap first when a physical 
 
 #### Scenario: A value that is not on
 - **WHEN** the driver starts with `UC_PRESS_AND_HOLD` set to `TRUE`, `yes`, `0` or an empty value
-- **THEN** the remote entity has no `stop_send` feature
+- **THEN** the remote entity has no `press_and_hold` feature
 
 ### Requirement: A held key is a long press
 With press-and-hold on, a held `CURSOR_UP`, `CURSOR_DOWN`, `CURSOR_LEFT`, `CURSOR_RIGHT`,

@@ -432,7 +432,7 @@ Used by:
 ## Apache License 2.0
 
 Used by:
-- [uc_api 0.24.0](https://github.com/unfoldedcircle/api-model-rs)
+- [uc_api 0.27.0](https://github.com/unfoldedcircle/api-model-rs)
 
 ```
                               Apache License

@@ -225,7 +225,8 @@ one hold. The cursor keys, Select, Back, Home and the key of `PLAY_PAUSE_KEY` st
 button is released, as a long press on the Apple TV remote. Fast forward and rewind run until
 then. Volume up, volume down, skip forward and skip backward repeat until then. Each other command
 runs once. It is off by default: the Remote sends a tap at the press of a physical button, before
-the hold.
+the hold. It needs a Remote firmware newer than 2.15.0: firmware 2.15.0 and older does not know the
+feature `press_and_hold` and sends a held button as repeated commands.
 
 `config.json` contains the pairing keys. On Linux and macOS, only the owner can read it.
 The folder also holds `log_level.json` (a log level that was chosen in the setup). The cache files

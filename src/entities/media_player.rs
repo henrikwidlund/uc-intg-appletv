@@ -542,8 +542,11 @@ pub fn named(name: &str) -> Result<Action, ServiceError> {
             Ok((_, action)) => Ok(action),
             Err((_, e)) => Err(e),
         },
-        // A command without its parameter. The library gives no other error here.
+        // A command without its parameter.
         Err(lib::CommandError::BadRequest(text)) => Err(ServiceError::BadRequest(text)),
+        // `stop_send`: the library refuses it here. Its engine answers it, only for a player
+        // with press-and-hold.
+        Err(lib::CommandError::NotImplemented(text)) => Err(ServiceError::NotSupported(text)),
         Err(e) => Err(ServiceError::BadRequest(e.to_string())),
     }
 }
@@ -567,7 +570,7 @@ pub(super) fn parse(cmd: lib::MediaPlayerCommand) -> Parsed<Action> {
     };
     let name = match cmd.name() {
         Cow::Borrowed(id) => id,
-        // Only a simple command has a name that is not a command id.
+        // Only a simple command, also a held one, has a name that is not a command id.
         Cow::Owned(name) => return Err(unknown(name)),
     };
     let action = match cmd {
@@ -623,7 +626,8 @@ pub(super) fn parse(cmd: lib::MediaPlayerCommand) -> Parsed<Action> {
         C::Subtitle => Some(Action::CycleSubtitle),
         C::PlayMedia { media_id, .. } => Some(Action::PlayMedia(media_id)),
         // The digits, the color keys, `info`, `record`, `my_recordings`, `live`, `eject`,
-        // `open_close`, `settings`, `clear_playlist`, and a command that this driver does not
+        // `open_close`, `settings`, `clear_playlist`, a hold and its release, which the library
+        // sends only to a player with press-and-hold, and a command that this driver does not
         // know.
         _ => None,
     };
@@ -1004,6 +1008,15 @@ mod tests {
     fn command_names_are_the_command_ids() {
         use strum::{VariantArray, VariantNames};
         for name in Cmd::VARIANTS {
+            // The library refuses `stop_send` here. Its engine answers it, only for a player
+            // with press-and-hold.
+            if *name == Cmd::StopSend.as_ref() {
+                assert!(matches!(
+                    library(name, all_params()),
+                    Err(lib::CommandError::NotImplemented(_))
+                ));
+                continue;
+            }
             let cmd = library(name, all_params()).expect("the library takes the command");
             match parse(cmd) {
                 Ok((cmd_name, _)) => assert_eq!(*name, cmd_name),
@@ -1028,6 +1041,26 @@ mod tests {
         assert_eq!(
             ServiceError::NotSupported(r#"Unknown command: "NOT_OURS""#.into()),
             error
+        );
+    }
+
+    /// A held command and its release are not supported: the media player has no
+    /// press-and-hold.
+    #[test]
+    fn held_commands_are_not_supported() {
+        let held = |name: &str, release| {
+            parse(lib::MediaPlayer::held(name.into(), release).expect("a held command"))
+        };
+        assert_eq!(Err(not_supported("cursor_up")), held("cursor_up", None));
+        assert_eq!(
+            Err(not_supported("stop_send")),
+            held("cursor_up", Some(lib::ReleaseReason::Released))
+        );
+        assert_eq!(
+            Err(ServiceError::NotSupported(
+                r#"Unknown command: "NOT_OURS""#.into()
+            )),
+            held("NOT_OURS", None).map_err(|(_, error)| error)
         );
     }
 
@@ -1076,6 +1109,12 @@ mod tests {
         assert_eq!(
             Err(ServiceError::NotSupported("eject".into())),
             named("eject")
+        );
+        assert_eq!(
+            Err(ServiceError::NotSupported(
+                "unknown command: stop_send".into()
+            )),
+            named("STOP_SEND")
         );
         // Each command without parameters gives the action of the library command.
         let names = Cmd::VARIANTS

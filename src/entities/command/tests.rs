@@ -79,7 +79,10 @@ mod props {
     fn media_player() -> impl Strategy<Value = EntityCommand> {
         use lib::MediaPlayerCommand as C;
         let api = (
-            prop::sample::select(uc_api::MediaPlayerCommand::VARIANTS),
+            // Not `stop_send`: the library refuses it, and `EntityCommand::of` panics on a
+            // refused command.
+            prop::sample::select(uc_api::MediaPlayerCommand::VARIANTS)
+                .prop_filter("stop_send", |id| *id != "stop_send"),
             any::<u32>(),
             0u8..=100,
             prop::sample::select(["OFF", "ALL", "ONE"].as_slice()),

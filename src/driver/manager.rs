@@ -1309,7 +1309,7 @@ pub(crate) mod tests {
     async fn a_new_name_keeps_the_press_and_hold_feature() {
         local(async {
             let tap = json!(["send_cmd", "on_off", "toggle"]);
-            let held = json!(["send_cmd", "on_off", "toggle", "stop_send"]);
+            let held = json!(["send_cmd", "on_off", "toggle", "press_and_hold"]);
             for (name, press_and_hold, features) in
                 [("hold-on", true, held), ("hold-off", false, tap)]
             {

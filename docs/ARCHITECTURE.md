@@ -463,7 +463,9 @@ sequenceDiagram
   is needed, a value out of its range, an empty `sequence` and a `cycle` that is not a bool give
   `BAD_REQUEST`. A whole number such as `3.0` is accepted. An unknown entity gives `NOT_FOUND`.
   For the remote and the selects, an unknown command id gives `NOT_IMPLEMENTED` before the
-  handler. The media player gets an unknown command id as a simple command.
+  handler. The media player gets an unknown command id as a simple command. The library answers
+  `stop_send` for the media player with `NOT_IMPLEMENTED`: the entity has no press-and-hold
+  feature.
 - The handler of the remote gets `stop_send` from the library. Without `UC_PRESS_AND_HOLD` it
   answers `NOT_IMPLEMENTED`. With it, see the press-and-hold points below.
 - The handler answers `NOT_IMPLEMENTED` for a command that the driver does not have: a media
@@ -498,7 +500,7 @@ sequenceDiagram
   and when ratv cannot seek (no position, no seek command or no MRP), the skip is sent as a skip.
   A fast forward or rewind that ratv sends as a skip follows the same rule.
 - Press-and-hold is off by default. `UC_PRESS_AND_HOLD` (`1` or `true`), read once at the start,
-  turns it on: the remote entity then has the feature `stop_send`, and the library sends a held
+  turns it on: the remote entity then has the feature `press_and_hold`, and the library sends a held
   button as one hold and, when the hold ends for any reason, one release. A `stop_send` while
   nothing is held is a stop. The handler sends the three to the device actor.
 - The hold kind comes from the action of the command. Fast forward and rewind begin at the hold,

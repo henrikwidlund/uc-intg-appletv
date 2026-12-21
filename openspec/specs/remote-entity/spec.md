@@ -11,11 +11,11 @@ names it takes in `send_cmd` and `send_cmd_sequence`, and the limits of a button
 The remote entity SHALL have the features `send_cmd`, `on_off` and `toggle`. Its simple commands
 SHALL be 21 media player command names in upper case, followed by the 21 simple commands of the
 media player (see `media-player`). With press-and-hold on, the entity SHALL also have the feature
-`stop_send`.
+`press_and_hold`.
 
 #### Scenario: Press-and-hold on
 - **WHEN** the driver starts with press-and-hold on
-- **THEN** the remote entity has the features `send_cmd`, `on_off`, `toggle` and `stop_send`
+- **THEN** the remote entity has the features `send_cmd`, `on_off`, `toggle` and `press_and_hold`
 
 ### Requirement: The media player command names of the remote entity
 The 21 media player command names of the remote entity SHALL be, in this order, `BACK`, `HOME`,

@@ -1711,7 +1711,7 @@ pub async fn remote_commands(ctx: &mut Ctx) -> Check {
 }
 
 /// The driver has press-and-hold on (`UC_PRESS_AND_HOLD`): the remote entity has the feature
-/// `stop_send`.
+/// `press_and_hold`.
 async fn press_and_hold(ctx: &mut Ctx) -> Result<bool, Fail> {
     let remote = ctx.remote();
     let list = entity_list(ctx).await?;
@@ -1719,7 +1719,7 @@ async fn press_and_hold(ctx: &mut Ctx) -> Result<bool, Fail> {
     let entity = entity.ok_or_else(|| Fail::new("no remote entity"))?;
     Ok(strings(&entity["features"])
         .iter()
-        .any(|f| f == "stop_send"))
+        .any(|f| f == "press_and_hold"))
 }
 
 /// With press-and-hold: a held key is planned as one key down, and the next command is planned

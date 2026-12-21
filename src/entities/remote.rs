@@ -523,7 +523,7 @@ mod tests {
         let mut on = entity(&cfg, true).definition();
         assert_eq!(json!(["send_cmd", "on_off", "toggle"]), off["features"]);
         assert_eq!(
-            json!(["send_cmd", "on_off", "toggle", "stop_send"]),
+            json!(["send_cmd", "on_off", "toggle", "press_and_hold"]),
             on["features"]
         );
         off["features"].take();
