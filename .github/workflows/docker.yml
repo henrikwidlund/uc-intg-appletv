@@ -182,6 +182,11 @@ jobs:
             $(printf "${IMAGE}@sha256:%s " *)
           digest=$(docker buildx imagetools inspect "${IMAGE}:${VERSION}" \
             --format '{{json .Manifest.Digest}}' | tr -d '"')
+          # The step has no pipefail: a failed inspect gives an empty digest, not an error.
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::No manifest digest for ${IMAGE}:${VERSION}: '${digest}'"
+            exit 1
+          fi
           echo "digest=${digest}" >> "$GITHUB_OUTPUT"
         env:
           IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
