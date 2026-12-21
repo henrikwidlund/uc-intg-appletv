@@ -7,6 +7,8 @@ You can contribute with issues and PRs. File an issue for a problem you find. Co
 
 Please follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 
+Rules for changes and tests, for people and AI agents, are in [AGENTS.md](AGENTS.md).
+
 ## What is merged
 
 Maintainers merge changes that improve the project.

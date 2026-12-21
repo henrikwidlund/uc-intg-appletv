@@ -49,3 +49,8 @@ in force. See [docs/workflow.md](../workflow.md) and
 | [0016](0016-the-driver-shows-what-the-apple-tv-reports.md) | The driver shows what the Apple TV reports and does not hide or invent media data | Accepted |
 | [0017](0017-a-skip-while-paused-is-a-seek.md) | A skip while paused is sent as a seek | Accepted |
 | [0018](0018-the-reconnect-wait-is-at-most-5-s.md) | The reconnect wait is at most 5 s | Accepted, supersedes 0005 (longest wait) |
+| [0019](0019-a-fix-for-an-unseen-apple-tv-case-waits-for-device-evidence.md) | A fix for an Apple TV case waits for data from a real device, except a small safe fix | Accepted |
+| [0020](0020-releases-come-from-pushed-tags.md) | Releases come from pushed tags; CHANGELOG.md is the only source of the release notes | Accepted |
+| [0021](0021-every-ci-job-has-a-time-limit.md) | Every CI job has a time limit | Accepted |
+| [0022](0022-allocation-tests-guard-the-hot-paths.md) | Allocation tests guard the hot paths | Accepted |
+| [0023](0023-tests-wait-with-one-limit.md) | Tests wait for events with one limit, checked by a guard test | Accepted |
