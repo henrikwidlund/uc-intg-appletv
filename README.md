@@ -525,8 +525,8 @@ cargo deny check
 cargo deny --manifest-path tools/remote-sim/Cargo.toml check
 cargo audit
 cargo audit --file tools/remote-sim/Cargo.lock
-OPENSPEC_TELEMETRY=0 npx --yes @fission-ai/openspec@2.4.1 validate --changes --strict --no-interactive
-OPENSPEC_TELEMETRY=0 npx --yes @fission-ai/openspec@2.4.1 validate --specs --strict --no-interactive
+OPENSPEC_TELEMETRY=0 npx --yes --ignore-scripts @fission-ai/openspec@2.4.1 validate --changes --strict --no-interactive
+OPENSPEC_TELEMETRY=0 npx --yes --ignore-scripts @fission-ai/openspec@2.4.1 validate --specs --strict --no-interactive
 python3 tools/openspec-version.py
 ```
 
