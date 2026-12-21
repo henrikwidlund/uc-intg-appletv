@@ -78,8 +78,8 @@ nothing runs.
 A kept hold is a held key, fast forward, rewind or repeat that waits for its release. It SHALL end
 at its release, at the next hold, at a disconnect that a Remote asks for, when the connection
 closes, and when the device is stopped or removed. A new hold SHALL end the kept hold before the
-check of the queue limit, also when the new hold is then refused. At a disconnect that a Remote asks
-for while connected, the hold SHALL end before the connection closes.
+check of the queue limit, also when the new hold is then dropped. At a disconnect that a Remote
+asks for while connected, the hold SHALL end before the connection closes.
 
 #### Scenario: Standby during a held fast forward
 - **WHEN** the Remote goes to standby while the user holds the NEXT button
@@ -87,7 +87,7 @@ for while connected, the hold SHALL end before the connection closes.
 
 #### Scenario: A new hold with a full queue
 - **WHEN** a key is held and a new hold comes while 8 commands wait
-- **THEN** the driver ends the held key, and the new hold is answered with code 503
+- **THEN** the driver ends the held key, and the new hold is dropped and answered with code 200
 
 ### Requirement: A hold begin is not sent after a close
 When the connection closes while the begin of a held button waits to be sent, the begin SHALL NOT

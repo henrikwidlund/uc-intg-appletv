@@ -27,9 +27,9 @@ after the answer SHALL only be written to the log.
 ### Requirement: Error codes of the answer
 The answer SHALL have code 400 for a bad parameter that the check before the answer finds, 404 for
 an unknown entity, 501 for a command that the driver does not support, and 503 when the pairing is
-not valid, when too many commands wait, or when the device has stopped (removed, or given up after
-too many panics). A bad value that the run finds after the answer, for example an unknown source
-name, SHALL get code 200 and an info line in the log.
+not valid, or when the device has stopped (removed, or given up after too many panics). A bad value
+that the run finds after the answer, for example an unknown source name, SHALL get code 200 and an
+info line in the log.
 
 #### Scenario: A command the driver does not have
 - **WHEN** a Remote sends the media player command `digit_1`
@@ -73,13 +73,17 @@ sent. Its log line SHALL have the reason `waited too long`.
 
 ### Requirement: At most 8 commands wait
 When 8 commands of a device wait for the connect or for the command before them, the driver SHALL
-refuse a further command with code 503 and the text
-`Too many commands are waiting for the Apple TV`. A refused command SHALL change nothing: it ends no
-run and starts no connect. Holds have their own rule (see `press-and-hold`).
+drop a further command, answer it with code 200 and log the warning
+`[<name>] <command> not sent: Too many commands are waiting for the Apple TV`. A dropped command
+SHALL change nothing: it ends no run and starts no connect. Holds have their own rule (see
+`press-and-hold`).
 
 #### Scenario: A burst of key presses
 - **WHEN** 8 commands wait for a connect and a Remote sends a ninth one
-- **THEN** the ninth command is answered with code 503 and the 8 commands that wait stay queued
+- **THEN** the ninth command is answered with code 200 and is not sent
+- **AND** the log has the warning
+  `[<name>] <command> not sent: Too many commands are waiting for the Apple TV`
+- **AND** the 8 commands that wait stay queued
 
 ### Requirement: A command that was not sent is sent once more
 When nothing of a command was sent, because there was no connection or its first call failed
