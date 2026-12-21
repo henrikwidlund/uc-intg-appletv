@@ -5,8 +5,8 @@
 //! and runs the checks over the WebSocket. Some checks ask the owner on the terminal, for example
 //! to start the right video. Without a terminal they skip the question. `third_party`,
 //! `atv_restart`, `conn_lost`, `wrong_creds`, `hold`, `hold_lost`, `unreachable`,
-//! `key_up_standby`, `key_up_awake`, `hold_pace` and `skip_ways` run only when `--only` names
-//! them.
+//! `key_up_standby`, `key_up_awake`, `hold_pace`, `skip_ways` and `open_url` run only when
+//! `--only` names them.
 //!
 //! The driver pairing comes from a `config.json` of the driver: the setup restores it as a
 //! backup. Values are compared with a second connection that has its own pairing, see
@@ -24,12 +24,14 @@
 //! - `remote-sim pin-retry <address> [--credentials <path>]`: probe what tvOS does after a wrong
 //!   PIN, see the README.
 //! - `remote-sim <address> [--config <path>] [--driver <path>] [--credentials <path>] [--only a,b]
-//!   [--skip a,b] [--no-power] [--no-build] [--port <port>] [--siri-hold]`
+//!   [--skip a,b] [--no-power] [--no-build] [--port <port>] [--siri-hold] [--music-url <url>]`
 //!
 //! `--siri-hold` sends 1500 ms of silence after the speech instead of 300 ms, like a user who
 //! holds the button past the end of listening. On tvOS 27.2.1 this leaves the dimmed Siri
 //! overlay on the Apple TV, which blocks navigation until Siri and then Back twice are pressed.
 //! It is for testing that.
+//!
+//! `--music-url` is the `music.apple.com` link that `open_url` opens on the Apple TV.
 
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
@@ -46,7 +48,7 @@ use std::time::{Duration, Instant};
 use ws::Client;
 
 /// All steps in the order of [`run`].
-const STEPS: [&str; 55] = [
+const STEPS: [&str; 56] = [
     "metadata",
     "setup_input",
     "setup",
@@ -100,6 +102,7 @@ const STEPS: [&str; 55] = [
     "key_up_awake",
     "hold_pace",
     "skip_ways",
+    "open_url",
     "restore_power",
     "log",
 ];
@@ -110,7 +113,7 @@ const BASE_STEPS: [&str; 3] = ["setup", "entities", "states"];
 const END_STEPS: [&str; 2] = ["restore_power", "log"];
 
 /// Steps that run only when `--only` names them.
-const OPT_IN_STEPS: [&str; 11] = [
+const OPT_IN_STEPS: [&str; 12] = [
     "third_party",
     "atv_restart",
     "conn_lost",
@@ -122,6 +125,7 @@ const OPT_IN_STEPS: [&str; 11] = [
     "key_up_awake",
     "hold_pace",
     "skip_ways",
+    "open_url",
 ];
 
 /// A step runs if `--only` is empty or names it, or if it is in [`BASE_STEPS`] or
@@ -149,7 +153,7 @@ const USAGE: &str = "Usage:
              [--port <port>] [--wrong-pin]
   remote-sim <address> [--config <path>] [--driver <path>] [--credentials <path>]
              [--only a,b] [--skip a,b] [--no-power] [--no-build] [--port <port>] [--siri-hold]
-             [--interface <address>]";
+             [--music-url <url>] [--interface <address>]";
 
 /// The repository folder of the driver.
 fn repo_root() -> &'static Path {
@@ -319,6 +323,8 @@ pub struct Options {
     /// dimmed Siri overlay on the Apple TV, which blocks navigation until Siri and then Back
     /// twice are pressed. It is for testing that.
     pub siri_hold: bool,
+    /// The `music.apple.com` link that the `open_url` step opens.
+    pub music_url: Option<String>,
     /// `pair-driver` sends the wrong PIN 0000 two times first and expects the PIN page again each
     /// time.
     pub wrong_pin: bool,
@@ -953,6 +959,7 @@ fn parse_from(args: impl Iterator<Item = String>) -> Result<Options, String> {
         skip: Vec::new(),
         no_power: false,
         siri_hold: false,
+        music_url: None,
         wrong_pin: false,
         port: 19190,
         interface: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
@@ -984,6 +991,7 @@ fn parse_from(args: impl Iterator<Item = String>) -> Result<Options, String> {
                 }
             }
             "--siri-hold" => opt.siri_hold = true,
+            "--music-url" => opt.music_url = Some(args.next().ok_or("--music-url needs a link")?),
             "--wrong-pin" => opt.wrong_pin = true,
             "--port" => {
                 opt.port = args
@@ -1442,6 +1450,8 @@ async fn middle_steps(ctx: &mut Ctx) {
     ctx.step("hold_pace", checks::hold_pace).await;
     // Pauses and seeks in the video, so only with `--only skip_ways`.
     ctx.step("skip_ways", checks::skip_ways).await;
+    // Starts music on the Apple TV, so only with `--only open_url`.
+    ctx.step("open_url", checks::open_url).await;
 }
 
 #[cfg(test)]
@@ -1450,6 +1460,14 @@ mod tests {
 
     fn args(line: &str) -> impl Iterator<Item = String> {
         line.split_whitespace().map(String::from)
+    }
+
+    #[test]
+    fn music_url_option() {
+        assert_eq!(None, parse_from(args("10.0.0.1")).unwrap().music_url);
+        let opt = parse_from(args("10.0.0.1 --music-url https://music.apple.com/a")).unwrap();
+        assert_eq!(Some("https://music.apple.com/a"), opt.music_url.as_deref());
+        assert!(parse_from(args("10.0.0.1 --music-url")).is_err());
     }
 
     #[test]

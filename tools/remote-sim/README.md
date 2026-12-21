@@ -221,6 +221,7 @@ The time of a step includes the time you need to answer.
   the button past the end of listening. On tvOS 27.2.1 this leaves the dimmed Siri overlay on the
   Apple TV. The overlay blocks navigation until Siri and then Back twice are pressed. The option is
   for testing that.
+- `--music-url <url>` is the `music.apple.com` link that `open_url` opens on the Apple TV.
 
 ## Choose checks
 
@@ -332,6 +333,14 @@ where the video is, so it does not land in a promo before the show. It needs abo
 video left with a 10 s skip, more with a longer skip. The second connection sends plain skips,
 also while paused; only the driver rounds seek. It has no pass rule and runs only with `--only
 skip_ways`.
+
+`open_url` checks how the Companion `open_url` call can play an Apple Music album (ADR 0026). It
+sends the `--music-url` link over the second connection, for example the share link of an album
+from the Music app. Then it sends the Select key every 2 s, at most 4 times, until a new item plays.
+It logs each key and each change of the playback state, app and title, with the time. A Select
+before the page of the album shows can press another item on the screen. At the end it asks whether
+the album plays from track 1, then pauses. It has no pass rule and runs only with `--only
+open_url`. Without `--music-url` it skips.
 
 The driver log is in the folder that the run prints. Checks read only the log lines after the last
 driver start or after a point in their step. They look for texts only in lines of the driver itself,

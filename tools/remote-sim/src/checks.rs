@@ -2278,6 +2278,7 @@ pub async fn skip_ways(ctx: &mut Ctx) -> Check {
         _ => "skip",
     };
     let mut p = Probe {
+        name: "skip_ways",
         start: Instant::now(),
         lines: vec![format!("{way} of {interval:.0} s")],
     };
@@ -2342,6 +2343,138 @@ pub async fn skip_ways(ctx: &mut Ctx) -> Check {
     Ok(p.lines.join("; "))
 }
 
+/// How long after `open_url` the Select key is first sent, then again between tries, in s.
+const SELECT_WAIT: u64 = 2;
+/// Most Select keys that [`open_url`] sends.
+const SELECT_TRIES: u32 = 4;
+
+/// Whether the Companion `open_url` call plays an Apple Music album, and how soon the Select key
+/// can start it (ADR 0026). It sends the `--music-url` link over the second connection, then the
+/// Select key every [`SELECT_WAIT`] s until a new item plays, at most [`SELECT_TRIES`] times. It
+/// logs each change of the playback state, app and title, and each key with its time. A Select
+/// before the page shows can press another item on the screen. At the end it asks the owner
+/// whether the album plays from track 1, then pauses. There is no pass rule: the note gives the
+/// log and the answer. Only with `--only open_url`: it starts music on the Apple TV.
+pub async fn open_url(ctx: &mut Ctx) -> Check {
+    use ratv::Key;
+    let Some(url) = ctx.opt.music_url.clone() else {
+        return Err(Fail::skip(
+            "no --music-url: give the music.apple.com link of an album",
+        ));
+    };
+    reopen_oracle(ctx).await?;
+    turn_on(ctx).await?;
+    let mut p = Probe {
+        name: "open_url",
+        start: Instant::now(),
+        lines: Vec::new(),
+    };
+    let before = UrlView::read(ctx)?;
+    p.note(format!("before: {before}"));
+    let sent = oracle(ctx)?.open_url(&url).await;
+    p.note(format!("open_url: {}", sent_text(&sent)));
+    sent?;
+    let mut new = false;
+    for _ in 0..SELECT_TRIES {
+        if url_watch(ctx, &mut p, &before, SELECT_WAIT).await? {
+            new = true;
+            break;
+        }
+        let sent = oracle_mrp(ctx)?.press(Key::Select).await;
+        p.note(format!("Select key: {}", sent_text(&sent)));
+    }
+    if !new {
+        new = url_watch(ctx, &mut p, &before, 4).await?;
+    }
+    let album = ask(
+        ctx,
+        Ask::Question {
+            yes: "the album from the link plays from track 1",
+            no: "it does not play, or another item or track plays",
+            skip: SKIP_CHECK,
+        },
+        "Does the album from the link play from track 1 now?",
+    )
+    .await?;
+    p.note(format!(
+        "album plays from track 1: {album:?}, new item seen: {new}"
+    ));
+    let sent = oracle_mrp(ctx)?.pause().await;
+    p.note(format!("MRP pause: {}", sent_text(&sent)));
+    Ok(p.lines.join("; "))
+}
+
+/// Result text of a command that [`open_url`] sent.
+fn sent_text(result: &Result<(), ratv::Error>) -> String {
+    result
+        .as_ref()
+        .map_or_else(|e| format!("error {e}"), |()| "sent".to_owned())
+}
+
+/// Playback state, app and title on the second connection, for [`open_url`].
+#[derive(PartialEq)]
+struct UrlView {
+    state: Option<PlaybackState>,
+    app: Option<String>,
+    title: Option<String>,
+}
+
+impl UrlView {
+    fn read(ctx: &Ctx) -> Result<Self, Fail> {
+        let mrp = oracle_mrp(ctx)?;
+        Ok(Self {
+            state: mrp.playback_state(),
+            app: mrp.app_text(),
+            title: mrp.now_playing().title,
+        })
+    }
+
+    /// True when it plays, and the title or app differs from `before` or `before` did not play.
+    fn plays_new(&self, before: &Self) -> bool {
+        self.state == Some(PlaybackState::Playing)
+            && (before.state != Some(PlaybackState::Playing)
+                || self.title != before.title
+                || self.app != before.app)
+    }
+}
+
+impl std::fmt::Display for UrlView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{:?}, app {}, title {}",
+            self.state,
+            self.app.as_deref().unwrap_or("none"),
+            self.title.as_deref().unwrap_or("none")
+        )
+    }
+}
+
+/// Log each change of the [`UrlView`] every 0.5 s for `seconds`. Returns true as soon as a new
+/// item plays, see [`UrlView::plays_new`].
+async fn url_watch(
+    ctx: &mut Ctx,
+    p: &mut Probe,
+    before: &UrlView,
+    seconds: u64,
+) -> Result<bool, Fail> {
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    let mut last = UrlView::read(ctx)?;
+    p.note(format!("now: {last}"));
+    while Instant::now() < deadline {
+        ctx.client.listen_ms(500).await?;
+        let now = UrlView::read(ctx)?;
+        if now != last {
+            p.note(format!("now: {now}"));
+            last = now;
+        }
+        if last.plays_new(before) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// An action of [`skip_ways`] on the second connection.
 #[derive(Clone, Copy)]
 enum ProbeAct {
@@ -2355,8 +2488,10 @@ enum ProbeAct {
     DriverSkip,
 }
 
-/// Log of [`skip_ways`].
+/// Log of [`skip_ways`] and [`open_url`].
 struct Probe {
+    /// Step name at the start of each printed line.
+    name: &'static str,
     start: Instant,
     lines: Vec<String>,
 }
@@ -2365,7 +2500,7 @@ impl Probe {
     /// Print `text` with the time since the start and keep it for the note.
     fn note(&mut self, text: String) {
         let line = format!("{} ms {text}", self.start.elapsed().as_millis());
-        crate::say(format_args!("  skip_ways {line}"));
+        crate::say(format_args!("  {} {line}", self.name));
         self.lines.push(line);
     }
 

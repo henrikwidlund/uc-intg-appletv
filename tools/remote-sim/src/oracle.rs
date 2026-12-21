@@ -306,6 +306,11 @@ impl Oracle {
         Ok(companion.power_state().await?)
     }
 
+    /// Open `url` on the Apple TV over Companion.
+    pub async fn open_url(&self, url: &str) -> Result<(), ratv::Error> {
+        self.tv.open_url(url).await
+    }
+
     /// Send a key up of `key` with no key down before it, over the protocol that is open.
     pub async fn key_up(&self, key: ratv::Key) -> Result<(), ratv::Error> {
         self.tv.key(key, false).await
