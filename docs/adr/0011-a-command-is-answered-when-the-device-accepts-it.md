@@ -19,10 +19,10 @@ answer that is not OK as an error that the user must close (doc of `ServiceError
 
 Before `7243edd`, the driver answered when the run had ended. The reason for the answer at
 acceptance is in code comments (`src/device/actor/run.rs`, `ServiceError::answers_ok`); `7243edd`
-gives none. The reasons for rejecting "Answer every command OK" are partly recorded (pairing, doc
-of `ServiceError::answers_ok`); the rest is reconstructed. `de77f0a` added
-the cap of waiting commands and gives its own reason: a Remote can send commands faster than the
-Apple TV takes them, and a long burst of key presses would otherwise run much later.
+gives none. The reasons for rejecting "Answer every command OK" are given with it below.
+`de77f0a` added the cap of waiting commands and gives its own reason: a Remote can send commands
+faster than the Apple TV takes them, and a long burst of key presses would otherwise run much
+later.
 
 ## Decision
 
@@ -43,6 +43,13 @@ the same device.
 5. **A new command ends a long remote run**, so that a sequence or a hold does not block the
    device.
 
+Reason for the 10 s bound of item 3: the maintainer (2026-11-22), on a command that waited while the
+Remote went to sleep: "is this to send a command that was received when the remote is going to
+sleep, and then it sends that command when it wakes up? that we do not want".
+
+Reason for item 5: the maintainer (2026-12-08): "a long running command from remote entity should be
+cancelled, we do not want it to live forever blocking everything else."
+
 Alternatives considered:
 
 - **Answer at the end of the run**, as the driver did before `7243edd`. Rejected: a connect, a
@@ -51,7 +58,9 @@ Alternatives considered:
 - **No limit on waiting commands.** Rejected (`de77f0a`): old presses would run long after the
   user stopped pressing.
 - **Answer every command OK, also refused ones.** Rejected: a user should see that a command
-  is not supported or that the pairing must be done again.
+  is not supported or that the pairing must be done again. A choice of 2026-11-23 kept 503 for a
+  pairing that is not valid, so that the user pairs again. A choice of 2026-12-08 kept 501 for a
+  command that has no Apple TV command, because an OK would hide a wrong button mapping.
 
 ## Consequences
 

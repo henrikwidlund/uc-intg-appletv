@@ -19,7 +19,7 @@ before the device counted as connected, so the slower MRP held back each connect
 connect after the Remote leaves standby, when the user presses a button at once. The code says why
 Companion goes first: "it is faster and has the power state, so a slow MRP does not hold it back"
 (`connect_endpoints` in `src/device/actor/connect.rs`). The commit does not discuss alternatives;
-the reasons given for the rejected alternatives below are reconstructed.
+their sources are given below.
 
 ## Decision
 
@@ -36,10 +36,14 @@ commands can run. **MRP then joins in the background** with ratv `connect_missin
 
 Alternatives considered:
 
-- **Connect both and wait for both.** Rejected: the device is usable only after the slower MRP.
-- **Connect both in parallel and use the first.** Rejected: the first is nearly always Companion,
-  and MRP still needs a join; a parallel start costs a second connect for nothing in most cases.
-  The race is used only when Companion is slow or fails.
+- **Connect both and wait for both.** Rejected: the device is usable only after the slower MRP,
+  and a stalled MRP connect can hold it back for up to 5 s (a choice of 2026-11-23, "Companion
+  first").
+- **Connect both in parallel and use the first.** Rejected: a choice of 2026-11-23 accepted that
+  the device is fully ready about 20-30 ms later than with a parallel start, which is not
+  noticeable at wake. The race is used only when Companion is slow or fails. Reason
+  (reconstructed), also: the first is nearly always Companion, and MRP still needs a join; a
+  parallel start costs a second connect for nothing in most cases.
 
 ## Consequences
 

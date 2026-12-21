@@ -29,8 +29,8 @@ The Apple TV does not fit it well. docs/ARCHITECTURE.md ("Device connection") li
   `Link::connected`, with no wait for the first changes. The link of the driver holds that until
   the first changes of the new connection, so the Remote does not see the old state first.
 
-The alternatives below are not discussed in a commit or doc; the reasons given for them are
-reconstructed.
+The sources of the reasons for the alternatives below are given with them; a reason without one
+is reconstructed.
 
 ## Decision
 
@@ -46,8 +46,13 @@ the actor.
 Alternatives considered:
 
 - **Use the `Supervisor` and change the actor to fit it.** Rejected for the reasons above; the
-  missing-protocol retries and the network-not-ready window would have no place.
-- **Ask the library to add these features to the `Supervisor`.** Not done: most of them are
+  missing-protocol retries and the network-not-ready window would have no place. A choice of
+  2026-12-16 kept the own loop and noted the reasons in the docs, over planning a move, which
+  would be a big change.
+- **Ask the library to add these features to the `Supervisor`.** Done in part: two needs went to
+  the library on 2026-12-11 (unfoldedcircle/integration-rust-sdk#18 and #20). One was declined,
+  which does not block the driver, because it uses its own loop (a choice of 2026-12-12). Both
+  issues are closed now. The others were not asked. Reason (reconstructed): most of them are
   specific to a device with two protocols. A later library version can be checked again for these
   features.
 

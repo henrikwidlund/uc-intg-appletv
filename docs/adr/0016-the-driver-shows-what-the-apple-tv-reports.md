@@ -23,13 +23,14 @@ Two cases were found in device tests and reviews:
   the app list, the source list and browse.
 
 The decisions on both cases were made in tests and reviews and were not written in a commit or
-pull request. This Context and the reasons below are reconstructed.
+pull request. Their sources are given below.
 
-The driver does clear now playing in two cases where the Apple TV keeps an old item: when the
-Apple TV reports that no app has media controls (the Home Screen), and when it wakes from sleep
-with an item that does not play (`f41c48b`). Both are rules of the driver on a signal of the
-Apple TV (media control flags, a wake from sleep), applied to every app. Capability
-`device-state-sync` specifies both.
+The driver does clear now playing in two cases where the Apple TV keeps an old item: when the Apple
+TV reports that no app has media controls (the Home Screen), and when it wakes from sleep with an
+item that does not play (`f41c48b`). Both are rules of the driver on a signal of the Apple TV (media
+control flags, a wake from sleep), applied to every app. Capability `device-state-sync` specifies
+both. A choice of 2026-12-05 added the wake clear: the Apple TV wakes to the Home Screen but can
+keep a paused item, and no protocol tells the two apart.
 
 ## Decision
 
@@ -61,10 +62,12 @@ plays (`fb7d74b`) is a value of the Apple TV as well: the name of the current ap
 Alternatives considered:
 
 - **Hide a paused item at position 0 after the last track.** Rejected: the driver cannot tell
-  an album end from a user who paused at the start of a track, and a rule for one app can break
-  another.
+  an album end from a user who paused at the start of a track, and the Remote would then differ
+  from the Apple TV screen. The maintainer agreed (2026-12-09): "yes, we leave this, apple tv
+  behavior". Reason (reconstructed), also: a rule for one app can break another.
 - **Use the bundle id as the name of an app without a name.** Rejected: the case does not occur,
-  so the fallback would be code that never runs.
+  so the fallback would be code that never runs. The maintainer (2026-12-14): "not possible, apps
+  must have names".
 
 ## Consequences
 

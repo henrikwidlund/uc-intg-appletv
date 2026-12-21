@@ -36,10 +36,11 @@ Alternatives considered:
 - **A gnu cross build with the Buildroot toolchain of the Remote.** The approach until
   `f0e1265`. Rejected: the large download, the extra scripts, and the linker workaround in
   every arm64 Linux build.
-- **One arm64 build for the Remote and for computers.** Rejected: the Remote CPU flags would
-  stop the binary on older arm64 CPUs (the comment at `.github/workflows/build.yml:93-94` says
-  so), and without them the Remote would lose the optimizations for its CPU. The second reason
-  is reconstructed.
+- **One arm64 build for the Remote and for computers.** Rejected: the Remote CPU flags would stop
+  the binary on older arm64 CPUs (the comment at `RUSTFLAGS` of the job `Remote build` in
+  `.github/workflows/build.yml` says so), and without them the Remote would lose the optimizations
+  for its CPU. The maintainer (2026-12-18): "i would argue that UC should target the processor they
+  use on the remote, not remove free optimizations".
 
 ## Consequences
 

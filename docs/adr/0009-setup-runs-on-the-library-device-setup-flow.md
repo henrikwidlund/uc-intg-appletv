@@ -21,7 +21,8 @@ follows the redesigned flow (`d4bc42d`).
 
 The commits of PR #31 ("Move the setup to the library device flow", "Move to the redesigned
 library setup flow", "Bump ucr-integration to main 162a665") say what changed. The reasons for
-the move are not written there; they are reconstructed below.
+the move are not written there. The reasons below name their source; a reason without one is
+reconstructed.
 
 ## Decision
 
@@ -42,14 +43,20 @@ merge hook of the flow keeps found values that a setup did not change.
 `config.json`. A backup of the format before the move (`{"version":1,"devices":[...]}`) is
 refused; the user makes a new backup after the update.
 
-Reasons (reconstructed):
+Reasons:
 
-- Less own code to review and to keep up to date with the library.
-- The same setup pages as other drivers, with the common pages translated.
-- The manager follows one stream of store changes, so the setup and the running driver use one
-  place to write devices.
-- A reader for the old backup format would be code for a one-time step that a new backup also
-  does.
+- Less own code to review and to keep up to date with the library. The maintainer (2026-12-12):
+  "use the new code in the lib and remove what we have here ...".
+- The maintainer worked on the library flow (unfoldedcircle/integration-rust-sdk#119) so that
+  the driver would use it. The maintainer (2026-12-14): "what, we're not using their setup flow
+  either? that was the point of working on the code in 119?"
+- (reconstructed) The same setup pages as other drivers, with the common pages translated.
+- (reconstructed) The manager follows one stream of store changes, so the setup and the running
+  driver use one place to write devices.
+- A restore of an old backup during the update is a rare case. The maintainer (2026-12-15): "we
+  should not support restore from a different format, ... since the usecase for having to restore
+  while doing an upgrade is an extreme edge case." Reason (reconstructed), also: a reader for the
+  old backup format would be code for a one-time step that a new backup also does.
 
 Alternatives considered:
 

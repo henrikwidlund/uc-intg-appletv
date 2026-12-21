@@ -19,8 +19,8 @@ own setup pages and its own logger.
 Unfolded Circle maintains the UC Rust integration library (`ucr-integration`,
 unfoldedcircle/integration-rust-sdk) for this. It covers the same parts, and other drivers use it.
 
-PR #31 and the commits in it say what moved, not why the driver moved. The reasons below are
-reconstructed from the scope of the change and from the commit texts of its steps.
+PR #31 and the commits in it say what moved, not why the driver moved. The reasons below name
+their source; a reason without one is reconstructed.
 
 ## Decision
 
@@ -37,12 +37,15 @@ Apple TV.
 and the library share one `uc_api` version. A library bump is its own commit and is checked
 against the driver (for example `6b2d05c`, the bump to library commit `a27ce7a`).
 
-Reasons (reconstructed):
+Reasons:
 
-- Less own code that must follow the Integration API and be reviewed.
-- The same behavior as other drivers of the Remote, for example the common setup pages, which
-  the library has in many languages.
-- Fixes and features of the library reach the driver with a bump.
+- Less own code that must follow the Integration API and be reviewed. The maintainer
+  (2026-12-12): "use the new code in the lib and remove what we have here ...".
+- The driver drops its own actix code for the plain Tokio library. The maintainer (2026-12-11): "we
+  should plan how to move from our manually rolled actix to the pure tokio sdk".
+- (reconstructed) The same behavior as other drivers of the Remote, for example the common setup
+  pages, which the library has in many languages.
+- (reconstructed) Fixes and features of the library reach the driver with a bump.
 
 Alternatives considered:
 

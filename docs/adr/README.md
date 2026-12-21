@@ -21,6 +21,9 @@ in force. See [docs/workflow.md](../workflow.md) and
 - **Immutable once accepted.** Do not edit an accepted ADR — record a **new** ADR whose
   `Status` is "accepted, supersedes ADR-NNNN" and whose `Supersedes:` field names the prior one;
   leave the old file unchanged. ADRs are history.
+- **Partial supersede.** A new ADR can replace only some parts of an old one. Its `Supersedes:`
+  field then names them, for example "ADR NNNN, only item 2". The rest of the old ADR stays in
+  force. The new ADR's `Status` then is, for example, "accepted, supersedes part of ADR-NNNN".
 - **Keep it short.** An ADR is 10–20 minutes of writing. If it is taking an afternoon, it is
   probably a change, not an ADR.
 

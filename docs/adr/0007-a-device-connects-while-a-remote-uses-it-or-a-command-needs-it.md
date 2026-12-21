@@ -15,12 +15,14 @@ device is needed. The Remote is in standby most of the time, runs on a battery, 
 standby when the user picks it up. An open connection to an Apple TV costs the Remote network
 traffic and battery, and keeps sessions open on the Apple TV.
 
-`cbc1727` ("connect only used devices") made the driver connect a device only when a Remote uses
-it. That commit has no body, so the reasoning in this record is reconstructed from the code, its
-comments and docs/ARCHITECTURE.md. `7243edd` made commands run in the background after a parameter
-check, which includes the connect that a command starts. The port to `ucr-integration`
-(PR #31, `d4bc42d`) took the "used" value from the library (`Wanted`: a Remote subscribed to an
-entity of the device, is not in standby and did not send `disconnect`).
+`cbc1727` ("connect only used devices") made the driver connect a device only when a Remote uses it.
+That commit has no body. A choice of 2026-11-22 ("Only used ones") gives the reason: only Apple TVs
+that have an entity on the Remote are connected. Reason (reconstructed), also: the rule is simple
+and follows the spec of the Integration API. The cost of an open connection in the first paragraph
+(traffic, battery, sessions) is reconstructed. `7243edd` made commands run in the background after a
+parameter check, which includes the connect that a command starts. The port to `ucr-integration` (PR
+#31, `d4bc42d`) took the "used" value from the library (`Wanted`: a Remote subscribed to an entity
+of the device, is not in standby and did not send `disconnect`).
 
 ## Decision
 
@@ -35,12 +37,22 @@ connection: it stays until a Remote starts to use the device and stops again.
 **A requested disconnect keeps the entity state**, so the entities do not show as unavailable
 each time the Remote goes to standby and leaves it.
 
+Reason for the connect by a command and for sending `Connect` and `Disconnect` only when the use
+changes: a press is not lost, and a broken pairing is not retried on each message (a choice of
+2026-11-22).
+
 Alternatives considered:
 
-- **Keep every device connected at all times.** Rejected: network traffic and battery use while
-  the Remote is in standby, and open sessions on Apple TVs that nobody uses.
-- **Disconnect after each command when no Remote uses the device.** Rejected: a macro with several
-  steps would connect for each step.
+- **Keep every device connected at all times.** Rejected: Apple TVs that no Remote uses are not
+  connected (a choice of 2026-11-22). Reason (reconstructed), also: network traffic and battery use
+  while the Remote is in standby, and open sessions on Apple TVs that nobody uses.
+- **Disconnect after each command when no Remote uses the device.** Rejected: a choice of
+  2026-11-22 keeps the connection that a press started, so that it is not stopped. Reason
+  (reconstructed), also: a macro with several steps would connect for each step.
+- **Disconnect after an idle time with no command (for example 60 s).** Rejected on 2026-12-12: the
+  maintainer chose to ask the library for a signal when the Remote sleeps
+  (unfoldedcircle/integration-rust-sdk#18) and to keep the connection open until the library has
+  that signal.
 
 ## Consequences
 

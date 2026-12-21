@@ -104,7 +104,8 @@ doing X".
 In short: a **change** describes _work to build_; an **ADR** records _a decision and its
 reasons_. ADRs are **immutable** once accepted — a changed decision is a _new_ ADR whose
 `Supersedes:` field names the old one; the schema's `adr` step follows those links to know which
-ADRs are in force.
+ADRs are in force. When the field names only some parts of the old ADR, the rest of it stays in
+force ([docs/adr/README.md](adr/README.md)).
 
 ## Tooling
 

@@ -20,11 +20,11 @@ of the driver left out the volume features while the Apple TV reported no volume
 sent the changed definition to the Remotes with `entity_available` when the report changed.
 PR #9 (`1709888`, "Always send volume and seek capabilities") made the features fixed.
 
-The reason was not written in that commit or pull request; this Context is reconstructed. The
-maintainers tested a media player whose volume features changed while the driver ran: the volume
-slider of the Remote did not work as expected after such a change. A feature list that changes
-at runtime also needs the entity to be defined again, and the Remote keeps the definition that
-it got when the entity was added to it.
+The reason was not written in that commit or pull request. A maintainer note of 2026-11-10
+records it: the maintainer tested a media player whose volume features changed while the driver
+ran, and the volume slider of the Remote did not work as expected after such a change. Reason
+(reconstructed), also: a feature list that changes at runtime also needs the entity to be defined
+again, and the Remote keeps the definition that it got when the entity was added to it.
 
 ## Decision
 

@@ -13,13 +13,18 @@
 The driver talks to the Apple TV with ratv, a Rust library for the Companion and MRP protocols that
 the same maintainer writes. ratv is a general library that others can use. When the driver needs
 something new, there are two places for it: ratv or the driver. Code that fits only this driver, or
-only the host it runs on, would make ratv harder to use for others. Code that is protocol behavior,
-kept in the driver, would be copied by each ratv user.
+only the host it runs on, would make ratv harder to use for others (reconstructed). Code that is
+protocol behavior, kept in the driver, would not reach other ratv users, and copies would differ
+from ratv.
 
 The rule was not written down before the adoption of OpenSpec. The project context in
 `openspec/config.yaml` now states it ("Sans-IO protocol work and generic Apple TV APIs belong in
-ratv; driver-shaped APIs do not"). The why above, and the rule that moves are agreed in both
-projects, are reconstructed. The code shows how the rule is applied: commits that moved protocol
+ratv; driver-shaped APIs do not"). The maintainer (2026-11-28): "you should collaborate with the
+ratv agent to find out what makes sense from both repos perspective. the ratv lib should not have
+specific apis to fit the need of this driver, for example, ratv should not have logic to take care
+of the systemd quirk where applying dhcp config resets the network connection". Choices of
+2026-11-28 and 2026-12-20 moved protocol rules into ratv so that every ratv user gets them and one
+rule is not kept in two copies. The code shows how the rule is applied: commits that moved protocol
 rules into ratv (`15471d5` now playing helpers, `dd73ca3` the screensaver wake in `play_pause`,
 `4412453` close on drop), the ratv option `ClientOptions::stall_timeout` with the default `None`,
 and the driver check `errors::network_down` (`src/errors.rs`), whose doc says how it differs from
@@ -43,12 +48,14 @@ it. Examples:
   (`errors::network_down`), beside the wider ratv check.
 - The Home Screen and wake clears of now playing are in the driver.
 
-**Moves between ratv and the driver are agreed in both projects** (reconstructed).
+**Moves between ratv and the driver are agreed in both projects.**
 
 Alternatives considered:
 
 - **Put the driver rules into ratv.** Rejected: ratv would get APIs shaped for one driver.
-- **Copy protocol helpers into the driver.** Rejected: the copies drift from ratv.
+- **Copy protocol helpers into the driver.** Rejected: the copies drift from ratv. A choice of
+  2026-11-28 asked ratv for the helpers, for one rule in both projects, over keeping driver copies
+  with their own margins.
 
 ## Consequences
 

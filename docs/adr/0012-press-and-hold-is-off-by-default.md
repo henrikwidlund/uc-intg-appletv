@@ -23,8 +23,8 @@ The Remote firmware still sends a tap at the press of a physical button, before 
 (unfoldedcircle/remote-ui#127, open). With press-and-hold on, a held Select therefore first
 selects once and then gets a long press, and a held Back first goes back once.
 
-The decision and the reason for the default are recorded in `649f583` (PR #34). The reasons for
-the other two rejected alternatives are reconstructed.
+The decision and the reason for the default are recorded in `649f583` (PR #34). The sources of
+the other reasons are given with the alternatives below.
 
 ## Decision
 
@@ -48,13 +48,20 @@ is off by default** (`649f583`, PR #34).
 
 Alternatives considered:
 
-- **No `stop_send` at all**, as the port to the library (`d4bc42d`, PR #31) had it: a held
-  button stays a stream of taps. Rejected: users and testers cannot use real long presses, and
-  a held fast forward has no end at the release.
+- **No `stop_send` at all**, as the port to the library (`d4bc42d`, PR #31) had it: a held button
+  stays a stream of taps. The port left it out; the maintainer (2026-12-12): "that feature as far as
+  i know is not used on the remotes yet". Rejected: users cannot use real long presses. On
+  2026-12-05 the maintainer passed on a user request for a long press of Play/Pause, which opens a
+  context menu in an app. Reason (reconstructed), also: testers cannot use them either, and a held
+  fast forward has no end at the release.
 - **On by default.** Rejected: with the extra tap of the firmware, a held button does two
   things, which a user sees as a bug.
 - **No press-and-hold until the firmware is fixed.** Rejected: the code and its device tests
-  can be done and checked now, and users who test can turn it on.
+  can be done and checked now, and users who test can turn it on. The maintainer (2026-12-17): "i
+  think we should look at it now, so that we know it will work when the firmware supports it".
+- **Keep the code on its own branch, not merged until the firmware fix.** A choice of 2026-12-17
+  took the switch that is off by default over this: the branch must be rebased at each change,
+  which is easy to forget.
 
 ## Consequences
 

@@ -45,7 +45,7 @@ Alternatives considered:
 
 - **Abort at each panic** (the state before `a899cfc`). Rejected: one bug stops all Apple TVs.
 - **Restart without a limit.** Rejected: a panic at each start would loop and fill the log. The
-  numbers 3 and 10 minutes are a choice of the maintainers; they are not written down with a reason.
+  numbers 3 and 10 minutes come from the UC Android TV driver in Rust (a choice of 2026-12-18).
 - **Restart the device manager after its panic.** Rejected: it holds the state of all devices;
   a new driver process is the clean way to build it again.
 

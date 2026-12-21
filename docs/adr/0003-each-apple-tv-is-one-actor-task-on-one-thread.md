@@ -23,11 +23,12 @@ handle itself is `Send`. When the driver moved to `ucr-integration` (PR #31, `d4
 removed. The commit of the step says that the actor runs as a Tokio task with its own scheduler
 that follows the actix rules, and lists where it differs.
 
-The reasoning for keeping one thread and the actix rules is partly reconstructed: the commits name
-what was done, not all of the why. The reconstruction: one thread kept the actor code without
-`Send` bounds, and the same rules kept the behavior of the actor the same through the port, so the
-existing tests and device tests still held. The reasons given for the rejected alternatives below
-are reconstructed in the same way.
+The commits name what was done, not all of the why. The migration plan of 2026-12-11, which the
+maintainer chose on 2026-12-12, gives two reasons for one thread and the actix rules: on one thread
+with a `LocalSet`, the actor task runs with `spawn_local` and may stay without `Send`; and a cancel
+is synchronous, as in actix, so no stale timer callback runs (some timers have no generation check).
+Reason (reconstructed), also: the same rules kept the behavior of the actor the same through the
+port, so the existing tests and device tests still held.
 
 ## Decision
 
@@ -47,13 +48,23 @@ messages.
 
 Alternatives considered:
 
-- **A multi-thread runtime with `Send` actors and locks.** Rejected: the state of a
-  device would need locks or many channels, and the entries and callbacks of the actor context
-  would all need a `Send` bound.
-- **Keep actix only for the actors.** Rejected: `ucr-integration` runs on plain Tokio, and two
-  runtimes would cost memory on the Remote.
-- **Plain `select!` loops without fixed scheduling rules.** Rejected: the order of messages and
-  callbacks would differ from the tested actix order and change behavior that users see.
+- **A multi-thread runtime with `Send` actors and locks.** Rejected (reconstructed): the state
+  of a device would need locks or many channels, and the entries and callbacks of the actor
+  context would all need a `Send` bound.
+- **A multi-thread runtime with the actors still on a `LocalSet`.** Not chosen: the runtime choice
+  in the port plan of 2026-12-12 (a default that the maintainer did not object to) took one thread,
+  the same as the first step of the port, and kept this runtime as a fallback in case one thread
+  gets too slow (CPU spikes from Siri audio or artwork can delay the pings of the Remote
+  connection).
+- **Keep actix only for the actors.** Rejected: `ucr-integration` runs on plain Tokio. The
+  maintainer (2026-12-11): "UC is planning on releasing an sdk, this sdk will use plain tokio, so it
+  might be worth switching to the one without actix already?" The maintainer (2026-12-11) kept actix
+  only as a fallback: "if we can't get rid of it and use pure tokio because of limitations in the
+  sdk". Reason (reconstructed), also: two runtimes would cost memory on the Remote.
+- **Plain `select!` loops without fixed scheduling rules.** Rejected: a timer without a synchronous
+  cancel could run a stale callback; the migration plan of 2026-12-11 asks for a synchronous cancel,
+  as in actix. Reason (reconstructed), also: the order of messages and callbacks would differ from
+  the tested actix order and change behavior that users see.
 
 ## Consequences
 

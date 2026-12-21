@@ -26,16 +26,22 @@ of the Remote connection for this reason.
 During the move to the UC Rust integration library (PR #31, squash `d4bc42d`), the driver first
 served images with an HTTP listener of its own, on its own port (`UC_ARTWORK_PORT`). In the same
 pull request it moved to the artwork store of the library, which loads, scales, keeps and serves
-images on the WebSocket port, and gives each Remote the URL with the address that it is
-connected to. The own listener, its port setting and its image store were removed. The commit
-gives what the library does, not why it was chosen; that reason is reconstructed: one port
-instead of two, and less code of its own in the driver for HTTP, limits and file handling.
+images on the WebSocket port, and gives each Remote the URL with the address that it is connected
+to. The own listener, its port setting and its image store were removed. The own listener existed
+only because Unfolded Circle declined an HTTP route in the library at first (a maintainer note of
+2026-12-12). The commit gives what the library does, not why it was chosen. The maintainer
+(2026-12-18): "should we use the artwork feature from the lib also? it can scale the images for us
+and such". The maintainer (2026-12-12), for the whole move: "use the new code in the lib and remove
+what we have here ...". So the library scales the images, and the driver drops its own code for
+HTTP, limits and file handling. Reason (reconstructed), also: one port instead of two.
 
 `18075cd` set the size limit to 16 MB: the library default of 100 MB is more than the Remote
-needs for the images of a few Apple TVs.
+needs for the images of a few Apple TVs. A choice of 2026-12-18 took 16 MB over 24 MB and 32 MB:
+the same as the Android TV driver, and the least flash use on the Remote.
 
-The choice to send CDN URLs as they are, with no download through the driver, was made in review
-and not written in a commit; its reason is reconstructed here.
+The choice to send CDN URLs as they are, with no download through the driver, was made on
+2026-12-18 and not written in a commit. A maintainer note of 2026-12-18 gives the reason: no gain
+for users today, and more dependencies and code.
 
 ## Decision
 
@@ -52,11 +58,13 @@ driver does not download these images and does not serve them.
 Alternatives considered:
 
 - **An own HTTP listener for the images.** Used for a short time during the move to the library,
-  then replaced: a second port, and code for HTTP, limits and files that the library has.
+  then replaced: code for HTTP, limits and files that the library has. Reason (reconstructed),
+  also: a second port.
 - **Download CDN images and serve them from the store.** Rejected: the Remote loads the URL
   itself, so this gives the user nothing today, and it needs more dependencies and more code.
-- **Put every image into the message as data.** Rejected: large messages for each change; the
-  library does this only for an image that it cannot keep.
+- **Put every image into the message as data.** Rejected: large messages, more than 100 KB for each
+  image change (a choice of 2026-12-12); the library does this only for an image that it cannot
+  keep.
 
 ## Consequences
 

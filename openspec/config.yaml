@@ -52,8 +52,9 @@ context: |
   details of a test setup into a file that is committed.
 
   Where things are: durable architecture decisions in docs/adr/ (immutable — supersede, never
-  edit); how the driver works in docs/ARCHITECTURE.md; behavior in openspec/. Commit messages as
-  in CONTRIBUTING.md.
+  edit; a `Supersedes:` field that names only some parts of an ADR leaves the rest in force); how
+  the driver works in docs/ARCHITECTURE.md; behavior in openspec/. Commit messages as in
+  CONTRIBUTING.md.
 
 # Per-artifact rules — appended to the matching artifact's instructions.
 rules:
