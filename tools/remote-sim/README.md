@@ -145,7 +145,8 @@ Some checks in detail:
   has no MRP".
 - `volume` sends only volume_down, one time, so it cannot raise the volume. The driver must show
   a lower volume within 5 s. The volume stays one step lower after the run. volume_up is not
-  tested. It skips without a command if the driver shows no volume control or the volume is 0.
+  tested. It skips without a command if the driver shows no volume control, if the volume is 0, or
+  if the second connection shows that the Apple TV has no volume level (HDMI CEC).
 - A full connect of the driver means that Companion and MRP are open. A connect with one
   protocol does not count.
 - `atv_restart` asks you to restart the Apple TV and measures the reconnect. After the driver

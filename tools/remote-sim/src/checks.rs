@@ -13,7 +13,7 @@ use crate::oracle::{Content, Modes, MrpView, NO_ORACLE_MRP, Oracle, plays};
 use crate::ws::{Client, field_ids, field_value};
 use crate::{Check, Ctx, Fail};
 use ratv::companion::AttentionState;
-use ratv::mrp::{Command, PlaybackState, same_rate};
+use ratv::mrp::{Command, PlaybackState, VolumeCapabilities, same_rate};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant, SystemTime};
@@ -2763,11 +2763,28 @@ pub async fn volume(ctx: &mut Ctx) -> Check {
              receiver is needed)",
         ));
     }
-    let before = ctx
-        .client
-        .attr(&mp, "volume")
-        .and_then(Value::as_f64)
-        .ok_or_else(|| Fail::new("no volume"))?;
+    // With HDMI CEC the Apple TV has volume control but no level, so volume_down changes no
+    // volume that the driver shows.
+    let no_level = ctx
+        .oracle
+        .as_ref()
+        .and_then(Oracle::mrp)
+        .and_then(MrpView::volume)
+        .and_then(|v| v.capabilities)
+        .is_some_and(|c| !c.contains(VolumeCapabilities::ABSOLUTE));
+    let before = match ctx.client.attr(&mp, "volume").and_then(Value::as_f64) {
+        _ if no_level => {
+            return Err(Fail::skip(
+                "the Apple TV has no volume level (HDMI CEC), so a lower volume cannot be seen",
+            ));
+        }
+        Some(v) => v,
+        None => {
+            return Err(Fail::new(
+                "no volume (with HDMI CEC there is none: run with a second connection to skip)",
+            ));
+        }
+    };
     // No command at volume 0: volume_down would change nothing.
     if before <= 0.0 {
         return Err(Fail::skip(

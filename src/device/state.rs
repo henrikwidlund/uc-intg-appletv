@@ -905,7 +905,8 @@ impl Snapshot {
         })
     }
 
-    /// Volume in percent. With `global_volume` it is the average of all outputs.
+    /// Volume in percent. With `global_volume` it is the average of the outputs that report a
+    /// volume, else the Apple TV level.
     pub fn volume_percent(&self) -> Option<u8> {
         let level = if self.global_volume {
             let (sum, count) = self
@@ -2343,6 +2344,19 @@ mod tests {
         assert_eq!(Some(50), s.volume_percent());
         s.global_volume = false;
         assert_eq!(Some(20), s.volume_percent());
+
+        // HDMI CEC: the Apple TV and its own output have no level.
+        s.global_volume = true;
+        v.level = None;
+        v.outputs = vec![output("ATV", "TV", None), output("A", "A", Some(0.4))];
+        s.update_volume(&v);
+        assert_eq!(Some(40), s.volume_percent());
+        s.global_volume = false;
+        assert_eq!(None, s.volume_percent());
+        s.global_volume = true;
+        v.outputs.truncate(1);
+        s.update_volume(&v);
+        assert_eq!(None, s.volume_percent());
     }
 
     #[test]

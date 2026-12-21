@@ -274,6 +274,9 @@ docker run -d --name uc-intg-appletv --network host \
 - Volume control works only if the Apple TV can change the volume of the TV or receiver (HDMI CEC).
   Otherwise the volume controls stay on the Remote, but they do nothing. For set volume and mute,
   the driver writes a log line. The _Volume control_ sensor shows off.
+- With HDMI CEC, the Apple TV reports no volume level. The Remote then shows no current volume, or
+  the last one it got. With _Change volume on all connected devices_ and speakers in the group, it
+  shows the average volume of the speakers. Volume up and down work.
 - The Apple TV does not report the app in front. The app select shows the app opened through the
   driver or the app that plays media.
 - The Apple TV does not report the current account. The account select shows the last account chosen
