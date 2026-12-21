@@ -221,7 +221,9 @@ fn start_error(e: ServiceError) -> VoiceError {
     // No `_` arm, so a new variant must be added to one of the arms.
     match e {
         ServiceError::ServiceUnavailable(text) => VoiceError::service_unavailable(text),
-        ServiceError::NotConnected => VoiceError::service_unavailable(e.to_string()),
+        ServiceError::NotConnected | ServiceError::TooManyWaiting => {
+            VoiceError::service_unavailable(e.to_string())
+        }
         ServiceError::Timeout => VoiceError::timeout(e.to_string()),
         ServiceError::BadRequest(text)
         | ServiceError::NotFound(text)
@@ -698,6 +700,11 @@ mod tests {
                 ),
                 E::NotConnected => (e, K::ServiceUnavailable, "Apple TV is not connected"),
                 E::Timeout => (e, K::Timeout, "Timeout"),
+                E::TooManyWaiting => (
+                    e,
+                    K::ServiceUnavailable,
+                    "Too many commands are waiting for the Apple TV",
+                ),
                 E::BadRequest(_) => (E::BadRequest("x".into()), K::Unexpected, "x"),
                 E::NotFound(_) => (E::NotFound("x".into()), K::Unexpected, "x"),
                 E::NotSupported(_) => (E::NotSupported("x".into()), K::Unexpected, "x"),

@@ -66,8 +66,9 @@ const DISCONNECT_WAIT: Duration = Duration::from_secs(2);
 /// before it. The user does not expect it any more.
 const COMMAND_MAX_WAIT: Duration = Duration::from_secs(10);
 /// The most commands that can wait for the connect or for the command before them. A further
-/// command is refused, so the Apple TV does not get many old presses later. The end of a
-/// fast forward or rewind hold is never refused: it can wait beyond this.
+/// command is dropped, so the Apple TV does not get many old presses later. Its answer is OK, and
+/// its warning is in the log. The end of a fast forward or rewind hold is never refused: it can
+/// wait beyond this.
 const MAX_WAITING_CMDS: usize = 8;
 /// Wait before a command that was not sent is sent again, so that the actor has seen the closed
 /// connection first.

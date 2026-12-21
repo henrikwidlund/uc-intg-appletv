@@ -59,6 +59,9 @@ pub enum ServiceError {
     ServiceUnavailable(String),
     #[error("Timeout")]
     Timeout,
+    /// Too many commands wait for the Apple TV, so the command was dropped.
+    #[error("Too many commands are waiting for the Apple TV")]
+    TooManyWaiting,
     #[error("Not supported: {}", RemoteError(.0))]
     NotSupported(String),
 }
@@ -73,7 +76,7 @@ impl fmt::Debug for ServiceError {
             | Self::NotFound(e)
             | Self::ServiceUnavailable(e)
             | Self::NotSupported(e) => write!(f, "{name}({})", RemoteError(e)),
-            Self::NotConnected | Self::Timeout => f.write_str(name),
+            Self::NotConnected | Self::Timeout | Self::TooManyWaiting => f.write_str(name),
         }
     }
 }
@@ -84,26 +87,29 @@ impl ServiceError {
         // No `_` arm, so a new variant must be added to one of the arms.
         match self {
             Self::NotSupported(_) | Self::BadRequest(_) | Self::NotFound(_) => true,
-            Self::NotConnected | Self::ServiceUnavailable(_) | Self::Timeout => false,
+            Self::NotConnected
+            | Self::ServiceUnavailable(_)
+            | Self::Timeout
+            | Self::TooManyWaiting => false,
         }
     }
 
     /// True if the command was not done and the user can send it again: the Apple TV is not
-    /// connected, or the time was over. The Remote shows an error for each answer that is not
-    /// OK, and the user must close it. So the answer to such a command is OK, and the log says
-    /// why it was not done.
+    /// connected, the time was over, or too many commands were waiting for the Apple TV. The Remote
+    /// shows an error for each answer that is not OK, and the user must close it. So the answer to
+    /// such a command is OK, and the log says why it was not done.
     ///
-    /// An entity command is answered when the device actor accepts it. Three
-    /// `ServiceUnavailable` errors come before that answer and are answered as an error: the
-    /// pairing is not valid, and the user must pair again; too many commands are waiting for the
-    /// Apple TV; or the actor has stopped ([`Self::from_device_stopped`]). The others come from the
-    /// run after the answer and are only logged: a protocol that is not connected, a command that
-    /// was not sent ([`NOT_SENT`]), an output id that is not known, and a ratv error that has no
-    /// other variant here. The error of a Siri start is not answered through this function.
+    /// An entity command is answered when the device actor accepts it. Two `ServiceUnavailable`
+    /// errors come before that answer and are answered as an error: the pairing is not valid, and
+    /// the user must pair again; or the actor has stopped ([`Self::from_device_stopped`]). The
+    /// others come from the run after the answer and are only logged: a protocol that is not
+    /// connected, a command that was not sent ([`NOT_SENT`]), an output id that is not known, and a
+    /// ratv error that has no other variant here. The error of a Siri start is not answered through
+    /// this function.
     pub const fn answers_ok(&self) -> bool {
         // No `_` arm, so a new variant must be added to one of the arms.
         match self {
-            Self::NotConnected | Self::Timeout => true,
+            Self::NotConnected | Self::Timeout | Self::TooManyWaiting => true,
             Self::NotSupported(_)
             | Self::BadRequest(_)
             | Self::NotFound(_)
@@ -126,7 +132,9 @@ impl From<ServiceError> for CommandError {
         match e {
             ServiceError::BadRequest(text) => Self::BadRequest(error_text(text)),
             ServiceError::NotFound(text) => Self::NotFound(error_text(text)),
-            ServiceError::NotConnected => Self::ServiceUnavailable(e.to_string()),
+            ServiceError::NotConnected | ServiceError::TooManyWaiting => {
+                Self::ServiceUnavailable(e.to_string())
+            }
             ServiceError::ServiceUnavailable(text) => Self::ServiceUnavailable(error_text(text)),
             ServiceError::Timeout => Self::Timeout,
             ServiceError::NotSupported(text) => Self::NotImplemented(error_text(text)),
@@ -195,7 +203,9 @@ mod tests {
                     ServiceError::ServiceUnavailable(long.clone())
                 }
                 ServiceError::NotSupported(_) => ServiceError::NotSupported(long.clone()),
-                e @ (ServiceError::NotConnected | ServiceError::Timeout) => {
+                e @ (ServiceError::NotConnected
+                | ServiceError::Timeout
+                | ServiceError::TooManyWaiting) => {
                     assert_ne!("", e.to_string());
                     let name: &str = (&e).into();
                     assert_eq!(name, format!("{e:?}"));
@@ -323,6 +333,7 @@ mod tests {
         }
         for e in [
             ServiceError::NotConnected,
+            ServiceError::TooManyWaiting,
             ServiceError::ServiceUnavailable(String::new()),
             ServiceError::Timeout,
         ] {
@@ -364,6 +375,12 @@ mod tests {
                     CommandError::ServiceUnavailable(cut.clone()),
                 ),
                 ServiceError::Timeout => (ServiceError::Timeout, CommandError::Timeout),
+                ServiceError::TooManyWaiting => (
+                    ServiceError::TooManyWaiting,
+                    CommandError::ServiceUnavailable(
+                        "Too many commands are waiting for the Apple TV".into(),
+                    ),
+                ),
                 ServiceError::NotSupported(_) => (
                     ServiceError::NotSupported(long.clone()),
                     CommandError::NotImplemented(cut.clone()),

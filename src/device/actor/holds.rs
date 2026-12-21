@@ -12,10 +12,6 @@ use crate::device::state::Power;
 use crate::errors::ServiceError;
 use ratv::Key;
 
-/// The text of a command that is refused because too many commands wait, see
-/// [`HoldBook::admit`].
-pub(super) const QUEUE_FULL: &str = "Too many commands are waiting for the Apple TV";
-
 /// The id of a hold, see [`HoldBook::new_hold`]. A later hold has a higher id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct HoldId(u64);
@@ -82,15 +78,16 @@ pub(super) struct HoldBook {
 
 impl HoldBook {
     /// Refuse a command when [`MAX_WAITING_CMDS`] commands wait. The commands that wait stay,
-    /// and the refused one changes nothing: it stops no run and starts no connect. The handler
-    /// logs the refusal. A command that would run at once is never refused: it runs at once only
-    /// when no command waits. A refused hold still ends the kept hold first, as its release
-    /// does, see `run::AppleTvActor::hold`.
-    pub(super) fn admit(&self) -> Result<(), ServiceError> {
+    /// and the refused one changes nothing: it stops no run and starts no connect. The caller logs
+    /// the refusal as a warning, and the Remote gets the answer OK, see
+    /// [`ServiceError::answers_ok`]. A command that would run at once is never refused: it runs at
+    /// once only when no command waits. A refused hold still ends the kept hold first, as its
+    /// release does, see `run::AppleTvActor::hold`.
+    pub(super) const fn admit(&self) -> Result<(), ServiceError> {
         if self.waiting < MAX_WAITING_CMDS {
             Ok(())
         } else {
-            Err(ServiceError::ServiceUnavailable(QUEUE_FULL.into()))
+            Err(ServiceError::TooManyWaiting)
         }
     }
 
@@ -862,8 +859,7 @@ pub(super) mod tests {
             book.wait_started();
         }
         let full = book.clone();
-        let refused = Err(ServiceError::ServiceUnavailable(QUEUE_FULL.into()));
-        assert_eq!(refused, book.admit());
+        assert_eq!(Err(ServiceError::TooManyWaiting), book.admit());
         assert_eq!(full, book);
         book.new_hold();
         book.keep(Held::Seek(Seek::FastForward));

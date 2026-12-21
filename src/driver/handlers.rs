@@ -6,8 +6,8 @@
 //!
 //! A handler never waits for the end of a run or for a connect: the actor answers a command when
 //! it accepted it. A command that the Remote may send again, because the Apple TV was not
-//! connected, is answered OK, see [`ServiceError::answers_ok`]. Other errors are answered with
-//! their [`CommandError`] and logged.
+//! connected or too many commands wait, is answered OK, see [`ServiceError::answers_ok`]. Other
+//! errors are answered with their [`CommandError`] and logged.
 
 use crate::device::{Browse, Command, DeviceAddr, HoldCommand, Request};
 use crate::entities::command::EntityCommand;
@@ -172,8 +172,8 @@ impl fmt::Display for LogName<'_> {
 
 /// The answer to the Remote for `result`. An error that [`ServiceError::answers_ok`] is
 /// answered OK and logged: the device actor logs a warning with the command for
-/// [`ServiceError::NotConnected`], so this log is at debug level for it. Other errors are
-/// logged at the level of [`error_level`].
+/// [`ServiceError::NotConnected`] and [`ServiceError::TooManyWaiting`], so this log is at debug
+/// level for them. Other errors are logged at the level of [`error_level`].
 fn answer(
     name: &LogName<'_>,
     entity_id: &str,
@@ -182,7 +182,7 @@ fn answer(
     match result {
         Ok(()) => Ok(()),
         Err(e) if e.answers_ok() => {
-            let level = if e == ServiceError::NotConnected {
+            let level = if matches!(e, ServiceError::NotConnected | ServiceError::TooManyWaiting) {
                 Level::Debug
             } else {
                 Level::Warn
@@ -213,7 +213,9 @@ const fn error_level(e: &ServiceError) -> Level {
 mod tests {
     use super::*;
     use crate::config_store::tests::device;
-    use crate::device::{DEVICE_STOPPED, DeviceMsg, connecting_actor, local, waiting_commands};
+    use crate::device::{
+        DEVICE_STOPPED, DeviceMsg, MAX_WAITING, connecting_actor, local, waiting_commands,
+    };
     use crate::entities::media_player::{Action, SelectOp};
     use crate::entities::remote::{PressAndHold, RemoteRun};
     use crate::entities::{EntityKind, media_player, remote, select};
@@ -530,8 +532,8 @@ mod tests {
     }
 
     /// A command that the Remote may send again is answered OK when the Apple TV was not
-    /// connected or did not answer in time. Other errors keep their status code. A command for
-    /// a stopped actor gets 503.
+    /// connected, did not answer in time or had too many commands waiting. Other errors keep their
+    /// status code. A command for a stopped actor gets 503.
     #[tokio::test]
     async fn an_error_to_send_again_is_answered_ok() {
         let (tx, mut actor) = mpsc::unbounded_channel();
@@ -539,6 +541,7 @@ mod tests {
         for (error, code) in [
             (ServiceError::NotConnected, 200),
             (ServiceError::Timeout, 200),
+            (ServiceError::TooManyWaiting, 200),
             (ServiceError::ServiceUnavailable("pair again".into()), 503),
             (ServiceError::NotSupported("not here".into()), 501),
             (ServiceError::BadRequest("bad".into()), 400),
@@ -655,6 +658,29 @@ mod tests {
                 assert!(start.elapsed() < AT_ONCE, "{:?}", start.elapsed());
             }
             assert_eq!(2, waiting_commands(&actor).await);
+            stop(driver, remote).await;
+        })
+        .await;
+    }
+
+    /// A command while the queue of the actor is full is dropped and answered OK, so the Remote
+    /// shows no error. The commands that wait stay.
+    #[tokio::test]
+    async fn a_command_for_a_full_queue_is_answered_ok() {
+        local(async {
+            let actor = connecting_actor("handler-queue-full").await;
+            let (driver, mut remote) = driver(actor.clone()).await;
+            for _ in 0..=MAX_WAITING {
+                let answer = command(
+                    &mut remote,
+                    EntityKind::MediaPlayer,
+                    "play_pause",
+                    json!({}),
+                )
+                .await;
+                assert_eq!(200, answer["code"], "{answer}");
+            }
+            assert_eq!(MAX_WAITING, waiting_commands(&actor).await, "dropped");
             stop(driver, remote).await;
         })
         .await;

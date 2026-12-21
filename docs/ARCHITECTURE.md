@@ -476,7 +476,8 @@ sequenceDiagram
 - The result tells only that the command was accepted. Errors after the result are only logged.
 - Commands run one after the other. A command that waits longer than 10 s for the connect or for
   the command before it is not sent. At most 8 commands wait for the connect or for the command
-  before them; a further command is refused with an error. The end of a fast forward or rewind
+  before them; a further command is dropped, answered OK and logged as a warning, so the Remote
+  shows no error for a press that the user can send again. The end of a fast forward or rewind
   hold is never refused.
 - A command for an Apple TV that is not connected starts a connect, and its run waits for it in
   the background. After a pairing error no connect starts, and the command gets the pairing

@@ -84,7 +84,11 @@ impl AppleTvActor {
         // Unlisted shuffle or repeat, and a command for a full queue, are answered before a
         // connect starts.
         self.refuse_unlisted(&run)?;
-        self.holds.admit()?;
+        if let Err(e) = self.holds.admit() {
+            // This command gets an OK answer, so this line is the only warning.
+            warn!("[{}] {} not sent: {e}", self.cfg.name, name);
+            return Err(e);
+        }
         self.connect_for_command(ctx);
         // After the start of a connect, which can close an old connection first.
         let hold = match queued {
@@ -1327,8 +1331,8 @@ impl AppleTvActor {
 #[cfg(test)]
 mod tests {
     use super::super::MAX_WAITING_CMDS;
+    use super::super::holds::HoldBook;
     use super::super::holds::tests::{ends, lost};
-    use super::super::holds::{HoldBook, QUEUE_FULL};
     use super::*;
     use crate::device::actor::tests::{
         LONG, Run, RunCtx, Slot, Step, command, connected_with_running_command, connecting_actor,
@@ -2643,7 +2647,7 @@ mod tests {
     }
 
     /// A command while [`MAX_WAITING_CMDS`] commands wait is refused, also the begin of a hold.
-    /// The commands that wait stay, and the refused one stops no run.
+    /// The refusal is answered OK. The commands that wait stay, and the refused one stops no run.
     #[tokio::test(start_paused = true)]
     async fn command_is_refused_when_the_queue_is_full() {
         local(async {
@@ -2653,7 +2657,8 @@ mod tests {
                 assert_eq!(i + 1, waiting_commands(&actor).await);
             }
             let (_, stops) = hold_state(&actor).await;
-            let refused = Err(ServiceError::ServiceUnavailable(QUEUE_FULL.into()));
+            let refused = Err(ServiceError::TooManyWaiting);
+            assert!(ServiceError::TooManyWaiting.answers_ok(), "answered OK");
             assert_eq!(refused, actor.send(key()).await.unwrap());
             assert_eq!(refused, hold(&actor, Action::FastForwardBegin).await);
             assert_eq!(refused, hold(&actor, Action::Press(Key::Up)).await);
@@ -2682,7 +2687,7 @@ mod tests {
             assert_eq!(MAX_WAITING_CMDS + 1, waiting_commands(&actor).await);
             let (queued, _) = seek_ends(&actor).await;
             assert!(!queued.is_empty(), "the end waits");
-            let refused = Err(ServiceError::ServiceUnavailable(QUEUE_FULL.into()));
+            let refused = Err(ServiceError::TooManyWaiting);
             assert_eq!(refused, actor.send(key()).await.unwrap());
         })
         .await;

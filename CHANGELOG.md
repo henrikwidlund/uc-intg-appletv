@@ -16,6 +16,8 @@ their notes only on GitHub.
 
 - When the Apple TV cannot be reached, the driver waits at most 5 seconds between tries instead
   of up to 30 seconds. An Apple TV that comes back is found sooner.
+- Pressing buttons fast while the Apple TV connects or is busy no longer shows an error on the
+  Remote. The extra presses are skipped.
 
 ## [0.0.4-pre05] - 2026-12-20
 

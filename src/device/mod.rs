@@ -11,7 +11,7 @@ pub mod state;
 
 #[cfg(test)]
 pub(crate) use actor::tests::{
-    TestFn, connecting_actor, local, panic_msg, save_cache_now, waiting_commands,
+    MAX_WAITING, TestFn, connecting_actor, local, panic_msg, save_cache_now, waiting_commands,
 };
 pub use actor::{AppleTvActor, DeviceCache};
 pub use commands::Seek;

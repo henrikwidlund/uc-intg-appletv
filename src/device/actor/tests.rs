@@ -363,6 +363,9 @@ pub(crate) async fn connecting_actor(name: &str) -> DeviceAddr {
     actor
 }
 
+/// The most commands that can wait, see [`MAX_WAITING_CMDS`].
+pub(crate) const MAX_WAITING: usize = MAX_WAITING_CMDS;
+
 /// The number of commands that wait for a connect or for the command before.
 pub(crate) async fn waiting_commands(actor: &DeviceAddr) -> usize {
     let waiting = Run(|act: &mut AppleTvActor| act.holds.waiting());
