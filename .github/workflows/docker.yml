@@ -108,7 +108,7 @@ jobs:
           # No layer cache: the Rust caches of the other workflows fill the cache of the repository.
           context: .
           platforms: ${{ matrix.platform }}
-          # The attestation of the merged image is made in the merge job.
+          # The attestation of the merged image is made in the attest job.
           provenance: false
           labels: ${{ steps.meta.outputs.labels }}
           # The image has no git data. The version comes from the tag.
@@ -144,8 +144,8 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-      id-token: write
-      attestations: write
+    outputs:
+      digest: ${{ steps.manifest.outputs.digest }}
 
     steps:
       - name: Download digests
@@ -193,9 +193,33 @@ jobs:
           IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           VERSION: ${{ steps.meta.outputs.version }}
 
+  # Only first-party actions run next to the OIDC token, so a third-party action cannot sign a
+  # provenance in the name of this repository.
+  attest:
+    name: Attest build provenance
+    if: github.event_name != 'pull_request'
+    needs: merge
+    runs-on: ubuntu-latest
+    # A step that hangs fails the job at this limit, not at the 6 hour default.
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      # For the Sigstore signing certificate.
+      id-token: write
+      attestations: write
+
+    steps:
+      # A plain login, not docker/login-action: no third-party action in this job. The attest
+      # action reads the login from the Docker config file to push the attestation.
+      - name: Log into registry ${{ env.REGISTRY }}
+        run: echo "$DOCKERHUB_TOKEN" | docker login "$REGISTRY" -u "$DOCKERHUB_USERNAME" --password-stdin
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+
       - name: Attest build provenance
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          subject-digest: ${{ steps.manifest.outputs.digest }}
+          subject-digest: ${{ needs.merge.outputs.digest }}
           push-to-registry: true
