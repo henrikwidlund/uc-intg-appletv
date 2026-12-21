@@ -711,7 +711,7 @@ impl<N: Network> AppleTvSetup<N> {
 impl<N: Network> DeviceSetup for AppleTvSetup<N> {
     type Device = DeviceConfig;
     type Found = Choice;
-    const SETTINGS_PAGES: &'static [&'static str] = &[DEVICE_PAGE];
+    const SETTINGS_PAGES: &[&str] = &[DEVICE_PAGE];
 
     /// Scan the network, or the address of the address page first. A found Apple TV that is
     /// configured has the key of its configured device, so that the library leaves it out when
