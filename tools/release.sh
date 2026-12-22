@@ -4,6 +4,7 @@
 #
 # Usage: tools/release.sh [--dry-run] 1.2.0   (or v1.2.0, 1.2.0-pre01)
 #        tools/release.sh --check-tag v1.2.0
+#        tools/release.sh --check-notes v1.2.0 [<file>]
 #
 # --dry-run shows the change to CHANGELOG.md and changes nothing. The checks
 # of the branch and the working tree only warn.
@@ -12,12 +13,19 @@
 # nothing. The release and Docker workflows use it, so that a tag pushed by
 # hand gets the same checks.
 #
+# --check-notes checks the tag like --check-tag, and that CHANGELOG.md has a
+# section with text for its version. It changes nothing. With <file>, it writes
+# the text of the section to that file. It needs no git state and no network.
+# The release and Docker workflows use it, so that a tag without release notes
+# gets no release and no Docker image.
+#
 # For a stable version, the sections of its pre-releases (1.2.0-*) are merged
 # with [Unreleased] into one section, ordered by heading, and then removed.
 # The editor ($VISUAL, $EDITOR or vi) opens before the commit, so that you can
 # clean up the text. Save an empty section or exit the editor with an error
 # to stop. The script asks before it pushes.
 set -euo pipefail
+start_dir=$PWD
 cd "$(dirname "$0")/.."
 
 # In GitHub Actions, the error also shows on the summary page of the run.
@@ -32,6 +40,7 @@ die() {
 
 dry_run=0
 check_tag=0
+check_notes=0
 case "${1:-}" in
 --dry-run)
     dry_run=1
@@ -41,9 +50,17 @@ case "${1:-}" in
     check_tag=1
     shift
     ;;
+--check-notes)
+    check_notes=1
+    shift
+    ;;
 esac
-[ $# -eq 1 ] || die "usage: tools/release.sh [--dry-run] <version> | --check-tag <tag>"
-[ "$check_tag" = 0 ] || [[ "$1" == v* ]] || die "the tag '$1' does not start with v"
+# Only --check-notes takes a second argument, the file for the notes.
+[ $# -eq 1 ] || { [ "$check_notes" = 1 ] && [ $# -eq 2 ]; } ||
+    die "usage: tools/release.sh [--dry-run] <version> | --check-tag <tag> |" \
+        "--check-notes <tag> [<file>]"
+[ "$check_tag" = 0 ] && [ "$check_notes" = 0 ] || [[ "$1" == v* ]] ||
+    die "the tag '$1' does not start with v"
 version="${1#v}"
 tag="v$version"
 # A semantic version without build metadata: no leading zeros in numbers, no empty parts.
@@ -63,6 +80,39 @@ max_length=$((stable ? 14 : 15))
 [ "$check_tag" = 0 ] || exit 0
 
 changelog=CHANGELOG.md
+# Writes the text of the section for the version to the file $1, without the
+# heading. Stops when the section is missing or has no text.
+write_notes() {
+    local status=0
+    [ -r "$changelog" ] || die "$changelog could not be read"
+    awk -v head="## [$version]" '
+        /^## \[/ { if (found) exit; if (index($0, head) == 1) { found = 1; next } }
+        # Link lines like `[1.0.0]: https://...` are not part of a section.
+        /^\[[^]]+\]: / { next }
+        found
+        END { if (!found) exit 3 }
+    ' "$changelog" >"$1" || status=$?
+    [ "$status" != 3 ] || die "$changelog has no section for $version"
+    [ "$status" = 0 ] || die "$changelog could not be read"
+    # grep reads a file, not a pipe: a writer that grep -q leaves early would
+    # fail the pipe.
+    grep -q '[^[:space:]]' "$1" || die "the section for $version in $changelog is empty"
+}
+if [ "$check_notes" = 1 ]; then
+    notes=$(mktemp)
+    trap 'rm -f "$notes"' EXIT
+    write_notes "$notes"
+    if [ $# -eq 2 ]; then
+        # A relative path is from the folder of the caller.
+        case "$2" in
+        /*) notes_file=$2 ;;
+        *) notes_file=$start_dir/$2 ;;
+        esac
+        cat "$notes" >"$notes_file"
+    fi
+    exit 0
+fi
+
 # Stops the release. In a dry run, only warns.
 check_failed() {
     if [ "$dry_run" = 1 ]; then
@@ -232,12 +282,8 @@ cp "$tmp" "$changelog"
 
 "${VISUAL:-${EDITOR:-vi}}" "$changelog" || die "editor exited with an error"
 
-# The same check as the release notes step in .github/workflows/build.yml.
-awk -v head="## [$version]" '
-    /^## \[/ { if (found) exit; if (index($0, head) == 1) { found = 1; next } }
-    /^\[[^]]+\]: / { next }
-    found
-' "$changelog" | grep -q '[^[:space:]]' || die "the section for $version is empty"
+# The same check as --check-notes, which the workflows run for the pushed tag.
+write_notes "$tmp"
 
 git --no-pager diff --stat -- "$changelog"
 git add -- "$changelog"

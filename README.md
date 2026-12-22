@@ -456,7 +456,8 @@ A tag with `-`, like `v1.2.3-beta.1`, creates a pre-release.
 Push the tag with git and let the workflow create the release. Do not publish the release in
 the GitHub release page: a published release takes no new files, so the workflow cannot add them.
 The tag needs a section for its version, without the `v`, in `CHANGELOG.md`, and the section needs
-text. Without it, the build and the GitHub release stop. Docker images are still pushed.
+text. Without it, the build, the GitHub release and the Docker images stop. Both workflows check
+it with `tools/release.sh --check-notes <tag>`.
 A tag that is not a version like `v1.2.0` or `v1.2.0-pre01`, or that is too long (see below),
 stops the build, the GitHub release and the Docker images. Both workflows check it with
 `tools/release.sh --check-tag <tag>`. Delete such a tag: while it exists, builds of later commits

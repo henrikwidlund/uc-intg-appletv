@@ -50,7 +50,7 @@ in force. See [docs/workflow.md](../workflow.md) and
 | [0017](0017-a-skip-while-paused-is-a-seek.md) | A skip while paused is sent as a seek | Accepted |
 | [0018](0018-the-reconnect-wait-is-at-most-5-s.md) | The reconnect wait is at most 5 s | Accepted, supersedes 0005 (longest wait) |
 | [0019](0019-a-fix-for-an-unseen-apple-tv-case-waits-for-device-evidence.md) | A fix for an Apple TV case waits for data from a real device, except a small safe fix | Accepted |
-| [0020](0020-releases-come-from-pushed-tags.md) | Releases come from pushed tags; CHANGELOG.md is the only source of the release notes | Accepted, Docker attestation job superseded by 0025 |
+| [0020](0020-releases-come-from-pushed-tags.md) | Releases come from pushed tags; CHANGELOG.md is the only source of the release notes | Accepted, Docker attestation job superseded by 0025, Docker image without release notes superseded by 0029 |
 | [0021](0021-every-ci-job-has-a-time-limit.md) | Every CI job has a time limit | Accepted |
 | [0022](0022-allocation-tests-guard-the-hot-paths.md) | Allocation tests guard the hot paths | Accepted |
 | [0023](0023-tests-wait-with-one-limit.md) | Tests wait for events with one limit, checked by a guard test | Accepted |
@@ -58,3 +58,4 @@ in force. See [docs/workflow.md](../workflow.md) and
 | [0025](0025-the-docker-image-is-attested-in-its-own-job.md) | The Docker image is attested in its own job | Accepted, supersedes part of 0020 (Docker attestation job) |
 | [0026](0026-the-driver-browses-the-apple-music-library-with-the-rest-api.md) | The driver browses the user's Apple Music library with the Apple Music REST API | Proposed |
 | [0027](0027-how-the-musickit-developer-token-reaches-the-driver.md) | How the MusicKit developer token reaches the driver | Proposed, two options |
+| [0029](0029-a-tag-without-release-notes-gets-no-docker-image.md) | A tag without release notes gets no Docker image | Accepted, supersedes part of 0020 (Docker image without release notes) |

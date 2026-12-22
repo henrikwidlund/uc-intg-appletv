@@ -21,6 +21,7 @@ their notes only on GitHub.
 - With HDMI CEC audio, the Apple TV has no volume level. The driver no longer sends a wrong
   volume that does not change. The volume buttons still work.
 - The driver logs a warning for a value of `UC_PRESS_AND_HOLD` that it does not know.
+- A version without release notes gets no Docker image.
 
 ### Fixed
 

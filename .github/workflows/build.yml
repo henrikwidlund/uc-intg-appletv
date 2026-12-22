@@ -60,23 +60,12 @@ jobs:
             exit 1
           fi
 
-      # The section of CHANGELOG.md with the version of the tag, without the heading.
+      # The section of CHANGELOG.md with the version of the tag, without the heading. The Docker
+      # workflow runs the same check, so a tag without notes gets no release and no image.
       - name: Release notes
         env:
-          VERSION: ${{ github.ref_name }}
-        run: |
-          version="${VERSION#v}"
-          # The same awk as in tools/release.sh.
-          awk -v head="## [$version]" '
-            /^## \[/ { if (found) exit; if (index($0, head) == 1) { found = 1; next } }
-            # Link lines like `[1.0.0]: https://...` are not part of a section.
-            /^\[[^]]+\]: / { next }
-            found
-          ' CHANGELOG.md > release-notes.md
-          if ! grep -q '[^[:space:]]' release-notes.md; then
-            echo "::error::CHANGELOG.md has no section for $version"
-            exit 1
-          fi
+          TAG: ${{ github.ref_name }}
+        run: tools/release.sh --check-notes "$TAG" release-notes.md
 
       # Without an archive, the artifact is named after its file.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
