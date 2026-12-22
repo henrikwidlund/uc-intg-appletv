@@ -173,6 +173,10 @@ Some checks in detail:
 - `hold_lost` holds Down and asks you to cut the network of this computer, and later to connect
   it again. With another remote you move the focus to the top and say whether it stays there. It
   needs `UC_PRESS_AND_HOLD=1` and runs only with `--only hold_lost`.
+- `standby_run` sends the standby of the Remote while a long run of the remote entity is
+  active: a `send_cmd` with `hold` of Down, a `send_cmd` with `repeat` and a `send_cmd_sequence`.
+  The driver must stop each run within 1.5 s. After the hold it asks whether the focus stands
+  still. It runs only with `--only standby_run`.
 - `unreachable` asks you to cut the network of this computer and sends Up each few seconds. A
   command after the closed line must get the answer OK within 1 s, and the driver must log why it
   is not sent. Then it asks you to connect the network again: the command must work. It runs only
@@ -214,6 +218,7 @@ Some checks ask on the terminal:
 - Whether Control Center and the context menu are open after a held Home and Select (`hold`).
 - To cut the network of this computer and connect it again, and whether the focus stays at the
   top (`hold_lost`).
+- Whether the focus stands still after a held Down and a standby of the Remote (`standby_run`).
 - To cut the network of this computer and to connect it again (`unreachable`).
 - To choose 1x on the TV when the speed is still not 1x at the end of the `speed`
   check.

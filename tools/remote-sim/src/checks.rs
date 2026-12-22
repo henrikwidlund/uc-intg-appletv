@@ -1960,6 +1960,89 @@ async fn hold_seek_standby(ctx: &mut Ctx) -> Result<String, Fail> {
     })
 }
 
+/// Longest time in ms from `enter_standby` to the stopped line of the run in [`standby_run`].
+/// The driver waits up to 2 s for a single command, and a long run must not get this wait. The
+/// driver logs no line for a connection that it closes on request, so the stopped line is the
+/// mark: the run ends before the close.
+const STANDBY_RUN_STOP_MS: u128 = 1500;
+
+/// Start the long run `params` of `command`, send `enter_standby` 1.5 s later and wake the Remote
+/// again. The driver must stop the run in [`STANDBY_RUN_STOP_MS`]. Returns the ms to the stopped
+/// line.
+async fn standby_ends_run(ctx: &mut Ctx, command: &str, params: Value) -> Result<u128, Fail> {
+    let remote = ctx.remote();
+    let mark = ctx.driver.log_len();
+    ctx.client
+        .command_ok("remote", &remote, command, params)
+        .await?;
+    ctx.client.listen_ms(1500).await?;
+    let start = Instant::now();
+    ctx.client.send_event("enter_standby").await?;
+    let stopped = format!("{command} stopped");
+    let stop = wait_log_any(ctx, mark, &[stopped.as_str(), "not sent: stopped"], 4).await;
+    let took = start.elapsed().as_millis();
+    ctx.client.listen(2).await?;
+    let wake = ctx.driver.log_len();
+    ctx.client.send_event("exit_standby").await?;
+    stop?;
+    wait_joined(ctx, wake, Instant::now(), 8).await?;
+    ctx.client.listen(1).await?;
+    ensure!(
+        took < STANDBY_RUN_STOP_MS,
+        "{command}: run stopped {took} ms after enter_standby"
+    );
+    Ok(took)
+}
+
+/// The Remote goes to standby while a long run of the remote entity is active. Only with
+/// `--only standby_run`.
+///
+/// - `send_cmd` with `hold`: the run stops without the 2 s wait, and the owner says whether the key
+///   is stuck on the Apple TV.
+/// - `send_cmd` with `repeat` and `send_cmd_sequence`: the run stops without the 2 s wait, so no
+///   more presses reach the Apple TV.
+pub async fn standby_run(ctx: &mut Ctx) -> Check {
+    turn_on(ctx).await?;
+    press(ctx, "HOME").await?;
+    ctx.client.listen_ms(1000).await?;
+    let hold = standby_ends_run(
+        ctx,
+        "send_cmd",
+        json!({ "command": "CURSOR_DOWN", "hold": 8000 }),
+    )
+    .await?;
+    let keys = Ask::Question {
+        yes: "the focus stands still",
+        no: "the focus moves down on its own",
+        skip: SKIP_CHECK,
+    };
+    let text = "Down was held when the Remote went to standby: does the focus stand still now?";
+    let stuck = match ask(ctx, keys, text).await? {
+        Answer::Yes => "the key is not stuck",
+        Answer::No => return Err(Fail::new("held Down is stuck after the standby")),
+        _ => "stuck key not checked",
+    };
+    press(ctx, "HOME").await?;
+    ctx.client.listen_ms(1000).await?;
+    let repeat = standby_ends_run(
+        ctx,
+        "send_cmd",
+        json!({ "command": "CURSOR_RIGHT", "repeat": 20, "delay": 500 }),
+    )
+    .await?;
+    let sequence = standby_ends_run(
+        ctx,
+        "send_cmd_sequence",
+        json!({ "sequence": ["CURSOR_LEFT", "CURSOR_RIGHT"], "repeat": 10, "delay": 500 }),
+    )
+    .await?;
+    press(ctx, "HOME").await?;
+    Ok(format!(
+        "standby stops a hold (after {hold} ms, {stuck}), a repeat ({repeat} ms) and a \
+         sequence ({sequence} ms)"
+    ))
+}
+
 /// Press-and-hold when the connection to the Apple TV is lost while a key is held. Only with
 /// `--only hold_lost` and with `UC_PRESS_AND_HOLD=1`. The owner cuts and restores the network of
 /// this computer. With another remote, for example the Siri Remote or a UC Remote with its own
