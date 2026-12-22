@@ -111,7 +111,7 @@ impl AppleTvActor {
     /// Start a connect. The caller has checked that there is no connection and that no connect
     /// runs. Only [`Self::close`] stops the connect, so its result comes while the connection is
     /// still wanted and the status is still `Connecting`: a [`Disconnect`] closes at once in
-    /// this status.
+    /// this status. A connection that comes in another state is dropped, which closes it.
     ///
     /// [`Disconnect`]: crate::device::DeviceMsg::Disconnect
     fn connect_now(&mut self, ctx: &mut Ctx<Self>) {
@@ -138,12 +138,22 @@ impl AppleTvActor {
                 act.config_changed(cfg, version);
             }
             match result {
-                Ok(Connected { tv, ep, via, join }) => {
-                    debug_assert!(act.want && act.status == DeviceStatus::Connecting);
+                Ok(Connected { tv, ep, via, join })
+                    if act.want && act.status == DeviceStatus::Connecting =>
+                {
                     if act.cfg_version == version {
                         act.endpoints = Some(ep);
                     }
                     act.on_connected(tv, Link::New { via, join }, start, ctx);
+                }
+                // Not wanted anymore, or the status changed. The handle is dropped, which closes
+                // the connection. The status is left as it is.
+                Ok(_) => {
+                    debug_assert!(false, "a connect ended while it was not wanted");
+                    debug!(
+                        "[{}] connection dropped: it is not wanted anymore",
+                        act.cfg.name
+                    );
                 }
                 Err(ConnectError::Failed(e)) if pairing_not_valid(&e) => {
                     warn!(
@@ -639,12 +649,12 @@ impl AppleTvActor {
     }
 
     /// Connect again soon while the network is not ready. Returns `false` when the time for this
-    /// is over. The status stays `Connecting` during the wait, see
-    /// [`Self::waits_network_retry`].
+    /// is over: the caller then logs the failed connect as a warning, so the line here is only
+    /// debug. The status stays `Connecting` during the wait, see [`Self::waits_network_retry`].
     fn network_retry(&mut self, ctx: &mut Ctx<Self>) -> bool {
         let now = Instant::now();
         let Some(at) = self.retry.network_down(now) else {
-            warn!("[{}] network not ready", self.cfg.name);
+            debug!("[{}] network not ready", self.cfg.name);
             return false;
         };
         self.arm_reconnect(at - now, ctx);

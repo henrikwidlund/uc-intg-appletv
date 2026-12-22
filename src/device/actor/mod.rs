@@ -63,7 +63,7 @@ const MISSING_RETRY_STEPS: [Duration; 5] = [
 /// A disconnect waits at most this long for a command that is running.
 const DISCONNECT_WAIT: Duration = Duration::from_secs(2);
 /// A command is dropped when it waited longer than this for the connect or for the command
-/// before it. The user does not expect it any more.
+/// before it. The user does not expect it anymore.
 const COMMAND_MAX_WAIT: Duration = Duration::from_secs(10);
 /// The most commands that can wait for the connect or for the command before them. A further
 /// command is dropped, so the Apple TV does not get many old presses later. Its answer is OK, and

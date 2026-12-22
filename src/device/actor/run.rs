@@ -15,7 +15,7 @@ use crate::entities::media_player::Action;
 use crate::entities::remote::{HoldKind, PressAndHold};
 use crate::entities::{EntityKind, remote};
 use crate::errors::ServiceError;
-use log::{debug, info, warn};
+use log::{Level, debug, info, log, warn};
 use ratv::{AppleTv, Key, Protocol};
 use std::convert::Infallible;
 use std::time::Duration;
@@ -232,7 +232,7 @@ impl AppleTvActor {
     ///   connection open.
     /// - The run of a kept key hold is stopped too: it holds the key of ratv, which also keeps the
     ///   connection of its protocol open. The run then sends the key up. After a lost connection
-    ///   that fails, and the run ends with one warning in the log. At a reconnect for a new
+    ///   that fails, and the run ends with one line in the log. At a reconnect for a new
     ///   configuration, the run still has its clone of the handle: the key up is sent on that
     ///   connection, which closes after the run. In both cases the key goes into the lost ends, so
     ///   the next connection sends its key up once more. An extra key up does nothing on the
@@ -490,8 +490,10 @@ impl AppleTvActor {
     }
 
     /// Start a connect for a command if there is no connection and no connect runs. The core
-    /// can send a command before `exit_standby`. While a [`Disconnect`] waits for a running
-    /// command, the connection is kept.
+    /// can send a command before `exit_standby`. It also starts the connect at once during the
+    /// wait before the next reconnect: the user pressed a button now, and the press must not be
+    /// lost or run late. While a [`Disconnect`] waits for a running command, the connection is
+    /// kept.
     ///
     /// [`Disconnect`]: crate::device::DeviceMsg::Disconnect
     pub(super) fn connect_for_command(&mut self, ctx: &mut Ctx<Self>) {
@@ -523,9 +525,15 @@ impl AppleTvActor {
         let connecting = self.running_connect();
         if self.tv.is_none() && connecting.is_none() {
             let e = not_connected(self.status);
-            // This command gets an OK answer, so this line is the only warning.
+            // This command gets an OK answer, so this line is the only one above debug level.
+            // It is info: an Apple TV that is off or not reachable is a normal case.
             if e.answers_ok() {
-                warn!("[{}] {} not sent: {e}", self.cfg.name, name);
+                log!(
+                    failure_level(&e),
+                    "[{}] {} not sent: {e}",
+                    self.cfg.name,
+                    name
+                );
             }
             return Err(e);
         }
@@ -596,6 +604,9 @@ impl AppleTvActor {
     }
 
     /// Why a command is not sent now, if it is not.
+    ///
+    /// A command that waited before a `Disconnect` is not sent ([`Skip::Disconnect`]): a press
+    /// from before the Remote went to sleep must not run when the Remote wakes up.
     fn skip_reason(&self, start: Start) -> Option<Skip> {
         if start.epoch.is_some_and(|e| *self.stop.borrow() != e) {
             Some(Skip::Stopped)
@@ -642,9 +653,11 @@ impl AppleTvActor {
             }
             // The Remote does not want the device now.
             if !act.want {
-                warn!(
+                log!(
+                    failure_level(&error),
                     "[{}] {} failed: {error} (device not wanted)",
-                    act.cfg.name, name
+                    act.cfg.name,
+                    name
                 );
                 return;
             }
@@ -654,13 +667,15 @@ impl AppleTvActor {
                 // No connect starts after a pairing error.
                 if act.tv.is_none() {
                     let e = not_connected(act.status);
-                    warn!("[{}] {} failed: {e}", act.cfg.name, name);
+                    log!(failure_level(&e), "[{}] {} failed: {e}", act.cfg.name, name);
                     return;
                 }
                 if act.generation == generation {
-                    warn!(
+                    log!(
+                        failure_level(&error),
                         "[{}] {} failed: {error} (no new connection)",
-                        act.cfg.name, name
+                        act.cfg.name,
+                        name
                     );
                     return;
                 }
@@ -678,14 +693,21 @@ impl AppleTvActor {
                         return;
                     }
                     _ if !act.want => {
-                        warn!(
+                        log!(
+                            failure_level(&error),
                             "[{}] {} failed: {error} (device not wanted)",
-                            act.cfg.name, name
+                            act.cfg.name,
+                            name
                         );
                         return;
                     }
                     Some(reason @ Skip::TooLate) => {
-                        warn!("[{}] {} failed: {error} ({reason})", act.cfg.name, name);
+                        log!(
+                            failure_level(&error),
+                            "[{}] {} failed: {error} ({reason})",
+                            act.cfg.name,
+                            name
+                        );
                         return;
                     }
                     None => {}
@@ -696,6 +718,7 @@ impl AppleTvActor {
     }
 
     /// Log the error of a command. `send_again`: it is sent once more, so it is only info.
+    /// Without it, the level is the one of [`failure_level`].
     fn log_failure(&self, name: &str, e: &ServiceError, send_again: bool) {
         // The error text can hold text from the Remote. `Display` cuts and escapes it.
         if e.is_refusal() {
@@ -705,8 +728,19 @@ impl AppleTvActor {
         } else if send_again {
             info!("[{}] {name} failed: {e}", self.cfg.name);
         } else {
-            warn!("[{}] {name} failed: {e}", self.cfg.name);
+            log!(failure_level(e), "[{}] {name} failed: {e}", self.cfg.name);
         }
+    }
+}
+
+/// The log level of a command that was not sent or failed with `e`, and that is not sent once
+/// more. Info for [`ServiceError::NotConnected`]: an Apple TV that is off or not reachable is a
+/// normal case. Warn for each other error, for example a timeout or a pairing error.
+const fn failure_level(e: &ServiceError) -> Level {
+    if matches!(e, ServiceError::NotConnected) {
+        Level::Info
+    } else {
+        Level::Warn
     }
 }
 
@@ -1476,6 +1510,20 @@ mod tests {
             ServiceError::NotConnected,
             not_connected(DeviceStatus::Disconnected)
         );
+    }
+
+    /// Only a command for an Apple TV that is not connected is logged at info.
+    #[test]
+    fn not_connected_is_logged_at_info() {
+        assert_eq!(Level::Info, failure_level(&ServiceError::NotConnected));
+        for e in [
+            ServiceError::Timeout,
+            ServiceError::TooManyWaiting,
+            not_connected(DeviceStatus::AuthError),
+            ServiceError::ServiceUnavailable("MRP not connected".into()),
+        ] {
+            assert_eq!(Level::Warn, failure_level(&e), "{e}");
+        }
     }
 
     #[test]

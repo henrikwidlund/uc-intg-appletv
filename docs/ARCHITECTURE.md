@@ -561,7 +561,7 @@ sequenceDiagram
   then is not sent on a later connection. The end of a kept fast forward or rewind goes into the set
   of lost ends (see below), and so does each end that still waits behind its begin. The run of a
   held key is stopped and sends the key up. After a lost connection the key up fails, which gives
-  one warning in the log. At a reconnect for a new configuration, the run still has the old
+  one line in the log. At a reconnect for a new configuration, the run still has the old
   connection: the key up is sent on it, and the connection closes after the run.
 - At the stop of the actor, its runs are dropped, also runs that wait, and no later connection
   comes. With a connection, the actor sends the lost ends, with the end of a kept key hold or seek

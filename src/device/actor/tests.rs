@@ -1134,9 +1134,7 @@ async fn config_change_during_the_disconnect_wait_reconnects_on_connect() {
         let actor = idle_actor("disconnect-config");
         let guard = connected_with_running_command(&actor).await;
         actor.send(DeviceMsg::Disconnect).await.unwrap();
-        let mut cfg = crate::config_store::tests::device();
-        cfg.address = Some("192.0.2.7".parse().expect("ip"));
-        actor.send(DeviceMsg::UpdateConfig(cfg)).await.unwrap();
+        actor.send(new_address()).await.unwrap();
         let stale = actor
             .send(Run(|act: &mut AppleTvActor| (act.status, act.stale_config)))
             .await
@@ -1165,9 +1163,7 @@ async fn config_change_during_the_disconnect_wait_closes_after_it() {
         let actor = idle_actor("disconnect-config-close");
         let guard = connected_with_running_command(&actor).await;
         actor.send(DeviceMsg::Disconnect).await.unwrap();
-        let mut cfg = crate::config_store::tests::device();
-        cfg.address = Some("192.0.2.7".parse().expect("ip"));
-        actor.send(DeviceMsg::UpdateConfig(cfg)).await.unwrap();
+        actor.send(new_address()).await.unwrap();
         drop(guard);
         until_async_within(
             "the close after the wait",

@@ -171,8 +171,8 @@ impl fmt::Display for LogName<'_> {
 }
 
 /// The answer to the Remote for `result`. An error that [`ServiceError::answers_ok`] is
-/// answered OK and logged: the device actor logs a warning with the command for
-/// [`ServiceError::NotConnected`] and [`ServiceError::TooManyWaiting`], so this log is at debug
+/// answered OK and logged: the device actor logs the command for [`ServiceError::NotConnected`]
+/// (at info level) and [`ServiceError::TooManyWaiting`] (as a warning), so this log is at debug
 /// level for them. Other errors are logged at the level of [`error_level`].
 fn answer(
     name: &LogName<'_>,
