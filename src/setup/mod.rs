@@ -526,12 +526,12 @@ fn invalid_input(message: &'static str) -> SetupError {
     SetupError::invalid_input(message)
 }
 
-/// Error text for a PIN that ratv refuses without a send. The error text does not contain the
-/// input.
+/// Error text for a PIN that ratv refuses without a send, by the rule of [`ratv::is_valid_pin`].
+/// The error text does not contain the input.
 fn pin_error(pin: &str) -> Option<&'static str> {
     if pin.is_empty() {
         Some("Missing PIN")
-    } else if !pin.bytes().all(|b| b.is_ascii_digit()) {
+    } else if !ratv::is_valid_pin(pin) {
         Some("The PIN must have only digits")
     } else {
         None

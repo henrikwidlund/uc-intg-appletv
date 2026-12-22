@@ -2373,7 +2373,7 @@ mod tests {
         assert_eq!(Some(0.7), s.outputs[1].volume);
     }
 
-    // The `#[proptest]` macro writes paths that the lint finds too long.
+    // The `#[proptest]` macro writes full paths that the lint finds not needed.
     #[allow(unused_qualifications)]
     mod props {
         use super::super::{ArtworkHold, Dirty, ShownArtwork, Snapshot};

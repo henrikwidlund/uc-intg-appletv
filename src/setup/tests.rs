@@ -761,7 +761,7 @@ fn only_the_exact_text_true_is_true() {
     }
 }
 
-// The `#[proptest]` macro writes paths that the lint finds too long.
+// The `#[proptest]` macro writes full paths that the lint finds not needed.
 #[allow(unused_qualifications)]
 mod props {
     use super::super::{AddressField, Found, Seen, device_address, parse_address};

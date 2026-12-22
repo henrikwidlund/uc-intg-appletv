@@ -19,7 +19,7 @@ sensitive-logs = ["ratv/sensitive-logs"]
 
 [dependencies]
 uc_api = { git = "https://github.com/unfoldedcircle/api-model-rs", tag = "v0.27.0" }
-ratv = { git = "https://github.com/henrikwidlund/ratv", rev = "40e8c47623b31f1246c69792797bef53b55257a7", features = ["opus"] }
+ratv = { git = "https://github.com/henrikwidlund/ratv", rev = "2720a0ad6d00f3a2c1f767bd0323ffde19b3df34", features = ["opus"] }
 # The Integration API server, the log output and the artwork store. A commit of `main`: no
 # release has the crate yet.
 ucr-integration = { git = "https://github.com/unfoldedcircle/integration-rust-sdk", rev = "31cc4c9e805d2e1375423ffc2e79851643d7787c", default-features = false, features = ["artwork", "logging"] }
@@ -49,7 +49,7 @@ log = "0.4"
 
 [dev-dependencies]
 # Pairing errors of ratv in setup tests. Same revision as `ratv`.
-ratv-hap = { git = "https://github.com/henrikwidlund/ratv", rev = "40e8c47623b31f1246c69792797bef53b55257a7" }
+ratv-hap = { git = "https://github.com/henrikwidlund/ratv", rev = "2720a0ad6d00f3a2c1f767bd0323ffde19b3df34" }
 # Plays the Remote in tests of the driver on ucr-integration.
 ucr-integration-testing = { git = "https://github.com/unfoldedcircle/integration-rust-sdk", rev = "31cc4c9e805d2e1375423ffc2e79851643d7787c" }
 # `SetupScript` gives a test a handle without a running driver, for its artwork store.

@@ -43,7 +43,7 @@ pub(crate) fn typed(kind: EntityKind, cmd_id: &str, params: Value) -> Parsed<Rem
     EntityCommand::of(kind, cmd_id, params).parse()
 }
 
-// The `#[proptest]` macro writes paths that the lint finds too long.
+// The `#[proptest]` macro writes full paths that the lint finds not needed.
 #[allow(unused_qualifications)]
 mod props {
     use super::EntityCommand;

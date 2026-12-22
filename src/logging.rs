@@ -191,7 +191,7 @@ mod tests {
         assert_eq!("", one_line("\n\u{2029}", 255));
     }
 
-    // The `#[proptest]` macro writes paths that the lint finds too long.
+    // The `#[proptest]` macro writes full paths that the lint finds not needed.
     #[allow(unused_qualifications)]
     mod props {
         use super::super::{

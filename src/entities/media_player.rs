@@ -295,9 +295,6 @@ fn metadata(s: &Snapshot, update: lib::MediaPlayerUpdate) -> lib::MediaPlayerUpd
         .media_type(media_type(s).as_ref().map_or("", MediaContentType::as_str))
 }
 
-/// Unix time of the MRP epoch (2001-01-01), see [`ratv::mrp::cocoa_time`].
-const COCOA_EPOCH_SECS: f64 = 978_307_200.0;
-
 /// Position in whole seconds, rounded down, at `now` (MRP time), and the MRP time at which the
 /// Apple TV was at that position. The Remote keeps counting from this pair while playing with a
 /// length (`media_duration` above 0). Calls with the same snapshot give the same pair while the
@@ -328,10 +325,10 @@ fn position_pair(s: &Snapshot, now: f64) -> (u32, Option<f64>) {
     (secs as u32, at)
 }
 
-/// The time of `at` (MRP time) in whole microseconds, or `None` if it is out of range.
+/// The time of `at` (MRP time) in whole microseconds, or `None` if it is not finite or out of
+/// range.
 fn cocoa_timestamp(at: f64) -> Option<jiff::Timestamp> {
-    let since_epoch = jiff::SignedDuration::try_from_secs_f64(at + COCOA_EPOCH_SECS).ok()?;
-    let time = jiff::Timestamp::from_duration(since_epoch).ok()?;
+    let time = jiff::Timestamp::try_from(ratv::mrp::system_time(at)?).ok()?;
     jiff::Timestamp::from_microsecond(time.as_microsecond()).ok()
 }
 
@@ -738,8 +735,12 @@ mod tests {
     fn position_time_is_mrp_time() {
         let at = cocoa_timestamp(0.5).expect("time");
         assert_eq!(Some(at), "2001-01-01T00:00:00.5Z".parse().ok());
-        assert_eq!(None, cocoa_timestamp(f64::NAN));
-        assert_eq!(None, cocoa_timestamp(1e300));
+        // A time before 2001.
+        let before = cocoa_timestamp(-0.5).expect("time");
+        assert_eq!(Some(before), "2000-12-31T23:59:59.5Z".parse().ok());
+        for at in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e300, -1e300] {
+            assert_eq!(None, cocoa_timestamp(at), "{at}");
+        }
     }
 
     #[test]
@@ -1489,7 +1490,7 @@ mod tests {
         assert_eq!(0, allocs.blocks, "{allocs:?}");
     }
 
-    // The `#[proptest]` macro writes paths that the lint finds too long.
+    // The `#[proptest]` macro writes full paths that the lint finds not needed.
     #[allow(unused_qualifications)]
     mod props {
         use super::super::*;
