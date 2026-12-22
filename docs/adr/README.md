@@ -42,7 +42,7 @@ in force. See [docs/workflow.md](../workflow.md) and
 | [0009](0009-setup-runs-on-the-library-device-setup-flow.md) | The setup runs on the library device setup flow and device store | Accepted |
 | [0010](0010-the-remote-build-is-a-static-musl-binary.md) | The Remote build is a static musl binary | Accepted |
 | [0011](0011-a-command-is-answered-when-the-device-accepts-it.md) | A command is answered when the device accepts it, not when it ends | Accepted, 503 for a full queue superseded by 0024, 501 for a command without an Apple TV command superseded by 0028 |
-| [0012](0012-press-and-hold-is-off-by-default.md) | Press-and-hold is off by default and turned on with `UC_PRESS_AND_HOLD` | Accepted |
+| [0012](0012-press-and-hold-is-off-by-default.md) | Press-and-hold is off by default and turned on with `UC_PRESS_AND_HOLD` | Accepted, which entity has the feature superseded by 0030 |
 | [0013](0013-siri-uses-companion-mrp-is-a-fallback.md) | Siri uses Companion; MRP is a fallback and a setting for finding errors | Accepted |
 | [0014](0014-the-media-player-keeps-its-volume-features.md) | The media player keeps its volume features when the Apple TV cannot change the volume | Accepted |
 | [0015](0015-artwork-bytes-go-to-the-library-store-urls-pass-through.md) | Image bytes go to the library artwork store; Apple CDN URLs go to the Remote as they are | Accepted |
@@ -60,3 +60,4 @@ in force. See [docs/workflow.md](../workflow.md) and
 | [0027](0027-how-the-musickit-developer-token-reaches-the-driver.md) | How the MusicKit developer token reaches the driver | Proposed, two options |
 | [0028](0028-a-command-without-an-apple-tv-command-answers-ok.md) | A command without an Apple TV command answers OK and is logged | Accepted, supersedes part of 0011 and 0024 (501 for a command without an Apple TV command) |
 | [0029](0029-a-tag-without-release-notes-gets-no-docker-image.md) | A tag without release notes gets no Docker image | Accepted, supersedes part of 0020 (Docker image without release notes) |
+| [0030](0030-press-and-hold-of-the-media-player-uses-the-same-switch.md) | Press-and-hold of the media player uses the switch of the remote entity | Accepted, supersedes part of 0012 (which entity has the feature) |
