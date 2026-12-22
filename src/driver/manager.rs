@@ -362,6 +362,20 @@ impl ManagerHost {
         answer.await.unwrap_or_default()
     }
 
+    /// The value of `read` for the manager between two changes. A test can also queue messages
+    /// for the manager in it. `None` when the manager has stopped.
+    pub(crate) async fn read<T: Send + 'static>(
+        &self,
+        read: impl FnOnce(&Manager) -> T + Send + 'static,
+    ) -> Option<T> {
+        let (reply, answer) = oneshot::channel();
+        let inspect: Inspect = Box::new(move |manager| {
+            let _ = reply.send(read(manager));
+        });
+        self.requests.send(inspect).ok()?;
+        answer.await.ok()
+    }
+
     /// The address of the actor of the device with `key`, as its handlers have it.
     pub(crate) async fn actor(&self, key: &str) -> Option<DeviceAddr> {
         let (reply, answer) = oneshot::channel();
@@ -482,8 +496,10 @@ impl Manager {
         let mut shutdown = std::pin::pin!(shutdown);
         loop {
             let result = tokio::select! {
-                // The stop of the driver comes first: it waits only a short time. The
-                // configurations that the actors found come before a later change.
+                // The stop of the driver comes first: it waits only a short time. A panic
+                // comes before the configurations: the values that a panicked actor found are
+                // then dropped, as its run has ended. The configurations that the actors found
+                // come before a later change.
                 biased;
                 () = &mut shutdown => break,
                 Some(panicked) = self.panics_rx.recv() => self.panicked(panicked).await,
@@ -609,21 +625,22 @@ impl Manager {
         Ok(())
     }
 
-    /// Remove a device: stop its actor, which deletes its cache file, remove its mark in
-    /// [`LostPairings`], remove it from the library, and remove its images from the artwork
-    /// store. The manager deletes the cache file of a device without an actor. A key that is
-    /// not configured changes nothing.
+    /// Remove a device: remove it from the library, then stop its link and its actor, which
+    /// deletes its cache file. So a command handler rarely meets a stopped actor. The actor
+    /// stops also when the library call fails. Then remove the mark of the device in
+    /// [`LostPairings`] and its images from the artwork store. The manager deletes the cache
+    /// file of a device without an actor. A key that is not configured changes nothing.
     async fn remove(&mut self, key: &str) -> Result<(), Error> {
         let Some((key_instance, device)) = self.devices.remove_entry(key) else {
             return Ok(());
         };
+        let removed = device.handle.remove().await;
         device.stop();
         if device.run.is_none() {
             self.ctx.store.remove_cache(key_instance);
         }
         // The stopped link does not run again, so it cannot set the mark after this.
         self.lost.remove(key);
-        let removed = device.handle.remove().await;
         // After the entities are removed: no entity reports an image that is removed here.
         if let Err(e) = self.ctx.artwork.scoped(key).clear().await {
             warn!("[{}] cannot remove the artwork: {e}", device.cfg.name);
@@ -1450,6 +1467,54 @@ pub(crate) mod tests {
         .await;
     }
 
+    /// A removed device leaves the library before its actor gets `Stop`: a command handler
+    /// rarely meets a stopped actor.
+    #[tokio::test]
+    async fn a_removed_device_leaves_the_library_before_its_actor_stops() {
+        local(async {
+            // At `Stop`: whether the device was removed from the library.
+            let removed: Rc<Cell<Option<bool>>> = Rc::default();
+            let wanted: Rc<RefCell<Option<Wanted>>> = Rc::default();
+            let (seen, slot) = (removed.clone(), wanted.clone());
+            let start: MakeActor = Box::new(move |start: ActorStart, mut rx| {
+                let (seen, slot) = (seen.clone(), slot.clone());
+                Box::pin(async move {
+                    // The link runs while the actor has the sender of the events.
+                    let _events = start.events;
+                    while let Some(msg) = rx.recv().await {
+                        if matches!(msg, DeviceMsg::Stop { .. }) {
+                            // No Remote uses the device, so the wait ends at once only with
+                            // the error of a removed device.
+                            let gone = slot.borrow_mut().as_mut().map(|wanted| {
+                                matches!(wanted.wait_for(true).now_or_never(), Some(Err(_)))
+                            });
+                            seen.set(gone);
+                            break;
+                        }
+                    }
+                })
+            });
+            let cfg = device();
+            let running = Running::start("remove-order", &[&cfg], &[], start).await;
+            let key = cfg.key.clone();
+            let read = running
+                .host
+                .read(move |m| m.devices.get(key.as_str()).map(|d| d.handle.wanted()));
+            *wanted.borrow_mut() = read.await.flatten();
+            let pending = wanted
+                .borrow_mut()
+                .as_mut()
+                .map(|wanted| wanted.wait_for(true).now_or_never().is_none());
+            assert_eq!(Some(true), pending, "the device is there and not wanted");
+
+            running.devices.remove(&cfg.key).await.expect("removed");
+            until("the stop of the actor", || removed.get().is_some()).await;
+            assert_eq!(Some(true), removed.get());
+            running.stop([]).await;
+        })
+        .await;
+    }
+
     /// A removed device has no images in the artwork store. The images of another device stay.
     #[tokio::test]
     async fn removed_device_has_no_artwork() {
@@ -1809,6 +1874,102 @@ pub(crate) mod tests {
                 "no connect: {new:?}"
             );
             assert_eq!(sent, old.len() - 1 + new.len(), "{old:?} {new:?}");
+            running.stop([]).await;
+        })
+        .await;
+    }
+
+    /// A restart of a device that no Remote uses shows its connection as `Disconnected`, not
+    /// `Unreachable`: the media player keeps its state, and the new actor gets no `Connect`.
+    /// The fake actors send no state at their start.
+    #[tokio::test]
+    async fn a_restart_of_an_unused_device_shows_it_disconnected() {
+        local(async {
+            let (actors, start) = fake_actors();
+            let cfg = device();
+            let running = Running::start("unused-restart", &[&cfg], &[], start).await;
+            let mut remote = running.driver.remote().await;
+            let player = EntityKind::MediaPlayer.entity_id(&cfg.key);
+            // The library sends the states of subscribed entities only.
+            subscribe(&mut remote, &[&player]).await;
+            until("the connect", || {
+                actors.borrow_mut()[0].messages() == ["Connect"]
+            })
+            .await;
+            actors.borrow()[0].status(DeviceStatus::Connected, false);
+            let playing = PlayerChange {
+                state: Some(ucr_integration::entity::MediaPlayerState::Playing),
+                ..PlayerChange::default()
+            };
+            let events = actors.borrow()[0].events.clone();
+            events
+                .send(DeviceEvent::Change(Change::MediaPlayer(playing)))
+                .expect("the link runs");
+            until_async(
+                "the playing state",
+                async || state(&mut remote, &player).await,
+                |s| *s == "PLAYING",
+            )
+            .await;
+            // The Remote asks the driver to disconnect, so no Remote uses the device.
+            remote
+                .send_event("disconnect", None)
+                .await
+                .expect("send the event");
+            until("the disconnect", || {
+                actors.borrow_mut()[0].messages() == ["Disconnect"]
+            })
+            .await;
+
+            fake_panic(&actors, 0).await;
+            // The manager handles the panic before this read.
+            running.host.devices().await;
+            assert_eq!(2, actors.borrow().len(), "a restart");
+            assert_eq!(vec!["Stop(false)"], actors.borrow_mut()[0].messages());
+            // The answer comes after the new link started: it would have sent `Connect`.
+            assert_eq!("PLAYING", state(&mut remote, &player).await);
+            assert_eq!(Vec::<String>::new(), actors.borrow_mut()[1].messages());
+            running.stop([remote]).await;
+        })
+        .await;
+    }
+
+    /// A panic of the actor is handled before the values that the same actor found: they are
+    /// neither stored nor kept in memory.
+    #[tokio::test]
+    async fn a_panic_comes_before_the_found_values_of_the_actor() {
+        local(async {
+            let (actors, start) = fake_actors();
+            let cfg = device();
+            let running = Running::start("panic-first", &[&cfg], &[], start).await;
+            let key = actors.borrow()[0].key.clone();
+            let changed = ConfigChanged {
+                key: key.clone(),
+                cfg: DeviceConfig {
+                    name: "Found".into(),
+                    ..cfg.clone()
+                },
+                version: 0,
+            };
+            let panicked = Panicked {
+                key,
+                part: Part::Actor,
+            };
+            // Both messages are queued while the manager runs this read, so its next select
+            // sees both at once.
+            running
+                .host
+                .read(move |manager| {
+                    manager.configs.send(changed).expect("the manager runs");
+                    manager.panics.send(panicked).expect("the manager runs");
+                })
+                .await
+                .expect("the manager runs");
+            // The manager handles both before this read.
+            assert_eq!(vec![cfg.clone()], running.host.devices().await);
+            assert_eq!(2, actors.borrow().len(), "a restart");
+            running.files.flush().await;
+            assert_eq!(vec![cfg], running.devices.all());
             running.stop([]).await;
         })
         .await;

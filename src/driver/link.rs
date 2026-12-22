@@ -61,6 +61,7 @@ pub struct Entities {
 /// failed, is `Disconnected` with `wanted`, and shows the entities as unavailable. A connect at
 /// once after a stable connection, timeouts or a new configuration is `Connecting`, so the
 /// entities keep their state until it fails. A disconnect that was asked for keeps their state.
+/// [`DeviceStatus::AuthError`] is `Unreachable`, and shows the entities as unavailable.
 /// The link shows `Connected` after the next changes of the device, see [`CONNECTED_HOLD`].
 pub const fn connection(status: DeviceStatus, wanted: bool) -> Option<DeviceConnection> {
     match status {

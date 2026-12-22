@@ -255,8 +255,8 @@ stateDiagram-v2
   empty lists. A changed device keeps its actor, if it has one (see [Panics](#panics)), and its
   lists, and gets the new configuration (`UpdateConfig`). While a connection is wanted, the
   actor connects again when the pairing id, the credentials, the address or the device ids
-  changed. A removed device's actor, if it has one (see [Panics](#panics)), stops and deletes
-  its cache file, and the device and its entities are removed from the library. Entities that
+  changed. A removed device and its entities are removed from the library first. Then its
+  actor, if it has one (see [Panics](#panics)), stops and deletes its cache file. Entities that
   stay keep their state and their subscriptions.
 - With a manual address, the store keeps the entered address. An address that the actor finds
   for such a device stays only in memory, until a setup changes the address or the manual
