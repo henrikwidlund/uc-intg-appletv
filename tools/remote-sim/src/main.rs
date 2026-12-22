@@ -4,9 +4,9 @@
 //! Test program that acts as the Remote. It starts the driver, sets it up with a real Apple TV
 //! and runs the checks over the WebSocket. Some checks ask the owner on the terminal, for example
 //! to start the right video. Without a terminal they skip the question. `third_party`,
-//! `atv_restart`, `conn_lost`, `wrong_creds`, `hold`, `hold_lost`, `standby_run`, `unreachable`,
-//! `key_up_standby`, `key_up_awake`, `hold_pace`, `skip_ways` and `open_url` run only when
-//! `--only` names them.
+//! `atv_restart`, `conn_lost`, `wrong_creds`, `hold`, `hold_lost`, `hold_media_player`,
+//! `standby_run`, `unreachable`, `key_up_standby`, `key_up_awake`, `hold_pace`, `skip_ways` and
+//! `open_url` run only when `--only` names them.
 //!
 //! The driver pairing comes from a `config.json` of the driver: the setup restores it as a
 //! backup. Values are compared with a second connection that has its own pairing, see
@@ -49,7 +49,7 @@ use std::time::{Duration, Instant};
 use ws::Client;
 
 /// All steps in the order of [`run`].
-const STEPS: [&str; 57] = [
+const STEPS: [&str; 58] = [
     "metadata",
     "setup_input",
     "setup",
@@ -98,6 +98,7 @@ const STEPS: [&str; 57] = [
     "wrong_creds",
     "hold",
     "hold_lost",
+    "hold_media_player",
     "standby_run",
     "unreachable",
     "key_up_standby",
@@ -115,13 +116,14 @@ const BASE_STEPS: [&str; 3] = ["setup", "entities", "states"];
 const END_STEPS: [&str; 2] = ["restore_power", "log"];
 
 /// Steps that run only when `--only` names them.
-const OPT_IN_STEPS: [&str; 13] = [
+const OPT_IN_STEPS: [&str; 14] = [
     "third_party",
     "atv_restart",
     "conn_lost",
     "wrong_creds",
     "hold",
     "hold_lost",
+    "hold_media_player",
     "standby_run",
     "unreachable",
     "key_up_standby",
@@ -1444,6 +1446,9 @@ async fn middle_steps(ctx: &mut Ctx) {
     // Need `UC_PRESS_AND_HOLD=1` and a person, so only with `--only hold` or `--only hold_lost`.
     ctx.step("hold", checks::hold).await;
     ctx.step("hold_lost", checks::hold_lost).await;
+    // Needs `UC_PRESS_AND_HOLD=1`, so only with `--only hold_media_player`.
+    ctx.step("hold_media_player", checks::hold_media_player)
+        .await;
     // Needs a person to watch the screen, so only with `--only standby_run`.
     ctx.step("standby_run", checks::standby_run).await;
     ctx.step("unreachable", checks::unreachable).await;

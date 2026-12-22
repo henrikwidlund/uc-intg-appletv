@@ -5,6 +5,7 @@
 
 use crate::config_store::DeviceConfig;
 use crate::device::state::{Dirty, Power, ShownArtwork, Snapshot};
+use crate::entities::remote::PressAndHold;
 use crate::entities::{
     EntityKind, Parsed, Refusal, SelectKind, entity_name, no_command, not_supported, select,
 };
@@ -98,17 +99,24 @@ const FEATURES: &[lib::MediaPlayerFeature] = {
     ]
 };
 
-/// The media player entity of a device.
-pub fn entity(cfg: &DeviceConfig) -> lib::Entity<lib::MediaPlayer> {
+/// The media player entity of a device. With `press_and_hold`, it has the press-and-hold feature
+/// of the library as its last feature: a held button comes as one hold and one release, see
+/// [`parse_held`].
+pub fn entity(cfg: &DeviceConfig, press_and_hold: bool) -> lib::Entity<lib::MediaPlayer> {
     use strum::VariantArray;
 
     let kind = EntityKind::MediaPlayer;
-    lib::MediaPlayer::entity(kind.entity_id(&cfg.key), entity_name(&cfg.name, kind))
+    let entity = lib::MediaPlayer::entity(kind.entity_id(&cfg.key), entity_name(&cfg.name, kind))
         .with_device_class(lib::MediaPlayerDeviceClass::Tv)
         .with_features(FEATURES.iter().copied())
         .with_simple_commands(SimpleCommand::VARIANTS.iter().map(AsRef::as_ref))
         // Browse and play media ids are always stable. Search is not offered.
-        .with_stable_ids(lib::StableIds::Always, lib::StableIds::Never)
+        .with_stable_ids(lib::StableIds::Always, lib::StableIds::Never);
+    if press_and_hold {
+        entity.with_press_and_hold()
+    } else {
+        entity
+    }
 }
 
 /// Entity state of the media player.
@@ -515,6 +523,9 @@ impl Action {
     }
 }
 
+/// The command id of a release. The library refuses it as a media player command.
+const STOP_SEND: &str = "stop_send";
+
 /// Longest command name that is made lowercase. All media player command ids fit.
 const MAX_COMMAND_LEN: usize = 32;
 
@@ -525,9 +536,6 @@ const MAX_COMMAND_LEN: usize = 32;
 /// command id that the Apple TV has no command for is a [`Refusal::NoCommand`], and so is the
 /// name `stop_send`. The remote entity sends its commands by name.
 pub fn named(name: &str) -> Result<Action, Refusal> {
-    /// The command id that the library refuses as a media player command.
-    const STOP_SEND: &str = "stop_send";
-
     if let Ok(simple) = SimpleCommand::from_str(name) {
         return Ok(simple_command(simple));
     }
@@ -557,13 +565,32 @@ pub fn named(name: &str) -> Result<Action, Refusal> {
     }
 }
 
+/// Map a hold or a release of the library to its name for the log and its [`PressAndHold`].
+/// Another command is given back in `Err`: [`parse`] maps it.
+///
+/// The held command is mapped with [`parse`], with the same name and the same refusal as its
+/// tap. The release does not use its command: the device actor knows what runs.
+pub fn parse_held(
+    cmd: lib::MediaPlayerCommand,
+) -> Result<Parsed<PressAndHold>, lib::MediaPlayerCommand> {
+    use lib::MediaPlayerCommand as C;
+    match cmd {
+        C::Hold { command, .. } => {
+            Ok(parse(*command).map(|(name, action)| (name, PressAndHold::Hold(action))))
+        }
+        C::Release { .. } => Ok(Ok((STOP_SEND, PressAndHold::Release))),
+        cmd => Err(cmd),
+    }
+}
+
 /// Map a media player command of the library to its name for the log and its action. The
 /// library has checked the parameters.
 ///
 /// The name is the command id, or the name of a simple command. A simple command that this
 /// driver does not have is refused with its text from the Remote as the name (501). A command id
 /// that the Apple TV has no command for, and a repeat mode that this driver does not know, is a
-/// [`Refusal::NoCommand`]. A hold and its release are not supported (501).
+/// [`Refusal::NoCommand`]. A hold and its release are not supported here (501): [`parse_held`]
+/// maps them for an entity with press-and-hold.
 pub(super) fn parse(cmd: lib::MediaPlayerCommand) -> Parsed<Action> {
     use lib::MediaPlayerCommand as C;
     let cmd = match cmd {
@@ -581,7 +608,8 @@ pub(super) fn parse(cmd: lib::MediaPlayerCommand) -> Parsed<Action> {
         Cow::Owned(name) => return Err(unknown(name)),
     };
     let action = match cmd {
-        // The library sends a hold and its release only to a player with press-and-hold.
+        // The library sends a hold and its release only to a player with press-and-hold, and its
+        // handler maps them with `parse_held`.
         C::Hold { .. } | C::Release { .. } => return Err(not_supported(name)),
         C::On => Some(Action::On),
         C::Off => Some(Action::Off),
@@ -1115,13 +1143,105 @@ mod tests {
         );
     }
 
-    /// A held command and its release are not supported: the media player has no
-    /// press-and-hold. The text is `Unknown command: ` and the name.
+    /// The entity has the press-and-hold feature only when it is asked for, as the last feature,
+    /// after `unmute`. The rest of the definition is the same.
+    #[test]
+    fn press_and_hold_feature_follows_the_switch() {
+        let cfg = crate::config_store::tests::device();
+        let mut off = entity(&cfg, false).definition();
+        let mut on = entity(&cfg, true).definition();
+        let mut features = off["features"].as_array().cloned().expect("features");
+        assert_eq!(FEATURES.len(), features.len());
+        assert_eq!(Some(&json!("unmute")), features.last());
+        features.push(json!("press_and_hold"));
+        assert_eq!(Value::from(features), on["features"]);
+        off["features"].take();
+        on["features"].take();
+        assert_eq!(off, on);
+    }
+
+    /// The hold or the release of `name`, as the library gives it to the handler.
+    fn held(name: &str, release: Option<lib::ReleaseReason>) -> lib::MediaPlayerCommand {
+        lib::MediaPlayer::held(name.into(), release).expect("a held command")
+    }
+
+    /// A hold maps to the name and the action of its tap: a key, a seek, a volume step, a skip
+    /// and a command that runs once. A release maps to a release, for each reason and command.
+    #[test]
+    fn parse_held_maps_hold_and_release() {
+        for (name, action) in [
+            ("cursor_down", Action::Press(Key::Down)),
+            ("PLAY_PAUSE_KEY", Action::PlayPauseKey),
+            ("fast_forward", Action::FastForwardBegin),
+            ("REWIND_BEGIN", Action::RewindBegin),
+            ("volume_up", Action::VolumeUp),
+            ("SKIP_FORWARD", Action::Skip(true)),
+            ("next", Action::Next),
+        ] {
+            assert_eq!(
+                Ok(Ok((name, PressAndHold::Hold(action)))),
+                parse_held(held(name, None)),
+                "{name}"
+            );
+        }
+        for (name, reason) in [
+            ("cursor_down", lib::ReleaseReason::Released),
+            ("NOT_OURS", lib::ReleaseReason::Replaced),
+            ("info", lib::ReleaseReason::KeepAliveTimeout),
+        ] {
+            assert_eq!(
+                Ok(Ok(("stop_send", PressAndHold::Release))),
+                parse_held(held(name, Some(reason))),
+                "{name}"
+            );
+        }
+    }
+
+    /// A held command is refused as its tap: a simple command that this driver does not have
+    /// with 501, a command without an Apple TV command as a [`Refusal::NoCommand`].
+    #[test]
+    fn parse_held_refuses_a_hold_as_its_tap() {
+        for name in ["NOT_OURS", "info", "digit_1"] {
+            let tap = parse(library(name, json!({})).expect("a command"));
+            let hold = parse_held(held(name, None)).expect("a hold");
+            assert_eq!(
+                tap.map(|(name, action)| (name, PressAndHold::Hold(action))),
+                hold,
+                "{name}"
+            );
+        }
+        assert_eq!(
+            Ok(Err((
+                Cow::Owned("NOT_OURS".to_owned()),
+                Refusal::Error(ServiceError::NotSupported(
+                    r#"Unknown command: "NOT_OURS""#.into()
+                ))
+            ))),
+            parse_held(held("NOT_OURS", None))
+        );
+        assert_eq!(Ok(Err(no_command("info"))), parse_held(held("info", None)));
+    }
+
+    /// A command that is not a hold or a release is given back.
+    #[test]
+    fn parse_held_gives_other_commands_back() {
+        for (cmd_id, params) in [
+            ("play_pause", json!({})),
+            ("on", json!({})),
+            ("NOT_OURS", json!({})),
+            ("seek", json!({ "media_position": 5 })),
+        ] {
+            let cmd = library(cmd_id, params).expect("a command");
+            assert_eq!(Err(cmd.clone()), parse_held(cmd), "{cmd_id}");
+        }
+    }
+
+    /// Plain [`parse`] does not support a held command and its release: the handler of an
+    /// entity with press-and-hold maps them with [`parse_held`]. The text is `Unknown command: `
+    /// and the name.
     #[test]
     fn held_commands_are_not_supported() {
-        let held = |name: &str, release| {
-            parse(lib::MediaPlayer::held(name.into(), release).expect("a held command"))
-        };
+        let held = |name: &str, release| parse(held(name, release));
         assert_eq!(Err(not_supported("cursor_up")), held("cursor_up", None));
         assert_eq!(
             Err(not_supported("stop_send")),
@@ -1537,6 +1657,43 @@ mod tests {
             if let (Some(at), Some(limit)) = (position.at, cocoa_timestamp(now)) {
                 prop_assert!(at <= limit, "{at} > {limit}");
             }
+        }
+
+        /// Command ids of the Integration API: with and without an Apple TV command, with a
+        /// parameter, and ids that the library does not hold.
+        const COMMAND_IDS: &[&str] = &[
+            "play_pause",
+            "cursor_up",
+            "next",
+            "volume_up",
+            "info",
+            "seek",
+            "on",
+            "stop_send",
+        ];
+
+        /// A simple command, a command id or any text.
+        fn name() -> impl Strategy<Value = String> {
+            use strum::VariantArray;
+            prop_oneof![
+                prop::sample::select(SimpleCommand::VARIANTS).prop_map(|c| c.as_ref().to_owned()),
+                prop::sample::select(COMMAND_IDS).prop_map(str::to_owned),
+                any::<String>(),
+            ]
+        }
+
+        /// A hold of any command name gives the name and the action of its tap, or the refusal
+        /// of its tap. A name that the library does not hold gives no panic.
+        #[proptest]
+        fn hold_maps_the_name_as_its_tap(#[strategy(name())] name: String) {
+            use lib::EntityKind as _;
+            let Some(hold) = lib::MediaPlayer::held(name.clone(), None) else {
+                return Ok(());
+            };
+            let tap = lib::MediaPlayer::parse_command(&name, serde_json::Map::new());
+            let tap = parse(tap.expect("the library holds only a command that it parses"));
+            let expected = tap.map(|(name, action)| (name, PressAndHold::Hold(action)));
+            prop_assert_eq!(Ok(expected), parse_held(hold));
         }
     }
 }

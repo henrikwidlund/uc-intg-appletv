@@ -72,7 +72,7 @@ async fn run() -> io::Result<()> {
     }
     if settings.press_and_hold {
         info!(
-            "Press-and-hold of the remote entity is on ({})",
+            "Press-and-hold is on ({})",
             configuration::ENV_PRESS_AND_HOLD
         );
     }

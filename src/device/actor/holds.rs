@@ -1,9 +1,9 @@
 // Copyright (c) 2026 Henrik Widlund
 // SPDX-License-Identifier: MPL-2.0
 
-//! The bookkeeping of the holds of the remote entity: the kept hold, the hold ids, the ends that a
-//! hold can leave on the device, and the count of the commands that wait. It has no IO, no clock
-//! and no timers: the actor gives the inputs and runs what it gets back, see
+//! The bookkeeping of the holds of the remote entity and the media player: the kept hold, the hold
+//! ids, the ends that a hold can leave on the device, and the count of the commands that wait. It
+//! has no IO, no clock and no timers: the actor gives the inputs and runs what it gets back, see
 //! [`AppleTvActor::end_hold`](super::AppleTvActor::end_hold).
 
 use super::MAX_WAITING_CMDS;
@@ -38,8 +38,8 @@ pub(super) struct HoldEnd {
 /// runs the effects that the methods give back.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct HoldBook {
-    /// What the hold of a button of the remote entity runs. Each exit of the hold ends it, see
-    /// [`Self::end`].
+    /// What the hold of a button of the remote entity or the media player runs. Each exit of the
+    /// hold ends it, see [`Self::end`].
     held: Option<Held>,
     /// The id given to the last hold that started a run (a seek, a repeat or a key hold), see
     /// [`Self::new_hold`]. A hold whose run fails to start because there is no connection also
@@ -290,7 +290,7 @@ impl HoldBook {
     }
 }
 
-/// What the hold of a button of the remote entity runs, for its release.
+/// What the hold of a button of the remote entity or the media player runs, for its release.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Held {
     /// Fast forward or rewind.

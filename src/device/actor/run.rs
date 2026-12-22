@@ -110,7 +110,8 @@ impl AppleTvActor {
         self.stop.send_modify(|n| *n = n.wrapping_add(1));
     }
 
-    /// Runs a press-and-hold command of the remote entity.
+    /// Runs a press-and-hold command of the remote entity or the media player. A hold of each
+    /// of them is a run of the remote entity.
     pub(super) fn hold_command(
         &mut self,
         msg: HoldCommand,

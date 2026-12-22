@@ -239,7 +239,7 @@ pub(crate) mod tests {
     ) -> Result<(), ucr_integration::Error> {
         match kind {
             EntityKind::MediaPlayer => device
-                .add_entity(media_player::entity(cfg), accept::<lib::MediaPlayer>)
+                .add_entity(media_player::entity(cfg, false), accept::<lib::MediaPlayer>)
                 .await
                 .map(drop),
             EntityKind::Remote => device

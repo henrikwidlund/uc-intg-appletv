@@ -480,11 +480,10 @@ sequenceDiagram
   is needed, a value out of its range, an empty `sequence` and a `cycle` that is not a bool give
   `BAD_REQUEST`. A whole number such as `3.0` is accepted. An unknown entity gives `NOT_FOUND`.
   For the remote and the selects, an unknown command id gives `NOT_IMPLEMENTED` before the
-  handler. The media player gets an unknown command id as a simple command. The library answers
-  `stop_send` for the media player with `NOT_IMPLEMENTED`: the entity has no press-and-hold
-  feature.
-- The handler of the remote gets `stop_send` from the library. Without `UC_PRESS_AND_HOLD` it
-  answers `NOT_IMPLEMENTED`. With it, see the press-and-hold points below.
+  handler. The media player gets an unknown command id as a simple command.
+- Without `UC_PRESS_AND_HOLD`, `stop_send` gives `NOT_IMPLEMENTED`: the library answers it for
+  the media player, and the handler of the remote gets it from the library and answers it. With
+  it, see the press-and-hold points below.
 - The handler answers `NOT_IMPLEMENTED` for a command name that the driver does not know: an
   unknown simple command of the media player, or an unknown button name in `send_cmd` or
   `send_cmd_sequence`. The text is `Unknown command: ` and the name. A name with the prefix
@@ -531,9 +530,17 @@ sequenceDiagram
   and when ratv cannot seek (no position, no seek command or no MRP), the skip is sent as a skip.
   A fast forward or rewind that ratv sends as a skip follows the same rule.
 - Press-and-hold is off by default. `UC_PRESS_AND_HOLD` (`1` or `true`), read once at the start,
-  turns it on: the remote entity then has the feature `press_and_hold`, and the library sends a held
-  button as one hold and, when the hold ends for any reason, one release. A `stop_send` while
-  nothing is held is a stop. The handler sends the three to the device actor.
+  turns it on: the remote entity and the media player then have the feature `press_and_hold`, and
+  the library sends a held button as one hold and, when the hold ends for any reason, one release.
+  For the remote entity, a `stop_send` while nothing is held is a stop. The handler of the remote
+  entity sends the three to the device actor. The handler of the media player sends the hold and
+  the release. Both use one message type.
+- The media player holds a simple command or a command without parameters, not `on`, `off` and
+  `toggle`, and only when `press: true` is the only parameter. Each other request is a tap. A
+  held command is mapped as its tap, with the same refusal. The actor runs it as a run of the
+  remote entity. A hold of one entity ends a hold of the other entity of the device. The library
+  answers a `stop_send` of the media player that matches no hold with OK: the handler gets
+  nothing, and no run is stopped.
 - The hold kind comes from the action of the command. Fast forward and rewind begin at the hold,
   and the release sends the end after the begin. Volume up, volume down and the skips repeat
   until the release. The cursor keys, Select, Back, Home and the key of `PLAY_PAUSE_KEY` go down

@@ -233,7 +233,7 @@ pub(crate) fn held_keys() -> impl Iterator<Item = Key> {
     })
 }
 
-/// A command of the remote entity that the library sends only to an entity with the
+/// A command that the library sends only to a remote entity or a media player with the
 /// press-and-hold feature.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PressAndHold {
@@ -241,8 +241,8 @@ pub enum PressAndHold {
     Hold(Action),
     /// The hold ended, for any reason: end what the hold started.
     Release,
-    /// The Remote asks to stop sending while no button is held: end the long run of the entity
-    /// that runs or waits.
+    /// The Remote asks the remote entity to stop sending while no button is held: end the long
+    /// run of the entity that runs or waits. The media player does not send it.
     Stop,
 }
 

@@ -1887,6 +1887,109 @@ pub async fn hold(ctx: &mut Ctx) -> Check {
     Ok(notes.join(", "))
 }
 
+/// Send `command` of the media player as a held button for about `ms`, then release it, like
+/// the Remote: requests with `press: true`, then `stop_send` with the command. Each request is
+/// logged with its time in ms since `start`.
+async fn hold_player(ctx: &mut Ctx, command: &str, ms: u64, start: Instant) -> Result<(), Fail> {
+    let mp = ctx.mp();
+    let at = || start.elapsed().as_millis();
+    let end = Instant::now() + Duration::from_millis(ms);
+    while Instant::now() < end {
+        crate::say(format_args!(
+            "  +{} ms: media player {command}, press",
+            at()
+        ));
+        ctx.client
+            .command_ok("media_player", &mp, command, json!({ "press": true }))
+            .await?;
+        ctx.client.listen_ms(HOLD_EVERY_MS).await?;
+    }
+    crate::say(format_args!(
+        "  +{} ms: media player stop_send {command}",
+        at()
+    ));
+    ctx.client
+        .command_ok(
+            "media_player",
+            &mp,
+            "stop_send",
+            json!({ "command": command }),
+        )
+        .await
+}
+
+/// Press-and-hold over the media player, on the device. Only with `--only hold_media_player`
+/// and with `UC_PRESS_AND_HOLD=1`.
+///
+/// - Down held: one key down, no failure.
+/// - Volume up and volume down held: one run each, not a run for each request.
+/// - Fast forward held while content plays: one run, and after the release the Apple TV does not
+///   seek.
+pub async fn hold_media_player(ctx: &mut Ctx) -> Check {
+    need_press_and_hold(ctx).await?;
+    let mp = ctx.mp();
+    let list = entity_list(ctx).await?;
+    let entity = list.iter().find(|e| e["entity_id"] == mp.as_str());
+    let entity = entity.ok_or_else(|| Fail::new("no media player"))?;
+    let features = strings(&entity["features"]);
+    let feature = features.last().is_some_and(|f| f == "press_and_hold");
+    ensure!(
+        feature,
+        "press_and_hold is not the last media player feature"
+    );
+    turn_on(ctx).await?;
+    press(ctx, "HOME").await?;
+    ctx.client.listen_ms(1000).await?;
+
+    let start = Instant::now();
+    let mark = ctx.driver.log_len();
+    hold_player(ctx, "cursor_down", 1200, start).await?;
+    wait_log(ctx, mark, "KeyDown(Down)", 3).await?;
+    // Time for the key up and for a failure line.
+    ctx.client.listen_ms(500).await?;
+    let downs = driver_log(&ctx.driver, mark)
+        .lines_with(&["KeyDown(Down)"])
+        .len();
+    ensure!(downs == 1, "held cursor_down: {downs} key downs planned");
+
+    for command in ["volume_up", "volume_down"] {
+        hold_player_once(ctx, command, mark, start).await?;
+    }
+
+    need_content(ctx, Content::Playing, PlaybackSeen::Driver).await?;
+    hold_player_once(ctx, "fast_forward", mark, start).await?;
+    ctx.client.listen(2).await?;
+    let after = compare_oracle(ctx).and_then(MrpView::playback_state);
+    ensure!(
+        after != Some(PlaybackState::Seeking),
+        "after the release the Apple TV still seeks"
+    );
+    let log = driver_log(&ctx.driver, mark);
+    let failed = log.lines_with(&["failed", "not sent"]);
+    ensure!(failed.is_empty(), "held commands: {}", failed.join(" | "));
+    Ok(format!(
+        "media player holds: one key down for Down, one run each for volume up, volume down \
+         and fast forward, after the release {after:?}"
+    ))
+}
+
+/// Hold `command` of the media player for 1.5 s and release it. The driver must plan one run of
+/// it after `mark`.
+async fn hold_player_once(
+    ctx: &mut Ctx,
+    command: &str,
+    mark: LogMark,
+    start: Instant,
+) -> Result<(), Fail> {
+    let head = format!("] {command}{PLAN_START}");
+    hold_player(ctx, command, 1500, start).await?;
+    wait_log(ctx, mark, &head, 3).await?;
+    ctx.client.listen_ms(500).await?;
+    let runs = driver_log(&ctx.driver, mark).lines_with(&[&head]).len();
+    ensure!(runs == 1, "held {command}: {runs} runs planned");
+    Ok(())
+}
+
 /// Hold skip forward for 2 s while content plays. The position must move by more than two
 /// skips and stay still (apart from playback) after the release.
 async fn hold_skip(ctx: &mut Ctx) -> Result<String, Fail> {

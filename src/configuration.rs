@@ -18,9 +18,9 @@ use ucr_integration::{DriverMetadata, Integration, IntegrationBuilder};
 /// Environment variable for the client name shown on the Apple TV.
 pub const ENV_CLIENT_NAME: &str = "UC_CLIENT_NAME";
 
-/// Environment variable that turns on press-and-hold for the remote entity: a held button comes
-/// as one hold and one release. For tests: the Remote sends a tap at the press of a physical
-/// button, before the hold.
+/// Environment variable that turns on press-and-hold for the remote entity and the media player:
+/// a held button comes as one hold and one release. For tests: the Remote sends a tap at the press
+/// of a physical button, before the hold.
 pub const ENV_PRESS_AND_HOLD: &str = "UC_PRESS_AND_HOLD";
 
 /// Compiled-in driver metadata in JSON format.
@@ -40,7 +40,8 @@ pub struct Settings {
     /// Control characters were removed from `UC_CLIENT_NAME`. White space at the ends does not
     /// count.
     pub client_name_changed: bool,
-    /// The remote entity has the press-and-hold feature: `UC_PRESS_AND_HOLD` is `1` or `true`.
+    /// The remote entity and the media player have the press-and-hold feature:
+    /// `UC_PRESS_AND_HOLD` is `1` or `true`.
     /// See [`read_press_and_hold`] for the other values.
     pub press_and_hold: bool,
 }

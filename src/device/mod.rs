@@ -39,7 +39,7 @@ pub struct DeviceContext {
     /// The artwork store of the library. It scales, caches and serves the images that have no
     /// URL. Each device uses its own scope, named by the device key.
     pub artwork: ArtworkStore,
-    /// The remote entities have the press-and-hold feature, see
+    /// The remote entities and the media players have the press-and-hold feature, see
     /// [`ENV_PRESS_AND_HOLD`](crate::configuration::ENV_PRESS_AND_HOLD).
     pub press_and_hold: bool,
 }
@@ -155,7 +155,7 @@ pub struct Command {
 }
 
 impl Command {
-    /// A command of the remote entity.
+    /// A command that runs as a command of the remote entity.
     pub(crate) const fn remote(name: &'static str, run: RemoteRun) -> Self {
         Self {
             kind: EntityKind::Remote,
@@ -165,8 +165,8 @@ impl Command {
     }
 }
 
-/// Press-and-hold command of the remote entity. Answered when it started: the hold of a button
-/// runs later, and a release ends it later.
+/// Press-and-hold command of the remote entity or the media player. Answered when it started: the
+/// hold of a button runs later, and a release ends it later.
 #[derive(Debug)]
 pub struct HoldCommand {
     /// Command name, for the log.

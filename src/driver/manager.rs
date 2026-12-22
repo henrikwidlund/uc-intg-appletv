@@ -845,7 +845,8 @@ impl Manager {
 }
 
 /// Add the entities of the device of `cfg`, one of each [`EntityKind`], with handlers that
-/// send to `actor`. `press_and_hold`: the remote entity has the press-and-hold feature.
+/// send to `actor`. `press_and_hold`: the media player and the remote entity have the
+/// press-and-hold feature.
 async fn add_entities(
     device: &DeviceHandle,
     cfg: &DeviceConfig,
@@ -855,10 +856,11 @@ async fn add_entities(
     let addr = || actor.clone();
     let media_player = device
         .add_media_player(
-            media_player::entity(cfg),
+            media_player::entity(cfg, press_and_hold),
             MediaPlayerHandler {
                 actor: addr(),
                 entity_id: EntityKind::MediaPlayer.entity_id(&cfg.key),
+                press_and_hold,
             },
         )
         .await?;
@@ -906,7 +908,8 @@ async fn add_entities(
 }
 
 /// Give the entities the names of `cfg`. The library keeps their attributes and subscriptions.
-/// `press_and_hold`: the remote entity has the press-and-hold feature, as in [`add_entities`].
+/// `press_and_hold`: the media player and the remote entity have the press-and-hold feature, as
+/// in [`add_entities`].
 async fn redefine(
     entities: &Entities,
     cfg: &DeviceConfig,
@@ -914,7 +917,7 @@ async fn redefine(
 ) -> Result<(), Error> {
     entities
         .media_player
-        .redefine(media_player::entity(cfg))
+        .redefine(media_player::entity(cfg, press_and_hold))
         .await?;
     entities
         .remote
@@ -1345,8 +1348,8 @@ pub(crate) mod tests {
         (entity["name"]["en"].clone(), entity["features"].clone())
     }
 
-    /// The remote entity has the press-and-hold feature only with the switch on. A new name of
-    /// the device keeps it.
+    /// The remote entity and the media player have the press-and-hold feature only with the
+    /// switch on, the media player as its last feature. A new name of the device keeps it.
     #[tokio::test]
     async fn a_new_name_keeps_the_press_and_hold_feature() {
         local(async {
@@ -1375,6 +1378,11 @@ pub(crate) mod tests {
                 let id = EntityKind::Remote.entity_id(&cfg.key);
                 let first = name_and_features(&mut remote, &id).await;
                 assert_eq!(features, first.1, "{name}");
+                let player = EntityKind::MediaPlayer.entity_id(&cfg.key);
+                let player_first = name_and_features(&mut remote, &player).await;
+                let last = player_first.1.as_array().and_then(|f| f.last());
+                let last_is_hold = last == Some(&json!("press_and_hold"));
+                assert_eq!(press_and_hold, last_is_hold, "{name}: {last:?}");
 
                 let renamed = DeviceConfig {
                     name: "Bedroom".into(),
@@ -1382,6 +1390,7 @@ pub(crate) mod tests {
                 };
                 let new_name = json!(entity_name(&renamed.name, EntityKind::Remote));
                 assert_ne!(new_name, first.0, "{name}");
+                let player_name = json!(entity_name(&renamed.name, EntityKind::MediaPlayer));
                 running
                     .devices
                     .replace(vec![renamed])
@@ -1394,6 +1403,9 @@ pub(crate) mod tests {
                 )
                 .await;
                 assert_eq!(features, after, "{name}");
+                let player_after = name_and_features(&mut remote, &player).await;
+                assert_eq!(player_name, player_after.0, "{name}");
+                assert_eq!(player_first.1, player_after.1, "{name}");
                 running.stop([remote]).await;
             }
         })

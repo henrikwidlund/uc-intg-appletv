@@ -12,6 +12,11 @@ their notes only on GitHub.
 
 ## [Unreleased]
 
+### Added
+
+- Press-and-hold also for the buttons of the media player, for tests. `UC_PRESS_AND_HOLD` turns
+  it on for the remote entity and the media player.
+
 ### Changed
 
 - When the Apple TV cannot be reached, the driver waits at most 5 seconds between tries instead

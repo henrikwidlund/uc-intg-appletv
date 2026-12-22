@@ -266,7 +266,7 @@ mod tests {
     /// Adds the entities of `cfg` to `device`, with handlers that accept each command.
     async fn add_entities(device: &DeviceHandle, cfg: &DeviceConfig) -> Entities {
         let media_player = device
-            .add_entity(media_player::entity(cfg), accept::<MediaPlayer>)
+            .add_entity(media_player::entity(cfg, false), accept::<MediaPlayer>)
             .await
             .expect("media player");
         let remote = device

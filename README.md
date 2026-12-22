@@ -190,7 +190,7 @@ The driver reads these environment variables:
 | `UC_MDNS_LOCAL_HOSTNAME`   | `appletv-rs.local.`  | Host name in the mDNS announcement.                                         |
 | `UC_SETUP_TIMEOUT`         | none                 | Setup timeout in seconds. `0` or not set: no limit.                         |
 | `UC_CLIENT_NAME`           | host name            | Name shown on the Apple TV for the pairing. Control characters are removed. |
-| `UC_PRESS_AND_HOLD`        | off                  | `1` or `true`: press-and-hold for the remote entity, for tests. See below.  |
+| `UC_PRESS_AND_HOLD`        | off                  | `1` or `true`: press-and-hold, for tests. See below.                        |
 | `UC_API_MSG_TRACING`       | off                  | Log the WebSocket messages at debug level: `all`, `in` or `out`.            |
 | `UC_LOG_LEVEL`             | `info`               | Log level: `trace`, `debug`, `info`, `warn` or `error`.                     |
 | `RUST_LOG`                 | none                 | Log level and levels per target, for example `info,uc_intg_appletv=debug`.  |
@@ -220,14 +220,18 @@ The messages of `UC_API_MSG_TRACING` are debug lines with the target `ucr_integr
 are logged when the log level has them: with a debug level from the setup or from `UC_LOG_LEVEL`,
 or with `RUST_LOG=info,ucr_integration::msg=debug`.
 
-`UC_PRESS_AND_HOLD` is for tests. With `1` or `true`, the remote entity takes a held button as
-one hold. The cursor keys, Select, Back, Home and the key of `PLAY_PAUSE_KEY` stay down until the
-button is released, as a long press on the Apple TV remote. Fast forward and rewind run until
-then. Volume up, volume down, skip forward and skip backward repeat until then. Each other command
-runs once. It is off by default: the Remote sends a tap at the press of a physical button, before
-the hold. It needs a Remote firmware newer than 2.15.0: firmware 2.15.0 and older does not know the
-feature `press_and_hold` and sends a held button as repeated commands. A value other than `1`,
-`true`, `0`, `false` or an empty value keeps press-and-hold off, and the driver logs a warning.
+`UC_PRESS_AND_HOLD` is for tests. With `1` or `true`, the remote entity and the media player take
+a held button as one hold. The cursor keys, Select, Back, Home and the key of `PLAY_PAUSE_KEY`
+stay down until the button is released, as a long press on the Apple TV remote. Fast forward and
+rewind run until then. Volume up, volume down, skip forward and skip backward repeat until then.
+Each other command runs once. It is off by default: the Remote sends a tap at the press of a
+physical button, before the hold. A held command that runs once can therefore run twice: a held
+`play_pause` then changes nothing, and a held `next` skips two tracks. A hold of one entity ends
+a hold of the other entity of the same Apple TV. It needs a Remote firmware newer than 2.15.0:
+firmware 2.15.0 and older does not know the feature `press_and_hold` and sends a held button as
+repeated commands. It is not checked yet that a Remote sends a hold for a button of the media
+player. A value other than `1`, `true`, `0`, `false` or an empty value keeps press-and-hold off,
+and the driver logs a warning.
 
 `config.json` contains the pairing keys. On Linux and macOS, only the owner can read it.
 The folder also holds `log_level.json` (a log level that was chosen in the setup). The cache files
