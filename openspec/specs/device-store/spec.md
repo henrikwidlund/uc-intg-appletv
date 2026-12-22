@@ -168,8 +168,8 @@ with them.
 - **THEN** the name of the setup stays
 
 #### Scenario: A name with a line break
-- **WHEN** the device reports a name with a line break
-- **THEN** no found value of that report is stored and the log warns `[<name>] found values not saved: a name or an identifier is not one line of at most 255 characters`
+- **WHEN** the device reports a name with a line break and a new address
+- **THEN** `config.json` has the new address and the name without the line break
 
 ### Requirement: The store of found values is logged
 A store of found values SHALL be logged as `[<name>] saving changed configuration`. A failed write
@@ -202,3 +202,18 @@ changes the address or the manual address setting, or until the driver stops.
 #### Scenario: A setup that changes nothing about the address
 - **WHEN** a setup stores the device with the same address and manual address setting
 - **THEN** the driver keeps using the found address and does not connect again
+
+### Requirement: A found name is cleaned before it is stored
+Before the driver takes the values that a device finds on the network, it SHALL remove each
+control character and each line separator (U+2028, U+2029) from the found name and cut it to 255
+characters. A name that is then empty SHALL leave the stored name as it is. A found identifier
+that is empty, or is not one line of at most 255 characters, SHALL be left out. The log SHALL
+write the new name in quotes, with escapes.
+
+#### Scenario: A name with a tab
+- **WHEN** the device reports the name `Living<tab>Room`
+- **THEN** the stored name is `LivingRoom`
+
+#### Scenario: An identifier with a line break
+- **WHEN** the device reports a new identifier with a line break and a new address
+- **THEN** the identifier is not stored and the new address is
