@@ -83,9 +83,11 @@ pub struct PositionSend {
     pub duration: Option<f64>,
 }
 
-/// Settings of the client: it does not reconnect, so a closed connection fails the check.
+/// Settings of the client: it sends pings as the Remote does, and it does not reconnect, so a
+/// closed connection fails the check.
 fn no_reconnect() -> WebSocketConfig {
     WebSocketConfig::builder()
+        .ping_enabled(true)
         .max_reconnect_attempts(0u32)
         .build()
         .expect("valid WebSocket settings")

@@ -121,10 +121,10 @@ Some checks in detail:
   driver must connect once, log no driver line at level WARN or ERROR and no closed connection,
   show the media player as available and agree with the second connection if there is one. A
   failed or partial connect logs at WARN.
-- `debug_log` starts the driver without `RUST_LOG`. With _Change the log level_ in the setup it
-  chooses _Debug for this driver only_ and checks that the driver and ratv write debug lines. At
-  the end it sets `log_level.json` back, also after a failure, and starts the driver with
-  `RUST_LOG` again.
+- `debug_log` starts the driver without `RUST_LOG`. The driver never gets `UC_LOG_LEVEL` of the
+  caller. With _Change the log level_ in the setup it chooses _Debug for this driver only_ and
+  checks that the driver and ratv write debug lines. At the end it sets `log_level.json` back,
+  also after a failure, and starts the driver with `RUST_LOG` again.
 - `unlisted` needs an app that lists commands, but not shuffle or not repeat. The Apple TV app on
   tvOS 27.2.1 is such an app. If the playing app lists both or no commands, it asks you to start a
   video in the Apple TV app. It sends the shuffle and repeat commands that the app does not list.
@@ -166,6 +166,20 @@ Some checks in detail:
 - `key_up_awake` sends a lone key up of Menu and of Home over the second connection, with Music
   paused and on the Home Screen. After each one it asks whether the screen stayed the same. It
   runs only with `--only key_up_awake`.
+- `hold` tests press-and-hold on the Apple TV. It holds Back, the Play/Pause key, the arrows,
+  Home and Select, and asks you whether Control Center and the context menu are open. Then it
+  holds skip forward, and holds fast forward into a standby of the Remote. It needs
+  `UC_PRESS_AND_HOLD=1` and runs only with `--only hold`.
+- `hold_lost` holds Down and asks you to cut the network of this computer, and later to connect
+  it again. With another remote you move the focus to the top and say whether it stays there. It
+  needs `UC_PRESS_AND_HOLD=1` and runs only with `--only hold_lost`.
+- `unreachable` asks you to cut the network of this computer and sends Up each few seconds. A
+  command after the closed line must get the answer OK within 1 s, and the driver must log why it
+  is not sent. Then it asks you to connect the network again: the command must work. It runs only
+  with `--only unreachable`.
+- `key_up_standby` turns the Apple TV off and sends a lone end of each key and seek hold over the
+  second connection. Only the key ups of Menu and Home may wake the Apple TV. No person is
+  needed. It runs only with `--only key_up_standby` and skips with `--no-power`.
 - `standby` also presses Home while the Remote sleeps: the driver must connect. Then it sends
   standby again and reports whether the connection closes within 5 s. This part never fails.
 - `quick_wake` also needs the driver line that it disconnects after the last standby of the
@@ -197,6 +211,10 @@ Some checks ask on the terminal:
 - To cut the network of the Apple TV and to connect it again (`conn_lost`).
 - Whether the TV is left in Siri (`siri_cases`).
 - Whether the screen stayed the same after a lone key up (`key_up_awake`).
+- Whether Control Center and the context menu are open after a held Home and Select (`hold`).
+- To cut the network of this computer and connect it again, and whether the focus stays at the
+  top (`hold_lost`).
+- To cut the network of this computer and to connect it again (`unreachable`).
 - To choose 1x on the TV when the speed is still not 1x at the end of the `speed`
   check.
 
@@ -234,8 +252,9 @@ The time of a step includes the time you need to answer.
   end it runs `restore_power` and `log`, unless `--skip` names them.
 - If `setup`, `entities` or `states` fails, only `restore_power` and `log` run after it.
 - With `--skip setup`, `entities` fails, because the driver has no device.
-- `--no-power` skips the `power` and `sleep_clear` checks. `restore_power` still turns the Apple
-  TV off at the end if it was off at the start. To keep the Apple TV on, add `--skip restore_power`.
+- `--no-power` skips the `power`, `sleep_clear` and `key_up_standby` checks and the toggle part
+  of `remote_commands`. `restore_power` still turns the Apple TV off at the end if it was off at
+  the start. To keep the Apple TV on, add `--skip restore_power`.
 
 ## Stop a run with Ctrl-C or another signal
 
@@ -312,9 +331,9 @@ could not start the run.
 `RUST_LOG=ratv::mrp=trace`. The checks read debug lines of the driver, so a `RUST_LOG` must keep
 `uc_intg_appletv` at debug or trace. Only `debug_log` starts the driver without `RUST_LOG`.
 
-The driver gets the environment of the tool. With `UC_PRESS_AND_HOLD=1`, the driver has
-press-and-hold on: `remote_commands` then expects that `stop_send` stops a run, and it also holds
-a key.
+The driver gets the environment of the tool, but not `UC_LOG_LEVEL`. With `UC_PRESS_AND_HOLD=1`,
+the driver has press-and-hold on: `remote_commands` then expects that `stop_send` stops a run,
+and it also holds a key.
 
 `hold_pace` measures the pause after each skip of a held skip button. It does not need
 `UC_PRESS_AND_HOLD`: it sends the skips over its second connection. For each pause in

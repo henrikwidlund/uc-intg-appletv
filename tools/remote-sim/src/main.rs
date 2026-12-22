@@ -24,7 +24,8 @@
 //! - `remote-sim pin-retry <address> [--credentials <path>]`: probe what tvOS does after a wrong
 //!   PIN, see the README.
 //! - `remote-sim <address> [--config <path>] [--driver <path>] [--credentials <path>] [--only a,b]
-//!   [--skip a,b] [--no-power] [--no-build] [--port <port>] [--siri-hold] [--music-url <url>]`
+//!   [--skip a,b] [--no-power] [--no-build] [--port <port>] [--siri-hold] [--music-url <url>]
+//!   [--interface <address>]`
 //!
 //! `--siri-hold` sends 1500 ms of silence after the speech instead of 300 ms, like a user who
 //! holds the button past the end of listening. On tvOS 27.2.1 this leaves the dimmed Siri

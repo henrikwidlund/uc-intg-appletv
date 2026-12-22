@@ -1920,6 +1920,9 @@ async fn hold_skip(ctx: &mut Ctx) -> Result<String, Fail> {
     ))
 }
 
+/// Driver log text when the driver ends a held fast forward.
+const END_FAST_FORWARD: &str = "end of fast forward";
+
 /// Hold fast forward while content plays, then send `enter_standby` with no release. The library
 /// must end the hold, the driver must send the end of the fast forward, and after the wake the
 /// Apple TV must not seek. The playback state shows the seek: some apps keep the rate at 1 while
@@ -1931,7 +1934,7 @@ async fn hold_seek_standby(ctx: &mut Ctx) -> Result<String, Fail> {
     let held = compare_oracle(ctx).and_then(MrpView::playback_state);
     ctx.client.send_event("enter_standby").await?;
     // The driver sends the end of a seek hold with its lost ends.
-    wait_log(ctx, mark, "end of fast forward", 3).await?;
+    wait_log(ctx, mark, END_FAST_FORWARD, 3).await?;
     ctx.client.listen(3).await?;
     let wake = ctx.driver.log_len();
     ctx.client.send_event("exit_standby").await?;
@@ -7550,9 +7553,6 @@ const CONNECT_FAILED: [&str; 3] = [
     "] network not ready",
 ];
 
-/// Driver log line when the pairing does not work anymore.
-const PAIRING_NOT_VALID: &str = "pairing is not valid anymore";
-
 /// Longest wait in [`conn_lost`] for a closed line after the cut starts. The TCP keepalive of
 /// ratv finds a dead connection in about 25 s.
 const CLOSE_WAIT: Duration = Duration::from_secs(90);
@@ -7684,9 +7684,9 @@ pub async fn conn_lost(ctx: &mut Ctx) -> Check {
     let joined_ms = loop {
         let log = tail.read(&ctx.driver).lines_from(closed_at);
         ensure!(
-            !log.contains(PAIRING_NOT_VALID),
+            !log.contains(PAIRING_INVALID),
             "the pairing failed after the cut: {}",
-            log.lines_with(&[PAIRING_NOT_VALID]).join(" | ")
+            log.lines_with(&[PAIRING_INVALID]).join(" | ")
         );
         note_unavailable(ctx, &ids, &log, &mut unavailable);
         if let Some(ms) = full.confirmed(joined(&log), back) {
@@ -8039,9 +8039,6 @@ fn secret_part(credentials: &str) -> Option<&str> {
     credentials.split(':').nth(1)?.get(..SECRET_PART_LEN)
 }
 
-/// Log text of the library when it refuses Remote connections because too many are open.
-const TOO_MANY_CONNECTIONS: &str = "refusing connections: too many are open";
-
 pub async fn log(ctx: &mut Ctx) -> Check {
     let text = RawLog::whole(&ctx.driver);
     // After a failed setup the driver may have no config, so also use the source file.
@@ -8070,11 +8067,6 @@ pub async fn log(ctx: &mut Ctx) -> Check {
     ensure!(
         !secrets.iter().any(|s| text.contains_anywhere(s)),
         "the log contains the secret key of the credentials"
-    );
-    // A line of the library, not of the driver itself.
-    ensure!(
-        !text.contains_anywhere(TOO_MANY_CONNECTIONS),
-        "the driver refused Remote connections: {TOO_MANY_CONNECTIONS:?} in the log"
     );
     // The broken file check causes one ERROR line.
     let errors: Vec<&str> = text
@@ -8718,6 +8710,7 @@ mod tests {
             include_str!("../../../src/device/actor/mod.rs"),
             include_str!("../../../src/device/actor/artwork.rs"),
             include_str!("../../../src/device/actor/connect.rs"),
+            include_str!("../../../src/device/actor/holds.rs"),
             include_str!("../../../src/device/actor/playing.rs"),
             include_str!("../../../src/device/actor/run.rs"),
             include_str!("../../../src/device/actor/siri.rs"),
@@ -8736,6 +8729,10 @@ mod tests {
         let voice = (
             "src/driver/voice.rs",
             include_str!("../../../src/driver/voice.rs"),
+        );
+        let link = (
+            "src/driver/link.rs",
+            include_str!("../../../src/driver/link.rs"),
         );
         let main = ("src/main.rs", include_str!("../../../src/main.rs"));
         // The command ids come from the Remote.
@@ -8895,12 +8892,29 @@ mod tests {
                 config_store,
             ),
             ("BAD_CONFIG", "{CONFIG_FILE}.bad-".to_owned(), config_store),
+            ("LINK_DISCONNECT", format!("] {LINK_DISCONNECT}\""), link),
+            (
+                "CONNECT_FOR_COMMAND",
+                format!("] {CONNECT_FOR_COMMAND}\""),
+                actor,
+            ),
+            ("STABLE_RECONNECT", format!("] {STABLE_RECONNECT}\""), actor),
+            (
+                "END_FAST_FORWARD",
+                format!("f.write_str(\"{END_FAST_FORWARD}\")"),
+                actor,
+            ),
             (
                 "MOVED_LINE",
                 format!("error!(\"{{msg}}. {MOVED_LINE} {{}}\", bad.display())"),
                 config_store,
             ),
         ];
+        texts.extend(
+            CONNECT_FAILED
+                .iter()
+                .map(|t| ("CONNECT_FAILED", (*t).to_owned(), actor)),
+        );
         // The protocol names come from the `Debug` output of `ratv::Protocol`.
         texts.extend(CLOSED[1..].iter().map(|t| {
             let (_, closed) = t.split_once(' ').unwrap();

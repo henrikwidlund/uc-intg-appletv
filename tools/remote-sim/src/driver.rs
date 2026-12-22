@@ -128,8 +128,9 @@ impl Driver {
         }
     }
 
-    /// The command that starts the driver, without its output. The child has no input, is
-    /// killed when it is dropped and, on unix, has its own process group.
+    /// The command that starts the driver, without its output. The child gets the environment
+    /// of the tool, but not `UC_LOG_LEVEL`. It has no input, is killed when it is dropped and, on
+    /// unix, has its own process group.
     fn command(&self, rust_log: RustLog) -> Command {
         let mut command = Command::new(&self.bin);
         command
@@ -138,7 +139,9 @@ impl Driver {
             .env("UC_DATA_HOME", &self.dir)
             .env("UC_INTEGRATION_INTERFACE", self.interface.to_string())
             .env("UC_INTEGRATION_HTTP_PORT", self.port.to_string())
-            .env("UC_DISABLE_MDNS_PUBLISH", "true");
+            .env("UC_DISABLE_MDNS_PUBLISH", "true")
+            // The checks set the log level through the setup and `RUST_LOG` only.
+            .env_remove("UC_LOG_LEVEL");
         match rust_log {
             RustLog::Set => command.env(
                 "RUST_LOG",

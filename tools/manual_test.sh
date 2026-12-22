@@ -39,6 +39,9 @@ mkdir -p test-results || exit 1
 RESULTS="$PWD/test-results/manual-test-results-$(date +%Y%m%d-%H%M%S).md"
 BIN="$PWD/target/release/uc-intg-appletv"
 DRIVER_PID=""
+# Value of UC_PRESS_AND_HOLD for the driver that the script starts. Empty: not set, also when the
+# caller has set it.
+PRESS_AND_HOLD=""
 SELECTION="$*"
 STEP=0
 # Debug lines of the driver show artwork, outputs, languages and the Siri mode.
@@ -64,6 +67,7 @@ elif [[ "$mode" = "2" ]]; then
     echo
     echo "In the RustRover run configuration:"
     echo "  - Environment variables: RUST_LOG=$DRIVER_LOG_LEVEL"
+    echo "    Do not set UC_PRESS_AND_HOLD: the step 'Held buttons and repeat' expects it off."
     echo "  - Logs tab: turn on 'Save console output to file' and choose a file."
     echo "  - The working directory is UC_CONFIG_HOME if it is not set."
     read -r -p "Config folder of the driver (UC_CONFIG_HOME), Enter = $PWD: " CONFIG_DIR
@@ -117,8 +121,10 @@ start_driver() {
         return
     fi
     stop_driver
-    # A RUST_LOG of the caller is added after the default, so its values win.
-    UC_CONFIG_HOME="$CONFIG_DIR" RUST_LOG="$DRIVER_LOG_LEVEL${RUST_LOG:+,$RUST_LOG}" "$BIN" >>"$LOG" 2>&1 &
+    # A RUST_LOG of the caller is added after the default, so its values win. UC_PRESS_AND_HOLD of
+    # the caller is not used: the script sets it.
+    UC_CONFIG_HOME="$CONFIG_DIR" RUST_LOG="$DRIVER_LOG_LEVEL${RUST_LOG:+,$RUST_LOG}" \
+        UC_PRESS_AND_HOLD="$PRESS_AND_HOLD" "$BIN" >>"$LOG" 2>&1 &
     DRIVER_PID=$!
     sleep 1
     if kill -0 "$DRIVER_PID" 2>/dev/null; then
@@ -704,13 +710,22 @@ Then press Enter here to show the log." \
 cover within some seconds. No entity stays unavailable. Play/Pause works at once." \
 "recent_log 'subscribe|standby|connected|WARN|ERROR' 20"
 
-step "Log export of the Remote" \
+if [[ "$ON_REMOTE" = 1 ]]; then
+    step "Log export of the Remote" \
 "The log level 'Debug for this driver only' is set (step 'Log level: debug for this driver only')." \
 "In the web configurator, open the logs of the Remote and export them to a file.
 Put the file in the folder of this repository. Its name starts with UCR3_logs." \
 "The file has lines of the integration from this test run. The Remote shows the levels one
 step higher: info lines of the driver as NOTICE, debug lines as INFO.
 There are INFO lines of uc_intg_appletv and of ratv from after the change of the log level."
+else
+    # Keep the step numbers the same in all modes. The export of the Remote has driver lines only
+    # when the driver runs on the Remote.
+    STEP=$((STEP + 1))
+    if [[ -n "$SELECTION" ]] && selected "$STEP"; then
+        echo "Step $STEP (Log export of the Remote) is used only when the driver runs on the Remote."
+    fi
+fi
 
 # ---------------------------------------------------------------- end
 
