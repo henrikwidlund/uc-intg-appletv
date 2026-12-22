@@ -46,6 +46,9 @@ const fn command_name(command: Command) -> &'static str {
 ///
 /// A text can hold text from the Remote. `Display` and `Debug` write each text through
 /// [`RemoteError`], so a log line with the error is short and on one line.
+///
+/// A text of the driver starts with a capital letter and has no period at the end. An error text
+/// of a library is passed on as it is.
 #[derive(PartialEq, Eq, thiserror::Error, strum::IntoStaticStr)]
 #[cfg_attr(test, derive(strum::EnumIter))]
 pub enum ServiceError {
@@ -62,6 +65,9 @@ pub enum ServiceError {
     /// Too many commands wait for the Apple TV, so the command was dropped.
     #[error("Too many commands are waiting for the Apple TV")]
     TooManyWaiting,
+    /// The command is not supported (501). For a command name that the driver does not know,
+    /// and a hold, release or stop for an entity without press-and-hold, the text is
+    /// `Unknown command: ` and the name.
     #[error("Not supported: {}", RemoteError(.0))]
     NotSupported(String),
 }
@@ -344,7 +350,7 @@ mod tests {
     #[test]
     fn device_stopped_error() {
         assert_eq!(
-            ServiceError::ServiceUnavailable("The Apple TV is not available.".into()),
+            ServiceError::ServiceUnavailable("The Apple TV is not available".into()),
             ServiceError::from_device_stopped(DeviceStopped)
         );
     }

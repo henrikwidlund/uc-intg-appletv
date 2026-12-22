@@ -22,6 +22,8 @@ their notes only on GitHub.
   volume that does not change. The volume buttons still work.
 - A button that the Apple TV has no command for, such as a digit or a color button, no longer
   shows an error on the Remote.
+- Error messages on the Remote have one style. A command that the driver does not know says so
+  with its name.
 - A button sequence or a repeat stops when the Remote goes to standby.
 - Fewer warnings in the log: a command for an Apple TV that is off is no warning, and a failed
   connect while the network is not ready gives one warning, not two.

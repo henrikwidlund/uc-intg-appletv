@@ -51,7 +51,7 @@ pub const fn pairing_not_valid(e: &ratv::Error) -> bool {
 }
 
 /// Text of the error for a request to a device actor that has stopped. See [`crate::panics`].
-pub const DEVICE_STOPPED: &str = "The Apple TV is not available.";
+pub const DEVICE_STOPPED: &str = "The Apple TV is not available";
 
 /// Current time in MRP time, for playback positions.
 pub fn now() -> f64 {

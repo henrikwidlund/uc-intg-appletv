@@ -490,6 +490,8 @@ sequenceDiagram
   run; an unknown name at any place in the sequence still gives `NOT_IMPLEMENTED`) and for the
   selects. A command of the library that the driver does not know counts as such a command, and
   so does the name `stop_send` in `send_cmd` or `send_cmd_sequence`.
+- An error text of the driver starts with a capital letter and has no period at the end. An error
+  text of a library is passed on as it is.
 - The library runs the commands of the entities of one device one at a time, in their order (the
   lane of the device). A handler never waits for the end of a run or for a connect: it returns
   when the actor has accepted the command.
@@ -718,7 +720,7 @@ sequenceDiagram
   Apple TV ends Siri, or when the session is replaced or aborted. Until the abort of a replaced
   session arrives (`SiriGuard` sends `VoiceAbort`), the session sends the audio in its queue. Then
   it drops the audio that still waits there. A session without audio gives the error
-  `no audio from the Remote`, unless it was replaced or aborted.
+  `No audio from the Remote`, unless it was replaced or aborted.
 - A `Disconnect` or a reconnect for a new configuration during the wait before the start, and a
   close of the connection while Siri starts, give the error `SIRI_CLOSED`. A pairing error gives
   `PAIRING_INVALID`.

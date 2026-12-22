@@ -464,6 +464,8 @@ mod tests {
         }
         let answer = command(&mut remote, EntityKind::Remote, "stop_send", json!({})).await;
         assert_eq!(501, answer["code"], "{answer}");
+        let text = "Unknown command: stop_send";
+        assert!(answer.to_string().contains(text), "{answer}");
         assert!(actor.try_recv().is_err());
         stop(driver, remote).await;
     }

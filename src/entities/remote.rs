@@ -550,13 +550,16 @@ mod tests {
     }
 
     /// Without the press-and-hold feature, the handler gives each command to [`parse`]: the
-    /// press-and-hold commands are not supported.
+    /// press-and-hold commands are not supported, with the text `Unknown command: ` and the
+    /// command id.
     #[test]
     fn parse_does_not_support_press_and_hold() {
         for cmd in held_commands() {
             let name = cmd.name();
             assert_eq!(Err(not_supported(name)), parse(cmd), "{name}");
         }
+        let stop = ServiceError::NotSupported("Unknown command: stop_send".into());
+        assert_eq!(Refusal::Error(stop), not_supported("stop_send").1);
     }
 
     #[test]

@@ -28,7 +28,7 @@ const SIRI_WAIT: Duration = Duration::from_secs(15);
 /// Text of the error for a Siri session that did not start Siri, because a disconnect or a
 /// reconnect for a new configuration came while it waited for the connect or for the session
 /// before, or whose start of Siri failed on a closed connection.
-const SIRI_CLOSED: &str = "The connection to the Apple TV closed before Siri started.";
+const SIRI_CLOSED: &str = "The connection to the Apple TV closed before Siri started";
 
 pub(super) struct SiriSession {
     /// Session id of the Remote, for the log.
@@ -418,22 +418,22 @@ fn siri_result(
                 return Ok(());
             }
             warn!("[{name}] Siri session {session_id}: no audio from the Remote");
-            Err(VoiceError::unexpected("no audio from the Remote"))
+            Err(VoiceError::unexpected("No audio from the Remote"))
         }
         // Siri got audio, or the Remote does not wait for a session that did not start Siri.
         Ok(SiriRun::Sent(_) | SiriRun::NotStarted(NoStart::Replaced | NoStart::Aborted)) => Ok(()),
         Err(e @ ratv::Error::SiriDisabled) => {
             warn!("[{name}] Siri failed: {e}");
             Err(VoiceError::service_unavailable(
-                "Siri is off on the Apple TV: Settings > General > Siri.",
+                "Siri is off on the Apple TV: Settings > General > Siri",
             ))
         }
         // Seen on MRP when Siri is off on the Apple TV.
         Err(e @ ratv::Error::SiriNotRecording) => {
             warn!("[{name}] Siri failed: {e}. Is Siri on in the Apple TV settings?");
             Err(VoiceError::service_unavailable(
-                "Apple TV did not start listening. Check that Siri is on: Settings > General > \
-                 Siri.",
+                "Apple TV did not start listening, check that Siri is on: Settings > General > \
+                 Siri",
             ))
         }
         // A protocol that Siri needs is not open. Companion: no protocol is open, from ratv
@@ -964,20 +964,28 @@ mod tests {
         };
         let sent = |chunks| Ok(SiriRun::Sent(chunks));
         assert_eq!(
-            Some("no audio from the Remote".into()),
+            Some("No audio from the Remote".into()),
             event(sent(0), false)
         );
         assert_eq!(None, event(sent(0), true));
         assert_eq!(
-            Some("no audio from the Remote".into()),
+            Some("No audio from the Remote".into()),
             event(Err(ratv::Error::SiriNoAudio), false)
         );
         assert_eq!(None, event(Err(ratv::Error::SiriNoAudio), true));
         assert_eq!(None, event(sent(3), false));
         assert!(event(Err(ratv::Error::Timeout), false).is_some());
-        assert!(
+        assert_eq!(
+            Some(
+                "Apple TV did not start listening, check that Siri is on: Settings > General > \
+                 Siri"
+                    .into()
+            ),
             event(Err(ratv::Error::SiriNotRecording), false)
-                .is_some_and(|m| m.contains("Siri is on"))
+        );
+        assert_eq!(
+            Some("Siri is off on the Apple TV: Settings > General > Siri".into()),
+            event(Err(ratv::Error::SiriDisabled), false)
         );
         assert_eq!(
             Some("Apple TV is not connected".into()),
