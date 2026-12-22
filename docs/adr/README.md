@@ -41,7 +41,7 @@ in force. See [docs/workflow.md](../workflow.md) and
 | [0008](0008-a-panic-restarts-only-its-device.md) | A panic restarts only its device; a panic of shared tasks stops the driver | Accepted |
 | [0009](0009-setup-runs-on-the-library-device-setup-flow.md) | The setup runs on the library device setup flow and device store | Accepted |
 | [0010](0010-the-remote-build-is-a-static-musl-binary.md) | The Remote build is a static musl binary | Accepted |
-| [0011](0011-a-command-is-answered-when-the-device-accepts-it.md) | A command is answered when the device accepts it, not when it ends | Accepted, 503 for a full queue superseded by 0024 |
+| [0011](0011-a-command-is-answered-when-the-device-accepts-it.md) | A command is answered when the device accepts it, not when it ends | Accepted, 503 for a full queue superseded by 0024, 501 for a command without an Apple TV command superseded by 0028 |
 | [0012](0012-press-and-hold-is-off-by-default.md) | Press-and-hold is off by default and turned on with `UC_PRESS_AND_HOLD` | Accepted |
 | [0013](0013-siri-uses-companion-mrp-is-a-fallback.md) | Siri uses Companion; MRP is a fallback and a setting for finding errors | Accepted |
 | [0014](0014-the-media-player-keeps-its-volume-features.md) | The media player keeps its volume features when the Apple TV cannot change the volume | Accepted |
@@ -54,8 +54,9 @@ in force. See [docs/workflow.md](../workflow.md) and
 | [0021](0021-every-ci-job-has-a-time-limit.md) | Every CI job has a time limit | Accepted |
 | [0022](0022-allocation-tests-guard-the-hot-paths.md) | Allocation tests guard the hot paths | Accepted |
 | [0023](0023-tests-wait-with-one-limit.md) | Tests wait for events with one limit, checked by a guard test | Accepted |
-| [0024](0024-a-full-command-queue-answers-ok.md) | A full command queue answers OK and logs a warning | Accepted, supersedes part of 0011 (503 for a full queue) |
+| [0024](0024-a-full-command-queue-answers-ok.md) | A full command queue answers OK and logs a warning | Accepted, supersedes part of 0011 (503 for a full queue), 501 for a command without an Apple TV command superseded by 0028 |
 | [0025](0025-the-docker-image-is-attested-in-its-own-job.md) | The Docker image is attested in its own job | Accepted, supersedes part of 0020 (Docker attestation job) |
 | [0026](0026-the-driver-browses-the-apple-music-library-with-the-rest-api.md) | The driver browses the user's Apple Music library with the Apple Music REST API | Proposed |
 | [0027](0027-how-the-musickit-developer-token-reaches-the-driver.md) | How the MusicKit developer token reaches the driver | Proposed, two options |
+| [0028](0028-a-command-without-an-apple-tv-command-answers-ok.md) | A command without an Apple TV command answers OK and is logged | Accepted, supersedes part of 0011 and 0024 (501 for a command without an Apple TV command) |
 | [0029](0029-a-tag-without-release-notes-gets-no-docker-image.md) | A tag without release notes gets no Docker image | Accepted, supersedes part of 0020 (Docker image without release notes) |

@@ -6,7 +6,7 @@
 use crate::config_store::DeviceConfig;
 use crate::device::state::{Dirty, Snapshot};
 use crate::entities::media_player::{SelectOp, current_app};
-use crate::entities::{EntityKind, Parsed, SelectKind, entity_name, not_supported};
+use crate::entities::{EntityKind, Parsed, SelectKind, entity_name, no_command};
 use crate::errors::ServiceError;
 use ratv::mrp::{
     LanguageOption, QueueItem, RepeatMode, ShuffleMode, SubtitleState, language_index, same_rate,
@@ -195,7 +195,7 @@ pub fn entity(cfg: &DeviceConfig, kind: SelectKind) -> lib::Entity<lib::Select> 
 
 /// Map a select command of the library to its name for the log and its operation. The library
 /// has checked the parameters. The name is the command id. A command that this driver does not
-/// know is not supported (501).
+/// know has no Apple TV command, see [`Refusal::NoCommand`](crate::entities::Refusal::NoCommand).
 pub(super) fn parse(cmd: lib::SelectCommand) -> Parsed<SelectOp> {
     use lib::SelectCommand as C;
     let name = cmd.name();
@@ -205,7 +205,7 @@ pub(super) fn parse(cmd: lib::SelectCommand) -> Parsed<SelectOp> {
         C::Last => SelectOp::Last,
         C::Next { cycle, .. } => SelectOp::Next { cycle },
         C::Previous { cycle, .. } => SelectOp::Previous { cycle },
-        _ => return Err(not_supported(name)),
+        _ => return Err(no_command(name)),
     };
     Ok((name, op))
 }
@@ -397,6 +397,7 @@ fn nth_unique<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::entities::Refusal;
     use serde_json::{Value, json};
 
     fn opts(names: &[&'static str]) -> Vec<Cow<'static, str>> {
@@ -884,7 +885,7 @@ mod tests {
     }
 
     /// The operation of a command that the library takes.
-    fn typed(cmd_id: &str, params: Value) -> Result<SelectOp, ServiceError> {
+    fn typed(cmd_id: &str, params: Value) -> Result<SelectOp, Refusal> {
         parse(library(cmd_id, params).expect("the library takes the command"))
             .map(|(_, op)| op)
             .map_err(|(_, e)| e)

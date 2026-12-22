@@ -16,17 +16,52 @@ pub mod voice;
 use crate::device::state::{Dirty, Snapshot};
 use crate::errors::ServiceError;
 use std::borrow::Cow;
+use std::fmt;
 use uc_api::EntityType;
 use ucr_integration::entity as lib;
 
-/// The parse of a command: its log name and its value, or the log name and the error of a
-/// command that is refused. The log name is the command id, or the name of a simple command. An
-/// owned name is text from the Remote.
-pub type Parsed<T> = Result<(&'static str, T), (Cow<'static, str>, ServiceError)>;
+/// The parse of a command: its log name and its value, or the log name and the [`Refusal`] of
+/// a command that is not sent to the device actor. The log name is the command id, or the name of
+/// a simple command. An owned name is text from the Remote.
+pub type Parsed<T> = Result<(&'static str, T), (Cow<'static, str>, Refusal)>;
 
-/// The log name `name` of a command that is not supported (501), and its error.
-pub fn not_supported(name: &'static str) -> (Cow<'static, str>, ServiceError) {
-    (Cow::Borrowed(name), ServiceError::NotSupported(name.into()))
+/// Why the parse does not send a command to the device actor.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// The Apple TV has no command for a known command id of the Integration API, for example
+    /// `digit_1`, or for a repeat mode. The user can do nothing about it, so the answer is OK and
+    /// the log has a debug line. The text names the command id or the value.
+    NoCommand(&'static str),
+    /// The command is answered with this error.
+    Error(ServiceError),
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoCommand(what) => write!(f, "The Apple TV has no command for {what}"),
+            Self::Error(e) => e.fmt(f),
+        }
+    }
+}
+
+impl From<ServiceError> for Refusal {
+    fn from(e: ServiceError) -> Self {
+        Self::Error(e)
+    }
+}
+
+/// The log name `name` of a command id that the Apple TV has no command for, and its refusal,
+/// see [`Refusal::NoCommand`].
+pub const fn no_command(name: &'static str) -> (Cow<'static, str>, Refusal) {
+    (Cow::Borrowed(name), Refusal::NoCommand(name))
+}
+
+/// The log name `name` of a command id that this entity does not support (501), and its error
+/// with the text `Unknown command: ` and the name.
+pub fn not_supported(name: &'static str) -> (Cow<'static, str>, Refusal) {
+    let e = ServiceError::NotSupported(format!("Unknown command: {name}"));
+    (Cow::Borrowed(name), Refusal::Error(e))
 }
 
 /// Longest entity id that this driver makes. A rule of this driver, not a limit of the Remote.

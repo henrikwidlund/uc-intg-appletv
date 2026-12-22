@@ -7,7 +7,7 @@ use crate::config_store::DeviceConfig;
 use crate::device::Seek;
 use crate::device::state::{Power, Snapshot};
 use crate::entities::media_player::{self, Action, SimpleCommand};
-use crate::entities::{EntityKind, Parsed, entity_name, not_supported};
+use crate::entities::{EntityKind, Parsed, Refusal, entity_name, no_command, not_supported};
 use crate::errors::ServiceError;
 use crate::logging::RemoteText;
 use ratv::Key;
@@ -248,9 +248,9 @@ pub enum PressAndHold {
 /// Map a press-and-hold command of the library to its name for the log and its
 /// [`PressAndHold`]. Another command is given back in `Err`: [`parse`] maps it.
 ///
-/// The command name of a hold is mapped as the name of `send_cmd`, with the same error for an
-/// unknown name. The release and the stop do not use their command name: the device actor knows
-/// what runs.
+/// The command name of a hold is mapped as the name of `send_cmd`, with the same refusal for a
+/// name that is not run. The release and the stop do not use their command name: the device actor
+/// knows what runs.
 pub fn parse_held(cmd: lib::RemoteCommand) -> Result<Parsed<PressAndHold>, lib::RemoteCommand> {
     use lib::RemoteCommand as C;
     let name = cmd.name();
@@ -270,8 +270,11 @@ pub fn parse_held(cmd: lib::RemoteCommand) -> Result<Parsed<PressAndHold>, lib::
 /// checked the parameters and limits them to its own maximums. This applies the limits of this
 /// driver and the `repeat: 4` rule, see [`limit_repeat`]. The hold time is used as the library
 /// gives it, at most 10 s: the device command lock is held for this time, and a new command for
-/// the device ends the hold. The name is the command id. A command that this driver does not
-/// know is not supported (501).
+/// the device ends the hold. The name is the command id. A name in `send_cmd` or
+/// `send_cmd_sequence` that the Apple TV has no command for, also the name `stop_send`, is a
+/// [`Refusal::NoCommand`], and the whole command is not run. A command that this driver does not
+/// know is a [`Refusal::NoCommand`] too. A hold, release or stop for an entity without
+/// press-and-hold is not supported (501).
 pub(super) fn parse(cmd: lib::RemoteCommand) -> Parsed<RemoteRun> {
     use lib::RemoteCommand as C;
     let name = cmd.name();
@@ -294,7 +297,8 @@ pub(super) fn parse(cmd: lib::RemoteCommand) -> Parsed<RemoteRun> {
             hold,
             ..
         } => send_sequence(&sequence, repeat, delay, hold),
-        _ => return Err(not_supported(name)),
+        C::Hold { .. } | C::Release { .. } | C::Stop { .. } => return Err(not_supported(name)),
+        _ => return Err(no_command(name)),
     };
     match run {
         Ok(run) => Ok((name, run)),
@@ -308,7 +312,7 @@ fn send(
     repeat: u32,
     delay: Option<Duration>,
     hold: Duration,
-) -> Result<RemoteRun, ServiceError> {
+) -> Result<RemoteRun, Refusal> {
     Ok(RemoteRun {
         actions: vec![with_hold(map_command(command)?, hold)],
         repeat: limit_repeat(u64::from(repeat)),
@@ -317,24 +321,37 @@ fn send(
     })
 }
 
-/// The run of `send_cmd_sequence`, with at most [`MAX_PRESSES`] presses.
+/// The run of `send_cmd_sequence`, with at most [`MAX_PRESSES`] presses. All names are checked:
+/// the first name with an error decides, else the first name that the Apple TV has no command for.
 fn send_sequence(
     sequence: &[String],
     repeat: u32,
     delay: Option<Duration>,
     hold: Duration,
-) -> Result<RemoteRun, ServiceError> {
+) -> Result<RemoteRun, Refusal> {
     let repeat = limit_repeat(u64::from(repeat));
     let presses = (sequence.len() as u64).saturating_mul(repeat);
     if presses > MAX_PRESSES {
         return Err(ServiceError::BadRequest(format!(
             "Sequence too long: {presses} presses, the limit is {MAX_PRESSES}"
-        )));
+        ))
+        .into());
     }
-    let actions = sequence
-        .iter()
-        .map(|c| map_command(c).map(|a| with_hold(a, hold)))
-        .collect::<Result<_, _>>()?;
+    let mut actions = Vec::with_capacity(sequence.len());
+    let mut no_command = None;
+    for command in sequence {
+        match map_command(command) {
+            Ok(action) if no_command.is_none() => actions.push(with_hold(action, hold)),
+            Ok(_) => {}
+            Err(e @ Refusal::Error(_)) => return Err(e),
+            Err(e) => {
+                no_command.get_or_insert(e);
+            }
+        }
+    }
+    if let Some(e) = no_command {
+        return Err(e);
+    }
     Ok(RemoteRun {
         actions,
         repeat,
@@ -345,12 +362,13 @@ fn send_sequence(
 
 /// Map a command name: a simple command, or a media player command in any case, see
 /// [`media_player::named`].
-fn map_command(command: &str) -> Result<Action, ServiceError> {
+fn map_command(command: &str) -> Result<Action, Refusal> {
     if command.starts_with("remote.") {
         return Err(ServiceError::BadRequest(format!(
             "Unsupported command: {}",
             RemoteText(command)
-        )));
+        ))
+        .into());
     }
     media_player::named(command)
 }
@@ -391,7 +409,7 @@ mod tests {
     }
 
     /// The run of a command that the library takes.
-    fn typed(cmd_id: &str, params: Value) -> Result<RemoteRun, ServiceError> {
+    fn typed(cmd_id: &str, params: Value) -> Result<RemoteRun, Refusal> {
         parse(library(cmd_id, params).expect("the library takes the command"))
             .map(|(_, run)| run)
             .map_err(|(_, e)| e)
@@ -399,7 +417,7 @@ mod tests {
 
     /// The run of a command of a button or a page item: a command of the entity (`remote.` and
     /// its id) with its parameters, or a simple command, which comes as `send_cmd`.
-    fn ui_command_run(command: &Value) -> Result<RemoteRun, ServiceError> {
+    fn ui_command_run(command: &Value) -> Result<RemoteRun, Refusal> {
         let cmd_id = command["cmd_id"].as_str().expect("cmd_id");
         cmd_id.strip_prefix("remote.").map_or_else(
             || typed("send_cmd", json!({ "command": cmd_id })),
@@ -585,11 +603,11 @@ mod tests {
         }
     }
 
-    /// A hold of an unknown command name has the error of a tap of it.
+    /// A hold of a command name that is not run has the refusal of a tap of it.
     #[test]
     fn hold_of_an_unknown_command_fails_as_its_tap() {
         use lib::EntityKind as _;
-        for name in ["NOT_A_COMMAND", "remote.on"] {
+        for name in ["NOT_A_COMMAND", "remote.on", "DIGIT_1"] {
             let tap = typed("send_cmd", json!({ "command": name })).expect_err("unknown");
             let hold = lib::Remote::held(name.into(), None).expect("a command");
             assert_eq!(
@@ -853,9 +871,9 @@ mod tests {
             )
         };
         let too_long = |presses: u64| {
-            Err(ServiceError::BadRequest(format!(
+            Err(Refusal::Error(ServiceError::BadRequest(format!(
                 "Sequence too long: {presses} presses, the limit is 200"
-            )))
+            ))))
         };
         assert_eq!(200, send(200, 1).expect("ok").actions.len());
         assert_eq!(too_long(201), send(201, 1));
@@ -882,17 +900,54 @@ mod tests {
         // An unknown name keeps its own text, in lowercase, and is not supported.
         let p = json!({ "sequence": ["HOME", "no_command"] });
         assert_eq!(
-            Err(ServiceError::NotSupported(
-                "Unknown command: \"no_command\"".into()
-            )),
+            Err(ServiceError::NotSupported("Unknown command: \"no_command\"".into()).into()),
             typed("send_cmd_sequence", p)
         );
         assert_eq!(
-            Err(ServiceError::NotSupported(
-                "Unknown command: \"not_a_command\"".into()
-            )),
+            Err(ServiceError::NotSupported("Unknown command: \"not_a_command\"".into()).into()),
             typed("send_cmd", json!({ "command": "NOT_A_COMMAND" }))
         );
+    }
+
+    /// A media player command id that the Apple TV has no command for, and the name `stop_send`,
+    /// is refused as such, in any case, alone and in a sequence. In a sequence, a name with an
+    /// error decides, before or after such a name: an unknown name is not supported, a `remote.`
+    /// name is a bad request. Without an error, the first such name decides.
+    #[test]
+    fn names_without_an_apple_tv_command() {
+        let no_command = Err(Refusal::NoCommand("digit_1"));
+        assert_eq!(
+            no_command,
+            typed("send_cmd", json!({ "command": "DIGIT_1" }))
+        );
+        let p = json!({ "sequence": ["HOME", "digit_1", "record", "HOME"] });
+        assert_eq!(no_command, typed("send_cmd_sequence", p));
+        let unknown = ServiceError::NotSupported("Unknown command: \"no_command\"".into());
+        let unknown = Err(Refusal::Error(unknown));
+        for sequence in [
+            ["HOME", "digit_1", "no_command"],
+            ["no_command", "digit_1", "HOME"],
+            ["digit_1", "no_command", "remote.on"],
+        ] {
+            let p = json!({ "sequence": sequence });
+            assert_eq!(unknown, typed("send_cmd_sequence", p), "{sequence:?}");
+        }
+        // The name `stop_send` has no Apple TV command.
+        let stop_send = Err(Refusal::NoCommand("stop_send"));
+        for name in ["stop_send", "STOP_SEND"] {
+            assert_eq!(stop_send, typed("send_cmd", json!({ "command": name })));
+        }
+        let p = json!({ "sequence": ["HOME", "stop_send"] });
+        assert_eq!(stop_send, typed("send_cmd_sequence", p));
+        for sequence in [["stop_send", "no_command"], ["no_command", "stop_send"]] {
+            let p = json!({ "sequence": sequence });
+            assert_eq!(unknown, typed("send_cmd_sequence", p), "{sequence:?}");
+        }
+        let p = json!({ "sequence": ["digit_1", "remote.on", "no_command"] });
+        assert!(matches!(
+            typed("send_cmd_sequence", p),
+            Err(Refusal::Error(ServiceError::BadRequest(_)))
+        ));
     }
 
     /// Absent optional parameters use their defaults.

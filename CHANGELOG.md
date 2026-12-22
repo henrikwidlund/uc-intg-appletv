@@ -20,6 +20,8 @@ their notes only on GitHub.
   Remote. The extra presses are skipped.
 - With HDMI CEC audio, the Apple TV has no volume level. The driver no longer sends a wrong
   volume that does not change. The volume buttons still work.
+- A button that the Apple TV has no command for, such as a digit or a color button, no longer
+  shows an error on the Remote.
 - A button sequence or a repeat stops when the Remote goes to standby.
 - Fewer warnings in the log: a command for an Apple TV that is off is no warning, and a failed
   connect while the network is not ready gives one warning, not two.

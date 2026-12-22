@@ -478,10 +478,18 @@ sequenceDiagram
   feature.
 - The handler of the remote gets `stop_send` from the library. Without `UC_PRESS_AND_HOLD` it
   answers `NOT_IMPLEMENTED`. With it, see the press-and-hold points below.
-- The handler answers `NOT_IMPLEMENTED` for a command that the driver does not have: a media
-  player command or simple command that it does not support, or an unknown button name in
-  `send_cmd` or `send_cmd_sequence`. A name with the prefix `remote.`, a name of a command that
-  needs a parameter and a sequence with too many presses give `BAD_REQUEST`.
+- The handler answers `NOT_IMPLEMENTED` for a command name that the driver does not know: an
+  unknown simple command of the media player, or an unknown button name in `send_cmd` or
+  `send_cmd_sequence`. The text is `Unknown command: ` and the name. A name with the prefix
+  `remote.`, a name of a command that needs a parameter and a sequence with too many presses give
+  `BAD_REQUEST`.
+- A known command id of the Integration API that the Apple TV has no command for, for example
+  `digit_1`, a color key or `info`, is answered OK and logged at debug level
+  (`Refusal::NoCommand` in `entities/mod.rs`): the user can do nothing about it. This holds for
+  the media player, for a name in `send_cmd` or `send_cmd_sequence` (the whole command is then not
+  run; an unknown name at any place in the sequence still gives `NOT_IMPLEMENTED`) and for the
+  selects. A command of the library that the driver does not know counts as such a command, and
+  so does the name `stop_send` in `send_cmd` or `send_cmd_sequence`.
 - The library runs the commands of the entities of one device one at a time, in their order (the
   lane of the device). A handler never waits for the end of a run or for a connect: it returns
   when the actor has accepted the command.

@@ -5,7 +5,9 @@
 
 use crate::config_store::DeviceConfig;
 use crate::device::state::{Dirty, Power, ShownArtwork, Snapshot};
-use crate::entities::{EntityKind, Parsed, SelectKind, entity_name, not_supported, select};
+use crate::entities::{
+    EntityKind, Parsed, Refusal, SelectKind, entity_name, no_command, not_supported, select,
+};
 use crate::errors::ServiceError;
 use crate::logging::RemoteText;
 use ratv::Key;
@@ -522,9 +524,13 @@ const MAX_COMMAND_LEN: usize = 32;
 /// Map the name of a media player command without parameters to an action: a simple command,
 /// or a command id of the Integration API in any case. The library parses the command id, then
 /// [`parse`] maps it, so both entities share one mapping. A command that needs a parameter is a
-/// bad request (400) with the text of the library, an unknown name is not supported (501). The
-/// remote entity sends its commands by name.
-pub fn named(name: &str) -> Result<Action, ServiceError> {
+/// bad request (400) with the text of the library, an unknown name is not supported (501). A
+/// command id that the Apple TV has no command for is a [`Refusal::NoCommand`], and so is the
+/// name `stop_send`. The remote entity sends its commands by name.
+pub fn named(name: &str) -> Result<Action, Refusal> {
+    /// The command id that the library refuses as a media player command.
+    const STOP_SEND: &str = "stop_send";
+
     if let Ok(simple) = SimpleCommand::from_str(name) {
         return Ok(simple_command(simple));
     }
@@ -543,11 +549,14 @@ pub fn named(name: &str) -> Result<Action, ServiceError> {
             Err((_, e)) => Err(e),
         },
         // A command without its parameter.
-        Err(lib::CommandError::BadRequest(text)) => Err(ServiceError::BadRequest(text)),
+        Err(lib::CommandError::BadRequest(text)) => Err(ServiceError::BadRequest(text).into()),
         // `stop_send`: the library refuses it here. Its engine answers it, only for a player
-        // with press-and-hold.
-        Err(lib::CommandError::NotImplemented(text)) => Err(ServiceError::NotSupported(text)),
-        Err(e) => Err(ServiceError::BadRequest(e.to_string())),
+        // with press-and-hold. As a name, the Apple TV has no command for it.
+        Err(lib::CommandError::NotImplemented(_)) if cmd_id == STOP_SEND => {
+            Err(Refusal::NoCommand(STOP_SEND))
+        }
+        Err(lib::CommandError::NotImplemented(_)) => Err(unknown(cmd_id.to_owned()).1),
+        Err(e) => Err(ServiceError::BadRequest(e.to_string()).into()),
     }
 }
 
@@ -555,8 +564,9 @@ pub fn named(name: &str) -> Result<Action, ServiceError> {
 /// library has checked the parameters.
 ///
 /// The name is the command id, or the name of a simple command. A simple command that this
-/// driver does not have is refused with its text from the Remote as the name. A command without
-/// an action here is not supported (501), as the library answers an unknown command id.
+/// driver does not have is refused with its text from the Remote as the name (501). A command id
+/// that the Apple TV has no command for, and a repeat mode that this driver does not know, is a
+/// [`Refusal::NoCommand`]. A hold and its release are not supported (501).
 pub(super) fn parse(cmd: lib::MediaPlayerCommand) -> Parsed<Action> {
     use lib::MediaPlayerCommand as C;
     let cmd = match cmd {
@@ -574,6 +584,8 @@ pub(super) fn parse(cmd: lib::MediaPlayerCommand) -> Parsed<Action> {
         Cow::Owned(name) => return Err(unknown(name)),
     };
     let action = match cmd {
+        // The library sends a hold and its release only to a player with press-and-hold.
+        C::Hold { .. } | C::Release { .. } => return Err(not_supported(name)),
         C::On => Some(Action::On),
         C::Off => Some(Action::Off),
         C::Toggle => Some(Action::Toggle),
@@ -592,12 +604,12 @@ pub(super) fn parse(cmd: lib::MediaPlayerCommand) -> Parsed<Action> {
         C::Unmute => Some(Action::Mute(false)),
         C::Repeat(mode) => {
             let mode = match mode {
-                lib::RepeatMode::Off => Some(RepeatMode::Off),
-                lib::RepeatMode::All => Some(RepeatMode::All),
-                lib::RepeatMode::One => Some(RepeatMode::One),
-                _ => None,
+                lib::RepeatMode::Off => RepeatMode::Off,
+                lib::RepeatMode::All => RepeatMode::All,
+                lib::RepeatMode::One => RepeatMode::One,
+                _ => return Err((Cow::Borrowed(name), Refusal::NoCommand("this repeat mode"))),
             };
-            mode.map(Action::Repeat)
+            Some(Action::Repeat(mode))
         }
         C::Shuffle(on) => {
             let mode = if on {
@@ -626,21 +638,20 @@ pub(super) fn parse(cmd: lib::MediaPlayerCommand) -> Parsed<Action> {
         C::Subtitle => Some(Action::CycleSubtitle),
         C::PlayMedia { media_id, .. } => Some(Action::PlayMedia(media_id)),
         // The digits, the color keys, `info`, `record`, `my_recordings`, `live`, `eject`,
-        // `open_close`, `settings`, `clear_playlist`, a hold and its release, which the library
-        // sends only to a player with press-and-hold, and a command that this driver does not
+        // `open_close`, `settings`, `clear_playlist`, and a command that this driver does not
         // know.
         _ => None,
     };
     action
         .map(|action| (name, action))
-        .ok_or_else(|| not_supported(name))
+        .ok_or_else(|| no_command(name))
 }
 
 /// The log name and the error of a simple command that this driver does not have (501). `name`
 /// is its text from the Remote.
-fn unknown(name: String) -> (Cow<'static, str>, ServiceError) {
+fn unknown(name: String) -> (Cow<'static, str>, Refusal) {
     let text = format!("Unknown command: {}", RemoteText(&name));
-    (Cow::Owned(name), ServiceError::NotSupported(text))
+    (Cow::Owned(name), ServiceError::NotSupported(text).into())
 }
 
 const fn simple_command(cmd: SimpleCommand) -> Action {
@@ -927,7 +938,7 @@ mod tests {
     }
 
     /// The action of a command that the library takes.
-    fn typed(cmd_id: &str, params: Value) -> Result<Action, ServiceError> {
+    fn typed(cmd_id: &str, params: Value) -> Result<Action, Refusal> {
         parse(library(cmd_id, params).expect("the library takes the command"))
             .map(|(_, action)| action)
             .map_err(|(_, e)| e)
@@ -986,21 +997,78 @@ mod tests {
     fn invalid_commands() {
         // The library gives an unknown command id as a simple command.
         assert_eq!(
-            Err(ServiceError::NotSupported(
-                "Unknown command: \"foo\"".into()
-            )),
+            Err(ServiceError::NotSupported("Unknown command: \"foo\"".into()).into()),
             typed("foo", json!({}))
         );
-        assert_eq!(
-            Err(ServiceError::NotSupported("eject".into())),
-            typed("eject", json!({}))
-        );
+    }
+
+    /// A command id of the Integration API that the Apple TV has no command for is refused as
+    /// such, with the command id as the log name.
+    #[test]
+    fn commands_without_an_apple_tv_command() {
+        for name in NO_COMMAND {
+            let cmd = library(name, json!({})).expect("the library takes the command");
+            assert_eq!(Err(no_command(name)), parse(cmd), "{name}");
+        }
         // The library gives the digits 0 to 9 only, and names a digit above 9 `digit_9`.
         assert_eq!(
-            Err(not_supported("digit_9")),
+            Err(no_command("digit_9")),
             parse(lib::MediaPlayerCommand::Digit(10))
         );
+        assert_eq!(
+            "The Apple TV has no command for eject",
+            Refusal::NoCommand("eject").to_string()
+        );
     }
+
+    /// A command id of the Integration API has no Apple TV command if and only if it is in
+    /// [`NO_COMMAND`]. Each other one has an action. `stop_send` is not a command that [`parse`]
+    /// gets: as a name it has no Apple TV command, see `named_commands`.
+    #[test]
+    fn only_the_listed_commands_have_no_apple_tv_command() {
+        use strum::VariantNames;
+        for name in Cmd::VARIANTS {
+            // The library refuses `stop_send` here, see `command_names_are_the_command_ids`.
+            if *name == Cmd::StopSend.as_ref() {
+                continue;
+            }
+            let cmd = library(name, all_params()).expect("the library takes the command");
+            if NO_COMMAND.contains(name) {
+                assert_eq!(Err(no_command(name)), parse(cmd), "{name}");
+            } else {
+                assert!(parse(cmd).is_ok(), "{name}");
+            }
+        }
+        for name in NO_COMMAND {
+            assert!(Cmd::VARIANTS.contains(&name), "{name}");
+        }
+    }
+
+    /// The command ids of the Integration API that the Apple TV has no command for.
+    const NO_COMMAND: [&str; 22] = [
+        "digit_0",
+        "digit_1",
+        "digit_2",
+        "digit_3",
+        "digit_4",
+        "digit_5",
+        "digit_6",
+        "digit_7",
+        "digit_8",
+        "digit_9",
+        "function_red",
+        "function_green",
+        "function_yellow",
+        "function_blue",
+        "info",
+        "record",
+        "my_recordings",
+        "live",
+        "eject",
+        "open_close",
+        "settings",
+        "clear_playlist",
+    ];
 
     /// The name of each command of the library is its command id, or the name of the simple
     /// command. A refused name that is text from the Remote is owned, a command id is not.
@@ -1039,13 +1107,15 @@ mod tests {
             "{name}"
         );
         assert_eq!(
-            ServiceError::NotSupported(r#"Unknown command: "NOT_OURS""#.into()),
+            Refusal::Error(ServiceError::NotSupported(
+                r#"Unknown command: "NOT_OURS""#.into()
+            )),
             error
         );
     }
 
     /// A held command and its release are not supported: the media player has no
-    /// press-and-hold.
+    /// press-and-hold. The text is `Unknown command: ` and the name.
     #[test]
     fn held_commands_are_not_supported() {
         let held = |name: &str, release| {
@@ -1057,16 +1127,22 @@ mod tests {
             held("cursor_up", Some(lib::ReleaseReason::Released))
         );
         assert_eq!(
-            Err(ServiceError::NotSupported(
-                r#"Unknown command: "NOT_OURS""#.into()
+            Refusal::Error(ServiceError::NotSupported(
+                "Unknown command: stop_send".into()
             )),
+            not_supported("stop_send").1
+        );
+        assert_eq!(
+            Err(Refusal::Error(ServiceError::NotSupported(
+                r#"Unknown command: "NOT_OURS""#.into()
+            ))),
             held("NOT_OURS", None).map_err(|(_, error)| error)
         );
     }
 
     /// A command name maps to the same action as the command of the library. A command that
     /// needs a parameter is missing it, an unknown name is not supported. A command id may come
-    /// in any case.
+    /// in any case. The names without an Apple TV command are [`NO_COMMAND`] and `stop_send`.
     #[test]
     fn named_commands() {
         use strum::{VariantArray, VariantNames};
@@ -1092,37 +1168,37 @@ mod tests {
             ("play_media", "media_id"),
         ] {
             assert_eq!(
-                Err(ServiceError::BadRequest(format!(
-                    "missing parameter: {name}"
-                ))),
+                Err(ServiceError::BadRequest(format!("missing parameter: {name}")).into()),
                 named(cmd),
                 "{cmd}"
             );
         }
         // The text has the name in lowercase.
         assert_eq!(
-            Err(ServiceError::NotSupported(
-                "Unknown command: \"top_menu\"".into()
-            )),
+            Err(ServiceError::NotSupported("Unknown command: \"top_menu\"".into()).into()),
             named("TOP_MENU")
         );
-        assert_eq!(
-            Err(ServiceError::NotSupported("eject".into())),
-            named("eject")
-        );
-        assert_eq!(
-            Err(ServiceError::NotSupported(
-                "unknown command: stop_send".into()
-            )),
-            named("STOP_SEND")
-        );
-        // Each command without parameters gives the action of the library command.
+        // A command id without an Apple TV command, in any case.
+        assert_eq!(Err(Refusal::NoCommand("eject")), named("eject"));
+        assert_eq!(Err(Refusal::NoCommand("digit_1")), named("DIGIT_1"));
+        // The name `stop_send` has no Apple TV command, in any case.
+        assert_eq!(Err(Refusal::NoCommand("stop_send")), named("stop_send"));
+        assert_eq!(Err(Refusal::NoCommand("stop_send")), named("STOP_SEND"));
+        // Each command without parameters gives the action of the library command. Only the
+        // names of `NO_COMMAND` and `stop_send` have no Apple TV command.
         let names = Cmd::VARIANTS
             .iter()
             .copied()
             .chain(SimpleCommand::VARIANTS.iter().map(AsRef::as_ref));
         for name in names {
-            let Ok(action) = named(name) else { continue };
+            let result = named(name);
+            let listed = NO_COMMAND.contains(&name) || name == Cmd::StopSend.as_ref();
+            assert_eq!(
+                listed,
+                matches!(result, Err(Refusal::NoCommand(id)) if id == name),
+                "{name}"
+            );
+            let Ok(action) = result else { continue };
             assert_eq!(Ok(action), typed(name, json!({})), "{name}");
         }
     }

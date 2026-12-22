@@ -6,16 +6,18 @@
 //!
 //! A handler never waits for the end of a run or for a connect: the actor answers a command when
 //! it accepted it. A command that the Remote may send again, because the Apple TV was not
-//! connected or too many commands wait, is answered OK, see [`ServiceError::answers_ok`]. Other
-//! errors are answered with their [`CommandError`] and logged.
+//! connected, the time was over or too many commands wait, is answered OK, see
+//! [`ServiceError::answers_ok`]. A command that the Apple TV has no command for is answered OK
+//! too, see [`Refusal::NoCommand`]. Other errors are answered with their [`CommandError`] and
+//! logged.
 
 use crate::device::{Browse, Command, DeviceAddr, HoldCommand, Request};
 use crate::entities::command::EntityCommand;
-use crate::entities::{Parsed, SelectKind, remote};
+use crate::entities::{Parsed, Refusal, SelectKind, remote};
 use crate::errors::ServiceError;
 use crate::logging::RemoteText;
 use futures::future::Either;
-use log::{Level, log};
+use log::{Level, debug, log};
 use std::borrow::Cow;
 use std::fmt;
 use ucr_integration::entity::{
@@ -72,8 +74,7 @@ impl MediaBrowser for MediaPlayerHandler {
 pub struct RemoteHandler {
     pub actor: DeviceAddr,
     /// The entity has the press-and-hold feature: the hold, release and stop commands of the
-    /// library go to the device actor. Without it they are not supported, as each command that
-    /// this driver does not know.
+    /// library go to the device actor. Without it they are not supported (501).
     pub press_and_hold: bool,
 }
 
@@ -134,7 +135,8 @@ fn send<K: LibKind>(
 }
 
 /// Send the message of a parsed command to the actor and return its answer. A refused command
-/// is not sent. The message is queued before the returned future runs.
+/// is not sent: it is answered with its error, or OK with a debug line in the log when the Apple
+/// TV has no command for it. The message is queued before the returned future runs.
 fn send_parsed<K: LibKind, M: Request<Reply = Result<(), ServiceError>>>(
     actor: &DeviceAddr,
     entity: &EntityHandle<K>,
@@ -142,7 +144,7 @@ fn send_parsed<K: LibKind, M: Request<Reply = Result<(), ServiceError>>>(
 ) -> impl Future<Output = Result<(), CommandError>> + Send + use<K, M> {
     let (name, sent) = match parsed {
         Ok((name, msg)) => (Cow::Borrowed(name), Ok(actor.send(msg))),
-        Err((name, e)) => (name, Err(e)),
+        Err((name, refusal)) => (name, Err(refusal)),
     };
     // For the log. A clone of the handle does not allocate.
     let entity = entity.clone();
@@ -151,7 +153,15 @@ fn send_parsed<K: LibKind, M: Request<Reply = Result<(), ServiceError>>>(
             Ok(answer) => answer
                 .await
                 .unwrap_or_else(|e| Err(ServiceError::from_device_stopped(e))),
-            Err(e) => Err(e),
+            Err(Refusal::Error(e)) => Err(e),
+            Err(no_command @ Refusal::NoCommand(_)) => {
+                debug!(
+                    "{} for {} ignored: {no_command}",
+                    LogName(&name),
+                    entity.id()
+                );
+                return Ok(());
+            }
         };
         answer(&LogName(&name), entity.id(), result)
     }
@@ -595,6 +605,39 @@ mod tests {
         assert_eq!(501, answer["code"], "{answer}");
         // The text of the driver, not the one of the library.
         assert!(answer.to_string().contains("Unknown command"), "{answer}");
+        assert!(actor.try_recv().is_err());
+        stop(driver, remote).await;
+    }
+
+    /// A command id of the Integration API that the Apple TV has no command for is answered OK
+    /// and does not reach the actor: on the media player, and as a name of `send_cmd` and
+    /// `send_cmd_sequence` of the remote. The name `stop_send` is answered OK there too. An
+    /// unknown name in `send_cmd` is not implemented (501).
+    #[tokio::test]
+    async fn a_command_without_an_apple_tv_command_is_answered_ok() {
+        let (tx, mut actor) = mpsc::unbounded_channel();
+        let (driver, mut remote) = driver(DeviceAddr::new(tx)).await;
+        let player = EntityKind::MediaPlayer;
+        for cmd_id in ["digit_1", "function_red", "info", "eject", "settings"] {
+            let answer = command(&mut remote, player, cmd_id, json!({})).await;
+            assert_eq!(200, answer["code"], "{cmd_id}: {answer}");
+        }
+        let kind = EntityKind::Remote;
+        let tap = json!({ "command": "DIGIT_1" });
+        let answer = command(&mut remote, kind, "send_cmd", tap).await;
+        assert_eq!(200, answer["code"], "{answer}");
+        let sequence = json!({ "sequence": ["HOME", "record"] });
+        let answer = command(&mut remote, kind, "send_cmd_sequence", sequence).await;
+        assert_eq!(200, answer["code"], "{answer}");
+        let stop_send = json!({ "command": "stop_send" });
+        let answer = command(&mut remote, kind, "send_cmd", stop_send).await;
+        assert_eq!(200, answer["code"], "{answer}");
+        let sequence = json!({ "sequence": ["HOME", "STOP_SEND"] });
+        let answer = command(&mut remote, kind, "send_cmd_sequence", sequence).await;
+        assert_eq!(200, answer["code"], "{answer}");
+        let unknown = json!({ "command": "NOT_OURS" });
+        let answer = command(&mut remote, kind, "send_cmd", unknown).await;
+        assert_eq!(501, answer["code"], "{answer}");
         assert!(actor.try_recv().is_err());
         stop(driver, remote).await;
     }
