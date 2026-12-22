@@ -513,6 +513,7 @@ test "$(sed -nE 's/^FROM rust:([0-9.]+)-.*/\1/p' Dockerfile)" = "$(sed -nE 's/^c
 cargo fmt --all --check
 tools/fmt-comments.sh --check
 tools/spdx-check.sh
+tools/release.sh --check-notes "v$(sed -nE 's/^## \[([0-9][^]]*)\].*/\1/p' CHANGELOG.md | head -n 1)"
 cargo clippy --locked --all-targets -- -D warnings
 cargo clippy --locked --all-targets --no-default-features -- -D warnings
 cargo clippy --locked --all-targets --features sensitive-logs -- -D warnings

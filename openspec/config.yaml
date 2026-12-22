@@ -31,8 +31,9 @@ context: |
   Verification, identical to what CI runs. CI sets `RUSTFLAGS` to `-D warnings`, and
   `RUSTDOCFLAGS` to `-D warnings` for the doc builds. The checks: the Dockerfile and
   rust-toolchain.toml name the same Rust version; `cargo fmt --all --check`;
-  `tools/fmt-comments.sh --check`; `tools/spdx-check.sh`; `cargo clippy --locked --all-targets`,
-  also with `--no-default-features` and with `--features sensitive-logs`; `cargo doc --locked
+  `tools/fmt-comments.sh --check`; `tools/spdx-check.sh`; `tools/release.sh --check-notes` for
+  the newest released section of CHANGELOG.md; `cargo clippy --locked --all-targets`, also with
+  `--no-default-features` and with `--features sensitive-logs`; `cargo doc --locked
   --no-deps --document-private-items`; `tools/third-party-licenses.sh --check`; `cargo test
   --locked --no-fail-fast` on each release target (Linux and Windows); `cargo check --locked
   --all-targets` with the toolchain of `rust-version` in Cargo.toml; `cargo llvm-cov --locked

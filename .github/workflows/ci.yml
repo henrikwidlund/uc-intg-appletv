@@ -45,6 +45,17 @@ jobs:
       - name: SPDX header check
         run: tools/spdx-check.sh
 
+      # tools/release.sh --check-notes passes for the newest released section of CHANGELOG.md
+      # and fails for a version without a section. The expected error is not shown.
+      - name: Release notes check
+        run: |
+          version="$(sed -nE 's/^## \[([0-9][^]]*)\].*/\1/p' CHANGELOG.md | head -n 1)"
+          tools/release.sh --check-notes "v$version"
+          if tools/release.sh --check-notes v0.0.0-none 2>/dev/null; then
+            echo "::error::--check-notes passed for a version without a section"
+            exit 1
+          fi
+
       - name: Install Rust
         run: rustup toolchain install && rustup component add rustfmt clippy
 
