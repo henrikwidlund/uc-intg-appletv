@@ -38,7 +38,7 @@ permissions:
 jobs:
   openspec-version:
     name: Check the OpenSpec CLI version
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     # A step that hangs fails the job at this limit, not at the 6 hour default.
     timeout-minutes: 10
     steps:
