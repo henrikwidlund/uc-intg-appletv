@@ -8,7 +8,7 @@ on:
     branches: [main]
 
 # A push to a pull request cancels the running build of that pull request.
-# Runs for tags are not cancelled.
+# Runs for tags are not canceled.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}

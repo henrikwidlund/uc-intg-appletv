@@ -12,7 +12,7 @@ on:
     types: [opened, synchronize, reopened]
 
 # A push to a pull request cancels the running build of that pull request.
-# A running build for main or a tag is not cancelled. A waiting build for main is replaced by a
+# A running build for main or a tag is not canceled. A waiting build for main is replaced by a
 # newer one.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
