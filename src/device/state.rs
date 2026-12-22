@@ -568,10 +568,7 @@ impl Snapshot {
         if self.item_artwork().is_some() && (self.artwork_id.is_some() || !self.artwork_fetch) {
             return d;
         }
-        let data_changed = match (&self.artwork_data, &np.artwork_data) {
-            (Some(a), Some(b)) => !same_image(a, b),
-            (a, b) => a.is_some() != b.is_some(),
-        };
+        let data_changed = image_changed(self.artwork_data.as_ref(), np.artwork_data.as_ref());
         if data_changed && np.artwork_data.is_some() && self.title.is_some() {
             // Shown from the data. Without an id, the data names the image, so the MRP image
             // of an artwork id is not replaced. MRP later sends the id as a change.
@@ -637,10 +634,7 @@ impl Snapshot {
 
     /// Copy the artwork fields of a now playing update.
     fn update_artwork(&mut self, np: &NowPlaying, item_changed: bool) -> Dirty {
-        let data_changed = match (&self.artwork_data, &np.artwork_data) {
-            (Some(a), Some(b)) => !same_image(a, b),
-            (a, b) => a.is_some() != b.is_some(),
-        };
+        let data_changed = image_changed(self.artwork_data.as_ref(), np.artwork_data.as_ref());
         if data_changed {
             self.artwork_data.clone_from(&np.artwork_data);
         }
@@ -1061,6 +1055,14 @@ fn combination_count(n: usize, k: usize) -> usize {
 /// the same.
 fn same_image(a: &Bytes, b: &Bytes) -> bool {
     a.len() == b.len() && (a.as_ptr() == b.as_ptr() || a == b)
+}
+
+/// True if the image bytes changed: other bytes, or bytes only before or only after.
+fn image_changed(before: Option<&Bytes>, after: Option<&Bytes>) -> bool {
+    match (before, after) {
+        (Some(a), Some(b)) => !same_image(a, b),
+        (a, b) => a.is_some() != b.is_some(),
+    }
 }
 
 /// Move to the next combination of indexes in lexicographic order.
@@ -1683,7 +1685,7 @@ mod tests {
         assert_eq!(Some("http://cdn/a.jpg"), s.artwork_url());
         assert!(!s.artwork_fetch);
 
-        // Without the item, the actor clears the image: it is not a CDN image any more.
+        // Without the item, the actor clears the image: it is not a CDN image anymore.
         np.subtitle = None;
         np.artwork_url = None;
         assert!(s.update_now_playing(&np).any(Dirty::ARTWORK));

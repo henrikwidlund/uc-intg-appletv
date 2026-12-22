@@ -766,10 +766,11 @@ sequenceDiagram
   whole seconds, rounded down. While playing, its time is the time at which the Apple TV was at
   that second, so values in the same second give the same pair. A new item also makes the actor
   send the position, also when no position field changed.
-- The pre-filter keeps the last pair that was sent, and the last known state and length. A new state
-  or length always sends the pair, so that the Remote keeps counting from a current time. With the
-  same state and length (or left out), it leaves out a pair equal to the sent pair, and also a
-  position that gives the Remote nothing new (`same_position`):
+- The pre-filter keeps the last pair that was sent, and the last known state and length. It always
+  leaves out a pair equal to the sent pair (same position and same time), also with a new state or
+  length: the Remote has that pair. A new state or length sends each other pair, so that the
+  Remote keeps counting from a current time. With the same state and length (or left out), it
+  also leaves out a position that gives the Remote nothing new (`same_position`):
   - Playing with a length (the Remote keeps counting): a pair with the same start (time minus
     position, up to 1 ms apart) as the sent pair.
   - Not playing, or playing with a length of 0 or no length (live content): the same position,

@@ -139,7 +139,8 @@ fn main_page() -> Page {
         .item(item(3, "GUIDE", "Guide"))
 }
 
-/// Commands of the remote entity.
+/// The actions of one command of the media player, the remote or a select entity, and how the
+/// device actor runs them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RemoteRun {
     /// Actions to run in order.
@@ -170,7 +171,7 @@ impl RemoteRun {
     /// held for a set time ([`Action::Hold`]). The delay is only used between commands, so it
     /// alone does not make a run long.
     /// A new command for the device, a `Stop` of the Remote, the release of a key or repeat
-    /// hold, and a `Disconnect` or a close of the connection with a key or repeat hold kept stop
+    /// hold, a `Disconnect`, and a close of the connection with a key or repeat hold kept stop
     /// only such runs, the repeat of a run with a [`Self::repeat_pause`], and the held key of a run
     /// with an [`Action::KeyDown`].
     pub fn is_long(&self) -> bool {

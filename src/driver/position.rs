@@ -47,9 +47,9 @@ pub struct PositionFilter {
 
 impl PositionFilter {
     /// True if `position` gives the Remotes nothing new. Each Remote has the shown pair and
-    /// keeps counting from it while `PLAYING` with a length. The position is not new if `state` and
-    /// `duration` are the known ones or `None`, and:
-    /// - the position and the time are those of the shown pair.
+    /// keeps counting from it while `PLAYING` with a length. A position with the position and the
+    /// time of the shown pair is never new, also with a new state or length. Another position is
+    /// not new if `state` and `duration` are the known ones or `None`, and:
     /// - while `PLAYING` with a length (the Remote keeps counting), with a time: the position
     ///   starts at the same time as the shown one (time minus position is the same, see
     ///   [`same_start`]). The Remote keeps counting to the same values.
@@ -60,7 +60,7 @@ impl PositionFilter {
     ///   at the same time as the shown one, as the Apple TV can send new values with the same start
     ///   for live content.
     ///
-    /// A new state or length always sends the pair: the Remote keeps counting from the time of the
+    /// A new state or length sends each other pair: the Remote keeps counting from the time of the
     /// pair, so the time must be fresh with the new state or length. Without a known state, only
     /// the same position and time are not new.
     /// After [`Self::forget_pair`] or a clear of the media, each position is new.
@@ -73,14 +73,14 @@ impl PositionFilter {
         let Some(sent) = self.pair else {
             return false;
         };
+        let Position { seconds, at } = position;
+        if at == Some(sent.time) && seconds == sent.position {
+            return true;
+        }
         let same_state = state.is_none_or(|state| self.state == Some(state));
         let same_duration = duration.is_none_or(|duration| self.duration == Some(duration));
         if !same_state || !same_duration {
             return false;
-        }
-        let Position { seconds, at } = position;
-        if at == Some(sent.time) && seconds == sent.position {
-            return true;
         }
         let Some(state) = self.state else {
             return false;
@@ -285,17 +285,14 @@ mod tests {
         assert!(!sends_pair(&mut filter, pair(11, Some(1.0))));
     }
 
-    /// A pair with a new state or length is sent, also with the same position and time or the
-    /// same start, so that the Remote keeps counting from a fresh time, see
-    /// [`PositionFilter::same_position`].
+    /// A pair with a new state or length and the same start as the sent pair is sent, so that
+    /// the Remote keeps counting from a fresh time, see [`PositionFilter::same_position`].
     #[test]
     fn a_state_change_with_the_same_start_still_sends_the_pair() {
         let first = || full(S::Playing, Some(300), 85, Some(0.0));
         for next in [
-            || full(S::Paused, Some(300), 85, Some(0.0)),
             || full(S::Paused, Some(300), 88, Some(3.0)),
             || full(S::Buffering, Some(300), 88, Some(3.0)),
-            || full(S::Playing, Some(400), 85, Some(0.0)),
             || full(S::Playing, Some(400), 88, Some(3.0)),
         ] {
             let mut filter = filter_after(first());
@@ -303,6 +300,45 @@ mod tests {
             // The same pair with the new state and length again is not new.
             assert!(!sends_pair(&mut filter, next()), "{:?}", next());
         }
+    }
+
+    /// A pair with the position and the time of the sent pair is not sent, also with a new state
+    /// or length. The new state and length are sent, and the filter keeps them: a later pair is
+    /// checked against them.
+    #[test]
+    fn the_sent_pair_is_not_sent_again_with_a_new_state_or_length() {
+        let first = || full(S::Playing, Some(300), 85, Some(0.0));
+        for (next, attribute, value) in [
+            (
+                full(S::Paused, Some(300), 85, Some(0.0)),
+                "state",
+                json!("PAUSED"),
+            ),
+            (
+                full(S::Playing, Some(400), 85, Some(0.0)),
+                "media_duration",
+                json!(400),
+            ),
+            (
+                full(S::Paused, Some(400), 85, Some(0.0)),
+                "media_duration",
+                json!(400),
+            ),
+        ] {
+            let mut filter = filter_after(first());
+            let left = apply(&mut filter, next);
+            assert!(!left.contains_key(MEDIA_POSITION), "{left:?}");
+            assert!(!left.contains_key(POSITION_UPDATED_AT), "{left:?}");
+            assert_eq!(Some(&value), left.get(attribute), "{left:?}");
+        }
+        // Paused now: the same position with a new time is not new, another position is.
+        let mut filter = filter_after(first());
+        assert!(!sends_pair(
+            &mut filter,
+            full(S::Paused, Some(300), 85, Some(0.0))
+        ));
+        assert!(!sends_pair(&mut filter, pair(85, Some(4.0))));
+        assert!(sends_pair(&mut filter, pair(86, Some(4.0))));
     }
 
     /// A position without a time from which the Remote does not keep counting (a state that is not

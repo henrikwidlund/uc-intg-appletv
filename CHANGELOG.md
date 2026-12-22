@@ -39,6 +39,7 @@ their notes only on GitHub.
 - An Apple TV without a usable identifier is no longer offered in the setup.
 - An Apple TV without a name is shown with its model or as `Apple TV` in the setup.
 - The log no longer shows the content of a broken device entry in `config.json`.
+- The playback position is not sent again when only the state or the length changed.
 
 ## [0.0.4-pre05] - 2026-12-20
 

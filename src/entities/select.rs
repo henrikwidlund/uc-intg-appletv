@@ -513,7 +513,7 @@ mod tests {
                 current(&s, SelectKind::Account, 0.0)
             );
         }
-        // An account that is not in the list any more.
+        // An account that is not in the list anymore.
         s.current_account = Some("4".into());
         assert_eq!(None, current(&s, SelectKind::Account, 0.0));
     }
