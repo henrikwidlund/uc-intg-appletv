@@ -6,7 +6,8 @@ use crate::config_store::open_devices;
 use crate::config_store::tests::{device, test_dir, with_unknown};
 use crate::config_store::{SiriMode, UnknownFields};
 use crate::device::{DeviceStatus, local};
-use crate::driver::manager::tests::{Actors, Running, fake_actors, other};
+use crate::driver::manager::tests::{Actors, Running, fake_actors, other, past_the_limit};
+use crate::panics::RESTARTS;
 use crate::test_support::{until, until_async};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1280,7 +1281,7 @@ async fn a_first_setup_pairs_and_replaces_the_devices() {
         );
         until_async(
             "the new device",
-            async || setup.running.host.devices().await.len(),
+            async || setup.running.reader.devices().await.len(),
             |n| *n == 1,
         )
         .await;
@@ -1565,6 +1566,112 @@ async fn pairing_again_keeps_the_key_and_name() {
         page(&mut session, MENU).await;
         let result = last(&mut session, json!({ "uc.action": PAIR })).await;
         assert_eq!(SetupResult::Failed("NOT_FOUND".into()), result);
+    })
+    .await;
+}
+
+/// A device without an actor starts again when its options are saved with the same values: the
+/// store does not change.
+#[tokio::test]
+async fn configure_with_the_same_values_starts_a_device_without_an_actor() {
+    local(async {
+        let cfg = device();
+        let setup = Setup::start("configure-start-again", &[&cfg], Vec::new()).await;
+        past_the_limit(&setup.actors, &setup.running, 0).await;
+        let mut remote = setup.remote().await;
+        let mut session = start(&mut remote, true).await;
+        page(&mut session, MENU).await;
+        let action = json!({ "uc.action": CONFIGURE_DEVICE });
+        answer(&mut session, action, OPTIONS).await;
+        assert_eq!(RESTARTS + 1, setup.actors.borrow().len(), "no start yet");
+        assert_eq!(SetupResult::Completed, last(&mut session, json!({})).await);
+        assert_eq!(vec![cfg.clone()], setup.stored());
+        until("the started device", || {
+            setup.actors.borrow().len() == RESTARTS + 2
+        })
+        .await;
+        assert_eq!(cfg, setup.actors.borrow()[RESTARTS + 1].cfg);
+        // The manager handles the request and a store change before this read.
+        assert_eq!(vec![cfg], setup.running.reader.devices().await);
+        assert_eq!(RESTARTS + 2, setup.actors.borrow().len(), "one start");
+    })
+    .await;
+}
+
+/// A device without an actor that is paired again starts once, and has the new credentials.
+#[tokio::test]
+async fn pairing_again_starts_a_device_without_an_actor_once() {
+    local(async {
+        let cfg = device();
+        let setup = Setup::start("pair-start-again", &[&cfg], Vec::new()).await;
+        *setup.network.again.lock().expect("lock") = Some(found_again());
+        past_the_limit(&setup.actors, &setup.running, 0).await;
+        let mut remote = setup.remote().await;
+        let mut session = start_expert(&mut remote, true).await;
+        page(&mut session, MENU).await;
+        answer(&mut session, json!({ "uc.action": PAIR }), PIN).await;
+        assert_eq!(
+            SetupResult::Completed,
+            last(&mut session, json!({ "pin": "1234" })).await
+        );
+        let expected = DeviceConfig {
+            known_ids: found_again().known_ids,
+            address: found_again().address,
+            credentials: new_credentials(),
+            ..cfg.clone()
+        };
+        until_async(
+            "the new configuration",
+            async || setup.running.device(&cfg.key).await,
+            |d| d.as_ref() == Some(&expected),
+        )
+        .await;
+        assert_eq!(RESTARTS + 2, setup.actors.borrow().len(), "one start");
+    })
+    .await;
+}
+
+/// A first setup of a configured Apple TV starts a device without an actor after the pairing,
+/// and again after the options page when the device lost its actor while the page was shown.
+/// The setup stores the values that the device has, so only the start requests start it.
+#[tokio::test]
+async fn a_first_setup_starts_a_device_without_an_actor_at_each_step() {
+    local(async {
+        // The values that the pairing gives.
+        let cfg = DeviceConfig {
+            known_ids: found_again().known_ids,
+            address: found_again().address,
+            credentials: new_credentials(),
+            ..device()
+        };
+        let setup = Setup::start("first-start-again", &[&cfg], vec![found_again()]).await;
+        past_the_limit(&setup.actors, &setup.running, 0).await;
+        let mut remote = setup.remote().await;
+        let mut session = start(&mut remote, false).await;
+        to_pin_page(&mut session, &cfg.key).await;
+        answer(&mut session, json!({ "pin": "1234" }), DEVICE).await;
+        let first = RESTARTS + 1;
+        until("the start after the pairing", || {
+            setup.actors.borrow().len() == first + 1
+        })
+        .await;
+
+        // The device loses its actor while the options page is shown.
+        past_the_limit(&setup.actors, &setup.running, first).await;
+        assert_eq!(SetupResult::Completed, last(&mut session, json!({})).await);
+        assert_eq!(vec![cfg.clone()], setup.stored());
+        let started = first + RESTARTS + 1;
+        until("the start after the options page", || {
+            setup.actors.borrow().len() == started + 1
+        })
+        .await;
+        // The manager handles the request and a store change before this read.
+        assert_eq!(vec![cfg.clone()], setup.running.reader.devices().await);
+        assert_eq!(started + 1, setup.actors.borrow().len(), "one start");
+        assert_eq!(
+            new_credentials(),
+            setup.actors.borrow()[started].cfg.credentials
+        );
     })
     .await;
 }
@@ -2474,6 +2581,7 @@ async fn attention_marks_only_a_lost_pairing() {
         network: Arc::<FakeNetwork>::default(),
         store: open_devices(&dir).await.expect("open"),
         lost: lost.clone(),
+        host: crate::driver::host::host().0,
     };
     let (cfg, den) = (device(), other());
     let mut living_room = lost.mark(cfg.key.as_str().into());

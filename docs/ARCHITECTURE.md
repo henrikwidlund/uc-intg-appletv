@@ -28,6 +28,7 @@ flowchart LR
     lib -- "voice sessions" --> vh
     lib -- "setup pages" --> flow
     flow <--> store
+    flow -- "start a device without an actor" --> mgr
     flow -- "scan" --> disc
     flow -- "pairing" --> ratv
     store -- "device changes" --> mgr
@@ -118,8 +119,13 @@ stop ends the driver at once.
 
 The library catches a panic of a command, setup, browse or voice handler. A panic of the actor or
 the link of a device restarts the device, at most 3 times in 10 minutes; then the device stays
-unreachable until a setup changes it or the driver restarts. A panic of the device manager or of
-the cache file writer stops the driver, and the Remote starts it again. The details are in the
+unreachable, without an actor, until a setup of the device finishes or the driver restarts. A
+setup that pairs the device, pairs it again or saves its options asks the device manager to start
+it (`ManagerHost::start_again` in `driver/host.rs`), so it also starts when the setup stores the
+same values. The request and the store change of one setup can reach the manager in either order:
+the first one starts the device, the second one finds an actor, and a changed configuration then
+goes to that actor. A device with an actor ignores the request. A panic of the device manager or
+of the cache file writer stops the driver, and the Remote starts it again. The details are in the
 module docs of `src/panics.rs`.
 
 ## Setup pages
@@ -263,9 +269,10 @@ stateDiagram-v2
   name in a warning.
 - After a store change, the manager changes the devices. A new device gets a new actor with
   empty lists. A changed device keeps its actor, if it has one (see [Panics](#panics)), and its
-  lists, and gets the new configuration (`UpdateConfig`). While a connection is wanted, the
-  actor connects again when the pairing id, the credentials, the address or the device ids
-  changed. A removed device and its entities are removed from the library first. Then its
+  lists, and gets the new configuration (`UpdateConfig`). A changed device without an actor
+  starts again with the new configuration. While a connection is wanted, the actor connects
+  again when the pairing id, the credentials, the address or the device ids changed. A removed
+  device and its entities are removed from the library first. Then its
   actor, if it has one (see [Panics](#panics)), stops and deletes its cache file. Entities that
   stay keep their state and their subscriptions.
 - With a manual address, the store keeps the entered address. An address that the actor finds

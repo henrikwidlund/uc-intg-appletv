@@ -16,7 +16,10 @@
 //! configuration. The link marks the device in the [`LostPairings`] of the setup flow while the
 //! device rejects the credentials; the manager removes the mark of a removed device.
 //!
-//! For a panic of the actor, the link or the manager, see [`crate::panics`].
+//! For a panic of the actor, the link or the manager, see [`crate::panics`]. A device that
+//! panics too often has no actor. The setup flow asks the manager to start it again
+//! ([`HostRequest::StartAgain`]), and a changed configuration from the store starts it too, see
+//! `Manager::start_again`.
 //!
 //! A setup write that has the stored values from before keeps the found values in memory, for
 //! example after a failed write: the manager stores them again. A setup keeps the values that
@@ -42,6 +45,7 @@ use crate::device::{
     DeviceStatus,
 };
 use crate::driver::handlers::{MediaPlayerHandler, RemoteHandler, SelectHandler};
+use crate::driver::host::{HostRequest, HostRequests};
 use crate::driver::link::{DeviceLink, Entities, connection};
 use crate::driver::lost_pairing::LostPairings;
 use crate::driver::voice::SiriVoice;
@@ -328,25 +332,25 @@ type Inspect = Box<dyn FnOnce(&Manager) + Send>;
 /// The handle of a test to the [`Manager`].
 #[cfg(test)]
 #[derive(Clone)]
-pub struct ManagerHost {
+pub struct Reader {
     requests: mpsc::UnboundedSender<Inspect>,
 }
 
-/// The requests of a [`ManagerHost`], for [`Manager::spawn_with`].
+/// The reads of a [`Reader`], for [`Manager::spawn_with`].
 #[cfg(test)]
-pub struct HostRequests {
+pub struct Reads {
     rx: mpsc::UnboundedReceiver<Inspect>,
 }
 
-/// A [`ManagerHost`] and the receiver of its requests.
+/// A [`Reader`] and the receiver of its reads.
 #[cfg(test)]
-pub fn host() -> (ManagerHost, HostRequests) {
+pub fn reader() -> (Reader, Reads) {
     let (requests, rx) = mpsc::unbounded_channel();
-    (ManagerHost { requests }, HostRequests { rx })
+    (Reader { requests }, Reads { rx })
 }
 
 #[cfg(test)]
-impl ManagerHost {
+impl Reader {
     /// The devices in memory, by key. Empty when the manager has stopped.
     pub(crate) async fn devices(&self) -> Vec<DeviceConfig> {
         let (reply, answer) = oneshot::channel();
@@ -457,23 +461,28 @@ impl Manager {
         Ok(manager)
     }
 
-    /// Run the manager as a local task: follow the stored devices and handle the configurations
-    /// and panics of the actors, until [`ManagerTask::stop`] or until a library call fails after
-    /// the stop of the driver. A panic of the manager ends the driver: all devices need it.
-    pub fn spawn(self) -> ManagerTask {
-        self.spawn_reading(futures::stream::pending())
+    /// Run the manager as a local task: follow the stored devices, handle the configurations and
+    /// panics of the actors, and serve the `requests` of the setup flow, until
+    /// [`ManagerTask::stop`] or until a library call fails after the stop of the driver. A panic
+    /// of the manager ends the driver: all devices need it.
+    pub fn spawn(self, requests: HostRequests) -> ManagerTask {
+        self.spawn_reading(requests, futures::stream::pending())
     }
 
-    /// As [`Self::spawn`], and answer the requests of a test. Ends also when the test drops its
-    /// [`ManagerHost`].
+    /// As [`Self::spawn`], and answer the reads of a test. Ends also when the test drops its
+    /// [`Reader`].
     #[cfg(test)]
-    pub fn spawn_with(self, requests: HostRequests) -> ManagerTask {
-        let requests = tokio_stream::wrappers::UnboundedReceiverStream::new(requests.rx);
-        self.spawn_reading(requests)
+    pub fn spawn_with(self, requests: HostRequests, reads: Reads) -> ManagerTask {
+        let reads = tokio_stream::wrappers::UnboundedReceiverStream::new(reads.rx);
+        self.spawn_reading(requests, reads)
     }
 
     /// [`Self::spawn`] with the reads of [`Self::serve`].
-    fn spawn_reading(self, reads: impl Stream<Item = Inspect> + Unpin + 'static) -> ManagerTask {
+    fn spawn_reading(
+        self,
+        requests: HostRequests,
+        reads: impl Stream<Item = Inspect> + Unpin + 'static,
+    ) -> ManagerTask {
         let (shutdown, shutdown_rx) = oneshot::channel();
         let ended = async move {
             // A dropped sender does not end the manager.
@@ -481,7 +490,7 @@ impl Manager {
                 std::future::pending::<()>().await;
             }
         };
-        let serve = self.serve(reads, ended);
+        let serve = self.serve(requests, reads, ended);
         let task = tokio::task::spawn_local(abort_on_panic("device manager", serve));
         ManagerTask { task, shutdown }
     }
@@ -490,21 +499,31 @@ impl Manager {
     /// Ends when `shutdown` ends, and then stops each actor, see [`Device::stop_kept`].
     async fn serve(
         mut self,
+        mut requests: HostRequests,
         mut reads: impl Stream<Item = Inspect> + Unpin,
         shutdown: impl Future<Output = ()>,
     ) -> Stopping {
         let mut shutdown = std::pin::pin!(shutdown);
+        // The setup flow has a sender of the requests.
+        let mut setup = true;
         loop {
             let result = tokio::select! {
                 // The stop of the driver comes first: it waits only a short time. A panic
                 // comes before the configurations: the values that a panicked actor found are
                 // then dropped, as its run has ended. The configurations that the actors found
-                // come before a later change.
+                // come before a later change. A request of the setup comes before a read.
                 biased;
                 () = &mut shutdown => break,
                 Some(panicked) = self.panics_rx.recv() => self.panicked(panicked).await,
                 Some(changed) = self.configs_rx.recv() => self.config_changed(changed).await,
                 Some(change) = self.changes.next() => self.store_changed(change).await,
+                request = requests.next(), if setup => match request {
+                    Some(HostRequest::StartAgain(key)) => self.start_again(&key).await,
+                    None => {
+                        setup = false;
+                        Ok(())
+                    }
+                },
                 read = reads.next() => match read {
                     Some(read) => {
                         read(&self);
@@ -546,7 +565,8 @@ impl Manager {
     /// A stored device changed from `old` to `new`: by the manager itself, a setup or a
     /// restore. The actor gets the new configuration, with the learned values that the change
     /// did not change, see the module docs. An actor that has these values already gets no
-    /// message.
+    /// message. A device without an actor starts again with the new configuration, see
+    /// [`Self::start_again`].
     async fn updated(&mut self, old: &DeviceConfig, new: DeviceConfig) -> Result<(), Error> {
         let key = new.key.clone();
         let Some(device) = self.devices.get_mut(key.as_str()) else {
@@ -563,24 +583,17 @@ impl Manager {
         // No message when only kept values differ from the stored device, for example a found
         // address of a device with a manual address after the manager stored a found name: the
         // actor has them.
-        let restart = cfg != device.cfg && device.run.is_none();
+        let mut result = Ok(());
         if cfg != device.cfg {
             info!("[{}] configuration changed", cfg.name);
-            if restart {
-                // The device has no actor: a new one starts with the new configuration and
-                // with new restarts.
-                device.cfg = cfg;
-                device.restarts = Restarts::default();
-            } else {
+            if device.run.is_some() {
                 device.update_config(cfg);
+            } else {
+                // The device has no actor: a new one starts with the new configuration.
+                device.cfg = cfg;
+                result = self.start_again(&key).await;
             }
         }
-        let mut result = if restart {
-            info!("[{}] starting the device again", device.cfg.name);
-            self.restart(&key).await
-        } else {
-            Ok(())
-        };
         if store {
             self.store_learned(&key, &stored).await;
         }
@@ -590,6 +603,21 @@ impl Manager {
             result = result.and(renamed);
         }
         result
+    }
+
+    /// Start the device with `key` again for a setup, if it has no actor (see
+    /// [`crate::panics`]): with the configuration in memory and new restarts. A device with an
+    /// actor or a key that is not configured changes nothing. So a setup that comes both as a
+    /// [`HostRequest::StartAgain`] and as a store change starts the device once, in either
+    /// order: the one that comes second finds an actor, and a changed configuration then goes to
+    /// that actor.
+    async fn start_again(&mut self, key: &str) -> Result<(), Error> {
+        let Some(device) = self.devices.get_mut(key).filter(|d| d.run.is_none()) else {
+            return Ok(());
+        };
+        device.restarts = Restarts::default();
+        info!("[{}] starting the device again", device.cfg.name);
+        self.restart(key).await
     }
 
     /// Add a device with a new actor that starts with `cache`.
@@ -693,8 +721,8 @@ impl Manager {
 
     /// The actor or the link of a device panicked: stop what is left of both, and restart the
     /// device with a new actor and link. At most [`RESTARTS`] restarts in [`RESTART_WINDOW`];
-    /// after a panic past that limit, the device stays unreachable until a setup changes it,
-    /// see [`Self::updated`], or the driver restarts.
+    /// after a panic past that limit, the device stays unreachable until a setup of the device
+    /// finishes, see [`Self::start_again`], or the driver restarts.
     async fn panicked(&mut self, panicked: Panicked) -> Result<(), Error> {
         let Panicked { key, part } = panicked;
         // From the actor or link of a removed device, or of one that was restarted. A device
@@ -715,7 +743,7 @@ impl Manager {
         let Some(count) = device.restarts.add(tokio::time::Instant::now()) else {
             error!(
                 "[{}] the {part} panicked after {RESTARTS} restarts in {minutes} min: the device \
-                 stays unreachable until a setup changes it or the driver restarts",
+                 stays unreachable until a setup of the device finishes or the driver restarts",
                 device.cfg.name
             );
             // The cache can be what makes the actor panic at its start.
@@ -909,6 +937,7 @@ pub(crate) mod tests {
     use crate::config_store::tests::{device, test_dir, with_unknown};
     use crate::config_store::{FileStore, SiriMode, UnknownFields, device_key, open_devices};
     use crate::device::{DEVICE_STOPPED, DeviceEvent, SiriEvent, local, panic_msg, save_cache_now};
+    use crate::driver::host::{ManagerHost, host};
     use crate::entities::media_player::PlayerChange;
     use crate::entities::voice::VOICE_SAMPLE_RATE;
     use crate::entities::{Change, entity_name};
@@ -926,6 +955,8 @@ pub(crate) mod tests {
         pub(crate) key: Arc<str>,
         /// The cache as JSON.
         cache: Value,
+        /// The configuration that the actor started with.
+        pub(crate) cfg: DeviceConfig,
         rx: mpsc::UnboundedReceiver<DeviceMsg>,
         events: mpsc::UnboundedSender<DeviceEvent>,
         pub(crate) configs: mpsc::UnboundedSender<ConfigChanged>,
@@ -977,6 +1008,7 @@ pub(crate) mod tests {
             list.borrow_mut().push(Started {
                 key: start.key,
                 cache: serde_json::to_value(&start.cache).expect("json"),
+                cfg: start.cfg,
                 rx,
                 events: start.events,
                 configs: start.configs,
@@ -1053,7 +1085,9 @@ pub(crate) mod tests {
     /// A driver with a running manager and the setup flow.
     pub(crate) struct Running {
         pub(crate) driver: TestDriver,
+        /// Sends the requests of a setup, as the setup flow does.
         pub(crate) host: ManagerHost,
+        pub(crate) reader: Reader,
         pub(crate) dir: PathBuf,
         /// The stored devices.
         pub(crate) devices: DeviceStore<DeviceConfig>,
@@ -1128,8 +1162,10 @@ pub(crate) mod tests {
             let store = open_devices(&dir).await.expect("open");
             let files = FileStore::new(&dir);
             let (host, requests) = host();
+            let (reader, reads) = reader();
             let pairings = LostPairings::default();
-            let flow = apple_tv_flow(network, store.clone(), pairings.clone()).expect("texts");
+            let flow = apple_tv_flow(network, store.clone(), pairings.clone(), host.clone())
+                .expect("texts");
             let driver = TestDriver::start_with(|builder| builder.setup(flow)).await;
             let ctx = Arc::new(DeviceContext {
                 client_name: "test".into(),
@@ -1147,10 +1183,11 @@ pub(crate) mod tests {
             .await
             .expect("load the devices");
             hook(&store).await;
-            let manager = manager.spawn_with(requests);
+            let manager = manager.spawn_with(requests, reads);
             Self {
                 driver,
                 host,
+                reader,
                 dir,
                 devices: store,
                 files,
@@ -1170,7 +1207,7 @@ pub(crate) mod tests {
 
         /// The device with `key` in memory.
         pub(crate) async fn device(&self, key: &str) -> Option<DeviceConfig> {
-            let devices = self.host.devices().await;
+            let devices = self.reader.devices().await;
             devices.into_iter().find(|d| d.key == key)
         }
     }
@@ -1443,7 +1480,7 @@ pub(crate) mod tests {
             let (_, start) = real_actors();
             let cfg = device();
             let running = Running::start("remove", &[&cfg], &[], start).await;
-            let actor = running.host.actor(&cfg.key).await.expect("the device");
+            let actor = running.reader.actor(&cfg.key).await.expect("the device");
             actor.do_send(save_cache_now());
             running.devices.remove(&cfg.key).await.expect("removed");
             let cache = running.dir.join(format!("cache_{}.json", cfg.key));
@@ -1498,7 +1535,7 @@ pub(crate) mod tests {
             let running = Running::start("remove-order", &[&cfg], &[], start).await;
             let key = cfg.key.clone();
             let read = running
-                .host
+                .reader
                 .read(move |m| m.devices.get(key.as_str()).map(|d| d.handle.wanted()));
             *wanted.borrow_mut() = read.await.flatten();
             let pending = wanted
@@ -1793,7 +1830,7 @@ pub(crate) mod tests {
             let (made, start) = real_actors();
             let cfg = device();
             let running = Running::start("real-panic", &[&cfg], &[], start).await;
-            let shared = running.host.actor(&cfg.key).await.expect("the device");
+            let shared = running.reader.actor(&cfg.key).await.expect("the device");
             shared.do_send(panic_msg());
             until("the new actor", || made.get() == 2).await;
             shared
@@ -1841,7 +1878,7 @@ pub(crate) mod tests {
             let (actors, start) = fake_actors();
             let cfg = device();
             let running = Running::start("restart-queue", &[&cfg], &[], start).await;
-            let addr = running.host.actor(&cfg.key).await.expect("the device");
+            let addr = running.reader.actor(&cfg.key).await.expect("the device");
             fake_panic(&actors, 0).await;
             // Each message goes to the old actor before the restart points the address to the
             // new one, and to the new one after that.
@@ -1923,7 +1960,7 @@ pub(crate) mod tests {
 
             fake_panic(&actors, 0).await;
             // The manager handles the panic before this read.
-            running.host.devices().await;
+            running.reader.devices().await;
             assert_eq!(2, actors.borrow().len(), "a restart");
             assert_eq!(vec!["Stop(false)"], actors.borrow_mut()[0].messages());
             // The answer comes after the new link started: it would have sent `Connect`.
@@ -1958,7 +1995,7 @@ pub(crate) mod tests {
             // Both messages are queued while the manager runs this read, so its next select
             // sees both at once.
             running
-                .host
+                .reader
                 .read(move |manager| {
                     manager.configs.send(changed).expect("the manager runs");
                     manager.panics.send(panicked).expect("the manager runs");
@@ -1966,7 +2003,7 @@ pub(crate) mod tests {
                 .await
                 .expect("the manager runs");
             // The manager handles both before this read.
-            assert_eq!(vec![cfg.clone()], running.host.devices().await);
+            assert_eq!(vec![cfg.clone()], running.reader.devices().await);
             assert_eq!(2, actors.borrow().len(), "a restart");
             running.files.flush().await;
             assert_eq!(vec![cfg], running.devices.all());
@@ -2012,7 +2049,7 @@ pub(crate) mod tests {
             // A late panic of the old actor after the restart for its link is ignored.
             fake_panic(&actors, 1).await;
             // The manager handles the panic before this read.
-            running.host.devices().await;
+            running.reader.devices().await;
             assert_eq!(RESTARTS + 1, actors.borrow().len(), "no restart");
             assert_eq!(Vec::<String>::new(), actors.borrow_mut()[last].messages());
 
@@ -2041,7 +2078,7 @@ pub(crate) mod tests {
             assert_eq!(RESTARTS + 1, actors.borrow().len(), "no restart");
             // A panic of the actor at its stop is ignored: no second stop.
             fake_panic(&actors, last).await;
-            running.host.devices().await;
+            running.reader.devices().await;
             assert_eq!(Vec::<String>::new(), actors.borrow_mut()[last].messages());
             until_async(
                 "the unavailable state",
@@ -2087,6 +2124,136 @@ pub(crate) mod tests {
         .await;
     }
 
+    /// Makes the fake actors from `first` on panic until the device is past the restart limit:
+    /// it has no actor.
+    // The fake actors are in an `Rc`.
+    #[allow(clippy::future_not_send)]
+    pub(crate) async fn past_the_limit(actors: &Actors, running: &Running, first: usize) {
+        for index in first..=first + RESTARTS {
+            fake_panic(actors, index).await;
+            // The manager handles the panic before this read.
+            running.reader.devices().await;
+        }
+        assert_eq!(first + RESTARTS + 1, actors.borrow().len(), "no restart");
+    }
+
+    /// A start request of a setup that stores the same values starts a device without an actor
+    /// again, with new restarts. A start request for a key that is not configured changes
+    /// nothing.
+    #[tokio::test]
+    async fn a_start_request_starts_a_device_without_an_actor() {
+        local(async {
+            let (actors, start) = fake_actors();
+            let cfg = device();
+            let running = Running::start("start-again", &[&cfg], &[], start).await;
+            past_the_limit(&actors, &running, 0).await;
+            running.host.start_again("unknown");
+            running.host.start_again(&cfg.key);
+            until("the started device", || {
+                actors.borrow().len() == RESTARTS + 2
+            })
+            .await;
+            assert_eq!(vec![cfg.clone()], running.reader.devices().await);
+            assert_eq!(cfg, actors.borrow()[RESTARTS + 1].cfg);
+            // The restarts start again.
+            fake_panic(&actors, RESTARTS + 1).await;
+            until("a restart", || actors.borrow().len() == RESTARTS + 3).await;
+            running.stop([]).await;
+        })
+        .await;
+    }
+
+    /// A start request for a device with an actor changes nothing.
+    #[tokio::test]
+    async fn a_start_request_for_a_running_device_does_nothing() {
+        local(async {
+            let (actors, start) = fake_actors();
+            let cfg = device();
+            let running = Running::start("start-again-running", &[&cfg], &[], start).await;
+            running.host.start_again(&cfg.key);
+            // The manager handles the request before this read, and still runs.
+            assert_eq!(vec![cfg.clone()], running.reader.devices().await);
+            assert_eq!(1, actors.borrow().len(), "no restart");
+            assert_eq!(Vec::<String>::new(), actors.borrow_mut()[0].messages());
+            running.stop([]).await;
+        })
+        .await;
+    }
+
+    /// A setup that comes as a start request and as a store change starts a device without an
+    /// actor once, in either order, and the device has the new configuration.
+    #[tokio::test]
+    async fn a_start_request_and_a_store_change_start_the_device_once() {
+        local(async {
+            let (actors, start) = fake_actors();
+            let cfg = device();
+            let running = Running::start("start-again-once", &[&cfg], &[], start).await;
+            let renamed = DeviceConfig {
+                name: "Kitchen".into(),
+                ..cfg.clone()
+            };
+            // The request first, as the setup sends it. The manager takes a request before a
+            // read, so it handles the request before this read. The test writes the store only
+            // after the read: else the manager could take the store change first.
+            past_the_limit(&actors, &running, 0).await;
+            running.host.start_again(&cfg.key);
+            assert_eq!(vec![cfg.clone()], running.reader.devices().await);
+            assert_eq!(RESTARTS + 2, actors.borrow().len(), "the start");
+            running
+                .devices
+                .add_or_update(renamed.clone())
+                .await
+                .expect("stored");
+            until_async(
+                "the new name",
+                async || running.device(&cfg.key).await,
+                |d| d.as_ref() == Some(&renamed),
+            )
+            .await;
+            assert_eq!(RESTARTS + 2, actors.borrow().len(), "one start");
+            let started = RESTARTS + 1;
+            assert_eq!(cfg, actors.borrow()[started].cfg);
+            // The new configuration goes to the started actor.
+            assert_eq!(
+                vec!["UpdateConfig(Kitchen)"],
+                actors.borrow_mut()[started].messages()
+            );
+
+            // The store change first: the manager handled it before the request is sent.
+            let first = RESTARTS + 1;
+            past_the_limit(&actors, &running, first).await;
+            running
+                .devices
+                .add_or_update(cfg.clone())
+                .await
+                .expect("stored");
+            until_async(
+                "the old name",
+                async || running.device(&cfg.key).await,
+                |d| d.as_ref() == Some(&cfg),
+            )
+            .await;
+            let started = first + RESTARTS + 1;
+            assert_eq!(
+                started + 1,
+                actors.borrow().len(),
+                "the start by the store change"
+            );
+            running.host.start_again(&cfg.key);
+            // The manager handles the request before this read, and still runs.
+            assert_eq!(vec![cfg.clone()], running.reader.devices().await);
+            assert_eq!(started + 1, actors.borrow().len(), "one start");
+            // The actor started with the new configuration, and gets no message.
+            assert_eq!(cfg, actors.borrow()[started].cfg);
+            assert_eq!(
+                Vec::<String>::new(),
+                actors.borrow_mut()[started].messages()
+            );
+            running.stop([]).await;
+        })
+        .await;
+    }
+
     /// A device that failed has no cache file. Its removal deletes a cache file that the old
     /// actor saved late: it has no actor that does it.
     #[tokio::test]
@@ -2099,7 +2266,7 @@ pub(crate) mod tests {
             let running = Running::start("failed-remove", &[&cfg], &[(&cache, text)], start).await;
             for index in 0..=RESTARTS {
                 fake_panic(&actors, index).await;
-                running.host.devices().await;
+                running.reader.devices().await;
             }
             assert_eq!(RESTARTS + 1, actors.borrow().len(), "no restart");
             let path = running.dir.join(&cache);
@@ -2147,7 +2314,7 @@ pub(crate) mod tests {
             .await;
             assert_eq!(vec!["Stop(true)"], actors.borrow_mut()[0].messages());
             let keys: Vec<String> = running
-                .host
+                .reader
                 .devices()
                 .await
                 .into_iter()
@@ -2214,7 +2381,7 @@ pub(crate) mod tests {
                 .send(changed)
                 .expect("the manager runs");
             let names: Vec<String> = running
-                .host
+                .reader
                 .devices()
                 .await
                 .into_iter()
@@ -2296,7 +2463,7 @@ pub(crate) mod tests {
             let (a, b, c) = (device(), other(), attic());
             let Running {
                 driver,
-                host,
+                reader,
                 dir,
                 devices,
                 ..
@@ -2309,7 +2476,7 @@ pub(crate) mod tests {
                 .expect("written");
             until_async(
                 "the end of the manager",
-                async || host.devices().await.len(),
+                async || reader.devices().await.len(),
                 |n| *n == 0,
             )
             .await;
@@ -2330,7 +2497,7 @@ pub(crate) mod tests {
             let (a, b) = (device(), other());
             let Running {
                 driver,
-                host,
+                reader,
                 dir,
                 files,
                 manager,
@@ -2339,7 +2506,7 @@ pub(crate) mod tests {
             assert_eq!(2, made.get());
             let mut addrs = Vec::new();
             for cfg in [&a, &b] {
-                addrs.push(host.actor(&cfg.key).await.expect("the device"));
+                addrs.push(reader.actor(&cfg.key).await.expect("the device"));
             }
             for addr in &addrs {
                 addr.do_send(save_cache_now());
@@ -2351,7 +2518,7 @@ pub(crate) mod tests {
                 addrs.iter().all(|addr| !addr.connected()),
                 "each actor stopped"
             );
-            assert!(host.devices().await.is_empty(), "the manager has ended");
+            assert!(reader.devices().await.is_empty(), "the manager has ended");
             files.flush().await;
             for cfg in [&a, &b] {
                 let cache = dir.join(format!("cache_{}.json", cfg.key));
@@ -2647,7 +2814,7 @@ pub(crate) mod tests {
                 Running::start_hooked(name, &[&a, &b], &[], start, network, false, remove).await;
             until_async(
                 "the removal",
-                async || running.host.devices().await.len(),
+                async || running.reader.devices().await.len(),
                 |n| *n == 1,
             )
             .await;

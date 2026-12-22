@@ -40,6 +40,8 @@ their notes only on GitHub.
 - An Apple TV without a name is shown with its model or as `Apple TV` in the setup.
 - The log no longer shows the content of a broken device entry in `config.json`.
 - The playback position is not sent again when only the state or the length changed.
+- A finished setup starts an Apple TV again that the driver had given up, also when nothing was
+  changed.
 
 ## [0.0.4-pre05] - 2026-12-20
 

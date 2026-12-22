@@ -5,6 +5,7 @@
 //! the link of each device, the command handlers, and the voice handler.
 
 pub mod handlers;
+pub mod host;
 pub mod link;
 pub mod lost_pairing;
 pub mod manager;

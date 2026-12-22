@@ -26,6 +26,7 @@ mod wait_limit_tests;
 use crate::config_store::FileStore;
 use crate::configuration::Settings;
 use crate::device::DeviceContext;
+use crate::driver::host;
 use crate::driver::lost_pairing::LostPairings;
 use crate::driver::manager::{self, Manager};
 use crate::setup::Ratv;
@@ -91,8 +92,10 @@ async fn run() -> io::Result<()> {
     };
     // The links of the device manager set it, and the setup flow reads it.
     let lost_pairings = LostPairings::default();
+    // The setup flow asks the device manager to start a device without an actor.
+    let (host, requests) = host::host();
     // The menu of the advanced setup offers the log level.
-    let flow = setup::apple_tv_flow(network, devices.clone(), lost_pairings.clone())
+    let flow = setup::apple_tv_flow(network, devices.clone(), lost_pairings.clone(), host)
         .inspect_err(|e| error!("Cannot read the setup texts: {e}"))
         .map_err(io::Error::other)?
         .with_log_level(log);
@@ -121,7 +124,7 @@ async fn run() -> io::Result<()> {
     .await
     .inspect_err(|e| error!("Cannot add the devices: {e}"))
     .map_err(io::Error::other)?;
-    let manager = manager.spawn();
+    let manager = manager.spawn(requests);
 
     // Ctrl-C or SIGTERM stops the driver: the library closes each Remote connection with the
     // close code 1001 and waits up to 5 s for them. A second Ctrl-C or SIGTERM ends the process

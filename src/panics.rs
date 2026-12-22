@@ -28,8 +28,10 @@
 //!   TV: its lost ends are dropped with the actor.
 //! - At most [`RESTARTS`] restarts in [`RESTART_WINDOW`] ([`Restarts`]). The next panic leaves the
 //!   device unreachable, without an actor: commands fail. Its cache file is deleted, in case the
-//!   cache makes the actor panic; the next connect reads the lists again. A setup that changes the
-//!   device starts it again with new restarts; a driver restart does too.
+//!   cache makes the actor panic; the next connect reads the lists again. A finished setup of the
+//!   device starts it again with new restarts, also when it stores the same values: the setup flow
+//!   asks the device manager for the start (`ManagerHost::start_again`), and a changed
+//!   configuration comes from the store. A driver restart starts it too.
 //! - Each restart after a panic, and each device that stays unreachable, is logged as an error. A
 //!   start by a setup is logged as info.
 //! - A panic of the device manager or of the cache file writer stops the driver
@@ -58,7 +60,7 @@ use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
 /// The most restarts of a device in [`RESTART_WINDOW`]. A panic after them leaves the device
-/// unreachable until a setup changes it or the driver restarts.
+/// unreachable until a setup of the device finishes or the driver restarts.
 pub const RESTARTS: usize = 3;
 
 /// The time in which at most [`RESTARTS`] restarts of a device are made.

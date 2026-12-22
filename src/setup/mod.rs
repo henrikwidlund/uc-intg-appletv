@@ -22,6 +22,7 @@ use crate::config_store::{
     DeviceConfig, SiriMode, UnknownFields, clean_text, device_key, usable_id,
 };
 use crate::device::discovery;
+use crate::driver::host::ManagerHost;
 use crate::driver::lost_pairing::LostPairings;
 use crate::logging::RemoteText;
 use log::{info, warn};
@@ -488,7 +489,8 @@ fn checked(cfg: DeviceConfig) -> Result<DeviceConfig, SetupError> {
 
 /// The setup flow of the driver: the library flow with [`AppleTvSetup`] and the texts of the
 /// driver. `lost` has the devices that rejected the credentials, see
-/// [`DeviceSetup::attention`].
+/// [`DeviceSetup::attention`]. `host` asks the device manager to start a device without an
+/// actor, see [`ManagerHost::start_again`].
 ///
 /// # Errors
 ///
@@ -497,12 +499,14 @@ pub fn apple_tv_flow<N: Network>(
     network: N,
     store: DeviceStore<DeviceConfig>,
     lost: LostPairings,
+    host: ManagerHost,
 ) -> Result<DeviceSetupFlow<AppleTvSetup<N>>, CatalogError> {
     let texts = Catalog::builder().language("en_US", TEXTS).build()?;
     let setup = AppleTvSetup {
         network,
         store: store.clone(),
         lost,
+        host,
     };
     Ok(DeviceSetupFlow::new(setup, store).with_texts(&texts))
 }
@@ -635,6 +639,8 @@ pub struct AppleTvSetup<N = Ratv> {
     store: DeviceStore<DeviceConfig>,
     /// The devices that rejected the credentials, set by the links of the devices.
     lost: LostPairings,
+    /// Asks the device manager to start a device without an actor, see [`Self::to_store`].
+    host: ManagerHost,
 }
 
 impl<N: Network> AppleTvSetup<N> {
@@ -726,7 +732,20 @@ impl<N: Network> AppleTvSetup<N> {
         started.map_err(|e| pairing_failed(&e))
     }
 
+    /// `cfg` as [`checked`] gives it, for the library to store. Then ask the device manager to
+    /// start the device again if it has no actor, see [`ManagerHost::start_again`]. The pairing,
+    /// the pairing again and the options of a configured device end with it: a setup starts a
+    /// device that the driver gave up, also when it stores the same values. The settings page
+    /// of [`DeviceSetup::apply_settings`] sends the request itself.
+    fn to_store(&self, cfg: DeviceConfig) -> Result<DeviceConfig, SetupError> {
+        let cfg = checked(cfg)?;
+        self.host.start_again(&cfg.key);
+        Ok(cfg)
+    }
+
     /// Find a configured device and pair it again. It keeps its options, see `paired_config`.
+    /// While the search runs, the search page shows. A device without an actor starts again, see
+    /// [`Self::to_store`].
     async fn pair_again(
         &self,
         ui: &mut SetupUi,
@@ -740,7 +759,7 @@ impl<N: Network> AppleTvSetup<N> {
             .ok_or_else(|| SetupError::not_found(error_texts::NOT_FOUND))?;
         found.name.clone_from(&cfg.name);
         let credentials = self.pair_with(ui, &found).await?;
-        checked(paired_config(
+        self.to_store(paired_config(
             Some(cfg),
             credentials,
             found,
@@ -748,7 +767,8 @@ impl<N: Network> AppleTvSetup<N> {
         ))
     }
 
-    /// Scan the network, then show the options of a configured device.
+    /// Scan the network, then show the options of a configured device. A device without an actor
+    /// starts again, see [`Self::to_store`].
     async fn configure_device(
         &self,
         ui: &mut SetupUi,
@@ -772,7 +792,7 @@ impl<N: Network> AppleTvSetup<N> {
         })
         .await?;
         configure(&mut cfg, &found, &values, address);
-        checked(cfg)
+        self.to_store(cfg)
     }
 }
 
@@ -812,7 +832,7 @@ impl<N: Network> DeviceSetup for AppleTvSetup<N> {
     }
 
     /// Pair the chosen Apple TV. A configured device of the same Apple TV keeps its options, see
-    /// `paired_config`.
+    /// `paired_config`, and starts again if it has no actor, see [`Self::to_store`].
     async fn pair(&self, ui: &mut SetupUi, choice: Choice) -> Result<DeviceConfig, SetupError> {
         let Choice { found, key, typed } = choice;
         let credentials = self.pair_with(ui, &found).await?;
@@ -820,7 +840,7 @@ impl<N: Network> DeviceSetup for AppleTvSetup<N> {
         let existing = self.store.get(&key);
         // The address page is the address field of this path.
         let field = typed.map_or(AddressField::Missing, AddressField::Entered);
-        checked(paired_config(existing, credentials, found, field))
+        self.to_store(paired_config(existing, credentials, found, field))
     }
 
     /// The options of a new Apple TV, after the pairing. A configured device has none: the own
@@ -829,7 +849,9 @@ impl<N: Network> DeviceSetup for AppleTvSetup<N> {
         (page == DEVICE_PAGE && ctx.is_new()).then(|| pages::device(cfg, ctx.expert()))
     }
 
-    /// A missing field keeps its value.
+    /// A missing field keeps its value. A device without an actor starts again, see
+    /// [`ManagerHost::start_again`]: the device can have lost its actor while the page was
+    /// shown.
     fn apply_settings(
         &self,
         page: &str,
@@ -837,7 +859,7 @@ impl<N: Network> DeviceSetup for AppleTvSetup<N> {
         input: &InputValues,
     ) -> impl Future<Output = Result<DeviceConfig, SetupError>> + Send {
         std::future::ready(if page == DEVICE_PAGE {
-            device_page(cfg, input)
+            device_page(cfg, input).inspect(|cfg| self.host.start_again(&cfg.key))
         } else {
             Ok(cfg)
         })
