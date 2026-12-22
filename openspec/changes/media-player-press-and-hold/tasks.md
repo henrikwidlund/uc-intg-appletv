@@ -17,7 +17,7 @@ Phases 2 and 3 need phase 1. Verify each task of phase 1 with its unit tests (de
 ## 2. Device test
 
 - [x] 2.1 `tools/remote-sim`: a check `hold_media_player` that holds a key, a seek and a volume command over the media player. It needs `UC_PRESS_AND_HOLD=1` and runs only with `--only hold_media_player`. The script sends each action and logs it with its time. Update `tools/remote-sim/README.md`. Verify: the remote-sim checks of `README.md`, Development
-- [ ] 2.2 Ask the maintainer, then run the check of 2.1 against the Apple TV and note the result in this file
+- [x] 2.2 Ask the maintainer, then run the check of 2.1 against the Apple TV and note the result in this file. Result (2026-12-22, run by the maintainer): `hold_media_player` passed: one key down for Down, one run each for volume up, volume down and fast forward, the Apple TV played after the release, and the driver log had no warnings and no errors
 
 ## 3. Records
 
