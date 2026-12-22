@@ -2,15 +2,18 @@
 // Copyright (c) 2026 Henrik Widlund
 // SPDX-License-Identifier: MPL-2.0
 
-//! Driver settings from environment variables and the compiled-in driver metadata.
+//! Driver settings from environment variables, the compiled-in driver metadata and the builder
+//! of the driver.
 //!
 //! `ucr-integration` reads the variables of the Integration API itself: the IP address and port
 //! to listen on, message tracing, mDNS, the setup timeout and the artwork settings.
 
 use crate::{APP_VERSION, built_info};
-use std::env;
+use log::warn;
+use std::env::{self, VarError};
 use std::path::PathBuf;
-use ucr_integration::DriverMetadata;
+use std::time::Duration;
+use ucr_integration::{DriverMetadata, Integration, IntegrationBuilder};
 
 /// Environment variable for the client name shown on the Apple TV.
 pub const ENV_CLIENT_NAME: &str = "UC_CLIENT_NAME";
@@ -38,11 +41,13 @@ pub struct Settings {
     /// count.
     pub client_name_changed: bool,
     /// The remote entity has the press-and-hold feature: `UC_PRESS_AND_HOLD` is `1` or `true`.
+    /// See [`read_press_and_hold`] for the other values.
     pub press_and_hold: bool,
 }
 
 impl Settings {
-    /// Read the settings from the environment.
+    /// Read the settings from the environment. Logs a warning for a value of `UC_PRESS_AND_HOLD`
+    /// that is not known, so call it after the logger is set up.
     pub fn from_env() -> Self {
         let env_name = env::var(ENV_CLIENT_NAME).ok();
         let (client_name, client_name_changed) = env_client_name(env_name.as_deref());
@@ -59,7 +64,7 @@ impl Settings {
             data_home: ucr_integration::config::data_dir(),
             client_name,
             client_name_changed,
-            press_and_hold: env_switch(env::var(ENV_PRESS_AND_HOLD).ok().as_deref()),
+            press_and_hold: read_press_and_hold(),
         }
     }
 }
@@ -87,10 +92,47 @@ fn env_client_name(value: Option<&str>) -> (Option<String>, bool) {
     (name, changed)
 }
 
-/// `true` for the values `1` and `true` of a variable that turns a feature on. Each other
-/// value, and a variable that is not set, is `false`.
-fn env_switch(value: Option<&str>) -> bool {
-    matches!(value, Some("1" | "true"))
+/// The value of [`ENV_PRESS_AND_HOLD`]: `1` or `true` is on. Each value that [`env_switch`] does
+/// not know is off and logs a warning.
+fn read_press_and_hold() -> bool {
+    let value = env::var(ENV_PRESS_AND_HOLD);
+    env_switch(&value).unwrap_or_else(|| {
+        warn!("{}", unknown_switch(ENV_PRESS_AND_HOLD, &value));
+        false
+    })
+}
+
+/// `true` for `1` and `true`, `false` for no value, an empty one, `0` and `false`. `None` for
+/// another value, also one that is not valid Unicode.
+fn env_switch(value: &Result<String, VarError>) -> Option<bool> {
+    match value {
+        Ok(text) => match text.as_str() {
+            "1" | "true" => Some(true),
+            "" | "0" | "false" => Some(false),
+            _ => None,
+        },
+        Err(VarError::NotPresent) => Some(false),
+        Err(VarError::NotUnicode(_)) => None,
+    }
+}
+
+/// The warning for the value `value` of the variable `name` that [`env_switch`] does not know.
+fn unknown_switch(name: &str, value: &Result<String, VarError>) -> String {
+    const OFF: &str = "it stays off. Use 1 or true for on, 0 or false for off";
+    match value {
+        Ok(text) => format!("{name}={text:?} is not known: {OFF}"),
+        Err(e) => format!("{name}: {e}: {OFF}"),
+    }
+}
+
+/// The builder of the driver with the settings that the driver and its tests share.
+///
+/// The connect wait of the library is off. The device actor answers a command at once and holds
+/// it while it connects, see `CONNECT_WAIT` in `device/actor/mod.rs`. A wait in the library would
+/// delay the answer until the link shows `Connected`, which can come up to `CONNECTED_HOLD` after
+/// the connect.
+pub fn builder(metadata: DriverMetadata) -> IntegrationBuilder {
+    Integration::builder(metadata).connect_wait(Duration::ZERO)
 }
 
 /// The driver metadata from the compiled-in `driver.json`, with the version of this build and the
@@ -148,19 +190,37 @@ mod tests {
     #[test]
     fn env_switch_is_on_for_1_and_true_only() {
         for (value, on) in [
-            (None, false),
-            (Some(""), false),
-            (Some("0"), false),
-            (Some("false"), false),
-            (Some("1"), true),
-            (Some("true"), true),
-            (Some("TRUE"), false),
-            (Some("yes"), false),
-            (Some(" 1"), false),
-            (Some("on"), false),
+            ("", Some(false)),
+            ("0", Some(false)),
+            ("false", Some(false)),
+            ("1", Some(true)),
+            ("true", Some(true)),
+            // Not known: a warning, and off.
+            ("TRUE", None),
+            ("yes", None),
+            (" 1", None),
+            ("on", None),
         ] {
-            assert_eq!(on, env_switch(value), "{value:?}");
+            assert_eq!(on, env_switch(&Ok(value.into())), "{value:?}");
         }
+        assert_eq!(Some(false), env_switch(&Err(VarError::NotPresent)));
+        // Not valid Unicode: a warning, and off.
+        let not_unicode = VarError::NotUnicode(std::ffi::OsString::new());
+        assert_eq!(None, env_switch(&Err(not_unicode)));
+    }
+
+    /// The warning names the variable, the value in quotes and the values that are known.
+    #[test]
+    fn the_warning_for_an_unknown_switch_value_names_it() {
+        assert_eq!(
+            "UC_PRESS_AND_HOLD=\"yes\\n\" is not known: it stays off. Use 1 or true for on, 0 or \
+             false for off",
+            unknown_switch(ENV_PRESS_AND_HOLD, &Ok("yes\n".into()))
+        );
+        let not_unicode = VarError::NotUnicode(std::ffi::OsString::from("x"));
+        let text = unknown_switch(ENV_PRESS_AND_HOLD, &Err(not_unicode));
+        assert!(text.starts_with("UC_PRESS_AND_HOLD: "), "{text}");
+        assert!(text.ends_with("0 or false for off"), "{text}");
     }
 
     /// The library takes `driver.json`. `TestDriver` binds with this metadata, so each protocol

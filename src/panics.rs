@@ -253,6 +253,27 @@ mod tests {
         assert!(rx.try_recv().is_err(), "one report");
     }
 
+    /// A task that is dropped through its `AbortHandle` reports nothing, also when it panics at
+    /// its drop.
+    #[tokio::test]
+    async fn an_aborted_task_reports_no_panic() {
+        let test = async {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let guard = PanicOnDrop;
+            let task = async move {
+                let _guard = guard;
+                std::future::pending::<()>().await;
+            };
+            let abort = PanicReport::new("tv".into(), tx).spawn_local(Part::Actor, task);
+            tokio::task::yield_now().await;
+            abort.abort();
+            // The channel closes when the task and its report are dropped.
+            let report = tokio::time::timeout(crate::test_support::WAIT_LIMIT, rx.recv()).await;
+            assert!(matches!(report, Ok(None)), "{report:?}");
+        };
+        tokio::task::LocalSet::new().run_until(test).await;
+    }
+
     #[tokio::test]
     async fn abort_on_panic_gives_the_output() {
         assert_eq!(7, abort_on_panic("test task", async { 7 }).await);

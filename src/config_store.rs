@@ -170,8 +170,11 @@ impl<'de> Deserialize<'de> for DeviceConfig {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use serde::de::Error;
 
+        let Value::Object(object) = Value::deserialize(deserializer)? else {
+            return Err(D::Error::custom("a device that is not an object"));
+        };
         let mut fields = Fields {
-            object: Map::deserialize(deserializer)?,
+            object,
             replaced: Vec::new(),
         };
         let mut required = |name: &'static str| {
@@ -292,7 +295,7 @@ fn fnv1a(data: &[u8]) -> u64 {
 ///
 /// # Errors
 ///
-/// The error of the second open, when the file could not be moved.
+/// The error of the second open.
 pub async fn open_devices(dir: &Path) -> Result<DeviceStore<DeviceConfig>, ConfigError> {
     let path = dir.join(CONFIG_FILE);
     // The text names the position of an error, not the values: they hold credentials.
@@ -300,15 +303,25 @@ pub async fn open_devices(dir: &Path) -> Result<DeviceStore<DeviceConfig>, Confi
         Ok(store) => return Ok(store),
         Err(e) => e.to_string(),
     };
+    let (dir, from) = (dir.to_path_buf(), path.clone());
+    // The file calls block, so they run off the driver thread.
+    if let Err(e) = tokio::task::spawn_blocking(move || move_bad_file(&dir, &from, &msg)).await {
+        error!("Cannot move the unreadable {CONFIG_FILE}: {e}");
+    }
+    DeviceStore::with(ConfigStore::at(path)).await
+}
+
+/// Moves `path`, a `config.json` that cannot be read, to a new file from [`bad_path`] in `dir`,
+/// then deletes old moved files. `msg` is the read error.
+fn move_bad_file(dir: &Path, path: &Path, msg: &str) {
     let bad = bad_path(dir, Timestamp::now());
-    match fs::rename(&path, &bad) {
+    match fs::rename(path, &bad) {
         Ok(()) => {
             error!("{msg}. The file was moved to {}", bad.display());
             remove_old_bad_files(dir, &bad);
         }
         Err(re) => error!("{msg}. Could not move the file to {}: {re}", bad.display()),
     }
-    DeviceStore::with(ConfigStore::at(path)).await
 }
 
 /// Number of moved `config.json` files to keep. [`open_devices`] deletes the oldest.
@@ -762,6 +775,26 @@ pub(crate) mod tests {
         }
     }
 
+    /// A device that is not an object is refused. The error does not contain the value.
+    #[test]
+    fn a_device_that_is_not_an_object_is_refused() {
+        for value in [
+            Value::from("secret-marker"),
+            Value::from(5),
+            Value::Null,
+            Value::Bool(true),
+            serde_json::json!(["secret-marker"]),
+        ] {
+            let e = serde_json::from_value::<DeviceConfig>(value).expect_err("no object");
+            assert_eq!("a device that is not an object", e.to_string());
+        }
+        // In a file, the text also names the position.
+        let e = serde_json::from_str::<Vec<DeviceConfig>>(r#"["secret-marker", 5]"#)
+            .expect_err("no object");
+        assert!(e.to_string().contains("not an object"), "{e}");
+        assert!(!e.to_string().contains("secret-marker"), "{e}");
+    }
+
     /// Other fields that cannot be used take their default. The rest of the device is read.
     #[test]
     fn bad_fields_take_defaults() {
@@ -871,8 +904,8 @@ pub(crate) mod tests {
         fs::remove_dir_all(&dir).expect("cleanup");
     }
 
-    /// A file with one device that has a bad `id`, `key` or `credentials` is moved as a whole,
-    /// and the error does not quote the values of the file.
+    /// A file with one device that has a bad `id`, `key` or `credentials`, or that is not an
+    /// object, is moved as a whole, and the error does not quote the values of the file.
     #[tokio::test]
     async fn config_with_a_bad_device_is_moved() {
         for (name, text) in [
@@ -894,6 +927,8 @@ pub(crate) mod tests {
                 v["credentials"] = "secret-marker".into();
                 serde_json::json!([device(), v]).to_string()
             }),
+            // A device that is not an object.
+            ("not-an-object", r#"["secret-marker"]"#.to_owned()),
         ] {
             let dir = test_dir(name);
             let path = dir.join(CONFIG_FILE);

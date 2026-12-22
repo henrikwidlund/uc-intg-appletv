@@ -12,7 +12,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use ucr_integration::artwork::{Artwork, ArtworkConfig, ArtworkSource, ArtworkStore};
 use ucr_integration::setup::SetupScript;
-use ucr_integration::{Integration, IntegrationBuilder, IntegrationHandle};
+use ucr_integration::{IntegrationBuilder, IntegrationHandle};
 use ucr_integration_testing::TestRemote;
 
 /// Time limit of the wait-until loops of the tests: [`until`], [`until_with`], [`until_async`]
@@ -210,13 +210,11 @@ impl TestDriver {
         configure: impl FnOnce(IntegrationBuilder) -> IntegrationBuilder,
     ) -> Self {
         let metadata = configuration::driver_metadata().expect("valid driver.json");
-        let builder = Integration::builder(metadata)
+        let builder = configuration::builder(metadata)
             .listen(([127, 0, 0, 1], 0))
             .mdns(false)
             // No image files of a test in the data directory.
             .artwork(ArtworkConfig::new().cache_size_mb(0))
-            // As in `main.rs`: the device actor holds the commands while it connects.
-            .connect_wait(Duration::ZERO)
             .setup_timeout(Duration::ZERO);
         let integration = configure(builder).bind().await.expect("bind the driver");
         let addr = integration.local_addr();

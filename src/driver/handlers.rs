@@ -224,7 +224,12 @@ mod tests {
     use std::time::{Duration, Instant};
     use tokio::sync::mpsc;
     use ucr_integration::media::MediaItem;
+    use ucr_integration::{DeviceConnection, DeviceHandle};
     use ucr_integration_testing::TestRemote;
+
+    /// Own limit: longest time for the answer of a command that wakes the Remote while its device
+    /// is not connected. It must stay under the default connect wait of the library, 1.5 s.
+    const NO_CONNECT_WAIT_LIMIT: Duration = Duration::from_secs(1);
 
     /// A driver with the media player, the remote and the repeat select of the test device, with
     /// handlers that send to `actor`, and a Remote. The remote entity has no press-and-hold.
@@ -234,6 +239,15 @@ mod tests {
 
     /// [`driver`], with a remote entity that has press-and-hold if `press_and_hold` is set.
     async fn driver_with(actor: DeviceAddr, press_and_hold: bool) -> (TestDriver, TestRemote) {
+        let (driver, _device, remote) = driver_and_device(actor, press_and_hold).await;
+        (driver, remote)
+    }
+
+    /// [`driver_with`], and the device of the entities in the library.
+    async fn driver_and_device(
+        actor: DeviceAddr,
+        press_and_hold: bool,
+    ) -> (TestDriver, DeviceHandle, TestRemote) {
         let driver = TestDriver::start().await;
         let cfg = device();
         let device = driver
@@ -267,7 +281,7 @@ mod tests {
             .await
             .expect("select");
         let remote = driver.remote().await;
-        (driver, remote)
+        (driver, device, remote)
     }
 
     fn id(kind: EntityKind) -> String {
@@ -661,6 +675,48 @@ mod tests {
             stop(driver, remote).await;
         })
         .await;
+    }
+
+    /// A command that wakes a Remote while its device is not connected reaches the actor at
+    /// once: the library does not hold it, the actor waits for the connection itself.
+    #[tokio::test]
+    async fn a_command_that_wakes_the_remote_is_not_held_by_the_library() {
+        let (tx, mut actor) = mpsc::unbounded_channel();
+        let (driver, device, mut remote) = driver_and_device(DeviceAddr::new(tx), false).await;
+        let data = json!({ "entity_ids": [id(EntityKind::MediaPlayer)] });
+        let answer = remote
+            .request("subscribe_events", Some(data))
+            .await
+            .expect("an answer");
+        assert_eq!(200, answer["code"], "{answer}");
+        let set = |connection| device.set_connection(connection);
+        set(DeviceConnection::Connected).await.expect("connected");
+        remote
+            .send_event("enter_standby", None)
+            .await
+            .expect("send the event");
+        set(DeviceConnection::Disconnected)
+            .await
+            .expect("disconnected");
+
+        let start = Instant::now();
+        let (answer, cmd) = tokio::join!(
+            command(
+                &mut remote,
+                EntityKind::MediaPlayer,
+                "play_pause",
+                json!({})
+            ),
+            answer_next(&mut actor, Ok(()))
+        );
+        assert_eq!(200, answer["code"], "{answer}");
+        assert_eq!("play_pause", cmd.name);
+        assert!(
+            start.elapsed() < NO_CONNECT_WAIT_LIMIT,
+            "{:?}",
+            start.elapsed()
+        );
+        stop(driver, remote).await;
     }
 
     /// A command while the queue of the actor is full is dropped and answered OK, so the Remote

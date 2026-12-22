@@ -20,6 +20,11 @@ their notes only on GitHub.
   Remote. The extra presses are skipped.
 - With HDMI CEC audio, the Apple TV has no volume level. The driver no longer sends a wrong
   volume that does not change. The volume buttons still work.
+- The driver logs a warning for a value of `UC_PRESS_AND_HOLD` that it does not know.
+
+### Fixed
+
+- The log no longer shows the content of a broken device entry in `config.json`.
 
 ## [0.0.4-pre05] - 2026-12-20
 

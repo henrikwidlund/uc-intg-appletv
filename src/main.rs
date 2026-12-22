@@ -15,8 +15,6 @@ mod entities;
 mod errors;
 mod logging;
 mod panics;
-#[cfg(test)]
-mod send_checks;
 mod setup;
 mod startup;
 #[cfg(test)]
@@ -35,9 +33,8 @@ use log::{error, info, warn};
 use startup::{APP_VERSION, built_info};
 use std::io;
 use std::sync::Arc;
-use std::time::Duration;
+use ucr_integration::ShutdownSignal;
 use ucr_integration::artwork::ArtworkConfig;
-use ucr_integration::{Integration, ShutdownSignal};
 
 /// Size limit of the image cache on disk, in units of 1,000,000 bytes.
 /// `UC_ARTWORK_CACHE_SIZE_MB` overrides it.
@@ -99,13 +96,8 @@ async fn run() -> io::Result<()> {
         .inspect_err(|e| error!("Cannot read the setup texts: {e}"))
         .map_err(io::Error::other)?
         .with_log_level(log);
-    let integration = Integration::builder(metadata)
+    let integration = configuration::builder(metadata)
         .setup(flow)
-        // The device actor answers a command at once and holds it while it connects, see
-        // `CONNECT_WAIT` in `device/actor/mod.rs`. A wait in the library would delay the answer
-        // until the link shows `Connected`, which can come up to `CONNECTED_HOLD` after the
-        // connect.
-        .connect_wait(Duration::ZERO)
         .artwork(ArtworkConfig::new().cache_size_mb(ARTWORK_CACHE_MB))
         .bind()
         .await

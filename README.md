@@ -226,7 +226,8 @@ button is released, as a long press on the Apple TV remote. Fast forward and rew
 then. Volume up, volume down, skip forward and skip backward repeat until then. Each other command
 runs once. It is off by default: the Remote sends a tap at the press of a physical button, before
 the hold. It needs a Remote firmware newer than 2.15.0: firmware 2.15.0 and older does not know the
-feature `press_and_hold` and sends a held button as repeated commands.
+feature `press_and_hold` and sends a held button as repeated commands. A value other than `1`,
+`true`, `0`, `false` or an empty value keeps press-and-hold off, and the driver logs a warning.
 
 `config.json` contains the pairing keys. On Linux and macOS, only the owner can read it.
 The folder also holds `log_level.json` (a log level that was chosen in the setup). The cache files
@@ -521,7 +522,7 @@ cargo fmt --all --check --manifest-path tools/remote-sim/Cargo.toml
 cargo clippy --locked --all-targets --manifest-path tools/remote-sim/Cargo.toml -- -D warnings
 cargo test --locked --manifest-path tools/remote-sim/Cargo.toml --no-fail-fast
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --document-private-items --manifest-path tools/remote-sim/Cargo.toml
-cargo llvm-cov --locked --all-features --summary-only --ignore-filename-regex '(test_support|send_checks|tests)\.rs' --fail-under-lines 75
+cargo llvm-cov --locked --all-features --summary-only --ignore-filename-regex '(test_support|tests)\.rs' --fail-under-lines 75
 cargo deny check
 cargo deny --manifest-path tools/remote-sim/Cargo.toml check
 cargo audit

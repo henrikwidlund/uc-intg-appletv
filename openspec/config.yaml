@@ -36,7 +36,7 @@ context: |
   --no-deps --document-private-items`; `tools/third-party-licenses.sh --check`; `cargo test
   --locked --no-fail-fast` on each release target (Linux and Windows); `cargo check --locked
   --all-targets` with the toolchain of `rust-version` in Cargo.toml; `cargo llvm-cov --locked
-  --all-features --summary-only --ignore-filename-regex '(test_support|send_checks|tests)\.rs'
+  --all-features --summary-only --ignore-filename-regex '(test_support|tests)\.rs'
   --fail-under-lines 75`; the same fmt, clippy, test and doc checks in tools/remote-sim, which
   reads driver log texts; `openspec validate --changes --strict --no-interactive` and `openspec
   validate --specs --strict --no-interactive` with the pinned CLI version (openspec/README.md)
