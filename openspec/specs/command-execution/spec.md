@@ -216,7 +216,7 @@ without its kind.
 
 ### Requirement: A pairing error and a stopped device have fixed texts
 A pairing that is not valid SHALL give the text `Pairing is not valid, pair the Apple TV again`,
-and a device that has stopped `The Apple TV is not available.` A missing connection, a pairing that
+and a device that has stopped `The Apple TV is not available`. A missing connection, a pairing that
 is not valid and a device that has stopped SHALL give the same texts to a command and to a voice
 session.
 
@@ -224,7 +224,7 @@ session.
 - **WHEN** a command or a voice session fails because the pairing is not valid, or because the
   device has stopped
 - **THEN** the error text is `Pairing is not valid, pair the Apple TV again` or
-  `The Apple TV is not available.`
+  `The Apple TV is not available`
 
 ### Requirement: Errors of a run have fixed texts
 A run error SHALL read `Service unavailable: <protocol> not connected` when the command needs a
@@ -302,3 +302,16 @@ at warning level.
 #### Scenario: A timeout
 - **WHEN** a call of a command gets no answer in time and the command is not sent once more
 - **THEN** the log has the warning `[<name>] <command> failed: Timeout`
+
+### Requirement: Style of the error texts
+An error text that the driver writes for the Remote SHALL start with a capital letter and have no
+period at the end. An error text of a library SHALL be passed on as it is. A 501 answer for a
+command id that an entity does not support SHALL have the text `Unknown command: <command id>`.
+
+#### Scenario: stop_send without press-and-hold
+- **WHEN** a Remote sends `stop_send` to the remote entity while press-and-hold is off
+- **THEN** it receives code 501 with the text `Unknown command: stop_send`
+
+#### Scenario: A text of the library
+- **WHEN** a Remote sends `send_cmd` with the command `seek`, which needs a parameter
+- **THEN** it receives code 400 with the text of the library, `missing parameter: media_position`
