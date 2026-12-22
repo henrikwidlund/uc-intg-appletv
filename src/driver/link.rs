@@ -245,28 +245,23 @@ impl DeviceLink {
 mod tests {
     use super::*;
     use crate::config_store::DeviceConfig;
-    use crate::device::local;
+    use crate::device::{EventSink, local};
     use crate::driver::lost_pairing::LostPairings;
     use crate::entities::media_player::{PlayerChange, Position};
     use crate::entities::{EntityKind, media_player, remote, select, sensor, voice};
     use crate::panics::{PanicReport, Part};
-    use crate::test_support::{TestDriver, WAIT_LIMIT, until};
+    use crate::test_support::{TestDriver, WAIT_LIMIT, accept, subscribe, until};
     use serde_json::{Value, json};
     use std::sync::Arc;
     use ucr_integration::entity::{
-        CommandError, EntityKind as LibKind, MediaPlayerState as S, MediaPlayerUpdate, NoCommands,
-        RemoteState, SelectUpdate, SensorUpdate, VoiceAssistantState,
+        MediaPlayerState as S, MediaPlayerUpdate, NoCommands, RemoteState, SelectUpdate,
+        SensorUpdate, VoiceAssistantState,
     };
     use ucr_integration::voice::{VoiceError, VoiceSession};
     use ucr_integration_testing::TestRemote;
 
     /// Time for a message of the link that must not come.
     const QUIET: Duration = Duration::from_millis(300);
-
-    /// A handler that accepts each command.
-    async fn accept<K: LibKind>(_: EntityHandle<K>, _: K::Command) -> Result<(), CommandError> {
-        Ok(())
-    }
 
     /// Adds the entities of `cfg` to `device`, with handlers that accept each command.
     async fn add_entities(device: &DeviceHandle, cfg: &DeviceConfig) -> Entities {
@@ -324,6 +319,12 @@ mod tests {
         (device, wanted, entities)
     }
 
+    /// The sink of an actor and the receiver of its events, for a link. Configurations to save
+    /// are dropped.
+    fn sink() -> (EventSink, mpsc::UnboundedReceiver<DeviceEvent>) {
+        EventSink::channel(mpsc::unbounded_channel().0)
+    }
+
     /// Plays the device actor: reads the messages that the link sends.
     struct FakeActor(mpsc::UnboundedReceiver<DeviceMsg>);
 
@@ -350,14 +351,15 @@ mod tests {
     /// A running link.
     struct Link {
         actor: FakeActor,
-        events: mpsc::UnboundedSender<DeviceEvent>,
+        /// Sends the events to the link, as the actor does.
+        events: EventSink,
         run: tokio::task::JoinHandle<()>,
     }
 
     impl Link {
         fn start(device: DeviceHandle, wanted: Wanted, entities: Entities) -> Self {
             let (tx, rx) = mpsc::unbounded_channel();
-            let (events, events_rx) = mpsc::unbounded_channel();
+            let (events, events_rx) = sink();
             let pairing = LostPairings::default().mark(device.id().into());
             let actor = DeviceAddr::new(tx);
             let link = DeviceLink::new(device, wanted, entities, actor, events_rx, pairing);
@@ -370,7 +372,8 @@ mod tests {
         }
 
         fn send(&self, event: DeviceEvent) {
-            self.events.send(event).expect("the link runs");
+            assert!(!self.run.is_finished(), "the link runs");
+            self.events.send_event(event);
         }
 
         fn status(&self, status: DeviceStatus, wanted: bool) {
@@ -407,14 +410,6 @@ mod tests {
         let (device, wanted, entities) = add_device(&driver, cfg).await;
         let link = Link::start(device, wanted, entities);
         (driver, link)
-    }
-
-    async fn subscribe(remote: &mut TestRemote, ids: &[&str]) {
-        let answer = remote
-            .request("subscribe_events", Some(json!({ "entity_ids": ids })))
-            .await
-            .expect("an answer");
-        assert_eq!(200, answer["code"], "{answer}");
     }
 
     async fn event(remote: &mut TestRemote, msg: &str) {
@@ -518,7 +513,7 @@ mod tests {
             let driver = TestDriver::start().await;
             let (device, wanted, entities) = add_device(&driver, &cfg).await;
             let (actor, _rx) = mpsc::unbounded_channel();
-            let (events, events_rx) = mpsc::unbounded_channel();
+            let (events, events_rx) = sink();
             let pairing = LostPairings::default().mark(cfg.key.as_str().into());
             let link = DeviceLink::new(
                 device,
@@ -531,7 +526,7 @@ mod tests {
             let key: Arc<str> = cfg.key.as_str().into();
             let (tx, mut panics) = mpsc::unbounded_channel();
             PanicReport::new(key.clone(), tx).spawn_local(Part::Link, link.run());
-            events.send(DeviceEvent::Panic).expect("the link runs");
+            events.send_event(DeviceEvent::Panic);
             let panicked = tokio::time::timeout(WAIT_LIMIT, panics.recv())
                 .await
                 .expect("a report in time")

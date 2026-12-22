@@ -397,8 +397,10 @@ fn new_actor(name: &str, link: mpsc::UnboundedSender<DeviceEvent>) -> AppleTvAct
         cfg,
         cache: DeviceCache::default(),
         ctx,
-        events: link,
-        configs: mpsc::unbounded_channel().0,
+        sink: EventSink {
+            events: link,
+            configs: mpsc::unbounded_channel().0,
+        },
     })
 }
 

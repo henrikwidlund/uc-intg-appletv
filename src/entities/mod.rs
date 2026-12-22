@@ -224,20 +224,11 @@ pub(crate) mod tests {
     use super::*;
     use crate::config_store::{DeviceConfig, KEY_LEN};
     use crate::device::state::{AppInfo, Cover, Power};
-    use crate::test_support::TestDriver;
+    use crate::test_support::{TestDriver, accept};
     use ratv::mrp::{MediaType, PlaybackState, RepeatMode, ShuffleMode};
     use serde_json::{Map, Value, json};
     use ucr_integration::DeviceHandle;
-    use ucr_integration::entity::{CommandError, EntityHandle};
     use ucr_integration::voice::{VoiceError, VoiceSession};
-
-    /// A handler that accepts each command.
-    async fn accept<K: lib::EntityKind>(
-        _entity: EntityHandle<K>,
-        _command: K::Command,
-    ) -> Result<(), CommandError> {
-        Ok(())
-    }
 
     /// Adds the entity `kind` of `cfg` to `device`, with handlers that accept each
     /// command.

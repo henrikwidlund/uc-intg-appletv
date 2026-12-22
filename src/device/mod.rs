@@ -106,6 +106,33 @@ pub struct ConfigChanged {
     pub version: u64,
 }
 
+/// Where a device actor sends its events: each [`DeviceEvent`] goes to the link of the device,
+/// each [`ConfigChanged`] to the device manager.
+pub struct EventSink {
+    events: mpsc::UnboundedSender<DeviceEvent>,
+    configs: mpsc::UnboundedSender<ConfigChanged>,
+}
+
+impl EventSink {
+    /// A sink that sends configurations to `configs`, and the receiver of its [`DeviceEvent`]s.
+    pub fn channel(
+        configs: mpsc::UnboundedSender<ConfigChanged>,
+    ) -> (Self, mpsc::UnboundedReceiver<DeviceEvent>) {
+        let (events, rx) = mpsc::unbounded_channel();
+        (Self { events, configs }, rx)
+    }
+
+    /// Queue `event` for the link. It is dropped if the link is gone.
+    pub fn send_event(&self, event: DeviceEvent) {
+        let _ = self.events.send(event);
+    }
+
+    /// Queue `changed` for the device manager. It is dropped if the device manager is gone.
+    pub fn send_config(&self, changed: ConfigChanged) {
+        let _ = self.configs.send(changed);
+    }
+}
+
 /// What a new device actor gets.
 pub struct ActorStart {
     /// Shared with the device manager, which uses it to tell this actor from an older one.
@@ -113,10 +140,8 @@ pub struct ActorStart {
     pub cfg: DeviceConfig,
     pub cache: DeviceCache,
     pub ctx: Arc<DeviceContext>,
-    /// To the link of the device: changes and status.
-    pub events: mpsc::UnboundedSender<DeviceEvent>,
-    /// To the device manager: configurations to save.
-    pub configs: mpsc::UnboundedSender<ConfigChanged>,
+    /// To the link of the device and to the device manager.
+    pub sink: EventSink,
 }
 
 /// Entity command with checked parameters. Answered when it started; most commands run later.
@@ -350,5 +375,68 @@ impl DeviceAddr {
     #[cfg(test)]
     pub(crate) fn connected(&self) -> bool {
         !self.sender().is_closed()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config_store::tests::device;
+    use crate::entities::media_player::PlayerChange;
+
+    /// The sink sends each configuration to the device manager, and each status and change to
+    /// the link, in the order of the sends.
+    #[test]
+    fn the_sink_sends_configs_to_the_manager_and_the_rest_to_the_link() {
+        let (configs, mut configs_rx) = mpsc::unbounded_channel();
+        let (sink, mut events) = EventSink::channel(configs);
+        let key: Arc<str> = "A".into();
+        sink.send_event(DeviceEvent::Status {
+            status: DeviceStatus::Connected,
+            wanted: true,
+            rejected: false,
+        });
+        sink.send_config(ConfigChanged {
+            key: key.clone(),
+            cfg: device(),
+            version: 3,
+        });
+        sink.send_event(DeviceEvent::Change(Change::MediaPlayer(
+            PlayerChange::default(),
+        )));
+
+        let changed = configs_rx.try_recv().expect("a configuration");
+        assert!(Arc::ptr_eq(&key, &changed.key));
+        assert_eq!((3, device()), (changed.version, changed.cfg));
+        assert!(configs_rx.try_recv().is_err());
+        assert!(matches!(
+            events.try_recv(),
+            Ok(DeviceEvent::Status {
+                status: DeviceStatus::Connected,
+                wanted: true,
+                rejected: false,
+            })
+        ));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(DeviceEvent::Change(Change::MediaPlayer(_)))
+        ));
+        assert!(events.try_recv().is_err());
+    }
+
+    /// A send after the link and the device manager are gone is dropped.
+    #[test]
+    fn a_send_without_a_receiver_is_dropped() {
+        let (configs, configs_rx) = mpsc::unbounded_channel();
+        let (sink, events) = EventSink::channel(configs);
+        drop((configs_rx, events));
+        sink.send_event(DeviceEvent::Change(Change::MediaPlayer(
+            PlayerChange::default(),
+        )));
+        sink.send_config(ConfigChanged {
+            key: "A".into(),
+            cfg: device(),
+            version: 0,
+        });
     }
 }

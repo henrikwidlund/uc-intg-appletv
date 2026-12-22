@@ -1,16 +1,19 @@
 // Copyright (c) 2026 Henrik Widlund
 // SPDX-License-Identifier: MPL-2.0
 
-//! The wait helpers of the tests, see [`WAIT_LIMIT`], and [`TestDriver`], a driver of
-//! `ucr-integration` for tests that talk to it as a Remote.
+//! The wait helpers of the tests, see [`WAIT_LIMIT`], [`TestDriver`], a driver of
+//! `ucr-integration` for tests that talk to it as a Remote, and small helpers that several test
+//! modules share.
 
 use crate::configuration;
+use serde_json::json;
 use std::fmt::Debug;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use ucr_integration::artwork::{Artwork, ArtworkConfig, ArtworkSource, ArtworkStore};
+use ucr_integration::entity::{CommandError, EntityHandle, EntityKind};
 use ucr_integration::setup::SetupScript;
 use ucr_integration::{IntegrationBuilder, IntegrationHandle};
 use ucr_integration_testing::TestRemote;
@@ -55,6 +58,21 @@ pub fn artwork_store() -> ArtworkStore {
 pub async fn artwork(key: &str) -> Artwork {
     let source = ArtworkSource::from(PNG).with_key(key);
     artwork_store().load(source).await.expect("a PNG image")
+}
+
+/// A command handler that accepts each command.
+pub async fn accept<K: EntityKind>(_: EntityHandle<K>, _: K::Command) -> Result<(), CommandError> {
+    Ok(())
+}
+
+/// Subscribes `remote` to the events of the entities `ids`. Fails the test when the driver
+/// refuses it.
+pub async fn subscribe(remote: &mut TestRemote, ids: &[&str]) {
+    let answer = remote
+        .request("subscribe_events", Some(json!({ "entity_ids": ids })))
+        .await
+        .expect("an answer");
+    assert_eq!(200, answer["code"], "{answer}");
 }
 
 /// How often the wait helpers check their condition.

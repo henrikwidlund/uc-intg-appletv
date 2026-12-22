@@ -225,7 +225,7 @@ impl AppleTvActor {
     /// Send the configuration that the device found on the network to the device manager, which
     /// saves it. `version` is the [`Self::cfg_version`] of the connect that found it.
     fn config_changed(&self, cfg: DeviceConfig, version: u64) {
-        let _ = self.configs.send(ConfigChanged {
+        self.sink.send_config(ConfigChanged {
             key: self.key.clone(),
             cfg,
             version,

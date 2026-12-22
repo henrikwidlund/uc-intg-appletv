@@ -21,8 +21,8 @@ use crate::config_store::DeviceConfig;
 use crate::device::commands::Seek;
 use crate::device::state::{AppInfo, Dirty, ItemArtwork, Power, Snapshot};
 use crate::device::{
-    ActorStart, ConfigChanged, DeviceContext, DeviceEvent, DeviceMsg, DeviceStatus, browse,
-    discovery, now,
+    ActorStart, DeviceContext, DeviceEvent, DeviceMsg, DeviceStatus, EventSink, browse, discovery,
+    now,
 };
 use crate::entities::{self, EntityKind};
 use artwork::ArtworkFetchState;
@@ -232,10 +232,9 @@ pub struct AppleTvActor {
     cfg_version: u64,
     key: Arc<str>,
     ctx: Arc<DeviceContext>,
-    /// To the link of the device: changes and status.
-    events: mpsc::UnboundedSender<DeviceEvent>,
-    /// To the device manager: configurations to save.
-    configs: mpsc::UnboundedSender<ConfigChanged>,
+    /// To the link of the device: changes and status. To the device manager: configurations to
+    /// save.
+    sink: EventSink,
     tv: Option<AppleTv>,
     s: Snapshot,
     /// The shown status, set with [`Self::set_status`]. It stays `Connecting` between the quick
@@ -370,8 +369,7 @@ impl AppleTvActor {
             cfg,
             cache,
             ctx,
-            events,
-            configs,
+            sink,
         } = start;
         let mut s = Snapshot {
             name: cfg.name.clone(),
@@ -386,8 +384,7 @@ impl AppleTvActor {
             cfg,
             cfg_version: 0,
             ctx,
-            events,
-            configs,
+            sink,
             tv: None,
             s,
             status: DeviceStatus::Disconnected,
@@ -465,7 +462,7 @@ impl AppleTvActor {
         // Sent in a row: the link finds the changes of this update queued together.
         for kind in EntityKind::all() {
             if let Some(change) = entities::change(&self.s, kind, dirty, now) {
-                let _ = self.events.send(DeviceEvent::Change(change));
+                self.sink.send_event(DeviceEvent::Change(change));
             }
         }
     }
@@ -486,7 +483,7 @@ impl AppleTvActor {
         }
         if changed || (status == DeviceStatus::Disconnected && self.shown_want != self.want) {
             self.shown_want = self.want;
-            let _ = self.events.send(DeviceEvent::Status {
+            self.sink.send_event(DeviceEvent::Status {
                 status,
                 wanted: self.want,
                 rejected: status == DeviceStatus::AuthError && self.rejected,

@@ -42,7 +42,7 @@
 use crate::config_store::DeviceConfig;
 use crate::device::{
     ActorStart, AppleTvActor, ConfigChanged, DeviceAddr, DeviceCache, DeviceContext, DeviceMsg,
-    DeviceStatus,
+    DeviceStatus, EventSink,
 };
 use crate::driver::handlers::{MediaPlayerHandler, RemoteHandler, SelectHandler};
 use crate::driver::host::{HostRequest, HostRequests};
@@ -687,14 +687,13 @@ impl Manager {
         cache: DeviceCache,
     ) -> Run {
         let key: Arc<str> = device.cfg.key.as_str().into();
-        let (events, events_rx) = mpsc::unbounded_channel();
+        let (sink, events_rx) = EventSink::channel(self.configs.clone());
         let start = ActorStart {
             key: key.clone(),
             cfg: device.cfg.clone(),
             cache,
             ctx: self.ctx.clone(),
-            events,
-            configs: self.configs.clone(),
+            sink,
         };
         let actor = (self.make_actor)(start, rx);
         self.panic_report(&key).spawn_local(Part::Actor, actor);
@@ -942,7 +941,9 @@ pub(crate) mod tests {
     use crate::entities::voice::VOICE_SAMPLE_RATE;
     use crate::entities::{Change, entity_name};
     use crate::setup::{Network, Ratv, apple_tv_flow};
-    use crate::test_support::{PNG, TestDriver, WAIT_LIMIT, until, until_async, until_with};
+    use crate::test_support::{
+        PNG, TestDriver, WAIT_LIMIT, subscribe, until, until_async, until_with,
+    };
     use serde_json::{Value, json};
     use std::cell::{Cell, RefCell};
     use std::path::PathBuf;
@@ -958,8 +959,8 @@ pub(crate) mod tests {
         /// The configuration that the actor started with.
         pub(crate) cfg: DeviceConfig,
         rx: mpsc::UnboundedReceiver<DeviceMsg>,
-        events: mpsc::UnboundedSender<DeviceEvent>,
-        pub(crate) configs: mpsc::UnboundedSender<ConfigChanged>,
+        /// Sends to the link of the device and to the manager, as the actor does.
+        pub(crate) sink: EventSink,
         /// Makes the task of the fake actor panic, see [`fake_panic`].
         trigger: Option<oneshot::Sender<()>>,
         /// Ends when the task of the fake actor has ended.
@@ -986,13 +987,11 @@ pub(crate) mod tests {
         /// Sends a wanted status of the actor to the link of the device.
         pub(crate) fn status(&self, status: DeviceStatus, rejected: bool) {
             let wanted = true;
-            self.events
-                .send(DeviceEvent::Status {
-                    status,
-                    wanted,
-                    rejected,
-                })
-                .expect("the link runs");
+            self.sink.send_event(DeviceEvent::Status {
+                status,
+                wanted,
+                rejected,
+            });
         }
     }
 
@@ -1010,8 +1009,7 @@ pub(crate) mod tests {
                 cache: serde_json::to_value(&start.cache).expect("json"),
                 cfg: start.cfg,
                 rx,
-                events: start.events,
-                configs: start.configs,
+                sink: start.sink,
                 trigger: Some(trigger),
                 ended: Some(ended),
             });
@@ -1218,15 +1216,6 @@ pub(crate) mod tests {
         answer["msg_data"].clone()
     }
 
-    async fn subscribe(remote: &mut TestRemote, ids: &[&str]) {
-        request(
-            remote,
-            "subscribe_events",
-            Some(json!({ "entity_ids": ids })),
-        )
-        .await;
-    }
-
     /// The entity ids and English names of the available entities.
     async fn available(remote: &mut TestRemote) -> Vec<(String, String)> {
         let data = request(remote, "get_available_entities", None).await;
@@ -1334,10 +1323,9 @@ pub(crate) mod tests {
                 update: Some(ucr_integration::entity::MediaPlayerUpdate::new().title("Song")),
                 ..PlayerChange::default()
             });
-            let events = actors.borrow()[0].events.clone();
-            events
-                .send(DeviceEvent::Change(change))
-                .expect("the link runs");
+            actors.borrow()[0]
+                .sink
+                .send_event(DeviceEvent::Change(change));
             let event = remote.expect_event("entity_change").await.expect("event");
             assert_eq!(player, event["msg_data"]["entity_id"]);
             assert_eq!("Song", event["msg_data"]["attributes"]["media_title"]);
@@ -1433,10 +1421,7 @@ pub(crate) mod tests {
                 wanted: true,
                 rejected: true,
             };
-            actors.borrow()[0]
-                .events
-                .send(status)
-                .expect("the link runs");
+            actors.borrow()[0].sink.send_event(status);
             until_async(
                 "the unavailable state",
                 async || state(&mut remote, &player).await,
@@ -1517,7 +1502,7 @@ pub(crate) mod tests {
                 let (seen, slot) = (seen.clone(), slot.clone());
                 Box::pin(async move {
                     // The link runs while the actor has the sender of the events.
-                    let _events = start.events;
+                    let _sink = start.sink;
                     while let Some(msg) = rx.recv().await {
                         if matches!(msg, DeviceMsg::Stop { .. }) {
                             // No Remote uses the device, so the wait ends at once only with
@@ -1612,14 +1597,13 @@ pub(crate) mod tests {
                 found.known_ids = ids.iter().map(|&id| id.to_owned()).collect();
                 found
             };
-            let configs = actors.borrow()[0].configs.clone();
             let send = |key: &Arc<str>, cfg, version| {
                 let changed = ConfigChanged {
                     key: key.clone(),
                     cfg,
                     version,
                 };
-                configs.send(changed).expect("the manager runs");
+                actors.borrow()[0].sink.send_config(changed);
             };
             // The values of the actor are taken.
             send(&key, found("Kitchen", &["marker"]), 1);
@@ -1678,8 +1662,7 @@ pub(crate) mod tests {
                 cfg: found,
                 version: 0,
             };
-            let configs = actors.borrow()[0].configs.clone();
-            configs.send(changed).expect("the manager runs");
+            actors.borrow()[0].sink.send_config(changed);
             let stored = || running.devices.get(&cfg.key).expect("stored");
             until("the stored name", || stored().name == "Kitchen").await;
             assert_eq!(cfg.unknown, stored().unknown);
@@ -1704,8 +1687,7 @@ pub(crate) mod tests {
                 cfg: bad,
                 version: 0,
             };
-            let configs = actors.borrow()[0].configs.clone();
-            configs.send(changed).expect("the manager runs");
+            actors.borrow()[0].sink.send_config(changed);
             assert_eq!(Some(cfg.clone()), running.device(&cfg.key).await);
             running.files.flush().await;
             assert_eq!(vec![cfg], running.devices.all());
@@ -1765,10 +1747,9 @@ pub(crate) mod tests {
                 state: Some(ucr_integration::entity::MediaPlayerState::Playing),
                 ..PlayerChange::default()
             };
-            let events = actors.borrow()[0].events.clone();
-            events
-                .send(DeviceEvent::Change(Change::MediaPlayer(playing)))
-                .expect("the link runs");
+            actors.borrow()[0]
+                .sink
+                .send_event(DeviceEvent::Change(Change::MediaPlayer(playing)));
             until_async(
                 "the playing state",
                 async || state(&mut remote, &player).await,
@@ -1799,14 +1780,13 @@ pub(crate) mod tests {
                 name: name.into(),
                 ..cfg.clone()
             };
-            let configs = actors.borrow()[0].configs.clone();
             let send = |index: usize, name: &str| {
                 let changed = ConfigChanged {
                     key: actors.borrow()[index].key.clone(),
                     cfg: found(name),
                     version: 0,
                 };
-                configs.send(changed).expect("the manager runs");
+                actors.borrow()[0].sink.send_config(changed);
             };
             send(1, "New");
             until("the stored name", || {
@@ -1938,10 +1918,9 @@ pub(crate) mod tests {
                 state: Some(ucr_integration::entity::MediaPlayerState::Playing),
                 ..PlayerChange::default()
             };
-            let events = actors.borrow()[0].events.clone();
-            events
-                .send(DeviceEvent::Change(Change::MediaPlayer(playing)))
-                .expect("the link runs");
+            actors.borrow()[0]
+                .sink
+                .send_event(DeviceEvent::Change(Change::MediaPlayer(playing)));
             until_async(
                 "the playing state",
                 async || state(&mut remote, &player).await,
@@ -2033,8 +2012,7 @@ pub(crate) mod tests {
                 })
                 .await;
                 if index == 1 {
-                    let events = actors.borrow()[index].events.clone();
-                    events.send(DeviceEvent::Panic).expect("the link runs");
+                    actors.borrow()[index].sink.send_event(DeviceEvent::Panic);
                 } else {
                     fake_panic(&actors, index).await;
                 }
@@ -2060,17 +2038,16 @@ pub(crate) mod tests {
                 state: Some(ucr_integration::entity::MediaPlayerState::Playing),
                 ..PlayerChange::default()
             };
-            let events = actors.borrow()[last].events.clone();
-            events
-                .send(DeviceEvent::Change(Change::MediaPlayer(playing)))
-                .expect("the link runs");
+            actors.borrow()[last]
+                .sink
+                .send_event(DeviceEvent::Change(Change::MediaPlayer(playing)));
             until_async(
                 "the playing state",
                 async || state(&mut remote, &player).await,
                 |s| *s == "PLAYING",
             )
             .await;
-            events.send(DeviceEvent::Panic).expect("the link runs");
+            actors.borrow()[last].sink.send_event(DeviceEvent::Panic);
             until("the stop of the last actor", || {
                 actors.borrow_mut()[last].messages() == ["Stop(false)"]
             })
@@ -2376,10 +2353,7 @@ pub(crate) mod tests {
                 cfg: a.clone(),
                 version: 0,
             };
-            actors.borrow()[0]
-                .configs
-                .send(changed)
-                .expect("the manager runs");
+            actors.borrow()[0].sink.send_config(changed);
             let names: Vec<String> = running
                 .reader
                 .devices()
@@ -2589,7 +2563,7 @@ pub(crate) mod tests {
             cfg,
             version: 0,
         };
-        started.configs.send(changed).expect("the manager runs");
+        started.sink.send_config(changed);
     }
 
     /// A setup that writes the device before the found values are stored keeps them. The
