@@ -3,8 +3,9 @@
 
 //! Find Apple TV devices and AirPlay outputs on the network.
 
-use crate::config_store::DeviceConfig;
+use crate::config_store::{DeviceConfig, clean_text, usable_id};
 use crate::errors::network_down;
+use crate::logging::RemoteText;
 use log::{debug, info};
 use ratv::discovery::{Address, Device, MDNS_PORT, ScanOptions, ServiceKind, scan, scan_until};
 use std::net::{IpAddr, SocketAddr};
@@ -94,6 +95,9 @@ fn has_endpoints(device: &Device) -> bool {
 /// stored address is a link-local IPv6 address, see [`new_address`]. This is also done for an
 /// address entered by the user: the device matched by its identifiers.
 ///
+/// The name is taken as [`clean_text`] gives it, and an identifier that is not a [`usable_id`]
+/// is left out, so that the device still passes [`DeviceConfig::check`].
+///
 /// Returns `true` if something changed.
 pub fn update_config(cfg: &mut DeviceConfig, device: &Device) -> bool {
     apply(cfg, device.identifiers(), device.name(), &device.addresses)
@@ -107,13 +111,15 @@ fn apply<'a>(
     addresses: &[Address],
 ) -> bool {
     let mut changed = false;
+    let ids = ids.filter(|id| usable_id(id));
     for id in merge_ids(&mut cfg.known_ids, ids) {
         info!("[{}] new identifier: {id}", cfg.name);
         changed = true;
     }
-    if !name.is_empty() && name != cfg.name {
-        info!("[{}] name changed to {name}", cfg.name);
-        cfg.name = name.to_string();
+    let name = clean_text(name);
+    if !name.is_empty() && *name != *cfg.name {
+        info!("[{}] name changed to {}", cfg.name, RemoteText(&name));
+        cfg.name = name.into_owned();
         changed = true;
     }
     if let Some(ip) = new_address(cfg.address, addresses) {
@@ -279,6 +285,31 @@ mod tests {
         assert_eq!(vec!["a", "b", "c"], cfg.known_ids);
         assert_eq!(("Den", Some(old)), (cfg.name.as_str(), cfg.address));
         assert!(!apply(&mut cfg, ["c", "a"].into_iter(), "Den", &at(old)));
+    }
+
+    #[test]
+    fn update_cleans_the_name_and_skips_bad_ids() {
+        let mut cfg = crate::config_store::tests::device();
+        cfg.known_ids = vec!["a".into()];
+        cfg.name = "Den".into();
+        let stored = cfg.clone();
+
+        // The cleaned name is the stored name, and no identifier can be stored: no change.
+        let long = "x".repeat(256);
+        let bad = ["", "b\nc", long.as_str(), "a"];
+        assert!(!apply(&mut cfg, bad.into_iter(), "D\ne\u{2028}n\r", &[]));
+        // A name with only such characters keeps the stored name.
+        assert!(!apply(&mut cfg, std::iter::empty(), "\n\u{1b}", &[]));
+        assert_eq!(stored, cfg);
+
+        let name = format!("Living\n Room{}", "\u{e5}".repeat(300));
+        assert!(apply(&mut cfg, ["", "b"].into_iter(), &name, &[]));
+        assert_eq!(vec!["a", "b"], cfg.known_ids);
+        assert_eq!(255, cfg.name.chars().count());
+        assert!(cfg.name.starts_with("Living Room\u{e5}"), "{}", cfg.name);
+        assert_eq!(Ok(()), cfg.check());
+        // The same report again is no change.
+        assert!(!apply(&mut cfg, ["", "b"].into_iter(), &name, &[]));
     }
 
     #[test]

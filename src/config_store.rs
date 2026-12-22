@@ -9,13 +9,14 @@
 //! renames it, so a crash never leaves a broken file. On Unix, only the owner can read the files.
 
 use crate::device::DeviceCache;
-use crate::logging::is_one_line;
+use crate::logging::{is_one_line, one_line};
 use crate::panics::abort_on_panic;
 use jiff::Timestamp;
 use log::{error, info, warn};
 use ratv::{Credentials, ExposeSecret};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 use std::fmt;
 use std::fs;
 use std::net::IpAddr;
@@ -83,6 +84,18 @@ impl DeviceConfig {
             Err("a name or an identifier is not one line of at most 255 characters")
         }
     }
+}
+
+/// `text` as a name that passes [`DeviceConfig::check`]: without the characters that break a
+/// log line, and cut to 255 characters. A text that needs no change is returned without a copy.
+pub fn clean_text(text: &str) -> Cow<'_, str> {
+    one_line(text, TEXT_CHARS)
+}
+
+/// Returns `true` for an identifier from the network that a device can store: it is not empty
+/// and passes [`DeviceConfig::check`].
+pub fn usable_id(id: &str) -> bool {
+    !id.is_empty() && is_one_line(id, TEXT_CHARS)
 }
 
 impl ucr_integration::config::DeviceConfig for DeviceConfig {

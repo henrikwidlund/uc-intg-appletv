@@ -18,9 +18,12 @@
 
 mod pages;
 
-use crate::config_store::{DeviceConfig, SiriMode, UnknownFields, device_key};
+use crate::config_store::{
+    DeviceConfig, SiriMode, UnknownFields, clean_text, device_key, usable_id,
+};
 use crate::device::discovery;
 use crate::driver::lost_pairing::LostPairings;
+use crate::logging::RemoteText;
 use log::{info, warn};
 use ratv::discovery::{Address, Device};
 use ratv::{Credentials, Endpoints, PairOptions, PinPrompt};
@@ -162,21 +165,68 @@ pub struct Found {
 }
 
 impl Found {
-    /// `typed`: the IP address that the user entered for the discovery.
+    /// `typed`: the IP address that the user entered for the discovery. `None` for a device
+    /// that [`Self::from_parts`] leaves out.
     fn new(device: &Device, typed: Option<IpAddr>) -> Option<Self> {
+        Self::from_parts(
+            device.identifier(),
+            device.name(),
+            device.model().unwrap_or_default(),
+            device.identifiers(),
+            &device.addresses,
+            typed,
+            || Endpoints::from(device),
+        )
+    }
+
+    /// [`Self::new`] with the values of the device.
+    ///
+    /// The name and the model are taken as [`clean_text`] gives them, so that the device passes
+    /// [`DeviceConfig::check`]. A name that is then empty is replaced, see [`found_name`]. The
+    /// identifiers stay as the network has them: `None` for a device whose main identifier is not
+    /// a [`usable_id`], and each other identifier that is not one is left out. An empty identifier
+    /// is also the "no change" item of the options page.
+    fn from_parts<'a>(
+        id: Option<&str>,
+        name: &str,
+        model: &str,
+        ids: impl Iterator<Item = &'a str>,
+        addresses: &[Address],
+        typed: Option<IpAddr>,
+        endpoints: impl FnOnce() -> Endpoints,
+    ) -> Option<Self> {
+        let id = id.filter(|id| usable_id(id))?.to_string();
+        let model = clean_text(model).into_owned();
         Some(Self {
-            id: device.identifier()?.to_string(),
-            name: device.name().to_string(),
-            model: device.model().unwrap_or_default().to_string(),
-            address: stored_address(&device.addresses, typed),
-            addresses: device.addresses.iter().map(|a| a.ip).collect(),
-            endpoints: Endpoints::from(device),
-            known_ids: device.identifiers().map(str::to_string).collect(),
+            id,
+            name: found_name(name, &model),
+            model,
+            address: stored_address(addresses, typed),
+            addresses: addresses.iter().map(|a| a.ip).collect(),
+            endpoints: endpoints(),
+            known_ids: ids.filter(|id| usable_id(id)).map(str::to_string).collect(),
         })
     }
 
     fn ids(&self) -> impl Iterator<Item = &str> {
         self.known_ids.iter().map(String::as_str)
+    }
+}
+
+/// The name of a found Apple TV without a name.
+const DEFAULT_NAME: &str = "Apple TV";
+
+/// The name of a found Apple TV, for the pages and the stored device: `name` as [`clean_text`]
+/// gives it. If that is empty, `model`, which the caller has cleaned. If that is empty too,
+/// [`DEFAULT_NAME`].
+fn found_name(name: &str, model: &str) -> String {
+    let name = clean_text(name);
+    if !name.is_empty() {
+        name.into_owned()
+    } else if model.is_empty() {
+        DEFAULT_NAME.to_string()
+    } else {
+        model.to_string()
     }
 }
 
@@ -313,7 +363,12 @@ fn configure(cfg: &mut DeviceConfig, found: &[Found], values: &InputValues, addr
     (cfg.address, cfg.manual_address) =
         device_address(cfg.address, cfg.manual_address, address, seen);
     if let Some(f) = linked {
-        info!("[{}] linked to {} ({:?})", cfg.name, f.name, f.known_ids);
+        info!(
+            "[{}] linked to {} ({:?})",
+            cfg.name,
+            RemoteText(&f.name),
+            f.known_ids
+        );
         cfg.known_ids.clone_from(&f.known_ids);
     }
 }
@@ -554,10 +609,21 @@ fn log_discovery_failed(e: &ratv::Error) {
     warn!("discovery failed: {e}");
 }
 
-/// Log a failed scan and return its setup error, with a text for the user.
+/// Log a failed scan and return its setup error, with a text for the user. The kind follows
+/// the cause of the error, as in [`setup_error`].
 fn discovery_failed(e: &ratv::Error) -> SetupError {
     log_discovery_failed(e);
-    SetupError::other(error_texts::SEARCH_FAILED)
+    let text = error_texts::SEARCH_FAILED;
+    match e.root_cause() {
+        ratv::Error::Timeout | ratv::Error::NoAnswer(_) => SetupError::timeout(text),
+        ratv::Error::Io(_) | ratv::Error::NoEndpoints => SetupError::connection_refused(text),
+        _ => SetupError::other(text),
+    }
+}
+
+/// The page that shows while the setup searches the network.
+fn search_page() -> Confirmation {
+    Confirmation::new("Searching for Apple TV devices").id("scan")
 }
 
 /// The Apple TV part of the setup flow. See the module documentation.
@@ -580,7 +646,11 @@ impl<N: Network> AppleTvSetup<N> {
     async fn pair_with(&self, ui: &mut SetupUi, found: &Found) -> Result<Credentials, SetupError> {
         let endpoints = &found.endpoints;
         let at = endpoints.companion.or(endpoints.airplay);
-        info!("pairing with {} ({}) at {at:?}", found.name, found.model);
+        info!(
+            "pairing with {} ({}) at {at:?}",
+            RemoteText(&found.name),
+            RemoteText(&found.model)
+        );
         let mut wrong = 0;
         loop {
             let prompt = self.start_pairing(ui, found, wrong > 0).await?;
@@ -602,7 +672,7 @@ impl<N: Network> AppleTvSetup<N> {
                 .await
             {
                 Ok(credentials) => {
-                    info!("paired with {}", found.name);
+                    info!("paired with {}", RemoteText(&found.name));
                     return Ok(credentials);
                 }
                 Err(e) if e.is_auth() && wrong + 1 < MAX_WRONG_PINS => {
@@ -662,11 +732,10 @@ impl<N: Network> AppleTvSetup<N> {
         ui: &mut SetupUi,
         cfg: DeviceConfig,
     ) -> Result<DeviceConfig, SetupError> {
-        let mut found = self
-            .network
-            .find(&cfg)
-            .instrument(setup_span())
-            .await
+        let find = self.network.find(&cfg).instrument(setup_span());
+        let mut found = ui
+            .wait_for(search_page(), find)
+            .await?
             .map_err(|e| discovery_failed(&e))?
             .ok_or_else(|| SetupError::not_found(error_texts::NOT_FOUND))?;
         found.name.clone_from(&cfg.name);
@@ -685,11 +754,10 @@ impl<N: Network> AppleTvSetup<N> {
         ui: &mut SetupUi,
         mut cfg: DeviceConfig,
     ) -> Result<DeviceConfig, SetupError> {
-        let page = Confirmation::new("Searching for Apple TV devices").id("scan");
         let scan = self.network.scan(None).instrument(setup_span());
         // After a failed scan, the page shows no found device.
         let mut found = ui
-            .wait_for(page, scan)
+            .wait_for(search_page(), scan)
             .await?
             .inspect_err(log_discovery_failed)
             .unwrap_or_default();

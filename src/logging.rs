@@ -1,20 +1,23 @@
 // Copyright (c) 2026 Henrik Widlund
 // SPDX-License-Identifier: MPL-2.0
 
-//! Texts from the Remote for log lines and error answers: short, and on one line.
+//! Texts from the Remote or the network for log lines and error answers: short, and on one
+//! line.
 //!
 //! `ucr_integration::logging` writes the log. The driver logs with `log`, ratv and
 //! `ucr-integration` log with `tracing`.
 
+use std::borrow::Cow;
 use std::fmt;
 
-/// Longest text from the Remote in a log line or in an error answer, in characters.
+/// Longest [`RemoteText`] in a log line or in an error answer, in characters.
 const REMOTE_TEXT_CHARS: usize = 100;
 /// Longest text of a [`RemoteError`], in characters. A [`RemoteText`] with a short text before
 /// it fits.
 const ERROR_TEXT_CHARS: usize = 300;
 
-/// Text from the Remote for a log line or an error answer. At most [`REMOTE_TEXT_CHARS`]
+/// Text from the Remote or the network, for example a found name, for a log line or an error
+/// answer. At most [`REMOTE_TEXT_CHARS`]
 /// characters of it are written, in quotes. Control characters are escaped, so it stays on one
 /// line. An escape is longer than its character. `...` follows a text that was cut.
 pub struct RemoteText<'a>(pub &'a str);
@@ -81,6 +84,17 @@ pub fn is_one_line(text: &str, max_chars: usize) -> bool {
         }
     }
     true
+}
+
+/// `text` without the characters that [`breaks_line`], cut to `max_chars` characters, so that it
+/// passes [`is_one_line`]. A text that needs no change is returned without a copy.
+pub fn one_line(text: &str, max_chars: usize) -> Cow<'_, str> {
+    if is_one_line(text, max_chars) {
+        Cow::Borrowed(text)
+    } else {
+        let kept = text.chars().filter(|c| !breaks_line(*c));
+        Cow::Owned(kept.take(max_chars).collect())
+    }
 }
 
 /// Writes at most `left` characters of the text to `out` and escapes each character that
@@ -165,11 +179,24 @@ mod tests {
         assert_eq!(format!("{out}..."), error_text(long));
     }
 
+    #[test]
+    fn one_line_removes_line_breaks_and_cuts() {
+        let clean = "Living Room";
+        assert!(matches!(one_line(clean, 11), Cow::Borrowed(t) if t == clean));
+        assert_eq!("", one_line("", 0));
+        assert_eq!("Living", one_line(clean, 6));
+        assert_eq!("ab\u{e5}c", one_line("a\nb\u{2028}\u{e5}\u{1b}c\r", 255));
+        // The limit counts the characters that stay.
+        assert_eq!("ab", one_line("\na\nb\nc", 2));
+        assert_eq!("", one_line("\n\u{2029}", 255));
+    }
+
     // The `#[proptest]` macro writes paths that the lint finds too long.
     #[allow(unused_qualifications)]
     mod props {
         use super::super::{
-            ERROR_TEXT_CHARS, REMOTE_TEXT_CHARS, RemoteError, RemoteText, error_text,
+            ERROR_TEXT_CHARS, REMOTE_TEXT_CHARS, RemoteError, RemoteText, error_text, is_one_line,
+            one_line,
         };
         use proptest::prelude::*;
         use test_strategy::proptest;
@@ -228,6 +255,21 @@ mod tests {
         fn error_text_is_the_text_of_remote_error(#[strategy(mixed_or_clean())] text: String) {
             let expected = RemoteError(&text).to_string();
             prop_assert_eq!(expected, error_text(text));
+        }
+
+        /// The result is the start of the characters that do not break a line.
+        #[proptest]
+        fn one_line_gives_one_line(
+            #[strategy(mixed_or_clean())] text: String,
+            #[strategy(0..500_usize)] max: usize,
+        ) {
+            let expected: String = text.chars().filter(|c| !breaks(*c)).take(max).collect();
+            let out = one_line(&text, max);
+            prop_assert_eq!(&expected, &*out);
+            prop_assert!(is_one_line(&out, max));
+            if is_one_line(&text, max) {
+                prop_assert_eq!(text.as_ptr(), out.as_ptr());
+            }
         }
 
         #[proptest]

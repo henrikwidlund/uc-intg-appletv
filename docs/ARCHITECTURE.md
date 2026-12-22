@@ -200,8 +200,9 @@ stateDiagram-v2
   30 s limit covers all tries. The third wrong PIN, or another pairing error or timeout, ends the
   setup with an error. The driver refuses an empty PIN or one with a non-digit and shows the page
   again.
-- The own action `pair` first searches for the configured device (`Network::find`). If it is
-  not found, the setup ends with an error.
+- The own action `pair` first searches for the configured device (`Network::find`) and shows
+  the page `Searching for Apple TV devices` during the search. If it is not found, the setup
+  ends with an error.
 - The choice of a configured device marks a device that rejected the credentials:
   `! <name> (<key>): Pair again`. An own action (`configure_device`, `pair`) has the first
   marked device selected. `AppleTvSetup::attention` reads the mark from `LostPairings`, without
@@ -241,6 +242,15 @@ stateDiagram-v2
   that host is asked first. If it does not answer, the multicast scan keeps only the devices
   with that address. Adding a device lists only the Apple TVs that are not configured. A first
   setup and `reset` list all.
+- A failed search ends the setup with the kind of its error (`discovery_failed`): `TIMEOUT`,
+  `CONNECTION_REFUSED` or `OTHER`. `configure_device` shows its page without the list instead.
+- The name and the model of a found Apple TV lose the characters that break a log line, and
+  each is cut to 255 characters (`clean_text`), so that the device passes the check of a stored
+  device. A name that is then empty becomes the model, or `Apple TV` when the model is empty
+  too (`found_name`). The running driver cleans the name it finds at a connect in the same way,
+  and keeps the stored name when the found one is empty. Identifiers are never changed: an Apple
+  TV whose main identifier is empty or fails the check is left out, and such a further identifier
+  is not stored (`usable_id`).
 - A first setup and `reset` replace all devices, but only when an Apple TV is paired. They keep
   the key, name and options of the configured device that matches the paired Apple TV
   (`matching_config`, `paired_config`). The entity ids then stay the same. The address follows

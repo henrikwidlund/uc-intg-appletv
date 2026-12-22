@@ -103,9 +103,34 @@ fn setup_errors_have_kind_and_text() {
 #[test]
 fn search_and_store_errors_have_kind_and_text() {
     use ucr_integration::setup::SetupErrorKind as K;
-    let error = discovery_failed(&ratv::Error::Timeout);
-    assert_eq!(K::Other, error.kind());
-    assert_eq!(Some(&Text::en(error_texts::SEARCH_FAILED)), error.message());
+    let io = |kind: std::io::ErrorKind| ratv::Error::Io(kind.into());
+    for (kind, e) in [
+        (K::Timeout, ratv::Error::Timeout),
+        (K::Timeout, ratv::Error::NoAnswer("scan")),
+        // The kind comes from the cause of a wrapped error.
+        (
+            K::Timeout,
+            ratv::Error::PairingStep {
+                step: "pair-setup M2",
+                skipped: Vec::new(),
+                source: Box::new(ratv::Error::Timeout),
+            },
+        ),
+        (
+            K::ConnectionRefused,
+            io(std::io::ErrorKind::NetworkUnreachable),
+        ),
+        (K::ConnectionRefused, ratv::Error::NoEndpoints),
+        (K::Other, ratv::Error::Closed),
+    ] {
+        let error = discovery_failed(&e);
+        assert_eq!(kind, error.kind(), "{e}");
+        assert_eq!(
+            Some(&Text::en(error_texts::SEARCH_FAILED)),
+            error.message(),
+            "{e}"
+        );
+    }
 
     let mut cfg = device();
     cfg.key = "other".into();
@@ -114,6 +139,77 @@ fn search_and_store_errors_have_kind_and_text() {
     let text = Catalog::library().text("setup.devices.error.not_stored");
     assert_ne!(Some("setup.devices.error.not_stored"), text.get("en"));
     assert_eq!(Some(&text), error.message());
+}
+
+#[test]
+fn found_texts_pass_the_check_of_a_device() {
+    let name = format!("Living\n Room\u{2028}{}", "\u{e5}".repeat(300));
+    let cfg = DeviceConfig {
+        name: clean_text(&name).into_owned(),
+        ..device()
+    };
+    assert_eq!(255, cfg.name.chars().count());
+    assert!(cfg.name.starts_with("Living Room\u{e5}"), "{}", cfg.name);
+    assert!(checked(cfg).is_ok());
+    assert_eq!("", clean_text("\r\n"));
+
+    let limit = "x".repeat(255);
+    for id in ["AA:BB", limit.as_str()] {
+        assert!(usable_id(id), "{id}");
+    }
+    // An empty id is the "no change" item of the options page.
+    let long = "x".repeat(256);
+    for id in ["", "AA\nBB", "AA\u{2029}", long.as_str()] {
+        assert!(!usable_id(id), "{id:?}");
+    }
+}
+
+#[test]
+fn found_parts_are_cleaned_and_bad_ids_left_out() {
+    let ip = IpAddr::from([192, 0, 2, 8]);
+    let at = [Address::from(ip)];
+    let long = "x".repeat(256);
+    let parts = |id: Option<&str>, name: &str, model: &str, ids: &[&str]| {
+        let ids = ids.iter().copied();
+        Found::from_parts(id, name, model, ids, &at, None, Endpoints::default)
+    };
+
+    // No main identifier, an empty one, and one that the check refuses.
+    for id in [None, Some(""), Some("AA\nBB"), Some(long.as_str())] {
+        assert!(parts(id, "Den", "", &["AA:BB"]).is_none(), "{id:?}");
+    }
+
+    let name = format!("Living\n Room\u{2028}{}", "\u{e5}".repeat(300));
+    let model = format!("AppleTV\r14,1{}", "x".repeat(300));
+    let ids = ["AA:BB", "", "CC\nDD", long.as_str(), "UUID-1"];
+    let found = parts(Some("AA:BB"), &name, &model, &ids).expect("a usable id");
+    assert_eq!("AA:BB", found.id);
+    assert_eq!(vec!["AA:BB", "UUID-1"], found.known_ids);
+    assert_eq!(255, found.name.chars().count());
+    assert!(
+        found.name.starts_with("Living Room\u{e5}"),
+        "{}",
+        found.name
+    );
+    assert_eq!(255, found.model.chars().count());
+    assert!(found.model.starts_with("AppleTV14,1x"), "{}", found.model);
+    assert_eq!((Some(ip), vec![ip]), (found.address, found.addresses));
+
+    // Texts that need no change stay.
+    let found = parts(Some("AA:BB"), "Den", "AppleTV14,1", &["AA:BB"]).expect("a usable id");
+    assert_eq!(("Den", "AppleTV14,1"), (&*found.name, &*found.model));
+
+    // A name that is empty after the cleaning is the cleaned model, else `Apple TV`.
+    let cases = [
+        ("", "AppleTV14,1", "AppleTV14,1"),
+        ("", "", "Apple TV"),
+        ("\r\n\u{2028}", "AppleTV\r14,1", "AppleTV14,1"),
+        ("\u{1b}\0", "\n", "Apple TV"),
+    ];
+    for (name, model, expected) in cases {
+        let found = parts(Some("AA:BB"), name, model, &["AA:BB"]).expect("a usable id");
+        assert_eq!(expected, found.name, "{name:?} {model:?}");
+    }
 }
 
 #[test]
@@ -771,6 +867,9 @@ struct FakeNetwork {
     fail_scan: AtomicBool,
     /// The result of each search for a configured device.
     again: Mutex<Option<Found>>,
+    /// With a flag, a search for a configured device does not end. The flag is set when the
+    /// search is dropped.
+    pending_find: Mutex<Option<Arc<AtomicBool>>>,
     pairing: Mutex<Pairing>,
     /// The number of started pairings.
     pairs: AtomicUsize,
@@ -810,15 +909,17 @@ impl Network for Arc<FakeNetwork> {
         })
     }
 
-    fn find(
-        &self,
-        _: &DeviceConfig,
-    ) -> impl Future<Output = Result<Option<Found>, ratv::Error>> + Send {
-        std::future::ready(if self.fail_scan.load(Ordering::Relaxed) {
+    async fn find(&self, _: &DeviceConfig) -> Result<Option<Found>, ratv::Error> {
+        let pending = self.pending_find.lock().expect("lock").clone();
+        if let Some(flag) = pending {
+            let _flag = DropFlag(flag);
+            return std::future::pending().await;
+        }
+        if self.fail_scan.load(Ordering::Relaxed) {
             Err(ratv::Error::Timeout)
         } else {
             Ok(self.again.lock().expect("lock").clone())
-        })
+        }
     }
 
     async fn pair(&self, _: &Found) -> Result<(), ratv::Error> {
@@ -1050,6 +1151,8 @@ const CHOICE: &str = "Choose your Apple TV";
 const PIN: &str = "Enter the PIN";
 /// The page while the pairing with [`new_found`] starts.
 const CONNECTING: &str = "Connecting to Bedroom";
+/// The page while the setup searches for a configured device.
+const SEARCHING: &str = "Searching for Apple TV devices";
 const DEVICE: &str = "Apple TV settings";
 const MENU: &str = "What do you want to do?";
 /// The options page of [`device`], with its name.
@@ -1466,6 +1569,46 @@ async fn pairing_again_keeps_the_key_and_name() {
     .await;
 }
 
+/// A failed search for the device to pair again ends the setup with the kind of the error.
+#[tokio::test]
+async fn pairing_again_with_a_failed_search_ends_the_setup() {
+    local(async {
+        let cfg = device();
+        let setup = Setup::start("pair-again-failed", &[&cfg], Vec::new()).await;
+        *setup.network.again.lock().expect("lock") = Some(found_again());
+        setup.network.fail_scan.store(true, Ordering::Relaxed);
+        let mut remote = setup.remote().await;
+        let mut session = start_expert(&mut remote, true).await;
+        page(&mut session, MENU).await;
+        let result = last(&mut session, json!({ "uc.action": PAIR })).await;
+        assert_eq!(SetupResult::Failed("TIMEOUT".into()), result);
+        assert_eq!(0, setup.network.pairs.load(Ordering::Relaxed));
+        assert_eq!(vec![cfg], setup.stored());
+    })
+    .await;
+}
+
+/// While the search for the device to pair again runs, the search page shows. An abort drops
+/// the search.
+#[tokio::test]
+async fn pairing_again_shows_the_search_page() {
+    local(async {
+        let cfg = device();
+        let setup = Setup::start("pair-again-page", &[&cfg], Vec::new()).await;
+        let flag = Arc::new(AtomicBool::new(false));
+        *setup.network.pending_find.lock().expect("lock") = Some(flag.clone());
+        let mut remote = setup.remote().await;
+        let mut session = start_expert(&mut remote, true).await;
+        page(&mut session, MENU).await;
+        let searching = answer(&mut session, json!({ "uc.action": PAIR }), SEARCHING).await;
+        assert!(searching.is_confirmation(), "{searching:?}");
+        session.abort().await.expect("abort");
+        until("the end of the search", || flag.load(Ordering::Relaxed)).await;
+        assert_eq!(vec![cfg], setup.stored());
+    })
+    .await;
+}
+
 /// An advanced first setup of a configured device with an entered address, at a typed address:
 /// the typed address is the manual address.
 #[tokio::test]
@@ -1858,6 +2001,39 @@ async fn options_page_without_found_apple_tvs_has_no_list() {
     .await;
 }
 
+/// After a failed search, the options page has no list of Apple TVs, and the setup saves the
+/// options.
+#[tokio::test]
+async fn options_page_after_a_failed_search_has_no_list() {
+    local(async {
+        let cfg = device();
+        let setup = Setup::start("options-failed", &[&cfg], vec![new_found()]).await;
+        setup.network.fail_scan.store(true, Ordering::Relaxed);
+        let mut remote = setup.remote().await;
+        let mut session = start_expert(&mut remote, true).await;
+        page(&mut session, MENU).await;
+        let options = answer(
+            &mut session,
+            json!({ "uc.action": CONFIGURE_DEVICE }),
+            OPTIONS,
+        )
+        .await;
+        assert_eq!(
+            ["address", "global_volume", "siri_mode"],
+            options.field_ids().as_slice()
+        );
+        let values = json!({ "global_volume": "false", "siri_mode": "mrp" });
+        assert_eq!(SetupResult::Completed, last(&mut session, values).await);
+        let expected = DeviceConfig {
+            global_volume: false,
+            siri_mode: SiriMode::Mrp,
+            ..cfg
+        };
+        assert_eq!(vec![expected], setup.stored());
+    })
+    .await;
+}
+
 /// When only Apple TVs of other configured devices are found, the options page has no list.
 #[tokio::test]
 async fn options_page_without_apple_tvs_to_link_has_no_list() {
@@ -2120,8 +2296,9 @@ async fn failed_steps_end_the_setup_with_their_error() {
 
         setup.network.fail_scan.store(true, Ordering::Relaxed);
         let mut session = start(&mut remote, false).await;
+        // The fake scan fails with a timeout.
         let result = session.expect_result().await.expect("a result");
-        assert_eq!(SetupResult::Failed("OTHER".into()), result);
+        assert_eq!(SetupResult::Failed("TIMEOUT".into()), result);
         setup.network.fail_scan.store(false, Ordering::Relaxed);
 
         setup.set_pairing(Pairing::Fail);

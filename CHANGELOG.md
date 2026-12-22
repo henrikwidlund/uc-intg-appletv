@@ -20,11 +20,17 @@ their notes only on GitHub.
   Remote. The extra presses are skipped.
 - With HDMI CEC audio, the Apple TV has no volume level. The driver no longer sends a wrong
   volume that does not change. The volume buttons still work.
+- A failed search in the setup says if it was a timeout or a connection error.
+- "Pair a device again" shows a page while it searches for the Apple TV.
 - The driver logs a warning for a value of `UC_PRESS_AND_HOLD` that it does not know.
 - A version without release notes gets no Docker image.
 
 ### Fixed
 
+- The setup no longer fails after the PIN for an Apple TV with unusual characters in its name
+  or with a very long name.
+- An Apple TV without a usable identifier is no longer offered in the setup.
+- An Apple TV without a name is shown with its model or as `Apple TV` in the setup.
 - The log no longer shows the content of a broken device entry in `config.json`.
 
 ## [0.0.4-pre05] - 2026-12-20
