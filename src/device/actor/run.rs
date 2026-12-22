@@ -100,9 +100,13 @@ impl AppleTvActor {
 
     /// Stop the long remote runs that run or wait, and the repeat or the held key of the run of
     /// a hold. Each new command does this, and also the release of a repeat hold or a key hold,
-    /// a `Stop` of the Remote, and a `Disconnect` or a close of the connection with such a hold
-    /// kept.
-    fn stop_runs(&self) {
+    /// a `Stop` of the Remote, a `Disconnect`, and a close of the connection with a repeat hold
+    /// or a key hold kept.
+    ///
+    /// A `Disconnect` stops them so that a long run sends nothing while the Remote sleeps. A
+    /// close without such a hold does not: after a lost connection, a long run of which nothing
+    /// was sent is sent again, see [`Self::send_again`].
+    pub(super) fn stop_runs(&self) {
         self.stop.send_modify(|n| *n = n.wrapping_add(1));
     }
 
@@ -202,7 +206,8 @@ impl AppleTvActor {
     ///
     /// While connected or connecting ([`HoldExit::Release`], [`HoldExit::Disconnect`]):
     /// - Repeat or key hold: its run is stopped, see [`HoldEnd::stop_run`]. The run stops its
-    ///   repeat, or sends the key up.
+    ///   repeat, or sends the key up. A [`Disconnect`] stops all long runs before it ends the hold,
+    ///   and that stop also stops this run.
     /// - Seek hold: its end waits behind the begin, see [`Self::queue_seek_end`], and then goes
     ///   into the lost ends, which are sent at once. So the end is never skipped, it is not planned
     ///   and does not turn the Apple TV on, and an end that may not have reached the Apple TV stays
@@ -924,7 +929,8 @@ struct Start {
     again: bool,
     /// Its run started while connected. A [`Disconnect`] waits for it and does not skip it:
     /// `want` decides about a second try. A command that took the command lock while connected
-    /// is not skipped before its run either.
+    /// is not skipped before its run either. A long run is ended by the [`Disconnect`], see
+    /// [`AppleTvActor::stop_runs`].
     ///
     /// [`Disconnect`]: crate::device::DeviceMsg::Disconnect
     running: bool,
@@ -973,7 +979,7 @@ pub(super) fn not_connected(status: DeviceStatus) -> ServiceError {
 }
 
 /// Resolves when a stop came after `epoch`: a new command, the release of a repeat hold or a
-/// key hold, a `Stop` of the Remote, or a `Disconnect` or a close of the connection with such a
+/// key hold, a `Stop` of the Remote, a `Disconnect`, or a close of the connection with such a
 /// hold kept, see [`AppleTvActor::stop_runs`]. Without `epoch` it never resolves.
 async fn stopped(mut rx: watch::Receiver<u64>, epoch: Option<u64>) {
     let Some(epoch) = epoch else {
@@ -1330,9 +1336,9 @@ impl AppleTvActor {
 
 #[cfg(test)]
 mod tests {
-    use super::super::MAX_WAITING_CMDS;
     use super::super::holds::HoldBook;
     use super::super::holds::tests::{ends, lost};
+    use super::super::{DISCONNECT_WAIT, MAX_WAITING_CMDS};
     use super::*;
     use crate::device::actor::tests::{
         LONG, Run, RunCtx, Slot, Step, command, connected_with_running_command, connecting_actor,
@@ -1989,6 +1995,159 @@ mod tests {
             // Time for a stop of the run that must not come.
             tokio::time::sleep(SEND_AGAIN_DELAY / 4).await;
             assert_eq!((0, false), queue(&actor).await, "the run holds the lock");
+        })
+        .await;
+    }
+
+    /// A `Disconnect` ends a long run, which frees the command lock, so the close comes at
+    /// once. A single command is not ended: the `Disconnect` waits for it.
+    #[tokio::test(start_paused = true)]
+    async fn disconnect_ends_a_long_run_and_waits_for_a_single_command() {
+        local(async {
+            let actor = idle_actor("disconnect-ends-sequence");
+            joining(&actor).await;
+            actor.send(sequence()).await.unwrap().expect("accepted");
+            assert_eq!((0, false), queue(&actor).await, "the run holds the lock");
+            actor.send(DeviceMsg::Disconnect).await.unwrap();
+            // The wait of the `Disconnect` ends later than the limit of this check.
+            until_async_within(
+                "the close after the end of the run",
+                DISCONNECT_WAIT / 4,
+                async || status_and_want(&actor).await,
+                |&state| state == (DeviceStatus::Disconnected, false),
+            )
+            .await;
+            assert_eq!((0, true), queue(&actor).await, "the run has ended");
+
+            let actor = idle_actor("disconnect-keeps-key");
+            joining(&actor).await;
+            actor.send(key()).await.unwrap().expect("accepted");
+            actor.send(DeviceMsg::Disconnect).await.unwrap();
+            // Time for a stop of the single command that must not come.
+            tokio::time::sleep(DISCONNECT_WAIT / 4).await;
+            assert_eq!((0, false), queue(&actor).await, "the key holds the lock");
+            assert_eq!(
+                (DeviceStatus::Connected, false),
+                status_and_want(&actor).await,
+                "the wait keeps the connection"
+            );
+        })
+        .await;
+    }
+
+    /// A `Connect` in the wait of a `Disconnect` keeps the connection. The long run that the
+    /// `Disconnect` ended stays ended.
+    #[tokio::test(start_paused = true)]
+    async fn connect_in_the_disconnect_wait_does_not_bring_back_a_long_run() {
+        local(async {
+            let actor = idle_actor("disconnect-connect-sequence");
+            joining(&actor).await;
+            actor.send(sequence()).await.unwrap().expect("accepted");
+            assert_eq!((0, false), queue(&actor).await, "the run holds the lock");
+            // Queued together, so the `Connect` comes in the wait of the `Disconnect`.
+            actor.do_send(DeviceMsg::Disconnect);
+            actor.send(DeviceMsg::Connect).await.unwrap();
+            // The wait for the join ends later than the limit of this check.
+            until_async_within(
+                "the end of the sequence",
+                SEND_AGAIN_DELAY,
+                async || queue(&actor).await,
+                |&state| state == (0, true),
+            )
+            .await;
+            assert_eq!(
+                (DeviceStatus::Connected, true),
+                status_and_want(&actor).await,
+                "the connection is kept"
+            );
+        })
+        .await;
+    }
+
+    /// A close of the connection does not end a long run: a run that waits to be sent again
+    /// starts a connect after the close.
+    #[tokio::test(start_paused = true)]
+    async fn close_does_not_end_a_long_run_that_waits_to_be_sent_again() {
+        local(async {
+            // The connect at the end is the only IO. Paused time keeps the order of the steps.
+            let actor = idle_actor("close-keeps-sequence");
+            joining(&actor).await;
+            actor.send(sequence()).await.unwrap().expect("accepted");
+            // Without a real connection the run fails and waits to be sent again.
+            actor
+                .send(Run(|act: &mut AppleTvActor| act.end_mrp_join()))
+                .await
+                .unwrap();
+            // Part of the time check: the failed run waits `SEND_AGAIN_DELAY` to be sent again.
+            tokio::time::sleep(SEND_AGAIN_DELAY / 4).await;
+            // A lost connection: the close, and no reconnect timer.
+            let (stops, connects) = actor
+                .send(RunCtx(|act: &mut AppleTvActor, ctx: &mut Ctx<_>| {
+                    let stops = *act.stop.borrow();
+                    act.close(ctx);
+                    act.set_status(DeviceStatus::Disconnected);
+                    (*act.stop.borrow() == stops, act.connects)
+                }))
+                .await
+                .unwrap();
+            assert!(stops, "the close stops no run");
+            until_async_within(
+                "the connect of the second try",
+                SEND_AGAIN_DELAY,
+                async || {
+                    actor
+                        .send(Run(|act: &mut AppleTvActor| act.connects))
+                        .await
+                        .unwrap()
+                },
+                |&now| now > connects,
+            )
+            .await;
+        })
+        .await;
+    }
+
+    /// A `Disconnect` without a connection ends a long run that waits to be sent again, so a
+    /// `Connect` right after it does not send the run.
+    #[tokio::test(start_paused = true)]
+    async fn disconnect_without_a_connection_ends_a_run_that_waits_to_be_sent_again() {
+        local(async {
+            let actor = idle_actor("disconnect-ends-send-again");
+            joining(&actor).await;
+            actor.send(sequence()).await.unwrap().expect("accepted");
+            // Without a real connection the run fails and waits to be sent again.
+            actor
+                .send(Run(|act: &mut AppleTvActor| act.end_mrp_join()))
+                .await
+                .unwrap();
+            // Part of the time check: the failed run waits `SEND_AGAIN_DELAY` to be sent again.
+            tokio::time::sleep(SEND_AGAIN_DELAY / 4).await;
+            let connects = actor
+                .send(RunCtx(|act: &mut AppleTvActor, ctx: &mut Ctx<_>| {
+                    act.close(ctx);
+                    act.set_status(DeviceStatus::Disconnected);
+                    act.connects
+                }))
+                .await
+                .unwrap();
+            assert_eq!((0, false), queue(&actor).await, "waits to be sent again");
+            // Queued together, so no pass of the actor runs between them.
+            actor.do_send(DeviceMsg::Disconnect);
+            actor.do_send(DeviceMsg::Connect);
+            let after = actor
+                .send(Run(|act: &mut AppleTvActor| act.connects))
+                .await
+                .unwrap();
+            assert_eq!(connects + 1, after, "only the `Connect` starts a connect");
+            // The run would hold the lock until `SEND_AGAIN_DELAY` is over, and then for its
+            // second try.
+            until_async_within(
+                "the end of the run",
+                SEND_AGAIN_DELAY / 4,
+                async || queue(&actor).await,
+                |&state| state == (0, true),
+            )
+            .await;
         })
         .await;
     }

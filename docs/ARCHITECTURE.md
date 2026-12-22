@@ -498,6 +498,10 @@ sequenceDiagram
   hold. A new command for the device ends the long runs that run or wait (`stop_runs`). The new
   command then runs. A single command always runs to its end. A voice session does not end a
   run.
+- A `Disconnect` ends the long runs too, so a sequence sends nothing while the Remote sleeps.
+  They stay ended when a `Connect` in the disconnect wait keeps the connection. A lost
+  connection does not end them: a long run of which nothing was sent is sent once more after
+  the reconnect.
 - A command that the library, the handler or the device actor refuses is answered at once,
   before a connect starts, and does not end a run.
 - A skip while the item is paused is sent as a seek to the position plus or minus the interval,
@@ -627,7 +631,7 @@ sequenceDiagram
   command before it.
 - A command that waits is not sent after a `Disconnect` or a reconnect for a new configuration.
   A command that took the lock while connected counts as running: the `Disconnect` waits for it,
-  up to 2 s.
+  up to 2 s. A long run does not get this wait: the `Disconnect` ends it.
 - When nothing of a command was sent when it ran (no connection, or the first call failed
   before it was sent), it keeps the lock, waits 200 ms (`SEND_AGAIN_DELAY`), waits for a new
   connect and is sent once more. This happens only when a new connection can help, the device

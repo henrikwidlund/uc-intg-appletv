@@ -300,9 +300,9 @@ docker run -d --name uc-intg-appletv --network host \
   of entries in `sequence` times the repeat value that the driver uses. A sequence with more
   presses is refused.
 - A new command for the Apple TV ends a button sequence, a repeat or a hold that still runs. The
-  new command then runs. `stop_send` is not supported without `UC_PRESS_AND_HOLD`. In a macro or
-  an activity, add a delay after a sequence, so that the next command for the same Apple TV does
-  not end it.
+  new command then runs. The Remote going to standby ends it too. `stop_send` is not supported
+  without `UC_PRESS_AND_HOLD`. In a macro or an activity, add a delay after a sequence, so that
+  the next command for the same Apple TV does not end it.
 - The audio output list starts with the Apple TV alone. Then come the groups of the Apple TV with
   1, 2, 3 and 4 other devices. A group size is in the list only if all groups of that size fit in
   64 entries in total; the first size that does not fit ends the list. The current group is

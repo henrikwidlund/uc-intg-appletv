@@ -805,6 +805,10 @@ impl AppleTvActor {
     fn disconnect_asked(&mut self, ctx: &mut Ctx<Self>) {
         self.want = false;
         self.disconnects.fetch_add(1, Ordering::Relaxed);
+        // A long remote run ends here, so it sends nothing while the Remote sleeps, and it
+        // frees the command lock. It stays ended when a connect in the wait below keeps the
+        // connection. This also stops the repeat or the held key of the run of a kept hold.
+        self.stop_runs();
         // The other timers stop at the end of the wait: a connect that is asked for during the
         // wait keeps the connection and needs them.
         self.stop_reconnect(ctx);
@@ -814,13 +818,13 @@ impl AppleTvActor {
             return;
         }
         // The library sends the release of a hold on its own path, which can come after the
-        // close. So the hold ends here, while the connection is open: a held key goes up, a
-        // repeat stops, and the end of a fast forward or rewind is sent. That end is never
-        // skipped, and it waits for the lock before the wait below. A later release finds
-        // nothing to end. See `Self::end_hold` for each exit of a hold.
+        // close. So the hold ends here, while the connection is open: the stop above lets a
+        // held key go up and ends a repeat, and the end of a fast forward or rewind is sent.
+        // That end is never skipped, and it waits for the lock before the wait below. A later
+        // release finds nothing to end. See `Self::end_hold` for each exit of a hold.
         self.end_hold(HoldExit::Disconnect, ctx);
-        // A command that holds the command lock, for example power off before standby, is sent
-        // first. A command takes the lock when it comes, if no other command waits.
+        // A single command that holds the command lock, for example power off before standby,
+        // is sent first. A command takes the lock when it comes, if no other command waits.
         let lock = self.cmd_lock.clone();
         let disconnects = self.disconnect_count();
         ctx.spawn(

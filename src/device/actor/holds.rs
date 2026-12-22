@@ -133,7 +133,8 @@ impl HoldBook {
     ///
     /// - [`HoldExit::Release`], [`HoldExit::Disconnect`]: a repeat or key hold gets its stop, see
     ///   [`HoldEnd::stop_run`]. The end of a seek hold waits behind the begin, see
-    ///   [`HoldEnd::seek_end`].
+    ///   [`HoldEnd::seek_end`]. A `Disconnect` stops all long runs before this call, so the run of
+    ///   the hold is stopped then, and [`HoldEnd::stop_run`] is `false`.
     /// - [`HoldExit::Close`]: the ids of the holds up to now are dropped, the seek ends that wait
     ///   and the end of the kept key hold or seek hold go into the lost ends, and a repeat or key
     ///   hold gets its stop.

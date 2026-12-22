@@ -226,8 +226,8 @@ pub enum DeviceMsg {
     /// fails for another reason than the pairing, the next one starts without the reconnect
     /// delay.
     Connect,
-    /// Disconnect, and stay disconnected until the next `Connect` or command. When connected,
-    /// waits up to 2 s for a command that is running.
+    /// Disconnect, and stay disconnected until the next `Connect` or command. Long remote runs
+    /// end. When connected, waits up to 2 s for a single command that is running.
     Disconnect,
     /// Disconnect and stop the actor.
     Stop {

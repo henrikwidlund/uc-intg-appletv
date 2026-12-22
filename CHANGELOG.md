@@ -20,6 +20,7 @@ their notes only on GitHub.
   Remote. The extra presses are skipped.
 - With HDMI CEC audio, the Apple TV has no volume level. The driver no longer sends a wrong
   volume that does not change. The volume buttons still work.
+- A button sequence or a repeat stops when the Remote goes to standby.
 - A failed search in the setup says if it was a timeout or a connection error.
 - "Pair a device again" shows a page while it searches for the Apple TV.
 - The driver logs a warning for a value of `UC_PRESS_AND_HOLD` that it does not know.
