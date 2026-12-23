@@ -40,7 +40,7 @@ RESULTS="$PWD/test-results/manual-test-results-$(date +%Y%m%d-%H%M%S).md"
 BIN="$PWD/target/release/uc-intg-appletv"
 DRIVER_PID=""
 # Value of UC_PRESS_AND_HOLD for the driver that the script starts. Empty: not set, also when the
-# caller has set it.
+# caller has set it. Only the press-and-hold step sets it.
 PRESS_AND_HOLD=""
 SELECTION="$*"
 STEP=0
@@ -724,6 +724,47 @@ else
     STEP=$((STEP + 1))
     if [[ -n "$SELECTION" ]] && selected "$STEP"; then
         echo "Step $STEP (Log export of the Remote) is used only when the driver runs on the Remote."
+    fi
+fi
+
+# ---------------------------------------------------------------- press-and-hold
+
+if [[ "$ON_REMOTE" != 1 ]]; then
+    hold_log="read -r -p 'Do the steps above, then press Enter to show the log: ' _"
+    hold_log+=" && recent_log 'Press-and-hold|KeyDown|KeyUp|volume_down|WARN|ERROR' 30"
+    if [[ "$IDE" = 1 ]]; then
+        hold_prepare="In RustRover, add UC_PRESS_AND_HOLD=1 to the environment variables of the run
+configuration and restart the driver. Remove it again after this step. Press Enter, do the steps
+below, and press Enter again to show the log."
+        hold_command="$hold_log"
+    else
+        hold_prepare="Press Enter: the script starts the driver again with UC_PRESS_AND_HOLD=1. Then do
+the steps below, and press Enter again to show the log."
+        hold_command="PRESS_AND_HOLD=1 && start_driver && $hold_log"
+    fi
+    step "Press-and-hold (optional)" \
+"Apple TV on the Home Screen with many apps. The volume is not low. Optional: s + Enter skips it.
+It needs a Remote firmware newer than 2.15.0.
+$hold_prepare" \
+"Wait until the entities are available again. Open the remote entity.
+Cursor: hold DPAD down for about 2 seconds, then release it.
+Volume: hold the physical volume down button for about 2 seconds, then release it.
+Media player: open the media player entity and hold the physical volume down button once more for
+about 2 seconds, then release it." \
+"The focus moves down fast while DPAD down is held, as with a long press on the Apple TV remote,
+and stops at the release.
+The volume only goes down, never up, and stops at the release.
+At the press of a physical button the Remote sends one tap before the hold: one extra step at the
+press is expected.
+With the media player open, the volume goes down in the same way as with the remote entity open.
+The log shows 'Press-and-hold is on', one KeyDown(Down) for the cursor hold, and no WARN or ERROR
+line." \
+"$hold_command"
+else
+    # Keep the step numbers the same in all modes. The driver on the Remote cannot get the variable.
+    STEP=$((STEP + 1))
+    if [[ -n "$SELECTION" ]] && selected "$STEP"; then
+        echo "Step $STEP (Press-and-hold) is not used when the driver is installed on the Remote."
     fi
 fi
 

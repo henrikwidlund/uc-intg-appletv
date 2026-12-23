@@ -227,11 +227,11 @@ rewind run until then. Volume up, volume down, skip forward and skip backward re
 Each other command runs once. It is off by default: the Remote sends a tap at the press of a
 physical button, before the hold. A held command that runs once can therefore run twice: a held
 `play_pause` then changes nothing, and a held `next` skips two tracks. A hold of one entity ends
-a hold of the other entity of the same Apple TV. It needs a Remote firmware newer than 2.15.0:
-firmware 2.15.0 and older does not know the feature `press_and_hold` and sends a held button as
-repeated commands. It is not checked yet that a Remote sends a hold for a button of the media
-player. A value other than `1`, `true`, `0`, `false` or an empty value keeps press-and-hold off,
-and the driver logs a warning.
+a hold of the other entity of the same Apple TV. It needs a Remote firmware newer than 2.15.0
+(Integration API 0.22): firmware 2.15.0 and older does not know the feature `press_and_hold` and
+sends a held button as repeated commands. It is not checked yet that a Remote sends a hold for a
+button of the media player. A value other than `1`, `true`, `0`, `false` or an empty value keeps
+press-and-hold off, and the driver logs a warning.
 
 `config.json` contains the pairing keys. On Linux and macOS, only the owner can read it.
 The folder also holds `log_level.json` (a log level that was chosen in the setup). The cache files
