@@ -44,7 +44,8 @@ impl ManagerHost {
     /// [`crate::panics`]. The setup sends it before the library stores the device: a device with
     /// an actor ignores it, and a changed configuration comes later from the store. The device
     /// also starts when nothing is stored after it, for example when the stored values are the
-    /// same. Does not wait. Nothing happens if the manager has stopped.
+    /// same. A restore sends it for each device of the backup. Does not wait. Nothing happens if
+    /// the manager has stopped.
     pub fn start_again(&self, key: &str) {
         let _ = self.requests.send(HostRequest::StartAgain(key.to_owned()));
     }

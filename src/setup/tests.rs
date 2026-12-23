@@ -2513,6 +2513,42 @@ async fn restore_page_restores_the_devices() {
     .await;
 }
 
+/// A restore that adds a device starts a device without an actor again, also when the backup
+/// does not change that device.
+#[tokio::test]
+async fn a_restore_starts_a_device_without_an_actor() {
+    local(async {
+        let (cfg, den) = (device(), other());
+        let setup = Setup::start("restore-start-again", &[&cfg], Vec::new()).await;
+        past_the_limit(&setup.actors, &setup.running, 0).await;
+        let list = serde_json::to_value([&cfg, &den]).expect("json");
+        let mut remote = setup.remote().await;
+        let mut session = start_expert(&mut remote, true).await;
+        page(&mut session, MENU).await;
+        answer(
+            &mut session,
+            json!({ "uc.action": "restore" }),
+            "Restore a backup",
+        )
+        .await;
+        let result = last(&mut session, json!({ "uc.config": list.to_string() })).await;
+        assert_eq!(SetupResult::Completed, result);
+        // One start for each device.
+        until("the started devices", || {
+            setup.actors.borrow().len() == RESTARTS + 3
+        })
+        .await;
+        // The manager handles the request and the store change before this read.
+        setup.running.reader.devices().await;
+        let actors = setup.actors.borrow();
+        assert_eq!(RESTARTS + 3, actors.len(), "one start each");
+        let started = |cfg: &DeviceConfig| actors[RESTARTS + 1..].iter().any(|a| a.cfg == *cfg);
+        assert!(started(&cfg), "the device without an actor");
+        assert!(started(&den), "the added device");
+    })
+    .await;
+}
+
 /// An advanced first setup restores a backup when the advanced page chose it.
 #[tokio::test]
 async fn a_first_setup_restores_a_backup() {

@@ -736,7 +736,8 @@ impl<N: Network> AppleTvSetup<N> {
     /// start the device again if it has no actor, see [`ManagerHost::start_again`]. The pairing,
     /// the pairing again and the options of a configured device end with it: a setup starts a
     /// device that the driver gave up, also when it stores the same values. The settings page
-    /// of [`DeviceSetup::apply_settings`] sends the request itself.
+    /// of [`DeviceSetup::apply_settings`] and the restore ([`DeviceSetup::check_restore`]) send
+    /// the request themselves.
     fn to_store(&self, cfg: DeviceConfig) -> Result<DeviceConfig, SetupError> {
         let cfg = checked(cfg)?;
         self.host.start_again(&cfg.key);
@@ -891,6 +892,20 @@ impl<N: Network> DeviceSetup for AppleTvSetup<N> {
             (PAIR, Some(cfg)) => self.pair_again(ui, cfg).await.map(Some),
             _ => Err(SetupError::not_supported()),
         }
+    }
+
+    /// Accepts each backup: the device checks ran when the library read the list. The library
+    /// calls it only for a backup that differs from the configured devices. Each restored
+    /// device without an actor starts again, see [`ManagerHost::start_again`], also a device
+    /// that the backup does not change.
+    fn check_restore(
+        &self,
+        devices: &[DeviceConfig],
+    ) -> impl Future<Output = Result<(), SetupError>> + Send {
+        for cfg in devices {
+            self.host.start_again(&cfg.key);
+        }
+        std::future::ready(Ok(()))
     }
 
     /// See [`merged`].

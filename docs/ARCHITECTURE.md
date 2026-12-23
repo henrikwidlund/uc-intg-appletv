@@ -122,11 +122,12 @@ the link of a device restarts the device, at most 3 times in 10 minutes; then th
 unreachable, without an actor, until a setup of the device finishes or the driver restarts. A
 setup that pairs the device, pairs it again or saves its options asks the device manager to start
 it (`ManagerHost::start_again` in `driver/host.rs`), so it also starts when the setup stores the
-same values. The request and the store change of one setup can reach the manager in either order:
-the first one starts the device, the second one finds an actor, and a changed configuration then
-goes to that actor. A device with an actor ignores the request. A panic of the device manager or
-of the cache file writer stops the driver, and the Remote starts it again. The details are in the
-module docs of `src/panics.rs`.
+same values. A restore of a backup that differs from the configured devices asks for each device
+of the backup, so a device that the backup does not change starts too. The request and the store
+change of one setup can reach the manager in either order: the first one starts the device, the
+second one finds an actor, and a changed configuration then goes to that actor. A device with an
+actor ignores the request. A panic of the device manager or of the cache file writer stops the
+driver, and the Remote starts it again. The details are in the module docs of `src/panics.rs`.
 
 ## Setup pages
 

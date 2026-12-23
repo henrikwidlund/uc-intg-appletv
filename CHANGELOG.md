@@ -47,6 +47,8 @@ their notes only on GitHub.
 - The playback position is not sent again when only the state or the length changed.
 - A finished setup starts an Apple TV again that the driver had given up, also when nothing was
   changed.
+- A restore of a backup starts an Apple TV again that the driver had given up, also when the
+  backup does not change it.
 
 ## [0.0.4-pre05] - 2026-12-20
 

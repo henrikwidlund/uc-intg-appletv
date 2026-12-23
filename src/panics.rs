@@ -31,7 +31,9 @@
 //!   cache makes the actor panic; the next connect reads the lists again. A finished setup of the
 //!   device starts it again with new restarts, also when it stores the same values: the setup flow
 //!   asks the device manager for the start (`ManagerHost::start_again`), and a changed
-//!   configuration comes from the store. A driver restart starts it too.
+//!   configuration comes from the store. A restore of a backup that differs from the configured
+//!   devices starts it too, also when the backup does not change this device. A driver restart
+//!   starts it too.
 //! - Each restart after a panic, and each device that stays unreachable, is logged as an error. A
 //!   start by a setup is logged as info.
 //! - A panic of the device manager or of the cache file writer stops the driver
