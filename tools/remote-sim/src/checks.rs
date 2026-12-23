@@ -1922,7 +1922,8 @@ async fn hold_player(ctx: &mut Ctx, command: &str, ms: u64, start: Instant) -> R
 /// and with `UC_PRESS_AND_HOLD=1`.
 ///
 /// - Down held: one key down, no failure.
-/// - Volume up and volume down held: one run each, not a run for each request.
+/// - Volume down held: one run, not a run for each request. Volume up is not held, so the hold
+///   cannot make the volume louder: the volume stays lower after the run.
 /// - Fast forward held while content plays: one run, and after the release the Apple TV does not
 ///   seek.
 pub async fn hold_media_player(ctx: &mut Ctx) -> Check {
@@ -1952,9 +1953,7 @@ pub async fn hold_media_player(ctx: &mut Ctx) -> Check {
         .len();
     ensure!(downs == 1, "held cursor_down: {downs} key downs planned");
 
-    for command in ["volume_up", "volume_down"] {
-        hold_player_once(ctx, command, mark, start).await?;
-    }
+    hold_player_once(ctx, "volume_down", mark, start).await?;
 
     need_content(ctx, Content::Playing, PlaybackSeen::Driver).await?;
     hold_player_once(ctx, "fast_forward", mark, start).await?;
@@ -1968,8 +1967,8 @@ pub async fn hold_media_player(ctx: &mut Ctx) -> Check {
     let failed = log.lines_with(&["failed", "not sent"]);
     ensure!(failed.is_empty(), "held commands: {}", failed.join(" | "));
     Ok(format!(
-        "media player holds: one key down for Down, one run each for volume up, volume down \
-         and fast forward, after the release {after:?}"
+        "media player holds: one key down for Down, one run each for volume down and fast \
+         forward, after the release {after:?}"
     ))
 }
 

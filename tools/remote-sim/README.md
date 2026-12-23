@@ -173,10 +173,10 @@ Some checks in detail:
 - `hold_lost` holds Down and asks you to cut the network of this computer, and later to connect
   it again. With another remote you move the focus to the top and say whether it stays there. It
   needs `UC_PRESS_AND_HOLD=1` and runs only with `--only hold_lost`.
-- `hold_media_player` tests press-and-hold over the media player. It holds Down, volume up,
-  volume down and, while content plays, fast forward. The driver must run each hold once, and
-  the Apple TV must not seek after the release. It needs `UC_PRESS_AND_HOLD=1` and runs only
-  with `--only hold_media_player`.
+- `hold_media_player` tests press-and-hold over the media player. It holds Down, volume down
+  and, while content plays, fast forward. The driver must run each hold once, and the Apple TV
+  must not seek after the release. Volume up is not held, so the volume stays lower after the
+  run. It needs `UC_PRESS_AND_HOLD=1` and runs only with `--only hold_media_player`.
 - `standby_run` sends the standby of the Remote while a long run of the remote entity is
   active: a `send_cmd` with `hold` of Down, a `send_cmd` with `repeat` and a `send_cmd_sequence`.
   The driver must stop each run within 1.5 s. After the hold it asks whether the focus stands
