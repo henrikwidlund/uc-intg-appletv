@@ -111,7 +111,8 @@ impl AppleTvActor {
     /// Start a connect. The caller has checked that there is no connection and that no connect
     /// runs. Only [`Self::close`] stops the connect, so its result comes while the connection is
     /// still wanted and the status is still `Connecting`: a [`Disconnect`] closes at once in
-    /// this status. A connection that comes in another state is dropped, which closes it.
+    /// this status. A connection that comes in another state is dropped, which closes it; the
+    /// status `Connecting` then becomes `Disconnected`.
     ///
     /// [`Disconnect`]: crate::device::DeviceMsg::Disconnect
     fn connect_now(&mut self, ctx: &mut Ctx<Self>) {
@@ -147,9 +148,14 @@ impl AppleTvActor {
                     act.on_connected(tv, Link::New { via, join }, start, ctx);
                 }
                 // Not wanted anymore, or the status changed. The handle is dropped, which closes
-                // the connection. The status is left as it is.
+                // the connection. No connect runs now, so `Connecting` becomes `Disconnected`:
+                // the next request for the device can then connect. Another status is left as
+                // it is.
                 Ok(_) => {
                     debug_assert!(false, "a connect ended while it was not wanted");
+                    if act.status == DeviceStatus::Connecting {
+                        act.set_status(DeviceStatus::Disconnected);
+                    }
                     debug!(
                         "[{}] connection dropped: it is not wanted anymore",
                         act.cfg.name
