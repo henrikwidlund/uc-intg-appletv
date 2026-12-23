@@ -15,17 +15,22 @@ context in [openspec/config.yaml](openspec/config.yaml) first. The durable decis
 - Commit, push or open a pull request only when asked.
 - Keep one feature's work and its checks on one branch or worktree. Flag real risks; once the
   user decides, act on it.
+- Report results as they are, including failed or skipped checks.
 
 ### Always
 
 - Keep changes small, focused, and traceable to a single feature, bug, or explicit request.
 - Match the existing code style and follow Rust best practices.
+- Keep performance high and allocations low. A change on a hot path keeps its allocation tests
+  passing (the tests with `alloc_` in their name).
 - Run the checks in [README.md](README.md#development) before opening a pull request.
 - Add a line under `## [Unreleased]` in `CHANGELOG.md` for a change that users notice: one short
   line, in words that users of the Remote understand.
 - Follow
   [ADR 0019](docs/adr/0019-a-fix-for-an-unseen-apple-tv-case-waits-for-device-evidence.md) for a
   fix for an Apple TV or tvOS case.
+- Write code, comments and docs in short, simple American English. Comments describe the code as
+  it is; they never refer to chats or to earlier versions of the code.
 
 ### Ask First
 
@@ -86,3 +91,27 @@ Non-trivial work is planned as an **OpenSpec change** under
 
 `openspec/config.yaml` carries the project's conventions and the CLI injects them into every
 artifact.
+
+---
+
+## General Engineering Rules
+
+### Think Before Coding
+
+- State your assumptions. If uncertain, ask.
+- If there are several readings of a request, present them; do not pick one silently.
+- If a simpler approach exists, say so and propose it.
+
+### Simplicity First
+
+- No features beyond what was requested.
+- No abstractions for single-use code.
+- No options or configuration that were not requested.
+
+### Surgical Changes
+
+- Touch only what the request needs. Do not change nearby code, comments, or formatting.
+- Do not refactor code that works.
+- Never remove a comment unless what it says is resolved.
+- Remove imports, variables, or functions that **your** changes made unused. Mention other unused
+  code in the pull request; do not delete it unless asked.
