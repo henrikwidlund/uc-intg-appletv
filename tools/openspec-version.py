@@ -60,11 +60,18 @@ VERSION = re.compile(r'^\d+\.\d+\.\d+$')
 def occurrences():
     """(file, line number, version or None) of every command in the files git does not ignore."""
     pathspecs = ['--', '.'] + [f':!{p}' for p in EXCLUDE]
-    r = subprocess.run(['git', 'grep', '--untracked', '-n', '-I', '-E', NAME] + pathspecs,
-                       capture_output=True, text=True)
+    r = subprocess.run(['git', 'grep', '--untracked', '-z', '-n', '-I', '-E', NAME] + pathspecs,
+                       capture_output=True)
+    # 1: no match.
+    if r.returncode not in (0, 1):
+        stderr = r.stderr.decode('utf-8', 'replace')
+        fail('git grep failed', stderr or f'git grep exited with {r.returncode}.\n')
     found = []
-    for line in r.stdout.splitlines():
-        path, number, text = line.split(':', 2)
+    # The output is read as bytes and split only at `\n`, so a lone CR or bytes that are not UTF-8
+    # do not change the lines. With -z, NUL ends the path and the line number, so a `:` in a path
+    # does not split wrong.
+    for line in filter(None, r.stdout.decode('utf-8', 'surrogateescape').split('\n')):
+        path, number, text = line.split('\0', 2)
         for m in PIN.finditer(text):
             found.append((path, int(number), m['v']))
     return found
@@ -111,7 +118,9 @@ def pinned_version(found):
 
 
 def as_tuple(version):
-    return tuple(int(x) for x in version.split('.'))
+    # A pre-release such as 2.5.0-beta.1 counts as its base version.
+    base = version.split('-', 1)[0]
+    return tuple(int(x) for x in base.split('.'))
 
 
 def check_latest(pinned):

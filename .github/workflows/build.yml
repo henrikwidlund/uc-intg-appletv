@@ -85,8 +85,8 @@ jobs:
     # A step that hangs fails the job at this limit, not at the 6 hour default.
     timeout-minutes: 30
     env:
-      # The CPU of the Remote. Only for this job: the arm64 Linux binary of the native job must run
-      # on older arm64 CPUs too. Remote 2/R3 both use this SoC
+      # The CPU of the Remote Two and Remote 3. Only for this job: the arm64 Linux binary of the
+      # native job must run on older arm64 CPUs too.
       RUSTFLAGS: -C target-cpu=cortex-a55
       # The pushed tag on tag runs, else empty. The Build step sets it to the version of the
       # Remote package for build.rs.
@@ -287,12 +287,11 @@ jobs:
           bash tools/archive-check.sh "$archive" \
             "${{ env.APP_NAME }}${BIN_EXT}" LICENSE THIRD-PARTY-LICENSES.md
 
-      # Without an archive, the artifact is named after its file.
+      # Without an archive, the artifact is named after its file. Each job makes one archive:
+      # a .zip on Windows, else a .tar.gz.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          path: |
-            uc-intg-appletv-${{ matrix.os }}-${{ matrix.arch }}.tar.gz
-            uc-intg-appletv-${{ matrix.os }}-${{ matrix.arch }}.zip
+          path: uc-intg-appletv-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.os == 'windows' && '.zip' || '.tar.gz' }}
           if-no-files-found: error
           retention-days: 3
           archive: 'false'
@@ -337,7 +336,41 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: write
+      # For the check that CI passed.
+      actions: read
     steps:
+      # Looks for the CI run of the push to main with this commit as its last commit.
+      # tools/release.sh pushes the release commit and the tag together, so the run can still be
+      # in progress: the step waits for it, at most 20 minutes.
+      - name: Check that CI passed for the tag commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for try in $(seq 1 40); do
+            run="$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" \
+              -f head_sha="$GITHUB_SHA" -f branch=main -f event=push -f per_page=1 \
+              --jq '.workflow_runs[0] | "\(.status) \(.conclusion)"')"
+            status="${run%% *}"
+            conclusion="${run#* }"
+            if [ "$status" = "completed" ]; then
+              if [ "$conclusion" = "success" ]; then
+                echo "CI passed for the tag commit"
+                exit 0
+              fi
+              echo "::error::The CI run on main for the tag commit ended with '$conclusion'. Run CI again or fix it, then run this job again."
+              exit 1
+            fi
+            # Without a run, the fields are null.
+            if [ "$status" = "null" ]; then
+              echo "::error::No CI run on main for the tag commit. The tag must be on the last commit of a push to main."
+              exit 1
+            fi
+            echo "The CI run is not done ($status), check $try of 40"
+            sleep 30
+          done
+          echo "::error::The CI run for the tag commit was not done after 20 minutes. Wait for CI, then run this job again."
+          exit 1
+
       # Each artifact is one file. With merge-multiple, all files land in dist, not in one folder
       # per artifact.
       # skip-decompress keeps the .zip files whole.

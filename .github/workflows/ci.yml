@@ -272,3 +272,8 @@ jobs:
         run: |
           npx --yes --ignore-scripts @fission-ai/openspec@2.4.1 validate --changes --strict --no-interactive
           npx --yes --ignore-scripts @fission-ai/openspec@2.4.1 validate --specs --strict --no-interactive
+
+      # The OpenSpec version workflow runs this only for some paths. Here it runs for every pull
+      # request, so a pinned version in any file is checked.
+      - name: Every command names the pinned OpenSpec version
+        run: python3 tools/openspec-version.py
