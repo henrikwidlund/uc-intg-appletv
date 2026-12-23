@@ -4,7 +4,7 @@ The Apple TV integration driver contains third-party software under these licens
 generated from the dependencies of the release builds (`cargo about`, see `about.toml`); do not
 edit it. Run `tools/third-party-licenses.sh` to write it again.
 
-- MIT License (186)
+- MIT License (187)
 - Unicode License v3 (45)
 - Apache License 2.0 (6)
 - BSD 3-Clause "New" or "Revised" License (6)
@@ -222,7 +222,7 @@ Used by:
 
 Used by:
 - [moxcms 0.8.2](https://github.com/awxkee/moxcms.git)
-- [pxfm 0.2.2](https://github.com/awxkee/pxfm)
+- [pxfm 0.2.3](https://github.com/awxkee/pxfm)
 
 ```
                                  Apache License
@@ -1087,6 +1087,7 @@ Used by:
 - [windows-core 0.62.2](https://github.com/microsoft/windows-rs)
 - [windows-implement 0.60.2](https://github.com/microsoft/windows-rs)
 - [windows-interface 0.59.3](https://github.com/microsoft/windows-rs)
+- [windows-link 0.101.0](https://github.com/microsoft/windows-rs)
 - [windows-link 0.2.1](https://github.com/microsoft/windows-rs)
 - [windows-result 0.4.1](https://github.com/microsoft/windows-rs)
 - [windows-strings 0.5.1](https://github.com/microsoft/windows-rs)
@@ -1245,7 +1246,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 - [cfg-if 1.0.5](https://github.com/rust-lang/cfg-if)
-- [socket2 0.6.5](https://github.com/rust-lang/socket2)
+- [socket2 0.6.7](https://github.com/rust-lang/socket2)
 
 ```
 Copyright (c) 2014 Alex Crichton
@@ -1279,7 +1280,7 @@ DEALINGS IN THE SOFTWARE.
 ## MIT License
 
 Used by:
-- [mio 1.2.5](https://github.com/tokio-rs/mio)
+- [mio 1.2.6](https://github.com/tokio-rs/mio)
 
 ```
 Copyright (c) 2014 Carl Lerche and other MIO contributors
@@ -1846,7 +1847,7 @@ DEALINGS IN THE SOFTWARE.
 ## MIT License
 
 Used by:
-- [indexmap 2.14.2](https://github.com/indexmap-rs/indexmap)
+- [indexmap 2.15.0](https://github.com/indexmap-rs/indexmap)
 
 ```
 Copyright (c) 2016--2017
@@ -1948,7 +1949,7 @@ DEALINGS IN THE SOFTWARE.
 ## MIT License
 
 Used by:
-- [cipher 0.5.2](https://github.com/RustCrypto/traits)
+- [cipher 0.5.3](https://github.com/RustCrypto/traits)
 
 ```
 Copyright (c) 2016-2025 RustCrypto Developers
@@ -2282,7 +2283,7 @@ DEALINGS IN THE SOFTWARE.
 ## MIT License
 
 Used by:
-- [smallvec 1.16.6](https://github.com/smallvec/smallvec)
+- [smallvec 1.16.7](https://github.com/smallvec/smallvec)
 
 ```
 Copyright (c) 2018 The Servo Project Developers
@@ -2316,7 +2317,7 @@ DEALINGS IN THE SOFTWARE.
 ## MIT License
 
 Used by:
-- [block-buffer 0.12.2](https://github.com/RustCrypto/utils)
+- [block-buffer 0.12.3](https://github.com/RustCrypto/utils)
 
 ```
 Copyright (c) 2018-2025 The RustCrypto Project Developers
@@ -2550,11 +2551,11 @@ THE SOFTWARE.
 ## MIT License
 
 Used by:
-- [tracing-attributes 0.1.31](https://github.com/tokio-rs/tracing)
-- [tracing-core 0.1.36](https://github.com/tokio-rs/tracing)
+- [tracing-attributes 0.1.32](https://github.com/tokio-rs/tracing)
+- [tracing-core 0.1.37](https://github.com/tokio-rs/tracing)
 - [tracing-log 0.2.0](https://github.com/tokio-rs/tracing)
-- [tracing-subscriber 0.3.23](https://github.com/tokio-rs/tracing)
-- [tracing 0.1.44](https://github.com/tokio-rs/tracing)
+- [tracing-subscriber 0.3.24](https://github.com/tokio-rs/tracing)
+- [tracing 0.1.45](https://github.com/tokio-rs/tracing)
 
 ```
 Copyright (c) 2019 Tokio Contributors
@@ -3030,7 +3031,7 @@ DEALINGS IN THE SOFTWARE.
 ## MIT License
 
 Used by:
-- [libc 0.2.191](https://github.com/rust-lang/libc)
+- [libc 0.2.192](https://github.com/rust-lang/libc)
 
 ```
 Copyright (c) The Rust Project Developers
@@ -3706,7 +3707,7 @@ SOFTWARE.
 Used by:
 - [tokio-stream 0.1.19](https://github.com/tokio-rs/tokio)
 - [tokio-util 0.7.20](https://github.com/tokio-rs/tokio)
-- [tokio 1.54.1](https://github.com/tokio-rs/tokio)
+- [tokio 1.55.0](https://github.com/tokio-rs/tokio)
 
 ```
 MIT License
@@ -3979,8 +3980,8 @@ Used by:
 - [serde_json 1.0.157](https://github.com/serde-rs/json)
 - [syn 2.0.119](https://github.com/dtolnay/syn)
 - [syn 3.0.10](https://github.com/dtolnay/syn)
-- [thiserror-impl 2.0.21](https://github.com/dtolnay/thiserror)
-- [thiserror 2.0.21](https://github.com/dtolnay/thiserror)
+- [thiserror-impl 2.0.23](https://github.com/dtolnay/thiserror)
+- [thiserror 2.0.23](https://github.com/dtolnay/thiserror)
 - [unicode-ident 1.0.27](https://github.com/dtolnay/unicode-ident)
 - [zmij 1.0.23](https://github.com/dtolnay/zmij)
 
@@ -4043,7 +4044,7 @@ SOFTWARE.
 ## MIT License
 
 Used by:
-- [tracing-core 0.1.36](https://github.com/tokio-rs/tracing)
+- [tracing-core 0.1.37](https://github.com/tokio-rs/tracing)
 
 ```
 The MIT License (MIT)
@@ -4103,7 +4104,7 @@ SOFTWARE.
 ## MIT License
 
 Used by:
-- [chrono 0.4.45](https://github.com/chronotope/chrono)
+- [chrono 0.4.46](https://github.com/chronotope/chrono)
 
 ```
 The MIT License (MIT)
@@ -4738,14 +4739,14 @@ Used by:
 - [icu_collator_data 2.4.0](https://github.com/unicode-org/icu4x)
 - [icu_collections 2.4.0](https://github.com/unicode-org/icu4x)
 - [icu_datetime 2.4.0](https://github.com/unicode-org/icu4x)
-- [icu_datetime_data 2.4.0](https://github.com/unicode-org/icu4x)
+- [icu_datetime_data 2.4.1](https://github.com/unicode-org/icu4x)
 - [icu_decimal 2.4.0](https://github.com/unicode-org/icu4x)
 - [icu_decimal_data 2.4.0](https://github.com/unicode-org/icu4x)
 - [icu_list 2.4.0](https://github.com/unicode-org/icu4x)
 - [icu_list_data 2.4.0](https://github.com/unicode-org/icu4x)
-- [icu_locale 2.4.0](https://github.com/unicode-org/icu4x)
+- [icu_locale 2.4.1](https://github.com/unicode-org/icu4x)
 - [icu_locale_core 2.4.0](https://github.com/unicode-org/icu4x)
-- [icu_locale_data 2.4.0](https://github.com/unicode-org/icu4x)
+- [icu_locale_data 2.4.1](https://github.com/unicode-org/icu4x)
 - [icu_locale_fallback 2.4.0](https://github.com/unicode-org/icu4x)
 - [icu_locale_fallback_data 2.4.0](https://github.com/unicode-org/icu4x)
 - [icu_normalizer 2.4.0](https://github.com/unicode-org/icu4x)
