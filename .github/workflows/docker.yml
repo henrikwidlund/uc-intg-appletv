@@ -23,7 +23,8 @@ env:
 jobs:
   check:
     name: Check the tag
-    # Only a valid tag on a commit on main, with release notes, gets an image.
+    # Only a valid tag on a commit on main, with release notes, gets an image. The merge job also
+    # needs a passed CI run for the tag commit.
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     # A step that hangs fails the job at this limit, not at the 6 hour default.
@@ -151,10 +152,45 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+      # For the check that CI passed.
+      actions: read
     outputs:
       digest: ${{ steps.manifest.outputs.digest }}
 
     steps:
+      # Looks for the CI run of the push to main with this commit as its last commit.
+      # tools/release.sh pushes the release commit and the tag together, so the run can still be
+      # in progress: the step waits for it, at most 20 minutes. The build job has pushed the
+      # images by digest only; without this job they have no tag.
+      - name: Check that CI passed for the tag commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for try in $(seq 1 40); do
+            run="$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" \
+              -f head_sha="$GITHUB_SHA" -f branch=main -f event=push -f per_page=1 \
+              --jq '.workflow_runs[0] | "\(.status) \(.conclusion)"')"
+            status="${run%% *}"
+            conclusion="${run#* }"
+            if [ "$status" = "completed" ]; then
+              if [ "$conclusion" = "success" ]; then
+                echo "CI passed for the tag commit"
+                exit 0
+              fi
+              echo "::error::The CI run on main for the tag commit ended with '$conclusion'. Run the failed CI run again, then run this job again. A code fix needs a new tag."
+              exit 1
+            fi
+            # Without a run, the fields are null.
+            if [ "$status" = "null" ]; then
+              echo "::error::No CI run on main for the tag commit. The tag must be on the last commit of a push to main."
+              exit 1
+            fi
+            echo "The CI run is not done ($status), check $try of 40"
+            sleep 30
+          done
+          echo "::error::The CI run for the tag commit was not done after 20 minutes. Wait for CI, then run this job again."
+          exit 1
+
       - name: Download digests
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:

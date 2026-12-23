@@ -36,6 +36,7 @@ their notes only on GitHub.
 - "Pair a device again" shows a page while it searches for the Apple TV.
 - The driver logs a warning for a value of `UC_PRESS_AND_HOLD` that it does not know.
 - A version without release notes gets no Docker image.
+- A version whose checks did not pass gets no release and no Docker image.
 
 ### Fixed
 

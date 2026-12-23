@@ -357,7 +357,7 @@ jobs:
                 echo "CI passed for the tag commit"
                 exit 0
               fi
-              echo "::error::The CI run on main for the tag commit ended with '$conclusion'. Run CI again or fix it, then run this job again."
+              echo "::error::The CI run on main for the tag commit ended with '$conclusion'. Run the failed CI run again, then run this job again. A code fix needs a new tag."
               exit 1
             fi
             # Without a run, the fields are null.

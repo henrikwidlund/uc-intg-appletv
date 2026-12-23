@@ -468,6 +468,8 @@ stops the build, the GitHub release and the Docker images. Both workflows check 
 on `main` can fail.
 The commit of the tag must be on `main`. If it is not, nothing is released and no Docker image is
 pushed.
+The CI run on `main` for the commit of the tag must pass. Both workflows wait for it, at most 20
+minutes. Without a passed run, no release is published and the Docker image gets no tag.
 
 `tools/release.sh [--dry-run] <version>` does these steps: it moves `[Unreleased]` in
 `CHANGELOG.md` to a section for the version, opens the editor, commits, adds the tag, and after a
