@@ -93,11 +93,20 @@ multiple_crate_versions = "allow"
 significant_drop_tightening = "allow"
 # Needs `repository` and other fields that are not set.
 cargo_common_metadata = "allow"
+# Type names repeat the module name on purpose.
 module_name_repetitions = "allow"
+# The crate is a binary with no public API. An `# Errors` section is written only where it says
+# more than the return type.
 missing_errors_doc = "allow"
+# No user of an API reads the docs of this crate. A `# Panics` section is written only where it
+# helps.
 missing_panics_doc = "allow"
+# A float is rounded before the cast, and the cast limits it to the range of the target type.
+# Other values fit the target type.
 cast_possible_truncation = "allow"
+# Values that are cast to a float are small enough for the needed precision.
 cast_precision_loss = "allow"
+# A cast from a float gives 0 for a value below 0. Other values are not negative.
 cast_sign_loss = "allow"
 # Device actor handlers take messages by value.
 needless_pass_by_value = "allow"

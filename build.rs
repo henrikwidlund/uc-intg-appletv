@@ -114,6 +114,7 @@ fn rerun_if_git_changed() {
     rerun_if_exists(&git_dir.join("index"));
     // The ignore rules decide which files that git does not track count for the dirty flag.
     rerun_if_exists(Path::new(".gitignore"));
+    rerun_if_exists(&common_dir.join("info/exclude"));
 }
 
 fn rerun_if_exists(path: &Path) {

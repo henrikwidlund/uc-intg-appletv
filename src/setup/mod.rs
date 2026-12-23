@@ -479,7 +479,7 @@ fn checked(cfg: DeviceConfig) -> Result<DeviceConfig, SetupError> {
     match cfg.check() {
         Ok(()) => Ok(cfg),
         Err(e) => {
-            warn!("[{:?}] cannot be stored: {e}", cfg.name);
+            warn!("[{}] cannot be stored: {e}", RemoteText(&cfg.name));
             Err(SetupError::other(
                 Catalog::library().text("setup.devices.error.not_stored"),
             ))

@@ -252,7 +252,7 @@ mod tests {
     use crate::entities::media_player::{Action, SelectOp};
     use crate::entities::remote::RemoteRun;
     use crate::entities::{EntityKind, select};
-    use crate::test_support::{AT_ONCE, TestDriver, WAIT_LIMIT};
+    use crate::test_support::{AT_ONCE, TestDriver, WAIT_LIMIT, subscribe};
     use serde_json::{Value, json};
     use std::time::{Duration, Instant};
     use tokio::sync::mpsc;
@@ -900,12 +900,7 @@ mod tests {
     async fn a_command_that_wakes_the_remote_is_not_held_by_the_library() {
         let (tx, mut actor) = mpsc::unbounded_channel();
         let (driver, device, mut remote) = driver_and_device(DeviceAddr::new(tx), false).await;
-        let data = json!({ "entity_ids": [id(EntityKind::MediaPlayer)] });
-        let answer = remote
-            .request("subscribe_events", Some(data))
-            .await
-            .expect("an answer");
-        assert_eq!(200, answer["code"], "{answer}");
+        subscribe(&mut remote, &[&id(EntityKind::MediaPlayer)]).await;
         let set = |connection| device.set_connection(connection);
         set(DeviceConnection::Connected).await.expect("connected");
         remote
