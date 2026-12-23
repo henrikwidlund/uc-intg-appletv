@@ -526,6 +526,10 @@ impl Action {
 /// The command id of a release. The library refuses it as a media player command.
 const STOP_SEND: &str = "stop_send";
 
+/// The command ids of the remote entity. As names of a media player command, the Apple TV has
+/// no command for them.
+const REMOTE_COMMANDS: [&str; 3] = [STOP_SEND, "send_cmd", "send_cmd_sequence"];
+
 /// Longest command name that is made lowercase. All media player command ids fit.
 const MAX_COMMAND_LEN: usize = 32;
 
@@ -533,8 +537,9 @@ const MAX_COMMAND_LEN: usize = 32;
 /// or a command id of the Integration API in any case. The library parses the command id, then
 /// [`parse`] maps it, so both entities share one mapping. A command that needs a parameter is a
 /// bad request (400) with the text of the library, an unknown name is not supported (501). A
-/// command id that the Apple TV has no command for is a [`Refusal::NoCommand`], and so is the
-/// name `stop_send`. The remote entity sends its commands by name.
+/// command id that the Apple TV has no command for is a [`Refusal::NoCommand`], and so are the
+/// names `stop_send`, `send_cmd` and `send_cmd_sequence`. The remote entity sends its commands by
+/// name.
 pub fn named(name: &str) -> Result<Action, Refusal> {
     if let Ok(simple) = SimpleCommand::from_str(name) {
         return Ok(simple_command(simple));
@@ -548,6 +553,12 @@ pub fn named(name: &str) -> Result<Action, Refusal> {
         // Only ASCII letters changed, so the bytes are still UTF-8.
         std::str::from_utf8(lower).unwrap_or(name)
     });
+    // The engine of the library answers `stop_send`, only for a player with press-and-hold.
+    // `send_cmd` and `send_cmd_sequence` are commands of the remote entity. As names, the Apple
+    // TV has no command for them.
+    if let Some(&id) = REMOTE_COMMANDS.iter().find(|&&id| id == cmd_id) {
+        return Err(Refusal::NoCommand(id));
+    }
     match lib::MediaPlayerCommand::from_name(cmd_id, serde_json::Map::new()) {
         Ok(cmd) => match parse(cmd) {
             Ok((_, action)) => Ok(action),
@@ -555,11 +566,6 @@ pub fn named(name: &str) -> Result<Action, Refusal> {
         },
         // A command without its parameter.
         Err(lib::CommandError::BadRequest(text)) => Err(ServiceError::BadRequest(text).into()),
-        // `stop_send`: the library refuses it here. Its engine answers it, only for a player
-        // with press-and-hold. As a name, the Apple TV has no command for it.
-        Err(lib::CommandError::NotImplemented(_)) if cmd_id == STOP_SEND => {
-            Err(Refusal::NoCommand(STOP_SEND))
-        }
         Err(lib::CommandError::NotImplemented(_)) => Err(unknown(cmd_id.to_owned()).1),
         Err(e) => Err(ServiceError::BadRequest(e.to_string()).into()),
     }
@@ -1302,9 +1308,12 @@ mod tests {
         // A command id without an Apple TV command, in any case.
         assert_eq!(Err(Refusal::NoCommand("eject")), named("eject"));
         assert_eq!(Err(Refusal::NoCommand("digit_1")), named("DIGIT_1"));
-        // The name `stop_send` has no Apple TV command, in any case.
-        assert_eq!(Err(Refusal::NoCommand("stop_send")), named("stop_send"));
-        assert_eq!(Err(Refusal::NoCommand("stop_send")), named("STOP_SEND"));
+        // The names of the remote entity commands have no Apple TV command, in any case.
+        for name in ["stop_send", "send_cmd", "send_cmd_sequence"] {
+            assert_eq!(Err(Refusal::NoCommand(name)), named(name), "{name}");
+            let upper = name.to_ascii_uppercase();
+            assert_eq!(Err(Refusal::NoCommand(name)), named(&upper), "{upper}");
+        }
         // Each command without parameters gives the action of the library command. Only the
         // names of `NO_COMMAND` and `stop_send` have no Apple TV command.
         let names = Cmd::VARIANTS

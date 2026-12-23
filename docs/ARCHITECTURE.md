@@ -495,7 +495,8 @@ sequenceDiagram
   the media player, for a name in `send_cmd` or `send_cmd_sequence` (the whole command is then not
   run; an unknown name at any place in the sequence still gives `NOT_IMPLEMENTED`) and for the
   selects. A command of the library that the driver does not know counts as such a command, and
-  so does the name `stop_send` in `send_cmd` or `send_cmd_sequence`.
+  so do the names `stop_send`, `send_cmd` and `send_cmd_sequence` in `send_cmd` or
+  `send_cmd_sequence`.
 - An error text of the driver starts with a capital letter and has no period at the end. An error
   text of a library is passed on as it is.
 - The library runs the commands of the entities of one device one at a time, in their order (the

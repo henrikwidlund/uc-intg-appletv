@@ -272,10 +272,10 @@ pub fn parse_held(cmd: lib::RemoteCommand) -> Result<Parsed<PressAndHold>, lib::
 /// driver and the `repeat: 4` rule, see [`limit_repeat`]. The hold time is used as the library
 /// gives it, at most 10 s: the device command lock is held for this time, and a new command for
 /// the device ends the hold. The name is the command id. A name in `send_cmd` or
-/// `send_cmd_sequence` that the Apple TV has no command for, also the name `stop_send`, is a
-/// [`Refusal::NoCommand`], and the whole command is not run. A command that this driver does not
-/// know is a [`Refusal::NoCommand`] too. A hold, release or stop for an entity without
-/// press-and-hold is not supported (501).
+/// `send_cmd_sequence` that the Apple TV has no command for, also the names `stop_send`,
+/// `send_cmd` and `send_cmd_sequence`, is a [`Refusal::NoCommand`], and the whole command is not
+/// run. A command that this driver does not know is a [`Refusal::NoCommand`] too. A hold, release
+/// or stop for an entity without press-and-hold is not supported (501).
 pub(super) fn parse(cmd: lib::RemoteCommand) -> Parsed<RemoteRun> {
     use lib::RemoteCommand as C;
     let name = cmd.name();
@@ -913,10 +913,10 @@ mod tests {
         );
     }
 
-    /// A media player command id that the Apple TV has no command for, and the name `stop_send`,
-    /// is refused as such, in any case, alone and in a sequence. In a sequence, a name with an
-    /// error decides, before or after such a name: an unknown name is not supported, a `remote.`
-    /// name is a bad request. Without an error, the first such name decides.
+    /// A media player command id that the Apple TV has no command for, and the name of a remote
+    /// entity command, is refused as such, in any case, alone and in a sequence. In a sequence, a
+    /// name with an error decides, before or after such a name: an unknown name is not supported, a
+    /// `remote.` name is a bad request. Without an error, the first such name decides.
     #[test]
     fn names_without_an_apple_tv_command() {
         let no_command = Err(Refusal::NoCommand("digit_1"));
@@ -936,7 +936,15 @@ mod tests {
             let p = json!({ "sequence": sequence });
             assert_eq!(unknown, typed("send_cmd_sequence", p), "{sequence:?}");
         }
-        // The name `stop_send` has no Apple TV command.
+        // The names of the remote entity commands have no Apple TV command.
+        for name in ["send_cmd", "SEND_CMD_SEQUENCE"] {
+            let lower = name.to_ascii_lowercase();
+            let result = typed("send_cmd", json!({ "command": name }));
+            assert!(
+                matches!(result, Err(Refusal::NoCommand(id)) if id == lower),
+                "{name}"
+            );
+        }
         let stop_send = Err(Refusal::NoCommand("stop_send"));
         for name in ["stop_send", "STOP_SEND"] {
             assert_eq!(stop_send, typed("send_cmd", json!({ "command": name })));
