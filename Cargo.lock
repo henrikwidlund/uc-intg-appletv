@@ -2620,8 +2620,8 @@ dependencies = [
 
 [[package]]
 name = "uc_api"
-version = "0.27.0"
-source = "git+https://github.com/unfoldedcircle/api-model-rs?tag=v0.27.0#0b7f4f3eedcdbba9d98e3e6a96ef3f2b53807175"
+version = "0.27.1"
+source = "git+https://github.com/unfoldedcircle/api-model-rs?tag=v0.27.1#6e27d142660f8bbf0913f01a08492bd44b81b959"
 dependencies = [
  "chrono",
  "once_cell",
@@ -2640,7 +2640,7 @@ dependencies = [
 [[package]]
 name = "ucr-integration"
 version = "0.1.0"
-source = "git+https://github.com/unfoldedcircle/integration-rust-sdk?rev=672ca8349b1b3a00d4752cf8f3cf5a9fe8f1b836#672ca8349b1b3a00d4752cf8f3cf5a9fe8f1b836"
+source = "git+https://github.com/unfoldedcircle/integration-rust-sdk?rev=8dd17cb4bf7aeda85af3ab3f69a741f0b2b17b06#8dd17cb4bf7aeda85af3ab3f69a741f0b2b17b06"
 dependencies = [
  "base64",
  "bytes",
@@ -2670,7 +2670,7 @@ dependencies = [
 [[package]]
 name = "ucr-integration-testing"
 version = "0.1.0"
-source = "git+https://github.com/unfoldedcircle/integration-rust-sdk?rev=672ca8349b1b3a00d4752cf8f3cf5a9fe8f1b836#672ca8349b1b3a00d4752cf8f3cf5a9fe8f1b836"
+source = "git+https://github.com/unfoldedcircle/integration-rust-sdk?rev=8dd17cb4bf7aeda85af3ab3f69a741f0b2b17b06#8dd17cb4bf7aeda85af3ab3f69a741f0b2b17b06"
 dependencies = [
  "futures-util",
  "serde_json",

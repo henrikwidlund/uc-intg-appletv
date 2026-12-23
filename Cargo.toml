@@ -18,11 +18,11 @@ mdns = ["ucr-integration/mdns"]
 sensitive-logs = ["ratv/sensitive-logs"]
 
 [dependencies]
-uc_api = { git = "https://github.com/unfoldedcircle/api-model-rs", tag = "v0.27.0" }
+uc_api = { git = "https://github.com/unfoldedcircle/api-model-rs", tag = "v0.27.1" }
 ratv = { git = "https://github.com/henrikwidlund/ratv", rev = "2720a0ad6d00f3a2c1f767bd0323ffde19b3df34", features = ["opus"] }
 # The Integration API server, the log output and the artwork store. A commit of `main`: no
 # release has the crate yet.
-ucr-integration = { git = "https://github.com/unfoldedcircle/integration-rust-sdk", rev = "672ca8349b1b3a00d4752cf8f3cf5a9fe8f1b836", default-features = false, features = ["artwork", "logging"] }
+ucr-integration = { git = "https://github.com/unfoldedcircle/integration-rust-sdk", rev = "8dd17cb4bf7aeda85af3ab3f69a741f0b2b17b06", default-features = false, features = ["artwork", "logging"] }
 
 bytes = "1.12"
 futures = { version = "0.3", default-features = false, features = ["std"] }
@@ -51,9 +51,9 @@ log = "0.4"
 # Pairing errors of ratv in setup tests. Same revision as `ratv`.
 ratv-hap = { git = "https://github.com/henrikwidlund/ratv", rev = "2720a0ad6d00f3a2c1f767bd0323ffde19b3df34" }
 # Plays the Remote in tests of the driver on ucr-integration.
-ucr-integration-testing = { git = "https://github.com/unfoldedcircle/integration-rust-sdk", rev = "672ca8349b1b3a00d4752cf8f3cf5a9fe8f1b836" }
+ucr-integration-testing = { git = "https://github.com/unfoldedcircle/integration-rust-sdk", rev = "8dd17cb4bf7aeda85af3ab3f69a741f0b2b17b06" }
 # `SetupScript` gives a test a handle without a running driver, for its artwork store.
-ucr-integration = { git = "https://github.com/unfoldedcircle/integration-rust-sdk", rev = "672ca8349b1b3a00d4752cf8f3cf5a9fe8f1b836", default-features = false, features = ["testing"] }
+ucr-integration = { git = "https://github.com/unfoldedcircle/integration-rust-sdk", rev = "8dd17cb4bf7aeda85af3ab3f69a741f0b2b17b06", default-features = false, features = ["testing"] }
 # Paused time in tests.
 tokio = { version = "1.54", features = ["rt", "test-util"] }
 # Counts the allocations of the calling thread in the `alloc_` tests. It sets the global allocator

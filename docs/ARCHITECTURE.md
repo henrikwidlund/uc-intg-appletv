@@ -430,7 +430,7 @@ Each kind module has `entity`, which builds the entity for the library.
   position pre-filter.
 - `media_player.rs`: entity with features, simple commands and stable media ids, `state`,
   `change`, and `parse`, which maps a command to an `Action`. `change` leaves out an unknown
-  volume or mute: the library has no `null` for them. While the Apple TV is off, `change` clears
+  volume or mute: the Remote keeps the last value. While the Apple TV is off, `change` clears
   the media attributes (`PlayerChange::clear_media`): the Remote gets `null` for them. While it
   is on, a missing text is sent empty.
 - `remote.rs`: entity with buttons and UI page, `state`, and `parse`, which gives a `RemoteRun`

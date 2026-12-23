@@ -211,8 +211,7 @@ pub fn change(s: &Snapshot, dirty: Dirty, now: f64) -> Option<PlayerChange> {
     let off = s.power == Power::Off;
     change.clear_media = off && dirty.any(MEDIA_GROUPS);
 
-    // Unknown volume and mute are left out, so the Remote keeps the last value: the library has
-    // no `null` for them.
+    // Unknown volume and mute are left out, so the Remote keeps the last value.
     if dirty.any(Dirty::VOLUME | Dirty::CONNECTION) {
         if let Some(volume) = s.volume_percent() {
             change.set(|u| u.volume(volume));
@@ -1361,7 +1360,7 @@ mod tests {
         assert_eq!(S::Off, state(&s));
     }
 
-    /// Unknown volume and mute are left out: the library has no `null` for them.
+    /// Unknown volume and mute are left out.
     #[test]
     fn unknown_volume_is_left_out() {
         let mut s = Snapshot {
