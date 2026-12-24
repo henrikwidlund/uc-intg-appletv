@@ -527,6 +527,28 @@ Failure Mode Analysis (voice audio streaming, standby and wake, the connection):
 - Nothing to migrate. A rollback reverts the commits, the pin included: the driver code of this
   change needs the new pin.
 
+Results of the device runs, tvOS 27.2.1, tools/remote-sim, all checks passed:
+
+- Connect time (tasks 7.1, 7.2), three runs for each pin, 25 Companion connects each. Old pin:
+  Companion 24 to 41 ms (average 34 ms), MRP 39 to 55 ms. New pin: Companion 26 to 67 ms, and
+  199 ms and 128 ms once each in one run of quick wakes (average 50 ms), MRP 41 to 55 ms. The
+  log has no line `FetchSiriStatus failed`, and ratv logs `Siri enabled siri=Some(true)` for
+  each connect. So the Apple TV answers the request, and no connect waited 0.5 s for it.
+- Siri, normal (task 7.3): `siri_wake`, `siri_direct` and `siri_cases` passed, Siri answered,
+  `ready` came after 670 ms, and the TV was not left in Siri. The late signal (D5) was shown:
+  the line `Siri endpoint from the Apple TV` came 55 ms after `Siri session 4723 aborted`, and
+  session 4724 sent all 1040 ms of audio and has its audio count line. In each normal session
+  the signal came about 20 ms after the audio count line.
+- Siri while the Apple TV sleeps (task 7.4): `siri_asleep` passed and Siri answered. The log
+  has `Apple TV is asleep, waking it` and `Apple TV is awake after 11117 ms`; `ready` came
+  after 11133 ms. That is 3.9 s under `SIRI_WAKE_WAIT`.
+- End of listening (task 7.5): `siri_wake --siri-hold` passed and Siri answered. The signal
+  came 1.52 s after the start of the session, and the note says
+  `Siri ended the session after 1536 ms of 2240 ms of audio`. The session has no audio count
+  line. So the driver ended the session at the signal (D5), and 1500 ms of silence is enough
+  for this proof (Open Question 1). The dimmed Siri layer did not stay on the TV.
+- The step on the real Remote (task 7.6) is open.
+
 ## Open Questions
 
 1. A longer silence with `--siri-hold`? The option sends 1500 ms of silence after the speech
