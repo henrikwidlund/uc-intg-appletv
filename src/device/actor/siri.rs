@@ -27,7 +27,8 @@ const SIRI_QUEUE: usize = 256;
 const SIRI_WAIT: Duration = Duration::from_secs(15);
 /// Text of the error for a Siri session that did not start Siri, because a disconnect or a
 /// reconnect for a new configuration came while it waited for the connect or for the session
-/// before, or whose start of Siri failed on a closed connection.
+/// before, or whose connection closed while Siri started or before the first audio chunk was
+/// sent to Siri.
 const SIRI_CLOSED: &str = "The connection to the Apple TV closed before Siri started";
 
 pub(super) struct SiriSession {
@@ -56,6 +57,9 @@ pub(super) struct SiriFlags {
     aborted: AtomicBool,
     /// Notified when the actor lets go of the session, see [`Self::let_go`].
     let_go: Notify,
+    /// Notified when the Apple TV tells that it stopped listening, see
+    /// [`AppleTvActor::siri_endpoint`].
+    endpoint: Notify,
 }
 
 impl SiriFlags {
@@ -66,6 +70,7 @@ impl SiriFlags {
             closed: AtomicBool::new(false),
             aborted: AtomicBool::new(false),
             let_go: Notify::const_new(),
+            endpoint: Notify::const_new(),
         }
     }
 
@@ -122,7 +127,8 @@ enum NoStart {
 enum SiriRun {
     /// Siri was not started.
     NotStarted(NoStart),
-    /// The connection closed while Siri started, with the error of the start.
+    /// The connection closed while Siri started or before the first audio chunk was sent, with
+    /// the error.
     StartClosed(ratv::Error),
     /// Siri was started and has ended, with the number of audio chunks sent to the Apple TV.
     Sent(u32),
@@ -159,11 +165,21 @@ impl AppleTvActor {
 
     /// Let go of the Siri session. Every path that ends or replaces the session calls this. A
     /// replaced or aborted session is told so. A session that sends audio takes no new audio
-    /// and ends Siri after the audio in its queue. An aborted session drops that audio.
+    /// and ends Siri after the audio in its queue. An aborted session drops that audio, and
+    /// so does a session at the end of listening on the Apple TV.
     pub(super) fn drop_siri(&mut self, why: SiriDrop) -> Option<SiriSession> {
         let siri = self.siri.take()?;
         siri.flags.let_go(why);
         Some(siri)
+    }
+
+    /// The Apple TV tells that it stopped listening. Tells each session whose future runs.
+    pub(super) fn siri_endpoint(&self) {
+        debug!("[{}] Siri endpoint from the Apple TV", self.cfg.name);
+        for flags in &self.siri_running {
+            // Kept until `relay_audio` waits, if it does not wait now.
+            flags.endpoint.notify_one();
+        }
     }
 
     /// Replaces the Siri session. Returns the flags of the new one.
@@ -242,7 +258,7 @@ impl AppleTvActor {
             // which ends the audio.
             let (audio, mut rx) = mpsc::channel(SIRI_QUEUE);
             let _ = ready_events.send(SiriEvent::Ready(audio));
-            relay_audio(siri, &mut rx, &flags).await.map(SiriRun::Sent)
+            relay_audio(siri, &mut rx, &flags).await
         };
         // Siri over MRP needs MRP. Over Companion it starts after the short join wait.
         let join_wait = if mode == SiriMode::Mrp {
@@ -273,6 +289,8 @@ impl AppleTvActor {
 trait SiriAudio {
     async fn push_pcm(&mut self, pcm: &[i16]) -> Result<(), ratv::Error>;
     fn ended(&self) -> bool;
+    /// The Apple TV tells on this path when it stops listening (Companion).
+    fn has_endpoint(&self) -> bool;
     async fn finish(self) -> Result<(), ratv::Error>;
 }
 
@@ -285,27 +303,36 @@ impl SiriAudio for ratv::Siri {
         Self::ended(self)
     }
 
+    fn has_endpoint(&self) -> bool {
+        matches!(self, Self::Companion(_))
+    }
+
     async fn finish(self) -> Result<(), ratv::Error> {
         Self::finish(self).await
     }
 }
 
 /// Sends the audio of `rx` to `siri` until the end of the audio (the sender is dropped), a
-/// [`VoiceAbort`], the audio timeout or the end of Siri on the Apple TV. When the actor lets go
-/// of the session, the queue is closed: the voice handler cannot add audio, and the audio in the
-/// queue is still sent. After a [`VoiceAbort`], the audio in the queue is dropped. Then ends
-/// Siri with `finish`. On a push error, Siri is released when it is dropped. Returns the number
-/// of audio chunks sent.
+/// [`VoiceAbort`], the audio timeout, the end of listening on the Apple TV
+/// ([`SiriFlags::endpoint`]) or a Menu key press that ended Siri. When the actor lets go of the
+/// session, the queue is closed: the voice handler cannot add audio, and the audio in the queue
+/// is still sent. After a [`VoiceAbort`] and after the end of listening, the audio in the queue
+/// is dropped. The end of listening counts only after the first chunk was sent, and only when
+/// `siri` has it ([`SiriAudio::has_endpoint`]). After the audio, ends Siri with `finish`. On a
+/// push error, Siri is released when it is dropped. Returns [`SiriRun::Sent`] with the number of
+/// audio chunks sent. An error of `siri` before the first chunk was sent is an error of the
+/// start, see [`start_result`].
 ///
 /// [`VoiceAbort`]: crate::device::DeviceMsg::VoiceAbort
 async fn relay_audio(
     mut siri: impl SiriAudio,
     rx: &mut mpsc::Receiver<Bytes>,
     flags: &SiriFlags,
-) -> Result<u32, ratv::Error> {
+) -> Result<SiriRun, ratv::Error> {
     let mut pcm = Vec::new();
     let mut chunks = 0_u32;
     let mut open = true;
+    let has_endpoint = siri.has_endpoint();
     loop {
         let chunk = tokio::select! {
             // The let go comes first, so it is seen also while audio keeps coming.
@@ -321,6 +348,14 @@ async fn relay_audio(
                 }
                 continue;
             }
+            () = flags.endpoint.notified(), if has_endpoint => {
+                // Ignored before the first chunk: most likely a late signal of the session
+                // before.
+                if chunks == 0 {
+                    continue;
+                }
+                break;
+            }
             chunk = tokio::time::timeout(SIRI_AUDIO_TIMEOUT, rx.recv()) => chunk,
         };
         match chunk {
@@ -334,9 +369,11 @@ async fn relay_audio(
                         .iter()
                         .map(|b| i16::from_le_bytes(*b)),
                 );
-                siri.push_pcm(&pcm).await?;
+                if let Err(e) = siri.push_pcm(&pcm).await {
+                    return audio_error(e, chunks);
+                }
                 chunks += 1;
-                // The Apple TV ended Siri by itself.
+                // A Menu key press over Companion ended Siri.
                 if siri.ended() {
                     break;
                 }
@@ -345,8 +382,16 @@ async fn relay_audio(
             _ => break,
         }
     }
-    siri.finish().await?;
-    Ok(chunks)
+    match siri.finish().await {
+        Ok(()) => Ok(SiriRun::Sent(chunks)),
+        Err(e) => audio_error(e, chunks),
+    }
+}
+
+/// Result of a Siri session whose audio or `finish` failed with `e` after `chunks` chunks were
+/// sent. With no chunk sent it is an error of the start, see [`start_result`].
+const fn audio_error(e: ratv::Error, chunks: u32) -> Result<SiriRun, ratv::Error> {
+    if chunks == 0 { start_result(e) } else { Err(e) }
 }
 
 /// The protocol that `mode` needs for Siri is connected.
@@ -490,6 +535,7 @@ mod tests {
     };
     use crate::device::{DeviceAddr, DeviceMsg};
     use std::sync::atomic::AtomicU32;
+    use std::task::{Context, Poll, Waker};
     use ucr_integration::voice::VoiceErrorKind;
 
     #[test]
@@ -759,18 +805,52 @@ mod tests {
         ///
         /// [`VoiceAbort`]: crate::device::DeviceMsg::VoiceAbort
         abort_after_push: Option<&'a SiriFlags>,
-        /// The Apple TV ends Siri after this many pushes.
+        /// A Menu key press ends Siri after this many pushes.
         ends_after: Option<u32>,
+        /// The push with this number, from 1, fails with the error.
+        push_error: Option<(u32, ratv::Error)>,
+        /// `finish` fails with this error.
+        finish_error: Option<ratv::Error>,
+        /// Notified in the first push, like an end of listening that comes while the audio is
+        /// sent.
+        endpoint_in_push: Option<&'a SiriFlags>,
+        /// Siri over MRP: it has no end of listening.
+        mrp: bool,
+    }
+
+    impl<'a> FakeSiri<'a> {
+        /// A Siri over Companion that takes all audio.
+        const fn new(pushed: &'a AtomicU32, finished: &'a AtomicU32) -> Self {
+            Self {
+                pushed,
+                finished,
+                abort_after_push: None,
+                ends_after: None,
+                push_error: None,
+                finish_error: None,
+                endpoint_in_push: None,
+                mrp: false,
+            }
+        }
     }
 
     impl SiriAudio for FakeSiri<'_> {
         fn push_pcm(&mut self, pcm: &[i16]) -> impl Future<Output = Result<(), ratv::Error>> {
             assert_eq!(2, pcm.len(), "two samples");
-            self.pushed.fetch_add(1, Ordering::Relaxed);
+            let pushes = self.pushed.fetch_add(1, Ordering::Relaxed) + 1;
             if let Some(flags) = self.abort_after_push {
                 flags.aborted.store(true, Ordering::Relaxed);
             }
-            std::future::ready(Ok(()))
+            if pushes == 1
+                && let Some(flags) = self.endpoint_in_push
+            {
+                flags.endpoint.notify_one();
+            }
+            let result = match self.push_error.take_if(|(n, _)| *n == pushes) {
+                Some((_, e)) => Err(e),
+                None => Ok(()),
+            };
+            std::future::ready(result)
         }
 
         fn ended(&self) -> bool {
@@ -778,9 +858,21 @@ mod tests {
                 .is_some_and(|n| self.pushed.load(Ordering::Relaxed) >= n)
         }
 
+        fn has_endpoint(&self) -> bool {
+            !self.mrp
+        }
+
         fn finish(self) -> impl Future<Output = Result<(), ratv::Error>> {
             self.finished.fetch_add(1, Ordering::Relaxed);
-            std::future::ready(Ok(()))
+            std::future::ready(self.finish_error.map_or(Ok(()), Err))
+        }
+    }
+
+    /// The number of chunks of a session that sent its audio.
+    fn sent(run: Result<SiriRun, ratv::Error>) -> u32 {
+        match run {
+            Ok(SiriRun::Sent(chunks)) => chunks,
+            other => panic!("not sent: {other:?}"),
         }
     }
 
@@ -807,17 +899,17 @@ mod tests {
         }
         let (pushed, finished) = (AtomicU32::new(0), AtomicU32::new(0));
         let siri = FakeSiri {
-            pushed: &pushed,
-            finished: &finished,
             abort_after_push: (abort == Abort::AfterFirstPush).then_some(&flags),
             ends_after,
+            ..FakeSiri::new(&pushed, &finished)
         };
-        let chunks = relay_audio(siri, &mut rx, &flags).await.expect("relay");
+        let chunks = sent(relay_audio(siri, &mut rx, &flags).await);
         (chunks, pushed.into_inner(), finished.into_inner())
     }
 
     /// Siri ends once with `finish`: at the end of the audio, at an abort while Siri starts
-    /// (before the first chunk) or while the audio is sent, and when the Apple TV ends Siri.
+    /// (before the first chunk) or while the audio is sent, and when a Menu key press ended
+    /// Siri.
     #[tokio::test]
     async fn relay_audio_ends_siri_once() {
         assert_eq!((2, 2, 1), relay(Abort::No, None).await, "end of audio");
@@ -830,8 +922,242 @@ mod tests {
         assert_eq!(
             (1, 1, 1),
             relay(Abort::No, Some(1)).await,
-            "ended by the Apple TV"
+            "ended by a Menu key press"
         );
+    }
+
+    /// Runs [`relay_audio`] on a queue with `queued` chunks of two samples and a dropped
+    /// sender, with a fake Siri that `set` changes. Returns the result, the number of pushes
+    /// and the number of `finish` calls.
+    async fn relay_with(
+        queued: usize,
+        set: impl for<'a> FnOnce(&mut FakeSiri<'a>, &'a SiriFlags),
+    ) -> (Result<SiriRun, ratv::Error>, u32, u32) {
+        let flags = SiriFlags::new(VoiceToken::next());
+        let (tx, mut rx) = mpsc::channel(SIRI_QUEUE);
+        for _ in 0..queued {
+            tx.try_send(Bytes::from_static(b"pcm!")).unwrap();
+        }
+        drop(tx);
+        let (pushed, finished) = (AtomicU32::new(0), AtomicU32::new(0));
+        let mut siri = FakeSiri::new(&pushed, &finished);
+        set(&mut siri, &flags);
+        let run = relay_audio(siri, &mut rx, &flags).await;
+        (run, pushed.into_inner(), finished.into_inner())
+    }
+
+    /// Kind and text of the event of a session with the result `run`.
+    fn end_error(run: Result<SiriRun, ratv::Error>) -> Option<(VoiceErrorKind, String)> {
+        siri_result("tv", 1, run, false, false)
+            .err()
+            .map(|e| (e.kind(), e.message().to_owned()))
+    }
+
+    /// A close that the first push reports, or `finish` of a session without audio, has the
+    /// result of a close while Siri starts. A push error is not followed by `finish`.
+    #[tokio::test]
+    async fn relay_audio_close_before_the_first_chunk_is_a_start_close() {
+        let closed = Some((VoiceErrorKind::ServiceUnavailable, SIRI_CLOSED.to_owned()));
+        for e in [ratv::Error::Closed, ratv::Error::Disconnected] {
+            let text = e.to_string();
+            let (run, pushed, finished) =
+                relay_with(2, |siri, _| siri.push_error = Some((1, e))).await;
+            assert!(matches!(run, Ok(SiriRun::StartClosed(_))), "{run:?}");
+            assert_eq!((1, 0), (pushed, finished), "one push, no finish: {text}");
+            assert_eq!(closed, end_error(run), "push: {text}");
+        }
+        for e in [ratv::Error::Closed, ratv::Error::Disconnected] {
+            let text = e.to_string();
+            let (run, pushed, finished) =
+                relay_with(0, |siri, _| siri.finish_error = Some(e)).await;
+            assert!(matches!(run, Ok(SiriRun::StartClosed(_))), "{run:?}");
+            assert_eq!((0, 1), (pushed, finished), "no push, one finish: {text}");
+            assert_eq!(closed, end_error(run), "finish: {text}");
+        }
+    }
+
+    /// A close after a chunk was sent stays an error, from a push and from `finish`. A push
+    /// error is not followed by `finish`.
+    #[tokio::test]
+    async fn relay_audio_close_after_a_chunk_is_unexpected() {
+        let (run, pushed, finished) = relay_with(2, |siri, _| {
+            siri.push_error = Some((2, ratv::Error::Closed));
+        })
+        .await;
+        assert!(matches!(run, Err(ratv::Error::Closed)), "{run:?}");
+        assert_eq!((2, 0), (pushed, finished), "two pushes, no finish");
+        assert_eq!(
+            Some(VoiceErrorKind::Unexpected),
+            end_error(run).map(|e| e.0),
+            "close in the second push"
+        );
+        let (run, pushed, finished) =
+            relay_with(2, |siri, _| siri.finish_error = Some(ratv::Error::Closed)).await;
+        assert!(matches!(run, Err(ratv::Error::Closed)), "{run:?}");
+        assert_eq!((2, 1), (pushed, finished), "two pushes, one finish");
+        assert_eq!(
+            Some(VoiceErrorKind::Unexpected),
+            end_error(run).map(|e| e.0),
+            "close in finish"
+        );
+    }
+
+    /// An error of the start that is not a close stays an error, also before the first chunk.
+    #[tokio::test]
+    async fn relay_audio_start_error_without_close_is_unexpected() {
+        let errors = || [ratv::Error::NoAnswer("x"), ratv::Error::SendTimeout("x")];
+        for e in errors() {
+            let text = e.to_string();
+            let (run, pushed, finished) =
+                relay_with(2, |siri, _| siri.push_error = Some((1, e))).await;
+            assert_eq!((1, 0), (pushed, finished), "one push, no finish: {text}");
+            assert_eq!(
+                Some((VoiceErrorKind::Unexpected, text)),
+                end_error(run),
+                "error in the first push"
+            );
+        }
+        for e in errors() {
+            let text = e.to_string();
+            let (run, pushed, finished) =
+                relay_with(0, |siri, _| siri.finish_error = Some(e)).await;
+            assert_eq!((0, 1), (pushed, finished), "no push, one finish: {text}");
+            assert_eq!(
+                Some((VoiceErrorKind::Unexpected, text)),
+                end_error(run),
+                "error in finish"
+            );
+        }
+    }
+
+    /// An end of listening before the first chunk is ignored: both chunks are sent.
+    #[tokio::test]
+    async fn relay_audio_ignores_an_endpoint_before_the_first_chunk() {
+        let (run, pushed, finished) = relay_with(2, |_, flags| flags.endpoint.notify_one()).await;
+        assert_eq!(
+            (2, 2, 1),
+            (sent(run), pushed, finished),
+            "both chunks sent, finish once"
+        );
+    }
+
+    /// An end of listening that comes while the first chunk is sent ends Siri with `finish`:
+    /// the second chunk is not sent.
+    #[tokio::test]
+    async fn relay_audio_ends_siri_at_an_endpoint_after_the_first_chunk() {
+        let (run, pushed, finished) =
+            relay_with(2, |siri, flags| siri.endpoint_in_push = Some(flags)).await;
+        assert_eq!(
+            (1, 1, 1),
+            (sent(run), pushed, finished),
+            "second chunk not sent, finish once"
+        );
+    }
+
+    /// An end of listening before the first chunk is ignored, and one that comes while the
+    /// first chunk is sent still ends Siri.
+    #[tokio::test]
+    async fn relay_audio_ends_siri_at_an_endpoint_after_an_ignored_one() {
+        let (run, pushed, finished) = relay_with(2, |siri, flags| {
+            flags.endpoint.notify_one();
+            siri.endpoint_in_push = Some(flags);
+        })
+        .await;
+        assert_eq!(
+            (1, 1, 1),
+            (sent(run), pushed, finished),
+            "second chunk not sent, finish once"
+        );
+    }
+
+    /// After the actor let go of the session without an abort, an end of listening that comes
+    /// while the first chunk is sent ends Siri: the second chunk in the queue is not sent.
+    #[tokio::test]
+    async fn relay_audio_ends_siri_at_an_endpoint_after_the_actor_let_go() {
+        let (run, pushed, finished) = relay_with(2, |siri, flags| {
+            flags.let_go(SiriDrop::Replaced);
+            siri.endpoint_in_push = Some(flags);
+        })
+        .await;
+        assert_eq!(
+            (1, 1, 1),
+            (sent(run), pushed, finished),
+            "second chunk not sent, finish once"
+        );
+    }
+
+    /// Siri over MRP does not end at an end of listening: both chunks are sent.
+    #[tokio::test]
+    async fn relay_audio_of_mrp_ignores_an_endpoint() {
+        let (run, pushed, finished) = relay_with(2, |siri, flags| {
+            siri.mrp = true;
+            siri.endpoint_in_push = Some(flags);
+        })
+        .await;
+        assert_eq!(
+            (2, 2, 1),
+            (sent(run), pushed, finished),
+            "both chunks sent, finish once"
+        );
+    }
+
+    /// An end of listening while [`relay_audio`] waits for audio on an empty queue, after one
+    /// chunk was sent: the wait ends, also while the voice handler keeps the sender of the
+    /// queue. The queue is not closed.
+    #[tokio::test(start_paused = true)]
+    async fn relay_audio_ends_siri_at_an_endpoint_in_the_wait() {
+        let flags = SiriFlags::new(VoiceToken::next());
+        let (tx, mut rx) = mpsc::channel(SIRI_QUEUE);
+        tx.try_send(Bytes::from_static(b"pcm!")).unwrap();
+        let (pushed, finished) = (AtomicU32::new(0), AtomicU32::new(0));
+        let siri = FakeSiri::new(&pushed, &finished);
+        // `join!` runs `relay_audio` first, up to its wait for the second chunk.
+        let endpoint = async {
+            tokio::task::yield_now().await;
+            assert_eq!(1, pushed.load(Ordering::Relaxed), "the first chunk is sent");
+            flags.endpoint.notify_one();
+        };
+        let start = tokio::time::Instant::now();
+        let (run, ()) = tokio::join!(relay_audio(siri, &mut rx, &flags), endpoint);
+        assert_eq!(
+            (1, 1, 1),
+            (sent(run), pushed.into_inner(), finished.into_inner()),
+            "one chunk sent, finish once"
+        );
+        assert!(start.elapsed() < SIRI_AUDIO_TIMEOUT, "not the timeout");
+        assert!(!tx.is_closed(), "the queue is not closed");
+    }
+
+    /// `siri_endpoint` notifies each session whose future runs, also one that was replaced.
+    #[tokio::test]
+    async fn siri_endpoint_notifies_each_running_session() {
+        local(async {
+            let actor = idle_actor("siri-endpoint");
+            let ready = actor
+                .send(Run(|act: &mut AppleTvActor| {
+                    let old = act.new_siri_session(VoiceToken::next(), 1);
+                    let new = act.new_siri_session(VoiceToken::next(), 2);
+                    assert_eq!(2, act.siri_running.len(), "both futures run");
+                    let is_ready = |flags: &SiriFlags| {
+                        let notified = std::pin::pin!(flags.endpoint.notified());
+                        matches!(
+                            notified.poll(&mut Context::from_waker(Waker::noop())),
+                            Poll::Ready(())
+                        )
+                    };
+                    let before = [is_ready(&old), is_ready(&new)];
+                    act.siri_endpoint();
+                    (before, [is_ready(&old), is_ready(&new)])
+                }))
+                .await
+                .unwrap();
+            assert_eq!(
+                ([false, false], [true, true]),
+                ready,
+                "not notified before the call, both after it"
+            );
+        })
+        .await;
     }
 
     /// The actor lets go of the session while [`relay_audio`] waits for audio on an empty
@@ -842,19 +1168,14 @@ mod tests {
             let flags = SiriFlags::new(VoiceToken::next());
             let (_tx, mut rx) = mpsc::channel::<Bytes>(SIRI_QUEUE);
             let (pushed, finished) = (AtomicU32::new(0), AtomicU32::new(0));
-            let siri = FakeSiri {
-                pushed: &pushed,
-                finished: &finished,
-                abort_after_push: None,
-                ends_after: None,
-            };
+            let siri = FakeSiri::new(&pushed, &finished);
             let let_go = async {
                 tokio::task::yield_now().await;
                 flags.let_go(why);
             };
             let start = tokio::time::Instant::now();
-            let (chunks, ()) = tokio::join!(relay_audio(siri, &mut rx, &flags), let_go);
-            assert_eq!(Some(0), chunks.ok());
+            let (run, ()) = tokio::join!(relay_audio(siri, &mut rx, &flags), let_go);
+            assert_eq!(0, sent(run));
             assert_eq!(1, finished.into_inner());
             assert!(start.elapsed() < SIRI_AUDIO_TIMEOUT, "not the timeout");
         }
@@ -874,14 +1195,9 @@ mod tests {
             }
             flags.let_go(why);
             let (pushed, finished) = (AtomicU32::new(0), AtomicU32::new(0));
-            let siri = FakeSiri {
-                pushed: &pushed,
-                finished: &finished,
-                abort_after_push: None,
-                ends_after: None,
-            };
+            let siri = FakeSiri::new(&pushed, &finished);
             let start = tokio::time::Instant::now();
-            let chunks = relay_audio(siri, &mut rx, &flags).await.expect("relay");
+            let chunks = sent(relay_audio(siri, &mut rx, &flags).await);
             assert_eq!(
                 (2, 2, 1),
                 (chunks, pushed.into_inner(), finished.into_inner())
@@ -901,12 +1217,7 @@ mod tests {
             let flags = SiriFlags::new(VoiceToken::next());
             let (tx, mut rx) = mpsc::channel(2);
             let (pushed, finished) = (AtomicU32::new(0), AtomicU32::new(0));
-            let siri = FakeSiri {
-                pushed: &pushed,
-                finished: &finished,
-                abort_after_push: None,
-                ends_after: None,
-            };
+            let siri = FakeSiri::new(&pushed, &finished);
             // Like the voice handler: a place in the queue first, then the chunk.
             let handler = async {
                 let mut queued = 0_u32;
@@ -924,7 +1235,7 @@ mod tests {
             };
             let start = tokio::time::Instant::now();
             let (chunks, queued) = tokio::join!(relay_audio(siri, &mut rx, &flags), handler);
-            let chunks = chunks.expect("relay");
+            let chunks = sent(chunks);
             // Each queued chunk is sent. At most the queue and one waiting chunk came after
             // the let go.
             assert_eq!(queued, chunks);

@@ -6342,8 +6342,8 @@ pub async fn siri_direct(ctx: &mut Ctx) -> Check {
     let voice = voice_note(ctx);
     let note = match sent {
         Ok((protocol, sent)) if sent < samples.len() => format!(
-            "direct path without the driver, over {protocol}, {voice}, the Apple TV stopped \
-             recording after {} ms of {total} ms of audio",
+            "direct path without the driver, over {protocol}, {voice}, a Menu key press ended \
+             Siri after {} ms of {total} ms of audio",
             sent / 16
         ),
         Ok((protocol, _)) => {
@@ -6506,16 +6506,7 @@ async fn siri_session(ctx: &mut Ctx, pcm: &[u8]) -> Check {
         .await?;
     ctx.voice_session = None;
     let audio_end = Instant::now();
-    let audio_ms = |bytes: usize| bytes / BYTES_PER_MS;
-    let sent_note = if sent < pcm.len() {
-        format!(
-            "Siri ended the session after {} ms of {} ms of audio",
-            audio_ms(sent),
-            audio_ms(pcm.len())
-        )
-    } else {
-        format!("all {} ms of audio sent", audio_ms(pcm.len()))
-    };
+    let sent_note = sent_note(sent, pcm.len());
     let voice = voice_note(ctx);
     let result = match siri_result(ctx, session, mark, ready, sent, early).await {
         Ok(note) => {
@@ -6537,6 +6528,19 @@ async fn siri_session(ctx: &mut Ctx, pcm: &[u8]) -> Check {
             msg: format!("{}; {sent_note}, {voice}", e.msg),
             skip: e.skip,
         })
+}
+
+/// How much of the `total` bytes of audio of a session were sent.
+fn sent_note(sent: usize, total: usize) -> String {
+    if sent < total {
+        format!(
+            "Siri ended the session after {} ms of {} ms of audio",
+            sent / BYTES_PER_MS,
+            total / BYTES_PER_MS
+        )
+    } else {
+        format!("all {} ms of audio sent", total / BYTES_PER_MS)
+    }
 }
 
 /// A longer question for [`siri_cases`].
@@ -6818,7 +6822,7 @@ async fn siri_second_start(ctx: &mut Ctx, pcm: &[u8]) -> Result<String, Fail> {
             event_text(ready.as_ref())
         )));
     }
-    let (_, early) = voice_audio(ctx, second, pcm).await?;
+    let (sent, early) = voice_audio(ctx, second, pcm).await?;
     voice_end(ctx, second).await?;
     let audio_end = Instant::now();
     let second_end = match early {
@@ -6827,8 +6831,9 @@ async fn siri_second_start(ctx: &mut Ctx, pcm: &[u8]) -> Result<String, Fail> {
     };
     let closed = siri_close_after(ctx, audio_end).await?;
     Ok(format!(
-        "second voice_start taken, first session: {first_end}, second session: \
-         {second_end}{closed}"
+        "second voice_start taken, first session: {first_end}, second session: {second_end}, \
+         {}{closed}",
+        sent_note(sent, pcm.len())
     ))
 }
 

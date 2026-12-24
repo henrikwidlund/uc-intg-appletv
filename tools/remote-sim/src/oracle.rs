@@ -334,8 +334,8 @@ impl Oracle {
     /// Send speech to Siri over this connection, not through the driver, like the `remote`
     /// example of ratv: Companion if it is open, else MRP. One chunk of 100 ms every 100 ms.
     /// Returns the protocol and the number of samples pushed to ratv (ratv may still hold up to
-    /// about 100 ms of it). Fewer than in `pcm` means that the Apple TV stopped recording first.
-    /// The error has `true` if Siri had started.
+    /// about 100 ms of it). Fewer than in `pcm` means that a Menu key press ended Siri first.
+    /// The error has `true` if audio was sent: Siri counts as started then.
     pub async fn ask_siri(
         &self,
         pcm: &[i16],
@@ -356,11 +356,11 @@ impl Oracle {
             match siri.push_pcm(chunk).await {
                 // ratv keeps the audio and sends it with the next chunk.
                 Ok(()) | Err(ratv::Error::QueueFull) => {}
-                Err(e) => return Err((e, true)),
+                Err(e) => return Err((e, sent > 0)),
             }
             sent += chunk.len();
         }
-        siri.finish().await.map_err(|e| (e, true))?;
+        siri.finish().await.map_err(|e| (e, sent > 0))?;
         Ok((protocol, sent))
     }
 

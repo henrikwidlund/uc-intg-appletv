@@ -303,7 +303,8 @@ pub struct AppleTvActor {
     holds: HoldBook,
     siri: Option<SiriSession>,
     /// Flags of each Siri session whose future runs, also after the actor let go of it. A
-    /// [`DeviceMsg::VoiceAbort`] finds its session here.
+    /// [`DeviceMsg::VoiceAbort`] finds its session here, and the end of listening on the Apple
+    /// TV is told to each of them.
     siri_running: Vec<Arc<SiriFlags>>,
     /// Held while a Siri session exists on the device.
     siri_lock: Arc<tokio::sync::Mutex<()>>,
@@ -776,6 +777,7 @@ impl AppleTvActor {
                 debug!("[{}] media control flags: {:#x}", self.cfg.name, flags.0);
                 self.leave_home(ctx);
             }
+            Some(Event::SiriEndpoint) => self.siri_endpoint(),
             Some(_) => {}
             // Events were lost: read again. ratv keeps the power state and media control flags of a
             // lost event.
