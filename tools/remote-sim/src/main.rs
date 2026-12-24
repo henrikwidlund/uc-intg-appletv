@@ -49,7 +49,7 @@ use std::time::{Duration, Instant};
 use ws::Client;
 
 /// All steps in the order of [`run`].
-const STEPS: [&str; 58] = [
+const STEPS: [&str; 59] = [
     "metadata",
     "setup_input",
     "setup",
@@ -83,6 +83,7 @@ const STEPS: [&str; 58] = [
     "siri_wake",
     "siri_direct",
     "siri_cases",
+    "siri_asleep",
     "power",
     "browse",
     "abort_setup",
@@ -1425,6 +1426,8 @@ async fn middle_steps(ctx: &mut Ctx) {
     ctx.step("siri_direct", checks::siri_direct).await;
     // Siri sessions that end in unusual ways. Asks the owner once at the end.
     ctx.step("siri_cases", checks::siri_cases).await;
+    // Turns the Apple TV off and lets the driver wake it for Siri. Asks the owner.
+    ctx.step("siri_asleep", checks::siri_asleep).await;
     // After the checks that need playback: power stops the video.
     ctx.step("power", checks::power).await;
     ctx.step("browse", checks::browse).await;

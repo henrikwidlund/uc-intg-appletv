@@ -11,6 +11,7 @@ use crate::device::{DeviceStatus, SiriEvent, VoiceStart, VoiceToken};
 use crate::errors::ServiceError;
 use bytes::Bytes;
 use log::{debug, info, warn};
+use ratv::companion::AttentionState;
 use ratv::{AppleTv, Protocol};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -27,9 +28,15 @@ const SIRI_QUEUE: usize = 256;
 const SIRI_WAIT: Duration = Duration::from_secs(15);
 /// Text of the error for a Siri session that did not start Siri, because a disconnect or a
 /// reconnect for a new configuration came while it waited for the connect or for the session
-/// before, or whose connection closed while Siri started or before the first audio chunk was
-/// sent to Siri.
+/// before, or whose connection closed while Siri started, while the Apple TV woke up or before
+/// the first audio chunk was sent to Siri.
 const SIRI_CLOSED: &str = "The connection to the Apple TV closed before Siri started";
+/// Longest wait for a sleeping Apple TV to be awake, from the failed start of Siri. The wake
+/// key is sent in this time.
+const SIRI_WAKE_WAIT: Duration = Duration::from_secs(15);
+/// Text of the error for a Siri session whose Apple TV was asleep and was not awake in
+/// [`SIRI_WAKE_WAIT`], or was asleep again at the second start of Siri.
+const SIRI_NOT_AWAKE: &str = "Apple TV did not wake up in time for Siri";
 
 pub(super) struct SiriSession {
     /// Session id of the Remote, for the log.
@@ -44,9 +51,9 @@ pub(super) struct SiriFlags {
     /// Set when a newer session replaces this one.
     replaced: AtomicBool,
     /// Set by the session future after each wait before the start (for the connect, for the
-    /// session before), when a [`Disconnect`] or a reconnect for a new configuration came in
-    /// the wait. The connection can then be another one than the session was started for. See
-    /// [`AppleTvActor::disconnects`].
+    /// session before, for the Apple TV to wake), when a [`Disconnect`] or a reconnect for a new
+    /// configuration came in the wait. The connection can then be another one than the session was
+    /// started for. See [`AppleTvActor::disconnects`].
     ///
     /// [`Disconnect`]: crate::device::DeviceMsg::Disconnect
     closed: AtomicBool,
@@ -60,6 +67,9 @@ pub(super) struct SiriFlags {
     /// Notified when the Apple TV tells that it stopped listening, see
     /// [`AppleTvActor::siri_endpoint`].
     endpoint: Notify,
+    /// Notified when the power state is set or Companion closes, see
+    /// [`AppleTvActor::siri_power_changed`].
+    power: Notify,
 }
 
 impl SiriFlags {
@@ -71,18 +81,19 @@ impl SiriFlags {
             aborted: AtomicBool::new(false),
             let_go: Notify::const_new(),
             endpoint: Notify::const_new(),
+            power: Notify::const_new(),
         }
     }
 
     /// The actor lets go of the session. Sets the flag of `why` and ends the wait of
-    /// [`relay_audio`] for audio.
+    /// [`start_awake`] for the awake state and the wait of [`relay_audio`] for audio.
     fn let_go(&self, why: SiriDrop) {
         match why {
             SiriDrop::Replaced => self.replaced.store(true, Ordering::Relaxed),
             SiriDrop::Aborted => self.aborted.store(true, Ordering::Relaxed),
             SiriDrop::Done => {}
         }
-        // Kept until `relay_audio` waits, if it does not wait now.
+        // Kept until `start_awake` or `relay_audio` waits, if none of them waits now.
         self.let_go.notify_one();
     }
 
@@ -127,9 +138,12 @@ enum NoStart {
 enum SiriRun {
     /// Siri was not started.
     NotStarted(NoStart),
-    /// The connection closed while Siri started or before the first audio chunk was sent, with
-    /// the error.
+    /// The connection closed while Siri started, while the Apple TV woke up or before the first
+    /// audio chunk was sent, with the error.
     StartClosed(ratv::Error),
+    /// The Apple TV was asleep and was not awake in [`SIRI_WAKE_WAIT`], or was asleep again at
+    /// the second start, with the error.
+    NotAwake(ratv::Error),
     /// Siri was started and has ended, with the number of audio chunks sent to the Apple TV.
     Sent(u32),
 }
@@ -145,7 +159,8 @@ pub(super) enum SiriDrop {
     Aborted,
     /// The session ended, the connection closed or the actor stops. A session that waits for
     /// the connect or for the session before goes on to the start of Siri, see
-    /// [`SiriFlags::closed`] for when it does not.
+    /// [`SiriFlags::closed`] for when it does not. A session that waits for the Apple TV to
+    /// wake does not start Siri, see [`start_awake`].
     Done,
 }
 
@@ -179,6 +194,14 @@ impl AppleTvActor {
         for flags in &self.siri_running {
             // Kept until `relay_audio` waits, if it does not wait now.
             flags.endpoint.notify_one();
+        }
+    }
+
+    /// The power state was set, or Companion closed. Tells each session whose future runs.
+    pub(super) fn siri_power_changed(&self) {
+        for flags in &self.siri_running {
+            // Kept until `start_awake` waits, if it does not wait now.
+            flags.power.notify_one();
         }
     }
 
@@ -216,6 +239,8 @@ impl AppleTvActor {
         let disconnects = self.disconnect_count();
         let counter = self.disconnects.clone();
         let mode = self.cfg.siri_mode;
+        // For the log lines of the wake.
+        let name = self.cfg.name.clone();
         // The voice button can wake the Remote. Siri then starts when the connect has ended.
         let connecting = self.running_connect();
         if connecting.is_none() {
@@ -250,9 +275,10 @@ impl AppleTvActor {
             if let Some(no) = no_start() {
                 return Ok(SiriRun::NotStarted(no));
             }
-            let siri = match start_siri(&tv, mode).await {
+            let device = TvSiri { tv: &tv, mode };
+            let siri = match start_awake(&device, &flags, &no_start, &name, session_id).await {
                 Ok(siri) => siri,
-                Err(e) => return start_result(e),
+                Err(end) => return end,
             };
             // The queue closes when this future ends. A handler that is gone drops the sender,
             // which ends the audio.
@@ -415,14 +441,143 @@ const fn siri_needs(mode: SiriMode) -> &'static str {
     }
 }
 
-/// Starts Siri on the path of `mode`.
-async fn start_siri(tv: &AppleTv, mode: SiriMode) -> Result<ratv::Siri, ratv::Error> {
-    match mode {
-        SiriMode::Auto => tv.start_siri().await,
-        SiriMode::Mrp => {
-            let mrp = tv.mrp().ok_or(ratv::Error::NotConnected(Protocol::Mrp))?;
-            mrp.start_siri().await.map(ratv::Siri::Mrp)
+/// What [`start_awake`] needs of the Apple TV. Tests use a fake.
+trait SiriDevice {
+    /// The Siri that a start returns.
+    type Siri;
+    async fn start_siri(&self) -> Result<Self::Siri, ratv::Error>;
+    /// Sends the wake key. The awake state comes later.
+    async fn turn_on(&self) -> Result<(), ratv::Error>;
+    /// The last power state, without a request.
+    fn power(&self) -> AttentionState;
+    fn companion_open(&self) -> bool;
+}
+
+/// The Apple TV with the Siri mode of its configuration.
+struct TvSiri<'a> {
+    tv: &'a AppleTv,
+    mode: SiriMode,
+}
+
+impl SiriDevice for TvSiri<'_> {
+    type Siri = ratv::Siri;
+
+    /// Starts Siri on the path of the mode.
+    async fn start_siri(&self) -> Result<ratv::Siri, ratv::Error> {
+        match self.mode {
+            SiriMode::Auto => self.tv.start_siri().await,
+            SiriMode::Mrp => {
+                let mrp = self
+                    .tv
+                    .mrp()
+                    .ok_or(ratv::Error::NotConnected(Protocol::Mrp))?;
+                mrp.start_siri().await.map(ratv::Siri::Mrp)
+            }
         }
+    }
+
+    async fn turn_on(&self) -> Result<(), ratv::Error> {
+        self.tv.turn_on().await
+    }
+
+    fn power(&self) -> AttentionState {
+        self.tv.last_power_state()
+    }
+
+    fn companion_open(&self) -> bool {
+        self.tv.is_open(Protocol::Companion)
+    }
+}
+
+/// How the wake of [`start_awake`] ended.
+enum Wake {
+    /// The Apple TV is awake.
+    Awake,
+    /// The wake key failed, with the error.
+    Failed(ratv::Error),
+    /// Companion is not open.
+    Closed,
+    /// The actor let go of the session.
+    LetGo,
+    /// [`SIRI_WAKE_WAIT`] has passed.
+    Late,
+}
+
+/// Starts Siri on `tv`. When the start fails because the Apple TV is asleep, wakes it, waits
+/// until it is awake and starts Siri one more time. The wake and the wait take at most
+/// [`SIRI_WAKE_WAIT`] together; a let go of the session ([`SiriFlags::let_go`]) ends them, and
+/// Siri is then not started. Awake is a power state that is on: an unknown state does not
+/// count. `no_start` is asked after each wait. `name` and `session_id` are for the log.
+///
+/// Returns the Siri, or the result of the session that did not start it: a closed connection
+/// is [`SiriRun::StartClosed`], an Apple TV that is not awake is [`SiriRun::NotAwake`], and
+/// other start errors stay errors, see [`start_result`].
+async fn start_awake<D: SiriDevice>(
+    tv: &D,
+    flags: &SiriFlags,
+    no_start: &impl Fn() -> Option<NoStart>,
+    name: &str,
+    session_id: u32,
+) -> Result<D::Siri, Result<SiriRun, ratv::Error>> {
+    let asleep = match tv.start_siri().await {
+        Ok(siri) => return Ok(siri),
+        Err(e @ ratv::Error::SiriAsleep) => e,
+        Err(e) => return Err(start_result(e)),
+    };
+    let since = tokio::time::Instant::now();
+    // Closed, replaced or aborted during the start.
+    if let Some(no) = no_start() {
+        return Err(Ok(SiriRun::NotStarted(no)));
+    }
+    let wake = async {
+        info!("[{name}] Siri session {session_id}: Apple TV is asleep, waking it");
+        if let Err(e) = tv.turn_on().await {
+            return Wake::Failed(e);
+        }
+        loop {
+            if !tv.companion_open() {
+                return Wake::Closed;
+            }
+            if tv.power().is_on() {
+                return Wake::Awake;
+            }
+            flags.power.notified().await;
+        }
+    };
+    let wake = tokio::select! {
+        biased;
+        () = flags.let_go.notified() => Wake::LetGo,
+        () = tokio::time::sleep_until(since + SIRI_WAKE_WAIT) => Wake::Late,
+        wake = wake => wake,
+    };
+    match wake {
+        Wake::Awake => {}
+        Wake::Failed(e) if e.is_closed() || !tv.companion_open() => {
+            return Err(Ok(SiriRun::StartClosed(e)));
+        }
+        Wake::Failed(e) => return Err(Ok(SiriRun::NotAwake(e))),
+        Wake::Closed => return Err(Ok(SiriRun::StartClosed(ratv::Error::Closed))),
+        // A let go with no reason for `no_start`: the connection closed.
+        Wake::LetGo => {
+            return Err(Ok(no_start().map_or(
+                SiriRun::StartClosed(ratv::Error::Closed),
+                SiriRun::NotStarted,
+            )));
+        }
+        Wake::Late => return Err(Ok(SiriRun::NotAwake(asleep))),
+    }
+    info!(
+        "[{name}] Siri session {session_id}: Apple TV is awake after {} ms",
+        since.elapsed().as_millis()
+    );
+    // Closed, replaced or aborted during the wake.
+    if let Some(no) = no_start() {
+        return Err(Ok(SiriRun::NotStarted(no)));
+    }
+    match tv.start_siri().await {
+        Ok(siri) => Ok(siri),
+        Err(e @ ratv::Error::SiriAsleep) => Err(Ok(SiriRun::NotAwake(e))),
+        Err(e) => Err(start_result(e)),
     }
 }
 
@@ -455,6 +610,10 @@ fn siri_result(
         Ok(SiriRun::StartClosed(e)) => {
             warn!("[{name}] Siri failed: {e}");
             Err(VoiceError::service_unavailable(SIRI_CLOSED))
+        }
+        Ok(SiriRun::NotAwake(e)) => {
+            warn!("[{name}] Siri failed: {e}");
+            Err(VoiceError::service_unavailable(SIRI_NOT_AWAKE))
         }
         // ratv returns `SiriNoAudio` from `finish` when no audio was pushed. No audio is an
         // error, unless a newer session replaced this one or it was aborted.
@@ -534,6 +693,8 @@ mod tests {
         Run, RunCtx, SiriEvents, Step, idle_actor, local, new_address, status_and_want, step,
     };
     use crate::device::{DeviceAddr, DeviceMsg};
+    use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
     use std::sync::atomic::AtomicU32;
     use std::task::{Context, Poll, Waker};
     use ucr_integration::voice::VoiceErrorKind;
@@ -1128,6 +1289,15 @@ mod tests {
         assert!(!tx.is_closed(), "the queue is not closed");
     }
 
+    /// A wait on `notify` ends at once. Takes the notification.
+    fn is_notified(notify: &Notify) -> bool {
+        let notified = std::pin::pin!(notify.notified());
+        matches!(
+            notified.poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(())
+        )
+    }
+
     /// `siri_endpoint` notifies each session whose future runs, also one that was replaced.
     #[tokio::test]
     async fn siri_endpoint_notifies_each_running_session() {
@@ -1138,13 +1308,7 @@ mod tests {
                     let old = act.new_siri_session(VoiceToken::next(), 1);
                     let new = act.new_siri_session(VoiceToken::next(), 2);
                     assert_eq!(2, act.siri_running.len(), "both futures run");
-                    let is_ready = |flags: &SiriFlags| {
-                        let notified = std::pin::pin!(flags.endpoint.notified());
-                        matches!(
-                            notified.poll(&mut Context::from_waker(Waker::noop())),
-                            Poll::Ready(())
-                        )
-                    };
+                    let is_ready = |flags: &SiriFlags| is_notified(&flags.endpoint);
                     let before = [is_ready(&old), is_ready(&new)];
                     act.siri_endpoint();
                     (before, [is_ready(&old), is_ready(&new)])
@@ -1158,6 +1322,469 @@ mod tests {
             );
         })
         .await;
+    }
+
+    /// `siri_power_changed` notifies each session whose future runs, also one that was
+    /// replaced.
+    #[tokio::test]
+    async fn siri_power_changed_notifies_each_running_session() {
+        local(async {
+            let actor = idle_actor("siri-power");
+            let ready = actor
+                .send(Run(|act: &mut AppleTvActor| {
+                    let old = act.new_siri_session(VoiceToken::next(), 1);
+                    let new = act.new_siri_session(VoiceToken::next(), 2);
+                    assert_eq!(2, act.siri_running.len(), "both futures run");
+                    let is_ready = |flags: &SiriFlags| is_notified(&flags.power);
+                    let before = [is_ready(&old), is_ready(&new)];
+                    act.siri_power_changed();
+                    (before, [is_ready(&old), is_ready(&new)])
+                }))
+                .await
+                .unwrap();
+            assert_eq!(
+                ([false, false], [true, true]),
+                ready,
+                "not notified before the call, both after it"
+            );
+        })
+        .await;
+    }
+
+    /// A power state of the Apple TV notifies a session whose future runs.
+    #[tokio::test]
+    async fn set_attention_notifies_a_running_session() {
+        local(async {
+            let actor = idle_actor("siri-attention");
+            let ready = actor
+                .send(RunCtx(|act: &mut AppleTvActor, ctx: &mut Ctx<_>| {
+                    let flags = act.new_siri_session(VoiceToken::next(), 1);
+                    let before = is_notified(&flags.power);
+                    act.set_attention(ctx, AttentionState::Awake);
+                    (before, is_notified(&flags.power))
+                }))
+                .await
+                .unwrap();
+            assert_eq!((false, true), ready, "notified by the power state");
+        })
+        .await;
+    }
+
+    /// What `turn_on` of [`FakeTv`] does.
+    enum TurnOn {
+        /// Returns `Ok`.
+        Ok,
+        Fails(ratv::Error),
+        /// Never ends, like an Apple TV that does not answer the wake key.
+        Hangs,
+    }
+
+    /// A fake Apple TV that counts the starts of Siri and the calls of `turn_on`. Its Siri is
+    /// the number of the start, from 1.
+    struct FakeTv<'a> {
+        /// Errors of the starts, in order. A start after them works.
+        start_errors: RefCell<VecDeque<ratv::Error>>,
+        starts: Cell<u32>,
+        turn_on: Cell<TurnOn>,
+        turn_ons: Cell<u32>,
+        power: Cell<AttentionState>,
+        /// The power state after a `turn_on` that returned `Ok`.
+        power_after_turn_on: Option<AttentionState>,
+        companion: Cell<bool>,
+        /// Flags whose `aborted` is set in the first start, like a [`VoiceAbort`] that comes
+        /// while Siri starts.
+        ///
+        /// [`VoiceAbort`]: crate::device::DeviceMsg::VoiceAbort
+        abort_in_start: Option<&'a SiriFlags>,
+    }
+
+    impl FakeTv<'_> {
+        /// A sleeping Apple TV with an open Companion, whose starts fail with `start_errors`.
+        fn new(start_errors: impl IntoIterator<Item = ratv::Error>) -> Self {
+            Self {
+                start_errors: RefCell::new(start_errors.into_iter().collect()),
+                starts: Cell::new(0),
+                turn_on: Cell::new(TurnOn::Ok),
+                turn_ons: Cell::new(0),
+                power: Cell::new(AttentionState::Asleep),
+                power_after_turn_on: None,
+                companion: Cell::new(true),
+                abort_in_start: None,
+            }
+        }
+
+        /// A sleeping Apple TV whose first start fails with `SiriAsleep`.
+        fn asleep() -> Self {
+            Self::new([ratv::Error::SiriAsleep])
+        }
+
+        /// The number of starts and of `turn_on` calls.
+        fn calls(&self) -> (u32, u32) {
+            (self.starts.get(), self.turn_ons.get())
+        }
+    }
+
+    impl SiriDevice for FakeTv<'_> {
+        type Siri = u32;
+
+        fn start_siri(&self) -> impl Future<Output = Result<u32, ratv::Error>> {
+            let start = self.starts.get() + 1;
+            self.starts.set(start);
+            if start == 1
+                && let Some(flags) = self.abort_in_start
+            {
+                flags.aborted.store(true, Ordering::Relaxed);
+            }
+            let error = self.start_errors.borrow_mut().pop_front();
+            std::future::ready(error.map_or(Ok(start), Err))
+        }
+
+        async fn turn_on(&self) -> Result<(), ratv::Error> {
+            self.turn_ons.set(self.turn_ons.get() + 1);
+            match self.turn_on.replace(TurnOn::Ok) {
+                TurnOn::Ok => {
+                    if let Some(power) = self.power_after_turn_on {
+                        self.power.set(power);
+                    }
+                    Ok(())
+                }
+                TurnOn::Fails(e) => Err(e),
+                TurnOn::Hangs => std::future::pending().await,
+            }
+        }
+
+        fn power(&self) -> AttentionState {
+            self.power.get()
+        }
+
+        fn companion_open(&self) -> bool {
+            self.companion.get()
+        }
+    }
+
+    /// How [`start_awake`] ended: the Siri, or the result of the session with the text of its
+    /// error.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Ended {
+        Siri(u32),
+        NotStarted(NoStart),
+        StartClosed(String),
+        NotAwake(String),
+        Error(String),
+    }
+
+    /// Runs [`start_awake`] on `tv` with `flags` and the disconnect counter `disconnects`,
+    /// which was 0 at the start of the session. `act` runs when `start_awake` waits. Returns
+    /// how it ended and the time that it took, in whole seconds.
+    async fn wake(
+        tv: &FakeTv<'_>,
+        flags: &SiriFlags,
+        disconnects: &AtomicU64,
+        act: impl Future<Output = ()>,
+    ) -> (Ended, Duration) {
+        let no_start = || flags.no_start_after_wait(disconnects, 0);
+        let begin = tokio::time::Instant::now();
+        let (result, ()) = tokio::join!(start_awake(tv, flags, &no_start, "tv", 1), act);
+        let start = match result {
+            Ok(siri) => Ended::Siri(siri),
+            Err(Ok(SiriRun::NotStarted(no))) => Ended::NotStarted(no),
+            Err(Ok(SiriRun::StartClosed(e))) => Ended::StartClosed(e.to_string()),
+            Err(Ok(SiriRun::NotAwake(e))) => Ended::NotAwake(e.to_string()),
+            Err(Ok(run @ SiriRun::Sent(_))) => panic!("not a start result: {run:?}"),
+            Err(Err(e)) => Ended::Error(e.to_string()),
+        };
+        // The paused clock can end a sleep a millisecond late.
+        (start, Duration::from_secs(begin.elapsed().as_secs()))
+    }
+
+    /// [`wake`] with new flags and nothing that happens during the wait.
+    async fn wake_alone(tv: &FakeTv<'_>) -> (Ended, Duration) {
+        let flags = SiriFlags::new(VoiceToken::next());
+        wake(tv, &flags, &AtomicU64::new(0), std::future::ready(())).await
+    }
+
+    /// The text of `SiriAsleep`.
+    fn asleep_text() -> String {
+        ratv::Error::SiriAsleep.to_string()
+    }
+
+    /// A first start that works returns its Siri. A first start that fails with another error
+    /// than `SiriAsleep` ends the session with the result of a failed start. No wake is made.
+    #[tokio::test(start_paused = true)]
+    async fn start_awake_makes_no_wake_without_an_asleep_error() {
+        let tv = FakeTv::new([]);
+        assert_eq!((Ended::Siri(1), Duration::ZERO), wake_alone(&tv).await);
+        assert_eq!((1, 0), tv.calls(), "one start, no wake");
+        for e in [ratv::Error::Closed, ratv::Error::Disconnected] {
+            let text = e.to_string();
+            let tv = FakeTv::new([e]);
+            assert_eq!(Ended::StartClosed(text), wake_alone(&tv).await.0);
+            assert_eq!((1, 0), tv.calls(), "one start, no wake");
+        }
+        let tv = FakeTv::new([ratv::Error::NoAnswer("x")]);
+        let text = ratv::Error::NoAnswer("x").to_string();
+        assert_eq!(Ended::Error(text), wake_alone(&tv).await.0);
+        assert_eq!((1, 0), tv.calls(), "one start, no wake");
+    }
+
+    /// The Apple TV is asleep at the first start and awake after a power state event: Siri
+    /// starts one more time, and that Siri is returned.
+    #[tokio::test(start_paused = true)]
+    async fn start_awake_starts_again_when_the_apple_tv_is_awake() {
+        let tv = FakeTv::asleep();
+        let flags = SiriFlags::new(VoiceToken::next());
+        let awake = async {
+            // Fake delay: the awake state comes 5 s into the wait.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            assert_eq!((1, 1), tv.calls(), "the wake is sent, no second start");
+            tv.power.set(AttentionState::Awake);
+            flags.power.notify_one();
+        };
+        assert_eq!(
+            (Ended::Siri(2), Duration::from_secs(5)),
+            wake(&tv, &flags, &AtomicU64::new(0), awake).await
+        );
+        assert_eq!((2, 1), tv.calls(), "two starts, one wake");
+    }
+
+    /// A state that is on after `turn_on` needs no notification.
+    #[tokio::test(start_paused = true)]
+    async fn start_awake_reads_the_power_state_before_it_waits() {
+        use AttentionState::{Awake, Idle, Screensaver};
+        for power in [Screensaver, Awake, Idle] {
+            let tv = FakeTv {
+                power_after_turn_on: Some(power),
+                ..FakeTv::asleep()
+            };
+            assert_eq!(
+                (Ended::Siri(2), Duration::ZERO),
+                wake_alone(&tv).await,
+                "{power:?}"
+            );
+            assert_eq!((2, 1), tv.calls(), "{power:?}");
+        }
+    }
+
+    /// A notification with a state that is not on does not end the wait: Siri starts only
+    /// after the awake state.
+    #[tokio::test(start_paused = true)]
+    async fn start_awake_waits_while_the_power_state_is_not_on() {
+        for power in [AttentionState::Unknown, AttentionState::Asleep] {
+            let tv = FakeTv::asleep();
+            let flags = SiriFlags::new(VoiceToken::next());
+            let states = async {
+                // Fake delay: the state comes 1 s into the wait.
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                tv.power.set(power);
+                flags.power.notify_one();
+                // Time for a second start that must not come.
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                assert_eq!((1, 1), tv.calls(), "no second start: {power:?}");
+                tv.power.set(AttentionState::Awake);
+                flags.power.notify_one();
+            };
+            assert_eq!(
+                (Ended::Siri(2), Duration::from_secs(2)),
+                wake(&tv, &flags, &AtomicU64::new(0), states).await,
+                "{power:?}"
+            );
+        }
+    }
+
+    /// Without the awake state the wait ends at `SIRI_WAKE_WAIT` with the error of the first
+    /// start, also while `turn_on` still runs and when the state stays unknown.
+    #[tokio::test(start_paused = true)]
+    async fn start_awake_ends_at_the_deadline() {
+        let not_awake = || (Ended::NotAwake(asleep_text()), SIRI_WAKE_WAIT);
+        let tv = FakeTv::asleep();
+        assert_eq!(not_awake(), wake_alone(&tv).await, "asleep");
+        assert_eq!((1, 1), tv.calls(), "one start, one wake");
+        let tv = FakeTv {
+            power_after_turn_on: Some(AttentionState::Unknown),
+            ..FakeTv::asleep()
+        };
+        assert_eq!(not_awake(), wake_alone(&tv).await, "unknown");
+        assert_eq!((1, 1), tv.calls(), "one start, one wake");
+        let tv = FakeTv {
+            turn_on: Cell::new(TurnOn::Hangs),
+            ..FakeTv::asleep()
+        };
+        assert_eq!(not_awake(), wake_alone(&tv).await, "turn_on runs");
+        assert_eq!((1, 1), tv.calls(), "one start, one wake");
+    }
+
+    /// The second start fails: `SiriAsleep` ends the session as not awake, with no second
+    /// wake. A close and other errors have the result of a failed start.
+    #[tokio::test(start_paused = true)]
+    async fn start_awake_starts_siri_at_most_twice() {
+        let second = |e| FakeTv {
+            power_after_turn_on: Some(AttentionState::Awake),
+            ..FakeTv::new([ratv::Error::SiriAsleep, e])
+        };
+        let tv = second(ratv::Error::SiriAsleep);
+        assert_eq!(Ended::NotAwake(asleep_text()), wake_alone(&tv).await.0);
+        assert_eq!((2, 1), tv.calls(), "two starts, one wake");
+        let tv = second(ratv::Error::Closed);
+        let text = ratv::Error::Closed.to_string();
+        assert_eq!(Ended::StartClosed(text), wake_alone(&tv).await.0);
+        assert_eq!((2, 1), tv.calls(), "two starts, one wake");
+        let tv = second(ratv::Error::NoAnswer("x"));
+        let text = ratv::Error::NoAnswer("x").to_string();
+        assert_eq!(Ended::Error(text), wake_alone(&tv).await.0);
+        assert_eq!((2, 1), tv.calls(), "two starts, one wake");
+    }
+
+    /// A `turn_on` that fails ends the session with no second start: a close, and each error
+    /// while Companion is not open, as a close of the start, other errors as not awake.
+    #[tokio::test(start_paused = true)]
+    async fn start_awake_ends_when_turn_on_fails() {
+        let failed = |e, companion| FakeTv {
+            turn_on: Cell::new(TurnOn::Fails(e)),
+            companion: Cell::new(companion),
+            ..FakeTv::asleep()
+        };
+        let no_answer = || ratv::Error::NoAnswer("x");
+        let tv = failed(ratv::Error::Closed, true);
+        let text = ratv::Error::Closed.to_string();
+        assert_eq!(
+            (Ended::StartClosed(text), Duration::ZERO),
+            wake_alone(&tv).await
+        );
+        assert_eq!((1, 1), tv.calls(), "one start, one wake");
+        let tv = failed(no_answer(), true);
+        assert_eq!(
+            (Ended::NotAwake(no_answer().to_string()), Duration::ZERO),
+            wake_alone(&tv).await
+        );
+        assert_eq!((1, 1), tv.calls(), "one start, one wake");
+        let tv = failed(no_answer(), false);
+        assert_eq!(
+            (Ended::StartClosed(no_answer().to_string()), Duration::ZERO),
+            wake_alone(&tv).await
+        );
+        assert_eq!((1, 1), tv.calls(), "one start, one wake");
+    }
+
+    /// Companion closes during the wait and the actor keeps the session: the notification
+    /// ends the wait as a close of the start. The unknown power state does not count as awake.
+    #[tokio::test(start_paused = true)]
+    async fn start_awake_ends_when_companion_is_not_open() {
+        let tv = FakeTv::asleep();
+        let flags = SiriFlags::new(VoiceToken::next());
+        let lost = async {
+            // Fake delay: Companion closes 1 s into the wait.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            tv.companion.set(false);
+            tv.power.set(AttentionState::Unknown);
+            flags.power.notify_one();
+        };
+        assert_eq!(
+            (
+                Ended::StartClosed(ratv::Error::Closed.to_string()),
+                Duration::from_secs(1)
+            ),
+            wake(&tv, &flags, &AtomicU64::new(0), lost).await
+        );
+        assert_eq!((1, 1), tv.calls(), "one start, one wake");
+    }
+
+    /// The actor lets go of the session during the wake, also while `turn_on` runs: the wait
+    /// ends at once and Siri is not started. An abort, a newer session and a changed
+    /// disconnect count give their reason. A let go with no reason is a close of the start.
+    #[tokio::test(start_paused = true)]
+    async fn start_awake_ends_when_the_actor_lets_go() {
+        let closed = || Ended::StartClosed(ratv::Error::Closed.to_string());
+        let cases = [
+            (
+                SiriDrop::Aborted,
+                false,
+                Ended::NotStarted(NoStart::Aborted),
+            ),
+            (
+                SiriDrop::Replaced,
+                false,
+                Ended::NotStarted(NoStart::Replaced),
+            ),
+            (SiriDrop::Done, true, Ended::NotStarted(NoStart::Closed)),
+            (SiriDrop::Done, false, closed()),
+        ];
+        for (why, disconnect, expected) in cases {
+            for hangs in [false, true] {
+                let tv = FakeTv {
+                    turn_on: Cell::new(if hangs { TurnOn::Hangs } else { TurnOn::Ok }),
+                    ..FakeTv::asleep()
+                };
+                let flags = SiriFlags::new(VoiceToken::next());
+                let disconnects = AtomicU64::new(0);
+                let let_go = async {
+                    // Part of the time check: the let go comes 1 s into the wait.
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    if disconnect {
+                        disconnects.fetch_add(1, Ordering::Relaxed);
+                    }
+                    flags.let_go(why);
+                };
+                let (start, took) = wake(&tv, &flags, &disconnects, let_go).await;
+                assert_eq!(expected, start, "turn_on hangs: {hangs}");
+                assert_eq!(Duration::from_secs(1), took, "{expected:?}");
+                assert_eq!((1, 1), tv.calls(), "one start, one wake: {expected:?}");
+            }
+        }
+    }
+
+    /// A disconnect count that changed during the wake, with no let go: the check after the
+    /// awake state finds it, and Siri is not started again.
+    #[tokio::test(start_paused = true)]
+    async fn start_awake_checks_the_disconnect_count_when_awake() {
+        let tv = FakeTv::asleep();
+        let flags = SiriFlags::new(VoiceToken::next());
+        let disconnects = AtomicU64::new(0);
+        let awake = async {
+            // Fake delay: the awake state comes 1 s into the wait.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            disconnects.fetch_add(1, Ordering::Relaxed);
+            tv.power.set(AttentionState::Awake);
+            flags.power.notify_one();
+        };
+        assert_eq!(
+            Ended::NotStarted(NoStart::Closed),
+            wake(&tv, &flags, &disconnects, awake).await.0
+        );
+        assert_eq!((1, 1), tv.calls(), "one start, one wake");
+    }
+
+    /// A flag that is set during the first start ends the session before the wake.
+    #[tokio::test(start_paused = true)]
+    async fn start_awake_makes_no_wake_after_an_abort_in_the_start() {
+        let flags = SiriFlags::new(VoiceToken::next());
+        let tv = FakeTv {
+            abort_in_start: Some(&flags),
+            ..FakeTv::asleep()
+        };
+        let (start, took) = wake(&tv, &flags, &AtomicU64::new(0), std::future::ready(())).await;
+        assert_eq!(
+            (Ended::NotStarted(NoStart::Aborted), Duration::ZERO),
+            (start, took)
+        );
+        assert_eq!((1, 0), tv.calls(), "one start, no wake");
+    }
+
+    /// A let go that came during the first start ends the session before the wake: no wake key
+    /// is sent after a close.
+    #[tokio::test(start_paused = true)]
+    async fn start_awake_makes_no_wake_after_a_let_go_in_the_start() {
+        let tv = FakeTv::asleep();
+        let flags = SiriFlags::new(VoiceToken::next());
+        flags.let_go(SiriDrop::Done);
+        let (start, took) = wake(&tv, &flags, &AtomicU64::new(0), std::future::ready(())).await;
+        assert_eq!(
+            (
+                Ended::StartClosed(ratv::Error::Closed.to_string()),
+                Duration::ZERO
+            ),
+            (start, took)
+        );
+        assert_eq!((1, 0), tv.calls(), "one start, no wake");
     }
 
     /// The actor lets go of the session while [`relay_audio`] waits for audio on an empty
@@ -1354,6 +1981,19 @@ mod tests {
         assert_eq!(
             Some(VoiceErrorKind::Unexpected),
             event(Err(ratv::Error::Closed), false).map(|e| e.0)
+        );
+    }
+
+    /// An Apple TV that did not wake in time is unavailable, with its own text.
+    #[test]
+    fn siri_not_awake_is_unavailable() {
+        let run = Ok(SiriRun::NotAwake(ratv::Error::SiriAsleep));
+        assert_eq!(
+            Some((
+                VoiceErrorKind::ServiceUnavailable,
+                SIRI_NOT_AWAKE.to_owned()
+            )),
+            end_error(run)
         );
     }
 

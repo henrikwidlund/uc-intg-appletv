@@ -113,6 +113,13 @@ Some checks in detail:
   in tests, so the check does not use it.
 - `siri_direct` sends the same audio to Siri through ratv directly, without the driver. This
   compares Siri with and without the driver.
+- `siri_asleep` tests Siri on a sleeping Apple TV in the _Auto_ mode. It sends `on` when the
+  Apple TV is off, then `off`, and waits up to 180 s until the second connection shows the Apple
+  TV asleep. Then it starts a voice session without a standby of the Remote, waits up to 30 s for
+  `ready` and sends the same audio as `siri_wake`. The driver must wake the Apple TV: the check
+  fails when the driver log has no line `Apple TV is asleep, waking it`. It writes each action
+  with its time, and the result has the time to `ready`. It needs the Companion connection of the
+  second connection, and skips with `--no-power`.
 - `third_party` asks you to open YouTube and start a video. It checks that the driver shows its app
   and title. Then it pauses the video, opens Settings and checks that the source stays Settings
   until 4.5 s after the command. It runs only with `--only third_party`.
@@ -213,7 +220,7 @@ Some checks ask on the terminal:
 - To choose a speed on the TV when tvOS does not take it from the second connection.
 - To start a video in the Apple TV app when the playing app lists shuffle and repeat, or no
   commands.
-- Whether Siri answered.
+- Whether Siri answered (`siri_wake`, `siri_direct`, `siri_asleep`).
 - To open YouTube and start a video (`third_party`).
 - To restart the Apple TV (`atv_restart`).
 - To cut the network of the Apple TV and to connect it again (`conn_lost`).
@@ -245,9 +252,12 @@ The time of a step includes the time you need to answer.
 - Do not close the answer with Apple's Siri Remote during a run.
 - If the TV stays dimmed after a Siri check, press Siri on a remote, then Back twice.
 - `--siri-hold` sends 1500 ms of silence after the speech instead of 300 ms, like a user who holds
-  the button past the end of listening. On tvOS 27.2.1 this leaves the dimmed Siri overlay on the
-  Apple TV. The overlay blocks navigation until Siri and then Back twice are pressed. The option is
-  for testing that.
+  the button past the end of listening. It is the only way to send the long silence. It shows that
+  the driver ends Siri when the Apple TV stops listening: the note of the check then says
+  `Siri ended the session after <ms> ms of <ms> ms of audio`. With the note
+  `all <ms> ms of audio sent`, the audio ended first and the run does not show it. On tvOS 27.2.1 a
+  Siri that is held past the end of listening can leave the dimmed Siri overlay on the Apple TV.
+  The overlay blocks navigation until Siri and then Back twice are pressed.
 - `--music-url <url>` is the `music.apple.com` link that `open_url` opens on the Apple TV.
 
 ## Choose checks
@@ -261,9 +271,9 @@ The time of a step includes the time you need to answer.
   end it runs `restore_power` and `log`, unless `--skip` names them.
 - If `setup`, `entities` or `states` fails, only `restore_power` and `log` run after it.
 - With `--skip setup`, `entities` fails, because the driver has no device.
-- `--no-power` skips the `power`, `sleep_clear` and `key_up_standby` checks and the toggle part
-  of `remote_commands`. `restore_power` still turns the Apple TV off at the end if it was off at
-  the start. To keep the Apple TV on, add `--skip restore_power`.
+- `--no-power` skips the `power`, `sleep_clear`, `siri_asleep` and `key_up_standby` checks and the
+  toggle part of `remote_commands`. `restore_power` still turns the Apple TV off at the end if it
+  was off at the start. To keep the Apple TV on, add `--skip restore_power`.
 
 ## Stop a run with Ctrl-C or another signal
 

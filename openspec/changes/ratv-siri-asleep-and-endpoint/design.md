@@ -194,7 +194,8 @@ and `relay_audio` uses the same pattern with `SiriAudio` and `FakeSiri`.
    `start_result`, as today.
 2. After `SiriAsleep`: the deadline is `SIRI_WAKE_WAIT` (15 s) from this error. The function
    asks `SiriFlags::no_start_after_wait` first, because the failed start can take up to 10 s.
-   Then it logs at info `[<name>] Siri session <id>: Apple TV is asleep, waking it`.
+   The wake logs at info `[<name>] Siri session <id>: Apple TV is asleep, waking it` when it
+   starts, so the line is not logged when a let go ends the wait before the wake.
 3. One wait holds `turn_on` and the wait for the awake state. It ends at the first of: a let
    go, the deadline, or the end of the wake. The wake is `turn_on`, and then a loop that ends
    when Companion is not open or when the last power state is awake, and else waits for a
@@ -209,7 +210,7 @@ and `relay_audio` uses the same pattern with `SiriAudio` and `FakeSiri`.
 7. Companion is not open in the loop: `SiriRun::StartClosed(ratv::Error::Closed)`.
 8. A let go: the function asks `no_start_after_wait`. `Closed`, `Replaced` and `Aborted` return
    `SiriRun::NotStarted`, as today. A let go with no such reason means that the connection
-   closed (the `drop_siri` call at `src/device/actor/mod.rs:538`, in `close`, `:529`):
+   closed (the `drop_siri` call at `src/device/actor/mod.rs:539`, in `close`, `:530`):
    `SiriRun::StartClosed(ratv::Error::Closed)`. The function never goes on after it took a let
    go, so `relay_audio` cannot miss one.
 
@@ -367,7 +368,10 @@ Alternatives:
   mode, waits up to 30 s for `ready`, sends the speech of `siri_speech` and asks whether Siri
   answered. It fails when the driver log has no line `Apple TV is asleep, waking it`: without
   that line the run did not test the wake. It reports the ms to `ready`. It skips with
-  `--no-power`. Its name goes into the step list in `tools/remote-sim/src/main.rs`.
+  `--no-power`, and without the Companion connection of the second connection, which shows the
+  sleep. It turns the Apple TV on first, when the driver shows it off, so that the driver knows
+  the power state before the sleep. Its name goes into the step list in
+  `tools/remote-sim/src/main.rs`.
 - `siri_second_start` (case 3 of `siri_cases`) keeps the count of the audio that it sent in the
   second session; today it drops the count. It still passes when that session ends early. Its
   note gets the text that `siri_session` writes: `all <ms> ms of audio sent`, or
@@ -424,16 +428,16 @@ Failure Mode Analysis (voice audio streaming, standby and wake, the connection):
   The new session then makes its own start and wake, up to 30 s more; the session time limit of
   the library ends it before that.
 - [The user lets the voice button go during the wake, or the Remote ends the session before
-  `ready`] → Not verified. Before `Ready` the voice handler waits only for an abort of the
-  library or an event of the actor (`src/driver/voice.rs:52-54`, `next_event`, `:197-206`); it
-  reads the end of the audio only after `ready`. What the library does with an early end is not
-  readable from this repository. With an abort, the wait ends and Siri does not start. Without
-  one, see the next line. The step on the real Remote (tasks.md 7.6) records it, see Open
-  Questions.
-- [No abort comes for an end of the Remote before `ready`] → The wake goes on, Siri starts on
-  the Apple TV, and the session ends with `No audio from the Remote` when the handler reads the
-  end of the audio. Siri opens and closes on the TV with no question. Not handled in this
-  change unless the answer to Open Question 2 adds a task for it.
+  `ready`] → The library does not abort the session for it. It puts the end of the audio into
+  the audio queue of the session, and the handler reads that queue only after `ready`
+  (`src/driver/voice.rs:52-54`, `next_event`, `:197-206`). The library aborts a session only
+  when the Remote disconnects, starts a new session, sends another audio format than announced
+  or fills the audio queue, and it drops a handler at the time limit of the session (the
+  `timeout` of the Remote, else 30 s). So the wake goes on, Siri starts on the Apple TV, and
+  the session ends with `No audio from the Remote` when the handler reads the end of the audio.
+  Siri opens and closes on the TV with no question. Not handled: the driver cannot read the
+  end before `ready`, and what the Remote sends for an early let go is not known. The step on
+  the real Remote (tasks.md 7.6) records it.
 - [ratv holds `Asleep` while the Apple TV is awake, because no awake event came; a fetch answer
   does not replace a state from an event (`crates/ratv/src/companion/client.rs:1391-1401`)] →
   Each Siri start then sends the Siri key and the Wake, waits 15 s and ends with
@@ -474,7 +478,7 @@ Failure Mode Analysis (voice audio streaming, standby and wake, the connection):
   let go, and the second session still has its audio count line,
   `[<entity_id>] Siri session <id>: <chunks> chunks, <bytes> bytes, <seconds> s of audio`. The
   voice handler writes that line only when the Remote ended the audio
-  (`src/driver/voice.rs:101-105`); an end by the actor returns before it (`:76-79`).
+  (`src/driver/voice.rs:102-106`); an end by the actor returns before it (`:76-79`).
 - [The Apple TV sends `_siriEndpoint` early, while the user still speaks] → The session ends, as
   with the old pin, where ratv ended it.
 - [The release at the signal still leaves the dimmed layer on tvOS 27.2.1] → Not known. The
@@ -538,16 +542,8 @@ Failure Mode Analysis (voice audio streaming, standby and wake, the connection):
      signal comes during the audio, so the run shows D5. Cons: when the driver does not end at
      the signal, Siri is held longer, and on tvOS 27.2.1 the dimmed layer blocks navigation
      until Siri, then Back twice, are pressed. The option stays opt-in.
-2. Does an end of the Remote before `ready` stop the wake? The driver source does not show it:
-   the answer is in the library (how it handles the end of a voice session whose handler has
-   not called `ready`) and in the Remote (what it sends when the button is let go early).
-   Phase 4 of tasks.md (the sleeping Apple TV) starts only after the maintainer has chosen an
-   option. Phases 1, 2 and 3 do not wait for the answer.
-   - Option A (recommended): read the library source for it. Phase 4 waits for the read; its
-     result can add a task to phase 4. This needs the maintainer's approval for the folder of
-     the library source. Pros: the answer is known before the code is written, and a missing
-     abort can be handled in the same change. Cons: it shows only the library side, not what
-     the Remote sends.
-   - Option B: accept it and learn it from the run of task 7.6. No phase waits. Pros: no access
-     outside the repository; the run shows the Remote and the library together. Cons: the
-     answer comes last, and a fix then needs one more round of code, review and device runs.
+2. Answered: does an end of the Remote before `ready` stop the wake? No. The library source
+   (`ucr-integration` at the pinned commit, `engine/core.rs`, `voice_frame`) puts an end frame
+   into the audio queue of the session and aborts nothing. The result is in Risks / Trade-offs
+   and adds no task: the driver cannot read the end before `ready`. What the Remote sends when
+   the button is let go early is still open; task 7.6 records it.

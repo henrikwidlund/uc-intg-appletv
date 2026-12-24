@@ -705,9 +705,15 @@ sequenceDiagram
   voice handler ends a session with another format with an audio error (`invalid_audio`).
 - Each session has a token (`VoiceToken`), unique in the driver. The actor knows a session only
   by its token, and sends its events on the channel of the session (`SiriEvent`).
-- The handler calls `ready()` only after the actor says that Siri listens. The Remote sends audio
-  after `Ready`, and the audio queue of the library holds only 64 chunks. An empty chunk from the
-  Remote is skipped.
+- The handler calls `ready()` only after the actor has sent the Siri start to the Apple TV
+  (`SiriEvent::Ready`). The Remote sends audio after `Ready`, and the audio queue of the library
+  holds only 64 chunks. An empty chunk from the Remote is skipped.
+- Over Companion, ratv returns from the Siri start without the answer of the Apple TV, so `Ready`
+  can come before that answer. A start that failed shows as an error of the next `push_pcm` or
+  `finish`. An error while no audio chunk was sent is an error of the start (`audio_error`,
+  `start_result`): a closed connection gives the error `SIRI_CLOSED`, other errors keep their
+  text. After a chunk was sent, each error keeps its text. After an error of `push_pcm` the
+  session does not call `finish`: ratv releases Siri when it is dropped.
 - `Ready` (`SiriEvent::Ready`) holds the sender of the audio queue of the session. The handler
   puts each chunk in the queue and waits while it is full. Dropping the sender ends the audio.
   The queue closes when the session ends on the actor, and the end event follows.
@@ -728,18 +734,32 @@ sequenceDiagram
 - The Siri mode is a setting of each device (`SiriMode`): `Auto` uses ratv `start_siri`, `Mrp`
   uses MRP only. A new mode reaches the actor with `UpdateConfig`. The session waits for the
   connect and the MRP join as described in Device connection.
+- A Siri start over Companion fails with `Error::SiriAsleep` when the Apple TV sleeps. The session
+  (`start_awake`) then wakes the Apple TV with `turn_on`, waits for a power state that is on and
+  starts Siri one more time. The wake and the wait take at most 15 s together (`SIRI_WAKE_WAIT`).
+  `Ready` comes only after that start. An Apple TV that is not awake in time, or that is asleep
+  again at that start, gives the error `SIRI_NOT_AWAKE`. The actor tells the session each power
+  state and a lost Companion (`siri_power_changed`). An unknown power state does not count as
+  awake. An abort, a new session and a close of the connection end the wait, and the session does
+  not start Siri. A close, also of Companion alone, gives the error `SIRI_CLOSED`.
 - ratv allows one Siri session. A session waits up to 15 s (`SIRI_WAIT`) for the one before to
   end (`siri_lock`). Up to 256 chunks (`SIRI_QUEUE`) wait to be sent to Siri. No chunk is
   dropped when the queue is full: the handler waits, and the audio queue of the library fills.
   When that one is full too, the library ends the session with an error.
 - Siri ends at the end of the audio, when no audio comes for 10 s (`SIRI_AUDIO_TIMEOUT`), when the
-  Apple TV ends Siri, or when the session is replaced or aborted. Until the abort of a replaced
+  Apple TV stops listening (over Companion), when a Menu key press that the driver sent over
+  Companion ended Siri, or when the session is replaced or aborted. Until the abort of a replaced
   session arrives (`SiriGuard` sends `VoiceAbort`), the session sends the audio in its queue. Then
   it drops the audio that still waits there. A session without audio gives the error
   `No audio from the Remote`, unless it was replaced or aborted.
+- Over Companion the Apple TV tells when it stops listening (`Event::SiriEndpoint`). The actor
+  passes the signal to each session whose future runs (`siri_endpoint`). When an audio chunk of
+  the session was sent, the session drops the audio that waits in its queue and ends Siri with
+  `finish`, and the Remote gets `Finished`. A signal before the first chunk is ignored: it can be
+  a late signal of the session before. A session over MRP does not end at the signal.
 - A `Disconnect` or a reconnect for a new configuration during the wait before the start, and a
-  close of the connection while Siri starts, give the error `SIRI_CLOSED`. A pairing error gives
-  `PAIRING_INVALID`.
+  close of the connection while Siri starts or before the first audio chunk was sent, give the
+  error `SIRI_CLOSED`. A pairing error gives `PAIRING_INVALID`.
 
 ## Browse
 

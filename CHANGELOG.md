@@ -37,6 +37,7 @@ their notes only on GitHub.
 - The driver logs a warning for a value of `UC_PRESS_AND_HOLD` that it does not know.
 - A version without release notes gets no Docker image.
 - A version whose checks did not pass gets no release and no Docker image.
+- The voice button wakes a sleeping Apple TV and then starts Siri.
 
 ### Fixed
 

@@ -573,6 +573,16 @@ The Remote shows that the voice command ended (no error).
 The log shows 'mode Auto (Companion, else MRP)', then 'chunks', and no 'Siri failed' or WARN line." \
 "recent_log 'Siri|voice|WARN|ERROR'"
 
+step "Siri on a sleeping Apple TV" \
+"Two tries. Before each try: press the power button of the Remote or of Apple's remote, so the Apple TV sleeps.
+Wait until the TV is dark and the screen of the Remote is off (the Remote sleeps)." \
+"Try 1: hold the voice button on the Remote. When the Remote shows that it listens, say 'What is the weather today'. Release.
+Try 2: get the Apple TV asleep again as above. Hold the voice button and let it go after about 2 s, before the Remote shows that it listens. Say nothing." \
+"Try 1: the TV wakes, Siri shows and answers. Note the seconds until the Remote shows that it listens, and what the Remote shows while it waits.
+The log shows 'Apple TV is asleep, waking it' and 'Apple TV is awake after'. If these lines are missing, note it: the driver then did not wake the Apple TV.
+Try 2: note whether the TV wakes, whether Siri opens on the TV, what the Remote shows, and the last 'Siri' lines of the log (how the session ends)." \
+"recent_log 'Siri|voice|asleep|awake|WARN|ERROR'"
+
 step "Siri off on the Apple TV" \
 "Turn Siri off on the Apple TV: Settings > General > Siri." \
 "Hold the voice button on the Remote and say something. Release.

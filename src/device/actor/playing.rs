@@ -181,6 +181,8 @@ impl AppleTvActor {
             act.attention = Some((act.companion_gen, state));
             act.power_pending = None;
         });
+        // A Siri session that waits for the Apple TV to wake reads the power state again.
+        self.siri_power_changed();
         // Only a sleep seen on this connection counts. After a reconnect the old state is not
         // known.
         let woke = self.asleep_gen == Some(self.companion_gen) && state.is_on();

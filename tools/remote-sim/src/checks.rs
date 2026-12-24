@@ -6424,17 +6424,99 @@ async fn in_auto_mode(ctx: &mut Ctx, check: impl AsyncFnOnce(&mut Ctx) -> Check)
     Ok(note)
 }
 
+/// Driver log line when a Siri start finds the Apple TV asleep and the driver wakes it.
+const SIRI_WAKING: &str = "Apple TV is asleep, waking it";
+
+/// Longest wait in s for `ready` in [`siri_asleep`]: the driver wakes the Apple TV first.
+const ASLEEP_READY_SECS: u64 = 30;
+
+/// Siri while the Apple TV sleeps, in the Auto mode. Sends `off` through the driver and waits
+/// until the second connection shows the Apple TV asleep. Then it starts a voice session on the
+/// same connection of the driver, with the speech and silence of [`siri_speech`]: the driver
+/// must wake the Apple TV and log [`SIRI_WAKING`], and `ready` must come in
+/// [`ASLEEP_READY_SECS`]. Each action is written to stdout with its time. Skips with
+/// `--no-power` and without the Companion connection of the second connection, which shows the
+/// sleep.
+pub async fn siri_asleep(ctx: &mut Ctx) -> Check {
+    if ctx.opt.no_power {
+        return Err(Fail::skip("--no-power"));
+    }
+    if ctx.oracle.as_ref().and_then(Oracle::siri_enabled) == Some(false) {
+        return Err(Fail::skip("Siri is off on the Apple TV"));
+    }
+    if !oracle(ctx)?.has_companion() {
+        return Err(Fail::skip(
+            "the second connection has no Companion: the sleep of the Apple TV is not seen",
+        ));
+    }
+    let pcm = siri_speech(ctx).await?;
+    in_auto_mode(ctx, async |ctx: &mut Ctx| {
+        let begin = Instant::now();
+        let log_step = |action: &str| {
+            crate::out(format_args!(
+                "  {} ms: {action}",
+                begin.elapsed().as_millis()
+            ));
+        };
+        // The driver must be connected and know the power state before the sleep.
+        log_step("on is sent, if the Apple TV is off");
+        turn_on(ctx).await?;
+        log_step("off is sent");
+        mp_command(ctx, "off", json!({})).await?;
+        let mp = ctx.mp();
+        ctx.client.wait_text(&mp, "state", 15, "OFF").await?;
+        let asleep = wait_asleep(ctx).await?;
+        let mark = ctx.driver.log_len();
+        ctx.client.clear_events();
+        log_step("the Apple TV is asleep, voice_start is sent");
+        let start = Instant::now();
+        let note = voice_session(ctx, &pcm, 4712, mark, start, Some(begin)).await?;
+        Ok(format!(
+            "Apple TV said asleep {asleep} ms after off, {note}"
+        ))
+    })
+    .await
+}
+
 /// Wake with exit_standby and send the speech to Siri through the driver.
 async fn siri_session(ctx: &mut Ctx, pcm: &[u8]) -> Check {
     turn_on(ctx).await?;
-    let voice = ctx.voice();
     remote_sleep(ctx).await?;
     let mark = ctx.driver.log_len();
     ctx.client.clear_events();
     ctx.client.send_event("exit_standby").await?;
     let start = Instant::now();
     // Like a Remote that wakes on the voice key: no wait for the connect.
-    let session: u32 = 4711;
+    voice_session(ctx, pcm, 4711, mark, start, None).await
+}
+
+/// A voice session with the id `session` that sends `pcm` to Siri through the driver. `mark` is
+/// the driver log before the session and `start` the time that `ready` is counted from. With
+/// `asleep`, the Apple TV sleeps at the start: `ready` may take [`ASLEEP_READY_SECS`], the
+/// driver log must have [`SIRI_WAKING`], and each action is written to stdout with its ms since
+/// `asleep`.
+async fn voice_session(
+    ctx: &mut Ctx,
+    pcm: &[u8],
+    session: u32,
+    mark: LogMark,
+    start: Instant,
+    asleep: Option<Instant>,
+) -> Check {
+    let voice = ctx.voice();
+    let log_step = |action: &str| {
+        if let Some(begin) = asleep {
+            crate::out(format_args!(
+                "  {} ms: {action}",
+                begin.elapsed().as_millis()
+            ));
+        }
+    };
+    let ready_secs = if asleep.is_some() {
+        ASLEEP_READY_SECS
+    } else {
+        15
+    };
     // From here until the end message is sent, a stop of the checks must end the session, see
     // [`after_stop`]. After an error that returns before the end message, the id stays set.
     ctx.voice_session = Some(session);
@@ -6462,7 +6544,7 @@ async fn siri_session(ctx: &mut Ctx, pcm: &[u8]) -> Check {
     }
     // Like the Remote: the audio starts after the ready event.
     // The driver waits for the connect (up to 10 s), then starts Siri.
-    let ready = match next_voice_event(ctx, session, 15).await? {
+    let ready = match next_voice_event(ctx, session, ready_secs).await? {
         Some(Ok(true)) => start.elapsed().as_millis(),
         found => {
             // End the session on the driver, so it does not wait for audio.
@@ -6473,10 +6555,11 @@ async fn siri_session(ctx: &mut Ctx, pcm: &[u8]) -> Check {
             return Err(Fail::new(match found {
                 Some(Err(message)) => format!("assistant error before ready: {message}"),
                 Some(Ok(_)) => "assistant_event finished before ready".to_owned(),
-                None => "no assistant_event ready in 15 s".to_owned(),
+                None => format!("no assistant_event ready in {ready_secs} s"),
             }));
         }
     };
+    log_step("ready received, the audio begins");
     // At the speed of speech.
     ctx.client
         .send_binary(voice_message(&Voice::Begin, session))
@@ -6505,10 +6588,19 @@ async fn siri_session(ctx: &mut Ctx, pcm: &[u8]) -> Check {
         .send_binary(voice_message(&Voice::End, session))
         .await?;
     ctx.voice_session = None;
+    log_step("the end of the audio is sent");
     let audio_end = Instant::now();
     let sent_note = sent_note(sent, pcm.len());
     let voice = voice_note(ctx);
-    let result = match siri_result(ctx, session, mark, ready, sent, early).await {
+    let mut checked = siri_result(ctx, session, mark, ready, sent, early).await;
+    // Without the line, the run did not test the wake.
+    if asleep.is_some() && !driver_log(&ctx.driver, mark).contains(SIRI_WAKING) {
+        let note = checked.unwrap_or_else(|e| e.msg);
+        checked = Err(Fail::new(format!(
+            "no driver line {SIRI_WAKING:?}: the driver did not wake the Apple TV; {note}"
+        )));
+    }
+    let result = match checked {
         Ok(note) => {
             let note = format!("{note}, the automatic checks passed");
             siri_answer(ctx, &note, audio_end).await
@@ -8939,6 +9031,11 @@ mod tests {
             ("NO_PLAYER_CHECK", format!("] {NO_PLAYER_CHECK}, "), actor),
             ("HOME_CLEAR", format!("] {HOME_CLEAR} ("), actor),
             ("WAKE_CLEAR", format!("] {WAKE_CLEAR} ("), actor),
+            (
+                "SIRI_WAKING",
+                format!("{{session_id}}: {SIRI_WAKING}\""),
+                actor,
+            ),
             (
                 "WOKE_READ_AGAIN",
                 format!("refresh(ctx, \"{woke}\")"),

@@ -491,6 +491,10 @@ impl AppleTvActor {
         // and it keeps the Apple TV out of the output list. A lost Companion leaves the power
         // state unknown: the held lost ends go out.
         dirty |= self.with_wake_rule(ctx, |act| act.clear_protocol_state(protocol));
+        // A Siri session that waits for the Apple TV to wake ends: Companion is not open.
+        if protocol == Protocol::Companion {
+            self.siri_power_changed();
+        }
         self.emit(dirty);
         self.watch_closed(ctx);
         self.start_missing(None, ctx);

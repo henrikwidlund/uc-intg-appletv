@@ -4,14 +4,13 @@ Rules for all phases: run no cargo command while code is still edited. When the 
 are done, run only the checks for what the phase changed, once: clippy, and the touched tests in
 one `cargo test` call per crate, with several filters. The full check set runs once, in phase 6.
 Make no new target folder: use the ones that exist. Phases 2, 3 and 4 all change
-`src/device/actor/siri.rs`: do them in this order, on one branch. Phase 4 waits for the answer to
-Open Question 2 of design.md; phases 1, 2 and 3 do not.
+`src/device/actor/siri.rs`: do them in this order, on one branch.
 
 ## 1. Pin bump and build
 
 - [x] 1.1 Check that `Cargo.toml` (ratv and ratv-hap) and `tools/remote-sim/Cargo.toml` (ratv) name `a99f1fcde743fcee047cebd23150b1b759650715` and that both lock files have the same commit; verify with `git diff` and `cargo metadata --locked` in both folders
 - [x] 1.2 Build the driver and tools/remote-sim with the new pin (`cargo check --locked --all-targets` in both folders); no compile break is expected (design.md, Context); fix a break here and add it to design.md
-- [ ] 1.3 Run `tools/third-party-licenses.sh --check`, `cargo audit` and `cargo deny check` for the driver and for tools/remote-sim, because the lock files changed
+- [x] 1.3 Run `tools/third-party-licenses.sh --check`, `cargo audit` and `cargo deny check` for the driver and for tools/remote-sim, because the lock files changed
 
 ## 2. Start error mapping and the sim flag
 
@@ -35,33 +34,33 @@ Phase 3 depends on phase 2 (`relay_audio`). It uses no code of phase 4.
 ## 4. Siri on a sleeping Apple TV
 
 Phase 4 depends on phase 2 (`SiriRun`). It comes after phase 3 because both change the same
-file. It starts only after the maintainer has answered Open Question 2 of design.md.
+file. Open Question 2 of design.md is answered and adds no task.
 
-- [ ] 4.1 Add `SIRI_WAKE_WAIT` (15 s), the text `SIRI_NOT_AWAKE`, `SiriRun::NotAwake(ratv::Error)` and the `Notify` `SiriFlags::power`; `siri_result` maps `NotAwake` to `SERVICE_UNAVAILABLE` with `SIRI_NOT_AWAKE` and the warning `[<name>] Siri failed: <error>`
-- [ ] 4.2 Add the trait `SiriDevice` (start Siri, `turn_on`, the last power state, whether Companion is open) with its implementation for the `AppleTv` handle and the Siri mode, and the function `start_awake` as design.md D2 says: the flag check before the wake, one wait around `turn_on` and the awake loop that also ends at a let go and at the deadline, awake only for `AttentionState::is_on`, the end when Companion is not open, one second start, and the two info lines; the session future calls it in place of `start_siri` and sends `Ready` only for a returned Siri (no test reaches the session future without a device, so the review checks these lines); update the docs of `SiriFlags::let_go` (`:72-73`) and `SiriDrop::Done` (`:140-143`) so that they cover the wake wait
-- [ ] 4.3 Add the actor method `siri_power_changed`, which notifies `power` of each session in `siri_running`; call it from `set_attention` (`src/device/actor/playing.rs`) and from `protocol_lost` (`src/device/actor/connect.rs`) for a lost Companion
-- [ ] 4.4 Tests of `start_awake` in `src/device/actor/siri.rs`, with a fake `SiriDevice` and paused time: a first start that works returns its Siri with no `turn_on`; a first start that fails with a close returns `StartClosed`, and one that fails with another error returns that error, both with no `turn_on`; a second start that fails with a close returns `StartClosed`, and one that fails with another error returns that error; after `SiriAsleep`, the awake state after a notification gives a second start and its Siri (fails without 4.2); a state that is already awake after `turn_on` needs no notification; `Unknown` does not end the wait; the deadline returns `NotAwake(SiriAsleep)` at `SIRI_WAKE_WAIT`, also while `turn_on` still runs; a second `SiriAsleep` returns `NotAwake` and the fake counts two starts and one `turn_on`; a `turn_on` error that is a close returns `StartClosed`, another one `NotAwake` with that error, and another one while Companion is not open `StartClosed` (D2 step 6); Companion not open after a notification returns `StartClosed`; a let go with `Aborted`, `Replaced` and a changed disconnect count returns `NotStarted` with that reason, also while `turn_on` runs, and a let go with `Done` returns `StartClosed`; a disconnect count that changed with no let go, seen at the check after the awake state, returns `NotStarted` and the fake counts one start (D2 step 4); a flag set during the first start gives no `turn_on`
-- [ ] 4.5 Tests: `siri_result` gives `SERVICE_UNAVAILABLE` and `SIRI_NOT_AWAKE` for `NotAwake` (fails without 4.1); an actor test that puts two `SiriFlags` into `siri_running`, calls `siri_power_changed` and finds `power.notified()` of both ready at once; an actor test that `set_attention` makes `power.notified()` of a session in `siri_running` ready (fails without 4.3) (as the test at `src/device/actor/run.rs:3179` calls it); the call in `protocol_lost` needs a handle with an open protocol, which the tests do not have, so the review checks it
-- [ ] 4.6 Add the check `siri_asleep` to tools/remote-sim (design.md D6), also in the step list in `tools/remote-sim/src/main.rs`: it sends each action itself and logs each command with its time; it fails when the driver log has no line `Apple TV is asleep, waking it`; it skips with `--no-power`; describe it in `tools/remote-sim/README.md` (Checks, Questions on the terminal); verify that the tool builds with `cargo clippy --locked --all-targets` and `cargo test --locked` in tools/remote-sim
-- [ ] 4.7 Add one step to `tools/manual_test.sh` for the real Remote, with two tries in its text: (1) the voice button on a sleeping Apple TV while the Remote is in standby, with a question; (2) the same start, and the button let go during the wake; the step says how to get the Apple TV asleep before each try (the power button of the Remote or Apple's remote, then a wait until the TV is dark and the Remote sleeps) and what to watch for in each try (task 7.6); verify with `bash -n tools/manual_test.sh`
+- [x] 4.1 Add `SIRI_WAKE_WAIT` (15 s), the text `SIRI_NOT_AWAKE`, `SiriRun::NotAwake(ratv::Error)` and the `Notify` `SiriFlags::power`; `siri_result` maps `NotAwake` to `SERVICE_UNAVAILABLE` with `SIRI_NOT_AWAKE` and the warning `[<name>] Siri failed: <error>`
+- [x] 4.2 Add the trait `SiriDevice` (start Siri, `turn_on`, the last power state, whether Companion is open) with its implementation for the `AppleTv` handle and the Siri mode, and the function `start_awake` as design.md D2 says: the flag check before the wake, one wait around `turn_on` and the awake loop that also ends at a let go and at the deadline, awake only for `AttentionState::is_on`, the end when Companion is not open, one second start, and the two info lines; the session future calls it in place of `start_siri` and sends `Ready` only for a returned Siri (no test reaches the session future without a device, so the review checks these lines); update the docs of `SiriFlags::let_go` (`:88-89`) and `SiriDrop::Done` (`:160-163`) so that they cover the wake wait
+- [x] 4.3 Add the actor method `siri_power_changed`, which notifies `power` of each session in `siri_running`; call it from `set_attention` (`src/device/actor/playing.rs`) and from `protocol_lost` (`src/device/actor/connect.rs`) for a lost Companion
+- [x] 4.4 Tests of `start_awake` in `src/device/actor/siri.rs`, with a fake `SiriDevice` and paused time: a first start that works returns its Siri with no `turn_on`; a first start that fails with a close returns `StartClosed`, and one that fails with another error returns that error, both with no `turn_on`; a second start that fails with a close returns `StartClosed`, and one that fails with another error returns that error; after `SiriAsleep`, the awake state after a notification gives a second start and its Siri (fails without 4.2); a state that is already awake after `turn_on` needs no notification; `Unknown` does not end the wait; the deadline returns `NotAwake(SiriAsleep)` at `SIRI_WAKE_WAIT`, also while `turn_on` still runs; a second `SiriAsleep` returns `NotAwake` and the fake counts two starts and one `turn_on`; a `turn_on` error that is a close returns `StartClosed`, another one `NotAwake` with that error, and another one while Companion is not open `StartClosed` (D2 step 6); Companion not open after a notification returns `StartClosed`; a let go with `Aborted`, `Replaced` and a changed disconnect count returns `NotStarted` with that reason, also while `turn_on` runs, and a let go with `Done` returns `StartClosed`; a disconnect count that changed with no let go, seen at the check after the awake state, returns `NotStarted` and the fake counts one start (D2 step 4); a flag set during the first start gives no `turn_on`
+- [x] 4.5 Tests: `siri_result` gives `SERVICE_UNAVAILABLE` and `SIRI_NOT_AWAKE` for `NotAwake` (fails without 4.1); an actor test that puts two `SiriFlags` into `siri_running`, calls `siri_power_changed` and finds `power.notified()` of both ready at once; an actor test that `set_attention` makes `power.notified()` of a session in `siri_running` ready (fails without 4.3) (as the test at `src/device/actor/run.rs:3179` calls it); the call in `protocol_lost` needs a handle with an open protocol, which the tests do not have, so the review checks it
+- [x] 4.6 Add the check `siri_asleep` to tools/remote-sim (design.md D6), also in the step list in `tools/remote-sim/src/main.rs`: it sends each action itself and logs each command with its time; it fails when the driver log has no line `Apple TV is asleep, waking it`; it skips with `--no-power`; describe it in `tools/remote-sim/README.md` (Checks, Questions on the terminal); verify that the tool builds with `cargo clippy --locked --all-targets` and `cargo test --locked` in tools/remote-sim
+- [x] 4.7 Add one step to `tools/manual_test.sh` for the real Remote, with two tries in its text: (1) the voice button on a sleeping Apple TV while the Remote is in standby, with a question; (2) the same start, and the button let go during the wake; the step says how to get the Apple TV asleep before each try (the power button of the Remote or Apple's remote, then a wait until the TV is dark and the Remote sleeps) and what to watch for in each try (task 7.6); verify with `bash -n tools/manual_test.sh`
 
 ## 5. Records
 
 Phase 5 depends on phases 2 to 4: it describes their behavior.
 
-- [ ] 5.1 Update `docs/ARCHITECTURE.md`, section "Siri voice": the wake of a sleeping Apple TV with `SIRI_WAKE_WAIT`, the end at the signal of the Apple TV, an error before the first chunk, and `ready` without the answer to the start
-- [ ] 5.2 `README.md`: check the Siri texts (features, "Siri does nothing"); change a text only if it is wrong after this change
-- [ ] 5.3 `tools/remote-sim/README.md`, section "Siri checks": say what `--siri-hold` shows with this change (the driver ends Siri when the Apple TV stops listening); the option stays the only way to send the long silence
-- [ ] 5.4 Add the `CHANGELOG.md` entry under `## [Unreleased]`, `### Changed`: "The voice button wakes a sleeping Apple TV and then starts Siri."
-- [ ] 5.5 Run `OPENSPEC_TELEMETRY=0 npx --yes --ignore-scripts @fission-ai/openspec@2.4.1 validate --changes --strict --no-interactive`; it passes
+- [x] 5.1 Update `docs/ARCHITECTURE.md`, section "Siri voice": the wake of a sleeping Apple TV with `SIRI_WAKE_WAIT`, the end at the signal of the Apple TV, an error before the first chunk, and `ready` without the answer to the start
+- [x] 5.2 `README.md`: check the Siri texts (features, "Siri does nothing"); change a text only if it is wrong after this change
+- [x] 5.3 `tools/remote-sim/README.md`, section "Siri checks": say what `--siri-hold` shows with this change (the driver ends Siri when the Apple TV stops listening); the option stays the only way to send the long silence
+- [x] 5.4 Add the `CHANGELOG.md` entry under `## [Unreleased]`, `### Changed`: "The voice button wakes a sleeping Apple TV and then starts Siri."
+- [x] 5.5 Run `OPENSPEC_TELEMETRY=0 npx --yes --ignore-scripts @fission-ai/openspec@2.4.1 validate --changes --strict --no-interactive`; it passes
 
 ## 6. Full check set
 
 Phase 6 runs once, after a full review of phases 1 to 5 finds nothing new.
 
-- [ ] 6.1 Driver: the checks of README.md, section "Development" (fmt, `tools/fmt-comments.sh --check`, `tools/spdx-check.sh`, clippy with the three feature sets, doc, tests, `cargo check` with the minimum Rust version, coverage); all pass
-- [ ] 6.2 tools/remote-sim: fmt, clippy, test and doc; all pass
-- [ ] 6.3 `python3 tools/openspec-version.py` and both `openspec validate` commands pass
+- [x] 6.1 Driver: the checks of README.md, section "Development" (fmt, `tools/fmt-comments.sh --check`, `tools/spdx-check.sh`, clippy with the three feature sets, doc, tests, `cargo check` with the minimum Rust version, coverage); all pass
+- [x] 6.2 tools/remote-sim: fmt, clippy, test and doc; all pass
+- [x] 6.3 `python3 tools/openspec-version.py` and both `openspec validate` commands pass
 
 ## 7. Device runs
 
