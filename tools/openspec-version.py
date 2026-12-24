@@ -25,16 +25,17 @@
 # SOFTWARE.
 """Checks the pinned version of the OpenSpec CLI. See openspec/README.md.
 
-Every command in the repository runs the CLI as `npx <package>@<version>` with the same version,
-so a new OpenSpec release changes nothing until it is adopted on purpose:
+Every command in the repository runs the CLI as `npx <package>@<version>` with the same version, so a
+new OpenSpec release changes nothing until it is adopted on purpose:
 
-  (no option)        every command names the same version, none uses a tag such as `latest`,
-                     and every `npx` command names a version
+  (no option)        every command names a version, the same one, and none uses a tag such as
+                     `latest`
   --latest           also fail when the npm registry has a newer release than the pinned one
   --set <version>    change the version in every command (when adopting a release)
 
-Archived OpenSpec changes are not changed, so they are not checked. In GitHub Actions a failure
-is also written as an error annotation and to the job summary.
+Archived OpenSpec changes are not changed, so they are not checked. This script and files that
+git ignores are not checked either. In GitHub Actions a failure is also written as an error
+annotation and to the job summary.
 """
 import argparse
 import json
@@ -48,45 +49,46 @@ PACKAGE = '@fission-ai/openspec'
 REGISTRY = 'https://registry.npmjs.org/@fission-ai%2Fopenspec/latest'
 RELEASES = 'https://github.com/Fission-AI/OpenSpec/releases'
 EXCLUDE = ['openspec/changes/archive', 'tools/openspec-version.py']
-# The package with a version (group `v`, ends in a letter or digit, may start with the range
-# operator `^` or `~`), or the bare package after `npx` and its options. Not a match: another
-# package such as `@fission-ai/openspec-mcp`, a URL path, a placeholder such as `@<version>`.
-NAME = re.escape(PACKAGE)
-PIN = re.compile(rf'(?<![\w/.@-]){NAME}(?![\w/-])@(?P<v>[\^~]?[0-9A-Za-z](?:[0-9A-Za-z.\-]*[0-9A-Za-z])?)'
-                 rf'|\bnpx\s+(?:-\S+\s+)*{NAME}(?![\w/@-])')
+PIN = re.compile(re.escape(PACKAGE) + r'@([0-9A-Za-z](?:[0-9A-Za-z.\-]*[0-9A-Za-z])?)')
+# The package name after `/` is a URL path, such as the npm page of the package, not a command.
+UNPINNED = re.compile(r'(?<!/)' + re.escape(PACKAGE) + r'(?![\w-])(?!@[0-9A-Za-z<])')
 VERSION = re.compile(r'^\d+\.\d+\.\d+$')
 
 
 def occurrences():
-    """(file, line number, version or None) of every command in the files git does not ignore."""
+    """(file, line number, version) of every command in the files git does not ignore.
+
+    A command without a version has the version None.
+    """
     pathspecs = ['--', '.'] + [f':!{p}' for p in EXCLUDE]
-    r = subprocess.run(['git', 'grep', '--untracked', '-z', '-n', '-I', '-E', NAME] + pathspecs,
+    r = subprocess.run(['git', 'grep', '--untracked', '-z', '-n', '-I', '-F', PACKAGE] + pathspecs,
                        capture_output=True)
-    # 1: no match.
     if r.returncode not in (0, 1):
         stderr = r.stderr.decode('utf-8', 'replace')
         fail('git grep failed', stderr or f'git grep exited with {r.returncode}.\n')
     found = []
-    # The output is read as bytes and split only at `\n`, so a lone CR or bytes that are not UTF-8
-    # do not change the lines. With -z, NUL ends the path and the line number, so a `:` in a path
-    # does not split wrong.
+    # Bytes, so that a lone CR or bytes that are not UTF-8 do not change the lines.
     for line in filter(None, r.stdout.decode('utf-8', 'surrogateescape').split('\n')):
         path, number, text = line.split('\0', 2)
         for m in PIN.finditer(text):
-            found.append((path, int(number), m['v']))
+            found.append((path, int(number), m.group(1)))
+        for _ in UNPINNED.finditer(text):
+            found.append((path, int(number), None))
     return found
 
 
-def escape(value, is_property=False):
-    """Escape a value for a GitHub workflow command."""
-    value = value.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
-    return value.replace(':', '%3A').replace(',', '%2C') if is_property else value
+def escape(data, prop=False):
+    """Escapes data for a GitHub workflow command; prop=True for a property value."""
+    data = data.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+    if prop:
+        data = data.replace(':', '%3A').replace(',', '%2C')
+    return data
 
 
 def fail(title, text):
     print(f'ERROR: {title}\n\n{text}', file=sys.stderr)
     if os.environ.get('GITHUB_ACTIONS') == 'true':
-        first = ' '.join(text.split('\n\n')[0].split())
+        first = ' '.join(text.split('\n\n', 1)[0].split())
         print(f'::error title={escape(title, True)}::{escape(first)}')
         summary = os.environ.get('GITHUB_STEP_SUMMARY')
         if summary:
@@ -96,21 +98,26 @@ def fail(title, text):
 
 
 def pinned_version(found):
-    lines = '\n'.join(f'- `{p}:{n}` names `{v}`' if v else f'- `{p}:{n}` names no version'
-                      for p, n, v in found)
-    versions = sorted({v for _, _, v in found if v})
-    if not versions:
+    if not found:
         fail('OpenSpec version not found',
              f'No command in the repository names `{PACKAGE}@<version>`. The OpenSpec commands in\n'
-             f'`openspec/README.md` are expected to name the pinned version.'
-             + (f' Found:\n\n{lines}\n' if found else ''))
-    bad = [(p, n, v) for p, n, v in found if not (v and VERSION.match(v))]
+             f'`openspec/README.md` are expected to name the pinned version.')
+    unpinned = [(p, n) for p, n, v in found if v is None]
+    if unpinned:
+        lines = '\n'.join(f'- `{p}:{n}`' for p, n in unpinned)
+        fail('OpenSpec command without a version',
+             f'Every command must run the CLI as `npx {PACKAGE}@<version>`, so a new release changes\n'
+             f'nothing until it is adopted on purpose. These name the package without a version:\n\n'
+             f'{lines}\n\n'
+             f'Add `@` and the version that the other commands name.\n')
+    versions = sorted({v for _, _, v in found})
+    bad = [(p, n, v) for p, n, v in found if not VERSION.match(v)]
     if len(versions) > 1 or bad:
-        most = max(versions, key=lambda v: sum(1 for _, _, x in found if x == v), default='')
+        lines = '\n'.join(f'- `{p}:{n}` names `{v}`' for p, n, v in found)
+        most = max(versions, key=lambda v: sum(1 for _, _, x in found if x == v))
         fail('OpenSpec version differs between commands',
              f'Every command must name the same OpenSpec version, as a number such as `2.3.0`, never\n'
-             f'`latest` and never the package name alone, so a new release changes nothing until it is\n'
-             f'adopted on purpose. Found:\n\n'
+             f'`latest`, so a new release changes nothing until it is adopted on purpose. Found:\n\n'
              f'{lines}\n\n'
              f'To fix it, set one version everywhere, for example the one most commands use:\n\n'
              f'    python3 tools/openspec-version.py --set {most if VERSION.match(most) else "<version>"}\n')
@@ -128,25 +135,28 @@ def check_latest(pinned):
         with urllib.request.urlopen(REGISTRY, timeout=30) as response:
             latest = json.load(response)['version']
         newer = as_tuple(latest) > as_tuple(pinned)
-    except (OSError, ValueError, KeyError) as e:
-        fail('Could not read the latest OpenSpec release', f'{REGISTRY}: {e}')
+    except (OSError, KeyError, TypeError, ValueError) as e:
+        fail('OpenSpec release lookup failed', f'Could not read the latest release from {REGISTRY}: {e}\n')
     if not newer:
         print(f'OpenSpec {pinned} is pinned and is the latest release.')
         return
+    # --set takes only a plain version, so a pre-release gets a placeholder.
+    step = latest if VERSION.match(latest) else '<version>'
     fail(f'OpenSpec {latest} is released, this repository uses {pinned}',
          f'A newer OpenSpec CLI is available. Nothing changes until it is adopted on purpose; to do so:\n\n'
          f'1. Read the release notes from {pinned} to {latest}: {RELEASES}\n'
          f'   Look for changes to the built-in `spec-driven` schema (its instructions and templates)\n'
          f'   and to `openspec validate`.\n'
          f'2. Bring the workflow schema copy in `openspec/schemas/spec-driven-with-adr/` up to date with\n'
-         f'   the built-in schema of {latest}, as `openspec/README.md` describes in "Updating the\n'
+         f'   the built-in schema of {latest}: follow all steps in `openspec/README.md`, "Updating the\n'
          f'   workflow schema to a new OpenSpec release".\n'
          f'3. Change the version in every command:\n\n'
-         f'       python3 tools/openspec-version.py --set {latest}\n\n'
+         f'       python3 tools/openspec-version.py --set {step}\n\n'
          f'4. Check the result: `python3 tools/openspec-version.py`, then with the new version\n'
          f'   `npx {PACKAGE}@{latest} schema validate spec-driven-with-adr`,\n'
          f'   `validate --changes --strict` and `validate --specs --strict`.\n'
-         f'5. Regenerate your local skills with `npx {PACKAGE}@{latest} init --tools <tool>`\n'
+         f'5. Regenerate your local skills with\n'
+         f'   `npx {PACKAGE}@{latest} init --tools <tool> --scope project`\n'
          f'   and open a pull request with the changes.\n\n'
          f'This check runs once a week and fails until the release is adopted.\n')
 
@@ -156,14 +166,12 @@ def set_version(version):
         sys.exit(f'Not a version number: {version}')
     changed = set()
     for path, _, old in occurrences():
-        if old == version or path in changed:
+        if old is None or old == version or path in changed:
             continue
         with open(path, encoding='utf-8', newline='') as f:
             text = f.read()
-        text = PIN.sub(lambda m: m[0] + f'@{version}' if m['v'] is None
-                       else m.string[m.start():m.start('v')] + version, text)
         with open(path, 'w', encoding='utf-8', newline='') as f:
-            f.write(text)
+            f.write(PIN.sub(f'{PACKAGE}@{version}', text))
         changed.add(path)
     for path in sorted(changed):
         print(f'{path}: {PACKAGE}@{version}')
