@@ -341,15 +341,22 @@ jobs:
     steps:
       # Looks for the CI run of the push to main with this commit as its last commit.
       # tools/release.sh pushes the release commit and the tag together, so the run can still be
-      # in progress: the step waits for it, at most 20 minutes.
+      # in progress: the step waits for it, at most 20 minutes. A call to GitHub that fails is
+      # made again at the next check.
       - name: Check that CI passed for the tag commit
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           for try in $(seq 1 40); do
-            run="$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" \
+            if ! run="$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" \
               -f head_sha="$GITHUB_SHA" -f branch=main -f event=push -f per_page=1 \
-              --jq '.workflow_runs[0] | "\(.status) \(.conclusion)"')"
+              --jq '.workflow_runs[0] | "\(.status) \(.conclusion)"')"; then
+              echo "The CI run could not be read, check $try of 40"
+              unread=1
+              sleep 30
+              continue
+            fi
+            unread=0
             status="${run%% *}"
             conclusion="${run#* }"
             if [ "$status" = "completed" ]; then
@@ -368,6 +375,10 @@ jobs:
             echo "The CI run is not done ($status), check $try of 40"
             sleep 30
           done
+          if [ "$unread" = 1 ]; then
+            echo "::error::The CI run for the tag commit could not be read. Check the error above, then run this job again."
+            exit 1
+          fi
           echo "::error::The CI run for the tag commit was not done after 20 minutes. Wait for CI, then run this job again."
           exit 1
 
