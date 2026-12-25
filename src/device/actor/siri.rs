@@ -835,6 +835,23 @@ mod tests {
         .await;
     }
 
+    /// A standby found with its end while the actor connects closes nothing: the session goes on
+    /// to the start of Siri when the connect ends, which needs a connection.
+    #[tokio::test]
+    async fn waiting_voice_start_goes_on_at_a_standby_end() {
+        local(async {
+            let (actor, mut events, _) = waiting_voice_start("siri-standby-end").await;
+            actor.send(DeviceMsg::StandbyEnded).await.unwrap();
+            assert_eq!(
+                (DeviceStatus::Connecting, true),
+                status_and_want(&actor).await
+            );
+            let _ = step(&actor, Step::ConnectFailed).await;
+            assert_eq!("Apple TV is not connected", one_event(&mut events).await);
+        })
+        .await;
+    }
+
     /// A connected actor without a handle, and a voice start with session id 5 that waits for
     /// the MRP join. The test ends the join, or a close ends it.
     async fn joining_voice_start(name: &str) -> (DeviceAddr, SiriEvents) {

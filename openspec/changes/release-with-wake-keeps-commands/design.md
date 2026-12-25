@@ -72,7 +72,7 @@ changes the text.
 
 | Path:line | Change | Why | Task |
 | --- | --- | --- | --- |
-| `openspec/specs/command-execution/spec.md:94` "A command that was not sent is sent once more" | None | Still true; the ADDED rule keeps such a run at `StandbyEnded` | - |
+| `openspec/specs/command-execution/spec.md:94` "A command that was not sent is sent once more" | Pointer | The ADDED rule keeps such a run at `StandbyEnded`, and names the exception for a repeat or key hold that `StandbyEnded` ended | spec delta |
 | `openspec/specs/command-execution/spec.md:107` "A new command ends long remote runs" | None | A new command still ends all long runs | - |
 | `openspec/specs/command-execution/spec.md:118` "Commands before a disconnect are not sent" | Pointer | Delta | spec delta |
 | `openspec/specs/command-execution/spec.md:170` "Log texts of a command that is not sent" | None | The reasons and texts stay | - |
@@ -95,7 +95,7 @@ changes the text.
 | `docs/ARCHITECTURE.md:522-525` long runs and `stop_runs` | None | A new command still ends all long runs | - |
 | `docs/ARCHITECTURE.md:526-529` a `Disconnect` ends the long runs | Pointer | `StandbyEnded` ends only the runs that send | 1.2 |
 | `docs/ARCHITECTURE.md:558-569` key hold and repeat hold: who ends the wait | Update | Add `StandbyEnded` for a run that sends | 1.3 |
-| `docs/ARCHITECTURE.md:571-575` the exits of a kept hold | Update | Add the exit `StandbyEnded` | 1.3 |
+| `docs/ARCHITECTURE.md:571-575` the exits of a kept hold | Update | Add the exit `StandbyEnded`; a hold whose begin waits, or whose run waits to be sent once more, stays kept | 1.3 |
 | `docs/ARCHITECTURE.md:579-592` a `Disconnect` while connected ends a kept hold | None | Still true for `Disconnect` | - |
 | `docs/ARCHITECTURE.md:665-667` a waiting command is not sent after a `Disconnect` | Pointer | `StandbyEnded` keeps it | 1.2 |
 | `docs/ARCHITECTURE.md:767-772` `closes` and `disconnects` for Siri and commands | Update | `StandbyEnded` raises neither | 1.4 |
@@ -113,13 +113,18 @@ changes the text.
 | `src/device/actor/run.rs:949-970` `Start` | Update | The run-start value of `sends` | 1.2 |
 | `src/device/actor/run.rs:1015-1031` `stopped`, `until_stopped` | Update | Two counts | 1.2 |
 | `src/device/actor/run.rs:1089-1099` `UntilStop` and the doc of `of` | Update | The phase also ends at a change of `sends` from the run-start value | 1.2 |
-| `src/device/actor/run.rs:1129-1139`, `:1241-1245` `exec_run`, `run_command` | Update | Watch `sends` for runs with a stop epoch | 1.2 |
+| `src/device/actor/run.rs:1129-1139`, `:1241-1245` `exec_run`, `run_command` | Update | Watch `sends` for runs with a stop epoch; the stops at the start of a run in the doc of the new `Start::stops_at_run` | 1.2 |
 | `src/device/actor/run.rs:609`, `:787-790` `skip_reason`, `Skip::Disconnect` | None | Still true for `Disconnect` | - |
 | `src/device/actor/holds.rs:28` `HoldEnd::stop_run` | Update | Always `false` for the new exit | 1.3 |
+| `src/device/actor/holds.rs:4-5` module doc, what the book holds | Update | Add the hold whose run started | 1.3 |
+| `docs/ARCHITECTURE.md:582-584` the state of the holds | Update | Add the hold whose run started | 1.3 |
 | `src/device/actor/holds.rs:129-143` `HoldBook::end` and its doc ("After this no hold is kept") | Update | The new exit and the started record | 1.3 |
 | `src/device/actor/holds.rs:321-331` `HoldExit` | Update | The new variant | 1.3 |
 | `src/device/actor/holds.rs:299-303` `Held` epochs | Update | Name the count they compare | 1.3 |
 | `src/entities/remote.rs:173-176` what stops a long run | Update | Add `StandbyEnded` for a run that sends | 1.2 |
+| `src/device/actor/run.rs` doc of `send_again` | Update | The drop of the retry of a repeat or key hold that `StandbyEnded` ended | 1.7 |
+| `docs/ARCHITECTURE.md:676-679` the send once more | Update | One clause for that drop | 1.7 |
+| `openspec/specs/command-execution/spec.md:183` "A command that is not sent once more is logged" | Pointer | The ADDED rule names the reason `hold ended`; the line and its level follow this rule | spec delta |
 | `src/device/actor/siri.rs:55-58` the wait before the Siri start | None | Ends only at a close | - |
 | `src/device/actor/connect.rs:716`, `:744-748` `start_connect`, `want_again` | None | Still true | - |
 | `src/device/actor/ctx.rs:34` chained steps and `stop_runs` | None | Still true | - |
@@ -207,7 +212,10 @@ ends the runs that wait and the runs that send. `StandbyEnded` raises only `send
   The repeat phase and the key-down phase of a hold run do the same.
 - `sends` applies only to runs with a stop epoch (`epoch: Some`, the long remote runs) and to
   the `until_stop` phases of a hold run. A single command (`epoch: None`) never watches it, as it
-  never watches `all`: "A single command SHALL NOT be ended".
+  never watches `all`: "A single command SHALL NOT be ended". `run_command` builds the stops
+  that the run watches at its start with `Start::stops_at_run` (`Option<StopAt>` for the calls,
+  `None` for a single command, and `UntilStop::at_start` for the phase), so `exec_run` gets no
+  bare counts.
 
 So a run that started to send before `StandbyEnded` stops; a run that still waits, or that waits
 to be sent once more, is not touched, and when it starts, it reads the new `sends` value.
@@ -232,6 +240,18 @@ run that waits to be sent once more the same way. The other choice, to keep the 
 the hold that the wake press began when its first try failed on a connection that died in the
 suspend.
 
+A repeat or key hold that `StandbyEnded` ends while its first try runs is not sent again when that
+try sent nothing: `send_again` drops the retry when the hold is no longer the kept hold and `all`
+is still the epoch of the phase (`UntilStop::epoch`). It logs
+`[<name>] <command> failed: <error> (hold ended)` at the level of `failure_level`. Reason: the
+retry would start after the stop and read the new `sends`, so its repeat or held key would end
+only at the next stop of `all`; the release of the library finds no kept hold. The other exits
+(release, a new hold, `Disconnect`, close) move `all`. A hold run has no stop epoch, so
+`skip_reason` does not drop its retry: it keeps today's path, where the second try sends its first
+step and its phase ends at once ("The first step SHALL be sent also when the release or a new
+command comes before it"), and a close gives `not sent: the connection closed after the hold of
+the button`.
+
 Reason: the key-down and repeat phases of a hold run already end through `sends` (Decision 2).
 The book end matters for the end of a seek hold, which is a queued command and not a phase of a
 run, and for the hold bookkeeping (the kept hold, its lost ends). It is also the guard when the
@@ -250,6 +270,9 @@ told from the press that woke the Remote, because the library gives no order bet
 and a command (Decision 1, (C)). The window is small: a new command ends each long run, so a
 command waits only for a connect or for a single command. Bound:
 `COMMAND_MAX_WAIT` (10 s) by the clock of the driver; the clock may not count a system suspend.
+The same holds for another release of the last Remote that the link finds with its end, such as a
+quick disconnect and connect, or an unsubscribe and subscribe: the link sees only a release and a
+wake, not their cause.
 
 Alternative: drop a waiting command older than a short time (for example 1 s) at `StandbyEnded`.
 Rejected: it adds a bound, and because the clock may not count the suspend, it does not close the
@@ -291,6 +314,10 @@ Failure Mode Analysis (standby and wake, actor lifecycle):
   The connect goes on, or starts at once; nothing closes (Decision 5). A Siri session that waits
   while `Connecting` goes on, so the `SIRI_CLOSED` case that `sdk-bump-ae9b67e` left open does not
   occur for a standby found together with its end.
+- [A Siri session runs from before the standby] → It goes on until its audio timeout
+  (`SIRI_AUDIO_TIMEOUT`, 10 s) or the endpoint: `StandbyEnded` closes nothing, and the library does
+  not end voice at `enter_standby`. Accepted: `drop_siri` at `StandbyEnded` would also drop a wake
+  press that is itself a voice start.
 - [A connection that died in the suspend] → As today: the state read (`refresh`) or the next
   command finds it, and the reconnect rules apply. `StandbyEnded` does not hide it.
 - [A second standby comes before the actor handles `StandbyEnded`] → The link sees a new release

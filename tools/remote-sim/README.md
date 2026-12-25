@@ -130,12 +130,13 @@ Some checks in detail:
   failed or partial connect logs at WARN.
 - `suspended_wake` stops the driver with SIGSTOP, like a Remote in standby, and sends
   standby, wake and a `send_cmd` with `repeat` while it is stopped. After SIGCONT the answer must
-  be OK and the run must not stop or fail. The driver must log that it disconnects, then keep the
-  connection for the wake (`connect asked: reading the state again`), with no closed connection,
-  no new connect and no line at level WARN or ERROR. The driver stays stopped for 8 s: the
-  library closes a WebSocket connection after 40 s without data. The short stop keeps the
-  connection to the Apple TV open; a long standby needs a real Remote. The driver can still read
-  the standby before the wake, so a pass does not prove that it handles both at once. Unix only.
+  be OK and the run must not stop or fail. The driver must log that it found the standby with its
+  end (`standby ended before it was seen, ending the runs that send`), or that it disconnects when
+  it read the standby before the wake. Then it must keep the connection for the wake
+  (`connect asked: reading the state again`), with no closed connection, no new connect and no
+  line at level WARN or ERROR. The pass text says which of the two lines came. The driver stays
+  stopped for 8 s: the library closes a WebSocket connection after 40 s without data. The short
+  stop keeps the connection to the Apple TV open; a long standby needs a real Remote. Unix only.
 - `siri_suspended` is `suspended_wake` with a `voice_start` in place of the command, in the
   _Auto_ mode. The Siri session must go on to the end.
 - `debug_log` starts the driver without `RUST_LOG`. The driver never gets `UC_LOG_LEVEL` of the

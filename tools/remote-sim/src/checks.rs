@@ -1273,6 +1273,10 @@ fn not_unavailable(ctx: &Ctx, what: &str) -> Result<(), Fail> {
 /// Driver log line when no awake Remote uses the device and the driver closes the connection.
 const LINK_DISCONNECT: &str = "not used by an awake Remote, disconnecting";
 
+/// Driver log line when the link finds a standby together with its end: the driver ends only the
+/// runs that send and keeps the connection.
+const LINK_STANDBY_ENDED: &str = "standby ended before it was seen, ending the runs that send";
+
 /// A command while the Remote sleeps: the driver connects for it. Then the Remote sends
 /// `enter_standby` again, and the result tells whether the connection closes in 5 s. This is
 /// only reported. The Remote wakes at the end.
@@ -1527,14 +1531,21 @@ async fn suspended<T>(
     sent
 }
 
-/// Checks the driver lines of a standby and wake that the driver read at once: it must release
-/// the connection and then keep it for the wake, with no closed connection, no new connect and no
-/// line at level WARN or ERROR.
-fn after_suspended(log: &DriverLog) -> Result<(), Fail> {
-    ensure!(
-        log.contains(LINK_DISCONNECT),
-        "no {LINK_DISCONNECT:?} line after the wake"
-    );
+/// Checks the driver lines of a standby and wake that the driver read at once: it must find the
+/// standby with its end ([`LINK_STANDBY_ENDED`]), or release the connection when it read the
+/// standby before the wake ([`LINK_DISCONNECT`]), and then keep the connection for the wake, with
+/// no closed connection, no new connect and no line at level WARN or ERROR. Returns which of the
+/// two lines came, for the pass text.
+fn after_suspended(log: &DriverLog) -> Result<&'static str, Fail> {
+    let seen = if log.contains(LINK_STANDBY_ENDED) {
+        "standby found with its end"
+    } else if log.contains(LINK_DISCONNECT) {
+        "standby read before the wake"
+    } else {
+        return Err(Fail::new(format!(
+            "no {LINK_STANDBY_ENDED:?} and no {LINK_DISCONNECT:?} line after the wake"
+        )));
+    };
     ensure!(
         log.contains(CONNECT_KEPT),
         "no {CONNECT_KEPT:?} line after the wake"
@@ -1556,7 +1567,7 @@ fn after_suspended(log: &DriverLog) -> Result<(), Fail> {
         "driver lines at WARN or ERROR: {}",
         warned.join(" | ")
     );
-    Ok(())
+    Ok(seen)
 }
 
 /// The Remote stops the driver in its standby and wakes with a button press: the driver reads
@@ -1594,12 +1605,11 @@ pub async fn suspended_wake(ctx: &mut Ctx) -> Check {
     // Time for the run to end, and for a late close.
     ctx.client.listen(3).await?;
     let log = driver_log(&ctx.driver, mark);
-    after_suspended(&log)?;
+    let seen = after_suspended(&log)?;
     let cut = log.lines_with(&RUN_CUT);
     ensure!(
         cut.is_empty(),
-        "the run of the wake was cut (a case that design.md of sdk-bump-ae9b67e accepts until a \
-         device shows it): {}",
+        "the run of the wake was cut ({seen}): {}",
         cut.join(" | ")
     );
     let failed = log.lines_with(&RUN_FAILED);
@@ -1610,8 +1620,8 @@ pub async fn suspended_wake(ctx: &mut Ctx) -> Check {
     );
     let state = wait_available(ctx, 5).await?;
     Ok(format!(
-        "driver stopped {SUSPEND_SECS} s over the standby, connection kept, repeat of the wake \
-         ran, state {state}"
+        "driver stopped {SUSPEND_SECS} s over the standby, {seen}, connection kept, repeat of \
+         the wake ran, state {state}"
     ))
 }
 
@@ -6650,9 +6660,9 @@ pub async fn siri_suspended(ctx: &mut Ctx) -> Check {
         .await?;
         let start = Instant::now();
         let note = voice_session(ctx, &pcm, session, mark, start, None, Some(id)).await?;
-        after_suspended(&driver_log(&ctx.driver, mark))?;
+        let seen = after_suspended(&driver_log(&ctx.driver, mark))?;
         Ok(format!(
-            "driver stopped {SUSPEND_SECS} s over the standby, connection kept, {note}"
+            "driver stopped {SUSPEND_SECS} s over the standby, {seen}, connection kept, {note}"
         ))
     })
     .await
@@ -8871,10 +8881,19 @@ mod tests {
     #[test]
     fn after_suspended_needs_the_release_and_the_kept_connection() {
         let release = line(&format!("[ATV] {LINK_DISCONNECT}"));
+        let ended = line(&format!("[ATV] {LINK_STANDBY_ENDED}"));
         let kept = line(&format!("[ATV] {CONNECT_KEPT}"));
         let err = |raw: &str| after_suspended(&log_of(raw)).map_err(|e| e.msg);
-        assert_eq!(Ok(()), err(&format!("{release}{kept}")));
+        assert_eq!(
+            Ok("standby read before the wake"),
+            err(&format!("{release}{kept}"))
+        );
+        assert_eq!(
+            Ok("standby found with its end"),
+            err(&format!("{ended}{kept}"))
+        );
         assert!(err(&kept).is_err_and(|e| e.contains("disconnecting")));
+        assert!(err(&ended).is_err_and(|e| e.contains("reading the state")));
         assert!(err(&release).is_err_and(|e| e.contains("reading the state")));
         for bad in [
             "[ATV] connection closed",
@@ -9399,6 +9418,11 @@ mod tests {
             ),
             ("BAD_CONFIG", "{CONFIG_FILE}.bad-".to_owned(), config_store),
             ("LINK_DISCONNECT", format!("] {LINK_DISCONNECT}\""), link),
+            (
+                "LINK_STANDBY_ENDED",
+                format!("] {LINK_STANDBY_ENDED}\""),
+                link,
+            ),
             (
                 "CONNECT_KEPT",
                 format!("self.refresh(ctx, \"{}\")", kept_why),

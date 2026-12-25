@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! The bookkeeping of the holds of the remote entity and the media player: the kept hold, the hold
-//! ids, the ends that a hold can leave on the device, and the count of the commands that wait. It
-//! has no IO, no clock and no timers: the actor gives the inputs and runs what it gets back, see
-//! [`AppleTvActor::end_hold`](super::AppleTvActor::end_hold).
+//! whose run started, the hold ids, the ends that a hold can leave on the device, and the count of
+//! the commands that wait. It has no IO, no clock and no timers: the actor gives the inputs and
+//! runs what it gets back, see [`AppleTvActor::end_hold`](super::AppleTvActor::end_hold).
 
 use super::MAX_WAITING_CMDS;
 use crate::device::commands::Seek;
@@ -24,7 +24,8 @@ pub(super) struct HoldEnd {
     /// hold, and the stop count is still the one at its start. A run that has not sent its
     /// calls once yet still sends them: it then does not repeat, or it sends the key up at once
     /// after the key down. After a later stop the run has left this phase, and another long run
-    /// can run: it is not stopped.
+    /// can run: it is not stopped. Always `false` at [`HoldExit::StandbyEnded`]: the actor stops
+    /// the runs that send before it.
     pub(super) stop_run: bool,
     /// The end of the seek of the hold with this id waits behind the begin, see
     /// [`AppleTvActor::queue_seek_end`](super::AppleTvActor::queue_seek_end). It counts as a
@@ -46,6 +47,10 @@ pub(super) struct HoldBook {
     /// uses one. A hold that is refused for a full queue uses none. Its run carries the id, see
     /// `run::Start::hold`. The first id is 1.
     last_hold: u64,
+    /// The id of the last hold whose run has started, see [`Self::run_started`]. `None` before
+    /// the first such run, and while that run waits to be sent once more. The kept hold ends at
+    /// [`HoldExit::StandbyEnded`] only when this is its id.
+    started: Option<HoldId>,
     /// The value of [`Self::last_hold`] at the last close of the connection. The begin of a hold
     /// with an id up to this one is not sent.
     dropped_holds: u64,
@@ -119,6 +124,30 @@ impl HoldBook {
         id.0 <= self.dropped_holds
     }
 
+    /// The run of the hold `id` starts: it can send now, see `run::AppleTvActor::run_command`.
+    pub(super) const fn run_started(&mut self, id: HoldId) {
+        self.started = Some(id);
+    }
+
+    /// The run of the hold `id` sent nothing and waits to be sent once more: it does not count
+    /// as started until its next try starts.
+    pub(super) const fn run_waits_again(&mut self, id: HoldId) {
+        if matches!(self.started, Some(started) if started.0 == id.0) {
+            self.started = None;
+        }
+    }
+
+    /// Whether the hold `id` is the kept hold: no exit has ended it yet.
+    pub(super) const fn is_kept(&self, id: HoldId) -> bool {
+        self.held.is_some() && id.0 == self.last_hold
+    }
+
+    /// Whether the run of the kept hold has started. The kept hold is the last one: a new hold
+    /// ends the kept one first.
+    const fn kept_run_started(&self) -> bool {
+        self.held.is_some() && matches!(self.started, Some(id) if id.0 == self.last_hold)
+    }
+
     /// Keep `held` for the release of the hold that just started. The release before the hold
     /// has ended the hold before.
     pub(super) fn keep(&mut self, held: Held) {
@@ -127,14 +156,18 @@ impl HoldBook {
     }
 
     /// End the kept hold at `exit`, see
-    /// [`AppleTvActor::end_hold`](super::AppleTvActor::end_hold). `stops` is the stop count now,
-    /// `wake` the rule for the ends that can wake the Apple TV, and `handle` whether a handle
-    /// exists. After this no hold is kept.
+    /// [`AppleTvActor::end_hold`](super::AppleTvActor::end_hold). `stops` is the count of all
+    /// stops now (`run::Stops::all`), `wake` the rule for the ends that can wake the Apple TV, and
+    /// `handle` whether a handle exists. After this no hold is kept, except at
+    /// [`HoldExit::StandbyEnded`] when the run of the kept hold has not started.
     ///
     /// - [`HoldExit::Release`], [`HoldExit::Disconnect`]: a repeat or key hold gets its stop, see
     ///   [`HoldEnd::stop_run`]. The end of a seek hold waits behind the begin, see
     ///   [`HoldEnd::seek_end`]. A `Disconnect` stops all long runs before this call, so the run of
     ///   the hold is stopped then, and [`HoldEnd::stop_run`] is `false`.
+    /// - [`HoldExit::StandbyEnded`]: as [`HoldExit::Disconnect`] when the run of the kept hold has
+    ///   started, see [`Self::run_started`], but [`HoldEnd::stop_run`] is always `false`. Otherwise
+    ///   nothing changes: the hold stays kept.
     /// - [`HoldExit::Close`]: the ids of the holds up to now are dropped, the seek ends that wait
     ///   and the end of the kept key hold or seek hold go into the lost ends, and a repeat or key
     ///   hold gets its stop.
@@ -148,17 +181,22 @@ impl HoldBook {
         wake: WakeEnds,
         handle: bool,
     ) -> HoldEnd {
+        let standby_ended = exit == HoldExit::StandbyEnded;
+        if standby_ended && !self.kept_run_started() {
+            return HoldEnd::default();
+        }
         let held = self.held.take();
-        let stop_run = matches!(
-            held,
-            Some(Held::Repeat { epoch } | Held::Key { epoch, .. }) if epoch == stops
-        );
+        let stop_run = !standby_ended
+            && matches!(
+                held,
+                Some(Held::Repeat { epoch } | Held::Key { epoch, .. }) if epoch == stops
+            );
         let mut end = HoldEnd {
             stop_run,
             ..HoldEnd::default()
         };
         match exit {
-            HoldExit::Release | HoldExit::Disconnect => {
+            HoldExit::Release | HoldExit::Disconnect | HoldExit::StandbyEnded => {
                 if let Some(Held::Seek(seek)) = held {
                     // The kept hold is the last one: a new hold ends the kept one first.
                     self.queued.add(seek);
@@ -297,10 +335,11 @@ pub(super) enum Held {
     Seek(Seek),
     /// A run that sends its last call again and again, see
     /// [`RemoteRun::repeat_pause`](crate::entities::remote::RemoteRun::repeat_pause). `epoch` is
-    /// the stop count at its start: the next stop ends its repeat.
+    /// the count of all stops (`run::Stops::all`) at its start: the next such stop ends its
+    /// repeat.
     Repeat { epoch: u64 },
-    /// A run that keeps `key` down, see `run::Phase::KeyDown`. `epoch` is the stop count at its
-    /// start: the next stop lets the run send the key up.
+    /// A run that keeps `key` down, see `run::Phase::KeyDown`. `epoch` is the count of all stops
+    /// (`run::Stops::all`) at its start: the next such stop lets the run send the key up.
     Key { epoch: u64, key: Key },
 }
 
@@ -325,6 +364,12 @@ pub(super) enum HoldExit {
     ///
     /// [`Disconnect`]: crate::device::DeviceMsg::Disconnect
     Disconnect,
+    /// A [`StandbyEnded`]: the Remote went to standby and left it before the link saw the
+    /// standby. Ends the kept hold as [`Self::Disconnect`] does, but only when its run has
+    /// started, see [`HoldBook::end`].
+    ///
+    /// [`StandbyEnded`]: crate::device::DeviceMsg::StandbyEnded
+    StandbyEnded,
     /// The connection closes: it is lost, a [`Disconnect`] comes while a connect runs, or a
     /// new configuration needs a reconnect.
     ///
@@ -623,11 +668,12 @@ pub(super) mod tests {
         Option<(HoldId, Seek)>,
     );
 
-    /// Each exit ends each kind of kept hold. With the connection open, a repeat or key hold
-    /// gets its stop, and the end of a seek hold waits behind the begin. At a close or a stop,
-    /// the hold is forgotten, and a key hold or seek hold keeps its end with the lost ends from
-    /// before. Without a handle, the stop sends nothing, so the ends stay in the set: with a
-    /// handle, this set is what the stop sends.
+    /// Each exit but `StandbyEnded` ends each kind of kept hold, see
+    /// `standby_end_ends_only_a_hold_whose_run_started` for that exit. With the connection open, a
+    /// repeat or key hold gets its stop, and the end of a seek hold waits behind the begin. At a
+    /// close or a stop, the hold is forgotten, and a key hold or seek hold keeps its end with the
+    /// lost ends from before. Without a handle, the stop sends nothing, so the ends stay in the
+    /// set: with a handle, this set is what the stop sends.
     #[test]
     fn end_hold_per_exit_and_kind() {
         let before = lost(&[Key::Left]);
@@ -700,6 +746,7 @@ pub(super) mod tests {
         for exit in [
             HoldExit::Release,
             HoldExit::Disconnect,
+            HoldExit::StandbyEnded,
             HoldExit::Close,
             HoldExit::Stop,
         ] {
@@ -709,6 +756,67 @@ pub(super) mod tests {
             let dropped = matches!(exit, HoldExit::Close | HoldExit::Stop);
             assert_eq!(dropped, book.is_dropped(HoldId(2)), "{exit:?}");
             assert_eq!((LostEnds::default(), 0), (book.lost, book.waiting));
+        }
+    }
+
+    /// At a standby found with its end, a kept hold whose begin waits is not ended: it stays
+    /// kept for its release. A kept hold whose run started ends as at a `Disconnect`, but gets no
+    /// stop: the actor stops the runs that send itself. A run that waits to be sent once more,
+    /// and the run of an older hold, do not count as the start of the kept hold.
+    #[test]
+    fn standby_end_ends_only_a_hold_whose_run_started() {
+        let none = LostEnds::default();
+        let epoch = 5;
+        let standby_end = |book: &mut HoldBook| {
+            let before = book.clone();
+            let end = book.end(HoldExit::StandbyEnded, epoch, WakeEnds::Send, true);
+            (end, before)
+        };
+        for held in [
+            Held::Key {
+                epoch,
+                key: Key::Up,
+            },
+            Held::Repeat { epoch },
+            Held::Seek(Seek::Rewind),
+        ] {
+            let mut book = book_with(none, Some(held));
+            let (end, before) = standby_end(&mut book);
+            assert_eq!(HoldEnd::default(), end, "{held:?}: the begin waits");
+            assert_eq!(before, book, "{held:?}: still kept");
+
+            book.run_started(HoldId(1));
+            let (end, before) = standby_end(&mut book);
+            assert_eq!(HoldEnd::default(), end, "{held:?}: an older run");
+            assert_eq!(before, book, "{held:?}: still kept after an older run");
+
+            book.run_started(HoldId(2));
+            book.run_waits_again(HoldId(1));
+            book.run_waits_again(HoldId(2));
+            let (end, before) = standby_end(&mut book);
+            assert_eq!(HoldEnd::default(), end, "{held:?}: waits to be sent again");
+            assert_eq!(before, book, "{held:?}: still kept while it waits again");
+
+            book.run_started(HoldId(2));
+            let (end, _) = standby_end(&mut book);
+            let seek = matches!(held, Held::Seek(_));
+            let seek_end = seek.then_some((HoldId(2), Seek::Rewind));
+            let want = HoldEnd {
+                seek_end,
+                ..HoldEnd::default()
+            };
+            assert_eq!(want, end, "{held:?}: the run started");
+            let queued = if seek { ends(&[LostEnd::Rewind]) } else { none };
+            assert_eq!(
+                (None, queued, usize::from(seek), false),
+                (
+                    book.held,
+                    book.queued_ends(),
+                    book.waiting,
+                    book.is_dropped(HoldId(2))
+                ),
+                "{held:?}: ended as at a disconnect"
+            );
         }
     }
 
@@ -1037,6 +1145,9 @@ pub(super) mod tests {
             SeekWaited(Index),
             /// The kept hold ends at an exit other than the stop of the actor.
             End(HoldExit),
+            /// The run of a hold that was given an id and not dropped starts (`again: false`), or
+            /// it sent nothing and waits to be sent once more (`again: true`).
+            Run { hold: Index, again: bool },
             /// A new command or a Remote `Stop` adds a stop.
             StopRuns,
             /// A send with the command lock takes the lost ends.
@@ -1105,8 +1216,11 @@ pub(super) mod tests {
                     Just(HoldExit::Release),
                     Just(HoldExit::Disconnect),
                     Just(HoldExit::Close),
+                    Just(HoldExit::StandbyEnded),
                 ]
                 .prop_map(Op::End),
+                3 => (any::<Index>(), prop::bool::weighted(0.2))
+                    .prop_map(|(hold, again)| Op::Run { hold, again }),
                 1 => Just(Op::StopRuns),
                 2 => (any::<bool>(), any::<bool>())
                     .prop_map(|(hold, handle)| Op::TakeForSend { hold, handle }),
@@ -1143,6 +1257,8 @@ pub(super) mod tests {
             in_flight: bool,
             /// The id of the hold that the book keeps.
             kept: Option<HoldId>,
+            /// The id of the last hold whose run started and does not wait to be sent again.
+            started: Option<HoldId>,
         }
 
         impl Model {
@@ -1163,6 +1279,7 @@ pub(super) mod tests {
                 present.add_all(book.sending);
                 prop_assert!(covers(present, self.owed), "an owed end vanished");
                 prop_assert!(self.in_flight || book.sending.is_empty());
+                prop_assert_eq!(book.started, self.started);
                 Ok(())
             }
 
@@ -1176,15 +1293,24 @@ pub(super) mod tests {
                 let before = self.book.clone();
                 let held = before.held;
                 let end = self.book.end(exit, self.stops, wake, handle);
+                let standby_ended = exit == HoldExit::StandbyEnded;
+                let run_started = self.kept.is_some() && self.kept == self.started;
+                if standby_ended && !run_started {
+                    // The begin of the kept hold waits, or nothing is kept.
+                    prop_assert_eq!(end, HoldEnd::default());
+                    prop_assert_eq!(&self.book, &before);
+                    return Ok(());
+                }
                 let book = &self.book;
                 prop_assert_eq!(book.held, None);
-                let stop_run = matches!(
-                    held,
-                    Some(Held::Repeat { epoch } | Held::Key { epoch, .. }) if epoch == self.stops
-                );
+                let stop_run = !standby_ended
+                    && matches!(
+                        held,
+                        Some(Held::Repeat { epoch } | Held::Key { epoch, .. }) if epoch == self.stops
+                    );
                 prop_assert_eq!(end.stop_run, stop_run);
                 match exit {
-                    HoldExit::Release | HoldExit::Disconnect => {
+                    HoldExit::Release | HoldExit::Disconnect | HoldExit::StandbyEnded => {
                         let seek_end = match held {
                             Some(Held::Seek(seek)) => self.kept.map(|id| (id, seek)),
                             _ => None,
@@ -1252,7 +1378,7 @@ pub(super) mod tests {
                     ..before.clone()
                 };
                 match exit {
-                    HoldExit::Release | HoldExit::Disconnect => {
+                    HoldExit::Release | HoldExit::Disconnect | HoldExit::StandbyEnded => {
                         if let Some(Held::Seek(seek)) = before.held {
                             want.queued.add(seek);
                             want.waiting += 1;
@@ -1380,6 +1506,36 @@ pub(super) mod tests {
                 Ok(moved)
             }
 
+            /// The run of a hold starts or waits to be sent again, see [`Op::Run`]. Only the
+            /// record of the started run changes.
+            fn run(&mut self, hold: Index, again: bool) -> Result<(), TestCaseError> {
+                let ids = self.book.last_hold as usize;
+                if ids == 0 {
+                    return Ok(());
+                }
+                let id = HoldId(hold.index(ids) as u64 + 1);
+                if self.book.is_dropped(id) {
+                    // A run of a dropped hold is not sent.
+                    return Ok(());
+                }
+                let before = self.book.clone();
+                if again {
+                    self.book.run_waits_again(id);
+                    if self.started == Some(id) {
+                        self.started = None;
+                    }
+                } else {
+                    self.book.run_started(id);
+                    self.started = Some(id);
+                }
+                let want = HoldBook {
+                    started: self.started,
+                    ..before
+                };
+                prop_assert_eq!(&self.book, &want);
+                Ok(())
+            }
+
             fn step(&mut self, op: Op) -> Result<(), TestCaseError> {
                 let before = self.book.clone();
                 // The seek ends that may reach the lost ends in this step.
@@ -1417,6 +1573,7 @@ pub(super) mod tests {
                             may_add_seek = SEEK_BITS;
                         }
                     }
+                    Op::Run { hold, again } => self.run(hold, again)?,
                     Op::StopRuns => self.stops += 1,
                     Op::TakeForSend { hold, handle } => {
                         if self.in_flight {

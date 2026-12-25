@@ -37,6 +37,7 @@ use ratv::companion::{AttentionState, Event};
 use ratv::mrp::{NowPlaying, Volume};
 use ratv::{AppleTv, Endpoints, Protocol};
 use reconnect::Reconnect;
+use run::Stops;
 use serde::{Deserialize, Serialize};
 use siri::{SiriDrop, SiriFlags, SiriSession, siri_available};
 use std::collections::VecDeque;
@@ -270,12 +271,15 @@ pub struct AppleTvActor {
     /// Incremented by each [`DeviceMsg::Disconnect`] when it comes, and by each reconnect for a
     /// new configuration. Read by commands: a command from before is not sent, unless it runs
     /// (see `run::Start::running`), so a press from before a standby does not run after the
-    /// wake. Also read by the wait of a `Disconnect`, to find a later `Disconnect`.
+    /// wake. Also read by the wait of a `Disconnect`, to find a later `Disconnect`. A
+    /// [`DeviceMsg::StandbyEnded`] does not increment it: the press that woke the Remote can
+    /// wait from before it.
     disconnects: Arc<AtomicU64>,
     /// Incremented when [`Self::disconnect`] runs and by each reconnect for a new configuration.
-    /// Not by a `Disconnect` whose wait a `Connect` ends: that connection stays. Read by Siri: a
-    /// voice start from before that has not started Siri does not start it. Shared with the Siri
-    /// session futures.
+    /// Not by a `Disconnect` whose wait a `Connect` ends: that connection stays. A
+    /// [`DeviceMsg::StandbyEnded`] does not increment it: it closes nothing. Read by Siri: a voice
+    /// start from before that has not started Siri does not start it. Shared with the Siri session
+    /// futures.
     closes: Arc<AtomicU64>,
     /// Set when the address, pairing or device ids change during the wait of a
     /// [`DeviceMsg::Disconnect`].
@@ -315,9 +319,11 @@ pub struct AppleTvActor {
     siri_lock: Arc<tokio::sync::Mutex<()>>,
     /// Commands run one after the other.
     cmd_lock: Arc<tokio::sync::Mutex<()>>,
-    /// Counter of stops, see `Self::stop_runs` for what adds one. A change stops the long
-    /// remote runs that run or wait, and the repeat or the held key of the run of a hold.
-    stop: watch::Sender<u64>,
+    /// The two stop counts, see [`Stops`]. A change of [`Stops::all`] (`Self::stop_runs`) stops
+    /// the long remote runs that run or wait, and the repeat or the held key of the run of a
+    /// hold. A change of [`Stops::sends`] (`Self::stop_sends`) stops only those that started
+    /// before it.
+    stop: watch::Sender<Stops>,
     timers: Timers,
     apps_fetched: Option<Instant>,
     outputs_scanned: Option<Instant>,
@@ -439,7 +445,7 @@ impl AppleTvActor {
             expected_power: None,
             command_timeouts: VecDeque::with_capacity(MAX_COMMAND_TIMEOUTS),
             cmd_lock: Arc::default(),
-            stop: watch::Sender::new(0),
+            stop: watch::Sender::new(Stops::default()),
             timers: Timers::default(),
             apps_fetched: None,
             outputs_scanned: None,
@@ -693,6 +699,7 @@ impl AppleTvActor {
         match msg {
             DeviceMsg::Connect => self.connect_asked(ctx),
             DeviceMsg::Disconnect => self.disconnect_asked(ctx),
+            DeviceMsg::StandbyEnded => self.standby_ended(ctx),
             DeviceMsg::Stop { remove_cache, done } => {
                 self.want = false;
                 self.remove_cache = remove_cache;
@@ -809,6 +816,18 @@ impl AppleTvActor {
         if connected {
             self.refresh(ctx, "connect asked");
         }
+    }
+
+    /// See [`DeviceMsg::StandbyEnded`]. The command that woke the Remote can wait in the same
+    /// mailbox batch, so only what sends from before ends: the long runs that send, see
+    /// [`Self::stop_sends`], and a kept hold whose run started, see [`HoldExit::StandbyEnded`].
+    /// It counts in neither [`Self::disconnects`] nor [`Self::closes`], does not set
+    /// [`Self::want`] to false, and closes nothing. Then as [`Self::connect_asked`], where the
+    /// connect for a Remote ends a reconnect wait and keeps a running connect.
+    fn standby_ended(&mut self, ctx: &mut Ctx<Self>) {
+        self.stop_sends();
+        self.end_hold(HoldExit::StandbyEnded, ctx);
+        self.connect_asked(ctx);
     }
 
     /// See [`DeviceMsg::Disconnect`]. Counts in [`Self::disconnects`] at once, and in

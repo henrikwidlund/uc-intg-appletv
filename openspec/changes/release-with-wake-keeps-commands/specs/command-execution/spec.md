@@ -45,11 +45,12 @@ its own rule.
 ## ADDED Requirements
 
 ### Requirement: A standby found with its end keeps the commands that wait
-When the driver finds a standby of the last Remote together with its end, for example after it was
-suspended with the Remote, it SHALL end each long remote run that sends and each kept hold whose
-run started, as at a standby. It SHALL send each command, long run and hold begin that waits for
-the connect, for the command before it, or to be sent once more, as if no standby came. The limit
-of 10 s for a waiting command still applies.
+When the driver finds a standby of the last Remote together with its end, for example after a
+suspend, it SHALL end each long remote run that sends and each kept hold whose run started, as at
+a standby. It SHALL send each command, long run and hold begin that waits for the connect, for the
+command before it, or to be sent once more, as if no standby came. The limit of 10 s for a waiting
+command still applies. A repeat or key hold that it ends SHALL NOT be sent once more (reason
+`hold ended`).
 
 #### Scenario: A press with repeat wakes the Remote
 - **GIVEN** the driver connected the Apple TV for a Remote and was suspended with it
@@ -72,6 +73,13 @@ of 10 s for a waiting command still applies.
 #### Scenario: A held key from before the standby
 - **WHEN** a key is held, and the driver then finds a standby together with its end
 - **THEN** the driver sends the key up, and the next release of the button ends nothing
+
+#### Scenario: A hold whose first try fails after the standby
+- **WHEN** the run of a held volume button has started, the driver then finds a standby together
+  with its end, and the first try of the run then fails without sending anything
+- **THEN** the run is not sent once more, and the volume does not repeat
+- **AND** the log has the line `[<name>] <command> failed: <error> (hold ended)`, at the level of
+  "A command that is not sent once more is logged"
 
 #### Scenario: A single command waits behind another
 - **WHEN** a single command waits for the command before it, and the driver then finds a standby

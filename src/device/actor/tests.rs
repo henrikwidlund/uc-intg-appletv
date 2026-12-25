@@ -1208,3 +1208,114 @@ async fn command_during_the_disconnect_wait_keeps_the_connection() {
     })
     .await;
 }
+
+/// What a standby found with its end must not change while connected: the status, `want`, the
+/// handle count, and the counts of disconnects and closes.
+async fn connection_counts(actor: &DeviceAddr) -> (DeviceStatus, bool, u64, u64, u64) {
+    actor
+        .send(Run(|act: &mut AppleTvActor| {
+            (
+                act.status,
+                act.want,
+                act.generation,
+                act.disconnect_count(),
+                act.close_count(),
+            )
+        }))
+        .await
+        .unwrap()
+}
+
+/// A standby found with its end while connected keeps the connection, as a `Connect` does:
+/// nothing closes, and it counts no disconnect. It then reads the state again, as a `Connect`
+/// does; that read needs a handle, which this test has not.
+#[tokio::test(start_paused = true)]
+async fn standby_end_keeps_the_connection_and_reads_the_state() {
+    local(async {
+        let actor = idle_actor("standby-end-connected");
+        actor
+            .send(Run(|act: &mut AppleTvActor| {
+                act.want = true;
+                act.set_status(DeviceStatus::Connected);
+            }))
+            .await
+            .unwrap();
+        let before = connection_counts(&actor).await;
+        actor.send(DeviceMsg::StandbyEnded).await.unwrap();
+        // Time for a close that must not come.
+        tokio::time::sleep(DISCONNECT_WAIT).await;
+        assert_eq!(before, connection_counts(&actor).await);
+    })
+    .await;
+}
+
+/// A standby found with its end while a connect runs keeps that connect: no new connect starts
+/// and nothing closes. A command that waits for the connect runs when it has ended.
+#[tokio::test(start_paused = true)]
+async fn standby_end_keeps_a_running_connect() {
+    local(async {
+        let actor = connecting_actor("standby-end-connecting").await;
+        let key = command(
+            EntityKind::Remote,
+            "send_cmd",
+            serde_json::json!({ "command": "CURSOR_UP" }),
+        );
+        actor.send(key).await.unwrap().expect("accepted");
+        let state = || {
+            actor.send(Run(|act: &mut AppleTvActor| {
+                (act.status, act.want, act.connects, act.close_count())
+            }))
+        };
+        let before = state().await.unwrap();
+        actor.send(DeviceMsg::StandbyEnded).await.unwrap();
+        assert_eq!(before, state().await.unwrap(), "the connect goes on");
+        let queue = || {
+            actor.send(Run(|act: &mut AppleTvActor| {
+                (
+                    act.holds.waiting(),
+                    act.cmd_lock.clone().try_lock_owned().is_ok(),
+                )
+            }))
+        };
+        assert_eq!((1, true), queue().await.unwrap(), "the key waits");
+        actor
+            .send(Run(|act: &mut AppleTvActor| {
+                act.set_status(DeviceStatus::Connected);
+            }))
+            .await
+            .unwrap();
+        // Without a real connection the key fails and waits to be sent again.
+        until_async_within(
+            "the run of the key",
+            SEND_AGAIN_DELAY / 4,
+            async || queue().await.unwrap(),
+            |&state| state == (0, false),
+        )
+        .await;
+    })
+    .await;
+}
+
+/// A standby found with its end in the wait of a `Disconnect` keeps the connection, as a
+/// `Connect` in that wait does.
+#[tokio::test(start_paused = true)]
+async fn standby_end_in_a_disconnect_wait_keeps_the_connection() {
+    local(async {
+        let actor = idle_actor("standby-end-disconnect-wait");
+        let guard = connected_with_running_command(&actor).await;
+        actor.send(DeviceMsg::Disconnect).await.unwrap();
+        assert_eq!(
+            (DeviceStatus::Connected, false),
+            status_and_want(&actor).await
+        );
+        actor.send(DeviceMsg::StandbyEnded).await.unwrap();
+        drop(guard);
+        // Time for a close at the end of the wait that must not come.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(
+            (DeviceStatus::Connected, true),
+            status_and_want(&actor).await
+        );
+    })
+    .await;
+}

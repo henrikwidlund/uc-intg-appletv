@@ -41,7 +41,7 @@ flowchart LR
     cmd -- "Command, Browse" --> dev
     vh -- "VoiceStart, VoiceAbort,<br/>audio (queue of the session)" --> dev
     dev -- "DeviceEvent:<br/>Change, Status" --> lnk
-    lnk -- "Connect, Disconnect" --> dev
+    lnk -- "Connect, Disconnect,<br/>StandbyEnded" --> dev
     lnk -- "updates, connection" --> lib
     dev -- "save cache" --> store
     dev -- "find address" --> disc
@@ -66,9 +66,9 @@ flowchart LR
   undoes them until the device finds them again. The manager gives the entities the new name when
   the device gets a new name.
 - The link (`driver/link.rs`) connects one actor to its device in the library. It turns the
-  `Wanted` value of the library into `Connect` and `Disconnect`, the status of the actor into the
-  connection of the device, and the changes of the actor into entity updates. See
-  [Connection in the library](#connection-in-the-library) and [State changes](#state-changes).
+  `Wanted` value of the library into `Connect`, `Disconnect` and `StandbyEnded`, the status of
+  the actor into the connection of the device, and the changes of the actor into entity updates.
+  See [Connection in the library](#connection-in-the-library) and [State changes](#state-changes).
   While the status is `AuthError` because the device rejected the credentials (`rejected`), it
   marks the device in `LostPairings` (`driver/lost_pairing.rs`), a set of device keys that the
   setup flow reads.
@@ -389,13 +389,17 @@ The link (`driver/link.rs`) sets the connection of the device in the library (`c
   when connected. After a pairing error it tries again. If a connect runs and fails, the next one
   starts at once, see [Device connection](#device-connection).
 - When `Wanted` turns false after a `Connect` of the link (`Wanted::released`), the link sends
-  `Disconnect`. This also counts when `Wanted` is already true again: a driver that runs on the
-  Remote is suspended with it, and can find `enter_standby` and `exit_standby` at once. The link
-  then sends `Disconnect` and `Connect`, as for a standby with a quick wake. A connected actor
-  keeps the connection: the `Disconnect` ends a long remote run and a held button, and the
-  `Connect` reads the state again. A release before the `Connect` does not count. A command
-  also connects a device when `Wanted` is false. The link sends no `Disconnect` for that
-  connection: it stays until `Wanted` turns true and then false again.
+  `Disconnect`. A release also counts when `Wanted` is already true again: a driver that runs on
+  the Remote is suspended with it, and can find `enter_standby` and `exit_standby` at once. The
+  command of the press that woke the Remote can then wait in the actor already. So for a release
+  with its wake, after which `Wanted` is true, the link sends only `StandbyEnded` in place of
+  `Disconnect`. The actor ends the long remote runs that send and a kept hold whose run started,
+  and keeps the commands, long runs and hold begins that wait. It closes nothing and stops no
+  running connect. It starts the connect and reads the state again, as `Connect` does. The
+  `Connect` of the link stays open, so the next standby sends `Disconnect`. A release before the
+  `Connect` does not count. A command also connects a device when `Wanted` is false. The link
+  sends no `Disconnect` for that connection: it stays until `Wanted` turns true and then false
+  again.
 - `Unreachable` and `Unauthorized` look the same on the Remote. A 503 answer for an entity of the
   device names the reason in its text code: `DEVICE_UNREACHABLE` or `DEVICE_UNAUTHORIZED`.
 - A link sends `Connect` at its start if `Wanted` is true. The manager takes `Wanted` right
@@ -526,7 +530,8 @@ sequenceDiagram
 - A `Disconnect` ends the long runs too, so a sequence sends nothing while the Remote sleeps.
   They stay ended when a `Connect` in the disconnect wait keeps the connection. A lost
   connection does not end them: a long run of which nothing was sent is sent once more after
-  the reconnect.
+  the reconnect. A standby that the link finds together with its end (`StandbyEnded`, see
+  [Connection in the library](#connection-in-the-library)) ends only the long runs that send.
 - A command that the library, the handler or the device actor refuses is answered at once,
   before a connect starts, and does not end a run.
 - A skip while the item is paused is sent as a seek to the position plus or minus the interval,
@@ -558,24 +563,27 @@ sequenceDiagram
 - The run of a key hold sends its calls once: the key down is the last one (`key_down` of
   ratv). A stop does not end these calls. Then the run waits and keeps the command lock and the
   held key. The release, a `Disconnect`, a new command for the device, a stop and a close of the
-  connection end the wait (`stop_runs`): the run sends the key up over the protocol of the key
-  down and then frees the command lock, so the next command runs after the key up. After a
-  release that came before the key down was sent, the key up follows the key down at once. A
-  failed key up ends the run as an error. When the run is dropped, ratv queues the key up.
+  connection end the wait (`stop_runs`), and so does a `StandbyEnded` after the start of the run
+  (`stop_sends`): the run sends the key up over the protocol of the key down and then frees the
+  command lock, so the next command runs after the key up. After a release that came before the
+  key down was sent, the key up follows the key down at once. A failed key up ends the run as an
+  error. When the run is dropped, ratv queues the key up.
 - The run of a repeat hold first sends its calls once. This first pass runs like a tap: a stop
   does not end it. Then the run sends its last call again and again, with a pause before each
   time, and keeps the command lock. The release, a `Disconnect`, a new command for the device, a
-  stop and a close of the connection end this repeat phase (`stop_runs`). A failed call ends it
-  too.
+  stop and a close of the connection end this repeat phase (`stop_runs`), and so does a
+  `StandbyEnded` after the start of the run (`stop_sends`). A failed call ends it too.
 - A stop ends the long runs that run or wait, and is answered OK also when nothing runs.
 - Each exit of a kept hold goes through one method (`end_hold`), and its doc lists them: the
-  release (also before a new hold), a `Disconnect` while connected, a close of the connection
-  (lost, a `Disconnect` while a connect runs, a reconnect for a new configuration), and the stop
-  of the actor (device removed, the driver stops, or its link panicked; the device manager
-  sends `Stop` in each case). The points below describe each exit. The state of the holds (the
-  kept hold, the hold ids, the lost ends and the count of the waiting commands) is one type
-  without IO (`HoldBook` in `device/actor/holds.rs`), tested with property tests. The actor
-  gives it the inputs and runs what it gives back.
+  release (also before a new hold), a `Disconnect` while connected, a `StandbyEnded` when the run
+  of the hold has started (a hold whose begin waits, or whose run waits to be sent once more,
+  stays kept), a close of the connection (lost, a `Disconnect` while a connect runs, a reconnect
+  for a new configuration), and the stop of the actor (device removed, the driver stops, or its
+  link panicked; the device manager sends `Stop` in each case). The points below describe each
+  exit. The state of the holds (the kept hold, the hold whose run started, the hold ids, the lost
+  ends and the count of the waiting commands) is one type without IO (`HoldBook` in
+  `device/actor/holds.rs`), tested with property tests. The actor gives it the inputs and runs
+  what it gives back.
 - At a `Disconnect` while connected (for example at standby), the actor ends a kept hold as a
   release does, before it waits for the command lock, while the connection is still open. The
   library sends its release on another path, and it can come after the close. The end of a fast
@@ -664,11 +672,15 @@ sequenceDiagram
   command before it.
 - A command that waits is not sent after a `Disconnect` or a reconnect for a new configuration.
   A command that took the lock while connected counts as running: the `Disconnect` waits for it,
-  up to 2 s. A long run does not get this wait: the `Disconnect` ends it.
+  up to 2 s. A long run does not get this wait: the `Disconnect` ends it. A `StandbyEnded` keeps
+  each command and long run that waits.
 - When nothing of a command was sent when it ran (no connection, or the first call failed
   before it was sent), it keeps the lock, waits 200 ms (`SEND_AGAIN_DELAY`), waits for a new
   connect and is sent once more. This happens only when a new connection can help, the device
-  is wanted and less than 10 s (`COMMAND_MAX_WAIT`) have passed since the command came.
+  is wanted and less than 10 s (`COMMAND_MAX_WAIT`) have passed since the command came. The run
+  of a repeat or key hold that a `StandbyEnded` ended while it ran is not sent once more: no
+  stop would end its repeat or its held key. A later stop changes this: the run is then sent
+  once more, and its phase ends at once.
 - Shuffle and repeat that the app does not list are refused before the result, while MRP is open,
   now playing is known and no other command waits or runs. When nothing plays after Home, there
   is no list: the command is accepted and the error is only logged.
@@ -769,7 +781,9 @@ sequenceDiagram
   sent, give the error `SIRI_CLOSED`. The actor counts the closes before the start in `closes`. A `Disconnect`
   whose wait a `Connect` ends keeps the connection, and the session goes on. Commands read
   another count, `disconnects`, that each `Disconnect` raises when it comes: a command that waits
-  behind another one at a standby is not sent. A pairing error gives `PAIRING_INVALID`.
+  behind another one at a standby is not sent. A `StandbyEnded` raises neither count: it closes
+  nothing, and a voice start or a command that waits goes on. A pairing error gives
+  `PAIRING_INVALID`.
 
 ## Browse
 

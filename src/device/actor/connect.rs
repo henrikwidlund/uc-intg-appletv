@@ -1816,6 +1816,37 @@ mod tests {
         .await;
     }
 
+    /// A standby found with its end while the next connect waits, as after a lost connection:
+    /// the connect starts at once, before the reconnect timer ends, and the timer stops.
+    #[tokio::test]
+    async fn standby_end_ends_a_reconnect_wait() {
+        local(async {
+            let actor = idle_actor("standby-end-reconnect-wait");
+            let state = actor
+                .send(RunCtx(|act: &mut AppleTvActor, ctx: &mut Ctx<_>| {
+                    act.want = true;
+                    act.set_status(DeviceStatus::Disconnected);
+                    act.schedule_reconnect(Instant::now(), ctx);
+                    let before = (act.connects, act.timers.reconnect.is_some());
+                    act.dispatch(DeviceMsg::StandbyEnded, ctx);
+                    let after = (
+                        act.status,
+                        act.connects,
+                        act.timers.reconnect.is_some(),
+                        act.timers.connect.is_some(),
+                    );
+                    // Stops the connect, so the test does no IO.
+                    act.close(ctx);
+                    (before, after)
+                }))
+                .await
+                .unwrap();
+            let connecting = DeviceStatus::Connecting;
+            assert_eq!(((0, true), (connecting, 1, false, true)), state);
+        })
+        .await;
+    }
+
     /// After a network error, the retry of the connect at once waits with the status
     /// `Connecting`, so the entities keep their state.
     #[tokio::test]

@@ -173,7 +173,8 @@ impl RemoteRun {
     /// A new command for the device, a `Stop` of the Remote, the release of a key or repeat
     /// hold, a `Disconnect`, and a close of the connection with a key or repeat hold kept stop
     /// only such runs, the repeat of a run with a [`Self::repeat_pause`], and the held key of a run
-    /// with an [`Action::KeyDown`].
+    /// with an [`Action::KeyDown`]. A `StandbyEnded` stops them only when their run has started to
+    /// send.
     pub fn is_long(&self) -> bool {
         self.actions.len() > 1
             || self.repeat > 1
