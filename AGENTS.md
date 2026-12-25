@@ -38,10 +38,12 @@ context in [openspec/config.yaml](openspec/config.yaml) first. The durable decis
   fix for an Apple TV or tvOS case.
 - Write code, comments and docs in short, simple American English. Comments describe the code as
   it is; they never refer to chats or to earlier versions of the code.
+- Test what the driver decides. Do not test again what `ucr-integration` or `ratv` do; their own
+  tests cover it.
 
 ### Ask First
 
-- New crates and dependencies.
+- New crates and dependencies. Name the license.
 - Large refactors or changes that touch many modules.
 - Breaking changes for users (`config.json`, backups, entity ids, simple command names). Describe
   them in the pull request and explain why they are needed
@@ -59,6 +61,8 @@ context in [openspec/config.yaml](openspec/config.yaml) first. The durable decis
 - Enable the `sensitive-logs` feature in a build that is released (release archive, Docker image),
   or share a log made with it.
 - Edit an accepted ADR; supersede it with a new one instead.
+- Put a link to a session of a coding agent, or the id of one, into a commit message, a pull
+  request or a comment.
 
 ---
 
