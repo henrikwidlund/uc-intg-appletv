@@ -1489,6 +1489,132 @@ pub async fn quick_wake(ctx: &mut Ctx) -> Check {
     ))
 }
 
+/// Time in s that [`suspended`] keeps the driver stopped. Far below the 40 s after which the
+/// library closes a WebSocket connection with no data.
+const SUSPEND_SECS: u64 = 8;
+
+/// Parts of the driver lines of a run that stops, or of a press of it that is not sent.
+const RUN_CUT: [&str; 2] = [SEND_STOPPED, NOT_SENT];
+
+/// Parts of the driver lines of a run that fails or that the Apple TV refuses.
+const RUN_FAILED: [&str; 2] = [" failed: ", " not run: "];
+
+/// Part of the driver line of a press that is not sent.
+const NOT_SENT: &str = " not sent: ";
+
+/// Debug line of the driver when a connect finds the connection open and keeps it.
+const CONNECT_KEPT: &str = "connect asked: reading the state again";
+
+/// Pause the driver, send `enter_standby`, wait [`SUSPEND_SECS`], send `exit_standby` and run
+/// `woken`, then resume the driver, also after an error. Like a Remote that stops the driver
+/// in its standby: the standby, the wake and the requests of `woken` wait for the driver
+/// together. The driver can still read the standby before the wake, so a pass does not prove that
+/// it handles both at once.
+async fn suspended<T>(
+    ctx: &mut Ctx,
+    woken: impl AsyncFnOnce(&mut Ctx) -> Result<T, Fail>,
+) -> Result<T, Fail> {
+    ensure!(ctx.driver.pause().await, "SIGSTOP of the driver not sent");
+    let sent = async {
+        ctx.client.send_event("enter_standby").await?;
+        ctx.client.listen(SUSPEND_SECS).await?;
+        ctx.client.send_event("exit_standby").await?;
+        woken(ctx).await
+    }
+    .await;
+    // A driver that stays stopped makes the next checks fail: that error comes first.
+    ensure!(ctx.driver.resume().await, "SIGCONT of the driver not sent");
+    sent
+}
+
+/// Checks the driver lines of a standby and wake that the driver read at once: it must release
+/// the connection and then keep it for the wake, with no closed connection, no new connect and no
+/// line at level WARN or ERROR.
+fn after_suspended(log: &DriverLog) -> Result<(), Fail> {
+    ensure!(
+        log.contains(LINK_DISCONNECT),
+        "no {LINK_DISCONNECT:?} line after the wake"
+    );
+    ensure!(
+        log.contains(CONNECT_KEPT),
+        "no {CONNECT_KEPT:?} line after the wake"
+    );
+    let bad = log.lines_with(&[&CLOSED[..], &CONNECT_LINES[..]].concat());
+    ensure!(
+        bad.is_empty(),
+        "the connection did not stay: {}",
+        bad.join(" | ")
+    );
+    // A failed run, request or connect logs at WARN or ERROR.
+    let warned: Vec<&str> = log
+        .entries()
+        .filter(|l| matches!(l.level, "WARN" | "ERROR"))
+        .map(|l| l.line)
+        .collect();
+    ensure!(
+        warned.is_empty(),
+        "driver lines at WARN or ERROR: {}",
+        warned.join(" | ")
+    );
+    Ok(())
+}
+
+/// The Remote stops the driver in its standby and wakes with a button press: the driver reads
+/// the standby, the wake and a `send_cmd` with `repeat` at once. The answer must be OK, the run
+/// must not stop, and the driver must release the connection and keep it (see
+/// [`after_suspended`]). Unix only.
+pub async fn suspended_wake(ctx: &mut Ctx) -> Check {
+    if !cfg!(unix) {
+        return Err(Fail::skip("SIGSTOP needs unix"));
+    }
+    turn_on(ctx).await?;
+    press(ctx, "HOME").await?;
+    ctx.client.listen_ms(1000).await?;
+    let remote = ctx.remote();
+    let mark = ctx.driver.log_len();
+    ctx.client.clear_events();
+    let id = suspended(ctx, async |ctx: &mut Ctx| {
+        ctx.client
+            .send_command(
+                "remote",
+                &remote,
+                "send_cmd",
+                json!({ "command": "CURSOR_RIGHT", "repeat": 5, "delay": 300 }),
+            )
+            .await
+    })
+    .await?;
+    let response = ctx.client.response(id, "entity_command").await?;
+    ensure!(
+        response["code"] == 200,
+        "send_cmd with the wake: code {}, {}",
+        response["code"],
+        response["msg_data"]
+    );
+    // Time for the run to end, and for a late close.
+    ctx.client.listen(3).await?;
+    let log = driver_log(&ctx.driver, mark);
+    after_suspended(&log)?;
+    let cut = log.lines_with(&RUN_CUT);
+    ensure!(
+        cut.is_empty(),
+        "the run of the wake was cut (a case that design.md of sdk-bump-ae9b67e accepts until a \
+         device shows it): {}",
+        cut.join(" | ")
+    );
+    let failed = log.lines_with(&RUN_FAILED);
+    ensure!(
+        failed.is_empty(),
+        "the run of the wake failed: {}",
+        failed.join(" | ")
+    );
+    let state = wait_available(ctx, 5).await?;
+    Ok(format!(
+        "driver stopped {SUSPEND_SECS} s over the standby, connection kept, repeat of the wake \
+         ran, state {state}"
+    ))
+}
+
 /// Wait until the second connection reports the power state.
 async fn wait_power(ctx: &mut Ctx, awake: bool, secs: u64) -> Result<(), Fail> {
     let Some(oracle) = ctx.oracle.as_ref() else {
@@ -6470,7 +6596,7 @@ pub async fn siri_asleep(ctx: &mut Ctx) -> Check {
         ctx.client.clear_events();
         log_step("the Apple TV is asleep, voice_start is sent");
         let start = Instant::now();
-        let note = voice_session(ctx, &pcm, 4712, mark, start, Some(begin)).await?;
+        let note = voice_session(ctx, &pcm, 4712, mark, start, Some(begin), None).await?;
         Ok(format!(
             "Apple TV said asleep {asleep} ms after off, {note}"
         ))
@@ -6487,14 +6613,57 @@ async fn siri_session(ctx: &mut Ctx, pcm: &[u8]) -> Check {
     ctx.client.send_event("exit_standby").await?;
     let start = Instant::now();
     // Like a Remote that wakes on the voice key: no wait for the connect.
-    voice_session(ctx, pcm, 4711, mark, start, None).await
+    voice_session(ctx, pcm, 4711, mark, start, None, None).await
+}
+
+/// Siri on a voice press that wakes the Remote, in the Auto mode: the driver is stopped over the
+/// standby and reads the standby, the wake and the `voice_start` at once (see [`suspended`]). The
+/// session must go on to the end with the speech and silence of [`siri_speech`], and the driver
+/// must release the connection and keep it (see [`after_suspended`]). Unix only.
+pub async fn siri_suspended(ctx: &mut Ctx) -> Check {
+    if !cfg!(unix) {
+        return Err(Fail::skip("SIGSTOP needs unix"));
+    }
+    if ctx.oracle.as_ref().and_then(Oracle::siri_enabled) == Some(false) {
+        return Err(Fail::skip("Siri is off on the Apple TV"));
+    }
+    let pcm = siri_speech(ctx).await?;
+    in_auto_mode(ctx, async |ctx: &mut Ctx| {
+        turn_on(ctx).await?;
+        let voice = ctx.voice();
+        let mark = ctx.driver.log_len();
+        ctx.client.clear_events();
+        let session = 4713;
+        // The `voice_start` can reach the driver also after a stop of the checks: then
+        // [`after_stop`] ends the session.
+        ctx.voice_session = Some(session);
+        let id = suspended(ctx, async |ctx: &mut Ctx| {
+            ctx.client
+                .send_command(
+                    "voice_assistant",
+                    &voice,
+                    "voice_start",
+                    voice_start_params(session),
+                )
+                .await
+        })
+        .await?;
+        let start = Instant::now();
+        let note = voice_session(ctx, &pcm, session, mark, start, None, Some(id)).await?;
+        after_suspended(&driver_log(&ctx.driver, mark))?;
+        Ok(format!(
+            "driver stopped {SUSPEND_SECS} s over the standby, connection kept, {note}"
+        ))
+    })
+    .await
 }
 
 /// A voice session with the id `session` that sends `pcm` to Siri through the driver. `mark` is
 /// the driver log before the session and `start` the time that `ready` is counted from. With
 /// `asleep`, the Apple TV sleeps at the start: `ready` may take [`ASLEEP_READY_SECS`], the
 /// driver log must have [`SIRI_WAKING`], and each action is written to stdout with its ms since
-/// `asleep`.
+/// `asleep`. `sent` is the request id of a `voice_start` of [`voice_start_params`] that was sent
+/// before; without it the session sends one.
 async fn voice_session(
     ctx: &mut Ctx,
     pcm: &[u8],
@@ -6502,6 +6671,7 @@ async fn voice_session(
     mark: LogMark,
     start: Instant,
     asleep: Option<Instant>,
+    sent: Option<u32>,
 ) -> Check {
     let voice = ctx.voice();
     let log_step = |action: &str| {
@@ -6520,18 +6690,19 @@ async fn voice_session(
     // From here until the end message is sent, a stop of the checks must end the session, see
     // [`after_stop`]. After an error that returns before the end message, the id stays set.
     ctx.voice_session = Some(session);
-    let started = ctx
-        .client
-        .command_ok(
-            "voice_assistant",
-            &voice,
-            "voice_start",
-            json!({
-                "session_id": session,
-                "audio_cfg": { "channels": 1, "sample_rate": 16000, "sample_format": "I16" },
-            }),
-        )
-        .await;
+    let started = match sent {
+        Some(id) => voice_start_answer(ctx, id).await,
+        None => {
+            ctx.client
+                .command_ok(
+                    "voice_assistant",
+                    &voice,
+                    "voice_start",
+                    voice_start_params(session),
+                )
+                .await
+        }
+    };
     if let Err(e) = started {
         // The driver can hold the session also after an error, for example when its answer came
         // late. The end message closes it; an error of this send is ignored.
@@ -6620,6 +6791,26 @@ async fn voice_session(
             msg: format!("{}; {sent_note}, {voice}", e.msg),
             skip: e.skip,
         })
+}
+
+/// The params of a `voice_start` of the session `session`.
+fn voice_start_params(session: u32) -> Value {
+    json!({
+        "session_id": session,
+        "audio_cfg": { "channels": 1, "sample_rate": 16000, "sample_format": "I16" },
+    })
+}
+
+/// Wait for the answer to the `voice_start` with the request id `id`: it must be OK.
+async fn voice_start_answer(ctx: &mut Ctx, id: u32) -> Result<(), Fail> {
+    let response = ctx.client.response(id, "entity_command").await?;
+    ensure!(
+        response["code"] == 200,
+        "voice_start: code {}, {}",
+        response["code"],
+        response["msg_data"]
+    );
+    Ok(())
 }
 
 /// How much of the `total` bytes of audio of a session were sent.
@@ -8042,10 +8233,10 @@ fn wrong_credentials(credentials: &str) -> Option<String> {
 
 /// The driver starts with a wrong secret key in its copy of `config.json`. The Apple TV must
 /// reject it: the driver logs [`PAIRING_INVALID`] once, tries no new connect, answers a command
-/// with [`PAIRING_ERROR`], and the remove page marks the device. Then the owner pairs the device
-/// again through _Pair a device again_ with the PIN on the Apple TV, and the device must connect
-/// with the same entities. After a failure, the config file from before is set back. Only with
-/// `--only wrong_creds`.
+/// with code 503, `DEVICE_UNAUTHORIZED` and [`PAIRING_ERROR`], and the remove page marks the
+/// device. Then the owner pairs the device again through _Pair a device again_ with the PIN on
+/// the Apple TV, and the device must connect with the same entities. After a failure, the config
+/// file from before is set back. Only with `--only wrong_creds`.
 pub async fn wrong_creds(ctx: &mut Ctx) -> Check {
     if !terminal() {
         return Err(Fail::skip(NO_TERMINAL));
@@ -8103,7 +8294,9 @@ async fn wrong_creds_run(ctx: &mut Ctx, good: &str) -> Check {
     let code = response["code"].as_u64().unwrap_or_default();
     let error = response["msg_data"].to_string();
     ensure!(
-        code == 503 && error.contains(PAIRING_ERROR),
+        code == 503
+            && response["msg_data"]["code"] == "DEVICE_UNAUTHORIZED"
+            && error.contains(PAIRING_ERROR),
         "command while the pairing is not valid: code {code}, {error}"
     );
     while rejected.elapsed() < NO_RETRY_WAIT {
@@ -8676,6 +8869,31 @@ mod tests {
     }
 
     #[test]
+    fn after_suspended_needs_the_release_and_the_kept_connection() {
+        let release = line(&format!("[ATV] {LINK_DISCONNECT}"));
+        let kept = line(&format!("[ATV] {CONNECT_KEPT}"));
+        let err = |raw: &str| after_suspended(&log_of(raw)).map_err(|e| e.msg);
+        assert_eq!(Ok(()), err(&format!("{release}{kept}")));
+        assert!(err(&kept).is_err_and(|e| e.contains("disconnecting")));
+        assert!(err(&release).is_err_and(|e| e.contains("reading the state")));
+        for bad in [
+            "[ATV] connection closed",
+            "[ATV] connected in 80 ms (known)",
+        ] {
+            let raw = format!("{release}{kept}{}", line(bad));
+            assert!(
+                err(&raw).is_err_and(|e| e.starts_with("the connection did not stay")),
+                "{bad}"
+            );
+        }
+        let warned = line("[ATV] send_cmd failed: timeout").replace(" INFO ", " WARN ");
+        assert!(
+            err(&format!("{release}{kept}{warned}"))
+                .is_err_and(|e| e.starts_with("driver lines at WARN or ERROR"))
+        );
+    }
+
+    #[test]
     fn after_quick_wake_needs_one_connect() {
         let full = line("[ATV] connected in 80 ms (known)");
         let full = full.as_str();
@@ -9012,6 +9230,7 @@ mod tests {
             "src/driver/voice.rs",
             include_str!("../../../src/driver/voice.rs"),
         );
+        let (kept_why, kept_line) = CONNECT_KEPT.split_once(": ").expect("why: line");
         let link = (
             "src/driver/link.rs",
             include_str!("../../../src/driver/link.rs"),
@@ -9180,6 +9399,23 @@ mod tests {
             ),
             ("BAD_CONFIG", "{CONFIG_FILE}.bad-".to_owned(), config_store),
             ("LINK_DISCONNECT", format!("] {LINK_DISCONNECT}\""), link),
+            (
+                "CONNECT_KEPT",
+                format!("self.refresh(ctx, \"{}\")", kept_why),
+                actor,
+            ),
+            ("CONNECT_KEPT", format!("{{why}}: {kept_line}\""), actor),
+            ("NOT_SENT", format!("] {{}}{NOT_SENT}{{"), actor),
+            (
+                "RUN_FAILED",
+                format!("] {{name}}{}{{e}}\"", RUN_FAILED[0]),
+                actor,
+            ),
+            (
+                "RUN_FAILED",
+                format!("] {{name}}{}{{e}}\"", RUN_FAILED[1]),
+                actor,
+            ),
             (
                 "CONNECT_FOR_COMMAND",
                 format!("] {CONNECT_FOR_COMMAND}\""),

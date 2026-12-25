@@ -49,7 +49,7 @@ use std::time::{Duration, Instant};
 use ws::Client;
 
 /// All steps in the order of [`run`].
-const STEPS: [&str; 59] = [
+const STEPS: [&str; 61] = [
     "metadata",
     "setup_input",
     "setup",
@@ -79,10 +79,12 @@ const STEPS: [&str; 59] = [
     "wake_home",
     "sleep_clear",
     "home_source",
+    "suspended_wake",
     "third_party",
     "siri_wake",
     "siri_direct",
     "siri_cases",
+    "siri_suspended",
     "siri_asleep",
     "power",
     "browse",
@@ -1418,6 +1420,8 @@ async fn middle_steps(ctx: &mut Ctx) {
     ctx.step("sleep_clear", checks::sleep_clear).await;
     // Ends on the Home Screen with nothing playing: the last check that needs playback.
     ctx.step("home_source", checks::home_source).await;
+    // Presses Home and Right: after the checks that need playback.
+    ctx.step("suspended_wake", checks::suspended_wake).await;
     // Needs a person, so only with `--only third_party`.
     ctx.step("third_party", checks::third_party).await;
     // Siri can cover the video, so it runs after the other checks that need playback.
@@ -1426,6 +1430,8 @@ async fn middle_steps(ctx: &mut Ctx) {
     ctx.step("siri_direct", checks::siri_direct).await;
     // Siri sessions that end in unusual ways. Asks the owner once at the end.
     ctx.step("siri_cases", checks::siri_cases).await;
+    // A voice press that wakes the Remote while the driver is stopped.
+    ctx.step("siri_suspended", checks::siri_suspended).await;
     // Turns the Apple TV off and lets the driver wake it for Siri. Asks the owner.
     ctx.step("siri_asleep", checks::siri_asleep).await;
     // After the checks that need playback: power stops the video.

@@ -128,6 +128,16 @@ Some checks in detail:
   driver must connect once, log no driver line at level WARN or ERROR and no closed connection,
   show the media player as available and agree with the second connection if there is one. A
   failed or partial connect logs at WARN.
+- `suspended_wake` stops the driver with SIGSTOP, like a Remote in standby, and sends
+  standby, wake and a `send_cmd` with `repeat` while it is stopped. After SIGCONT the answer must
+  be OK and the run must not stop or fail. The driver must log that it disconnects, then keep the
+  connection for the wake (`connect asked: reading the state again`), with no closed connection,
+  no new connect and no line at level WARN or ERROR. The driver stays stopped for 8 s: the
+  library closes a WebSocket connection after 40 s without data. The short stop keeps the
+  connection to the Apple TV open; a long standby needs a real Remote. The driver can still read
+  the standby before the wake, so a pass does not prove that it handles both at once. Unix only.
+- `siri_suspended` is `suspended_wake` with a `voice_start` in place of the command, in the
+  _Auto_ mode. The Siri session must go on to the end.
 - `debug_log` starts the driver without `RUST_LOG`. The driver never gets `UC_LOG_LEVEL` of the
   caller. With _Change the log level_ in the setup it chooses _Debug for this driver only_ and
   checks that the driver and ratv write debug lines. At the end it sets `log_level.json` back,
@@ -166,10 +176,10 @@ Some checks in detail:
   and the driver must connect again with both protocols. It runs only with `--only conn_lost`.
 - `wrong_creds` starts the driver with a wrong secret key in its copy of `config.json`. The
   Apple TV must reject it: the driver logs that the pairing is not valid once, tries no new
-  connect for 20 s, answers a command with code 503, and the remove page marks the device with
-  `Pair again`. Then it pairs the device again through `Pair a device again`: type the PIN that
-  the Apple TV shows. The device must connect with the same entities. After a failure it sets the
-  file back. It runs only with `--only wrong_creds`.
+  connect for 20 s, answers a command with code 503 and `DEVICE_UNAUTHORIZED`, and the remove
+  page marks the device with `Pair again`. Then it pairs the device again through
+  `Pair a device again`: type the PIN that the Apple TV shows. The device must connect with the
+  same entities. After a failure it sets the file back. It runs only with `--only wrong_creds`.
 - `key_up_awake` sends a lone key up of Menu and of Home over the second connection, with Music
   paused and on the Home Screen. After each one it asks whether the screen stayed the same. It
   runs only with `--only key_up_awake`.
@@ -220,7 +230,7 @@ Some checks ask on the terminal:
 - To choose a speed on the TV when tvOS does not take it from the second connection.
 - To start a video in the Apple TV app when the playing app lists shuffle and repeat, or no
   commands.
-- Whether Siri answered (`siri_wake`, `siri_direct`, `siri_asleep`).
+- Whether Siri answered (`siri_wake`, `siri_direct`, `siri_suspended`, `siri_asleep`).
 - To open YouTube and start a video (`third_party`).
 - To restart the Apple TV (`atv_restart`).
 - To cut the network of the Apple TV and to connect it again (`conn_lost`).

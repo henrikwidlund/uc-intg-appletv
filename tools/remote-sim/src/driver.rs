@@ -170,6 +170,26 @@ impl Driver {
         soft
     }
 
+    /// Stop the driver process with SIGSTOP, as the Remote stops a driver in its standby. It reads
+    /// nothing until [`Self::resume`]. Returns whether the signal was sent; never on other systems
+    /// than unix.
+    pub async fn pause(&self) -> bool {
+        #[cfg(unix)]
+        if let Some(child) = &self.child {
+            return signal(child, "-STOP").await;
+        }
+        false
+    }
+
+    /// Start the driver process again after [`Self::pause`]. Returns whether the signal was sent.
+    pub async fn resume(&self) -> bool {
+        #[cfg(unix)]
+        if let Some(child) = &self.child {
+            return signal(child, "-CONT").await;
+        }
+        false
+    }
+
     pub fn alive(&mut self) -> bool {
         self.child
             .as_mut()
@@ -213,19 +233,14 @@ impl Driver {
 const SOFT_STOP: Duration = Duration::from_secs(6);
 
 /// Send SIGTERM to `child` with the `kill` command and wait up to [`SOFT_STOP`] for its end.
-/// Returns its exit status, or `None` if it still runs or the signal was not sent.
+/// SIGCONT follows, so a driver that [`Driver::pause`] stopped can end. Returns its exit status,
+/// or `None` if it still runs or the signal was not sent.
 #[cfg(unix)]
 async fn soft_stop(child: &mut Child) -> Option<ExitStatus> {
-    // No id: the end of the process was read before.
-    let pid = child.id()?.to_string();
-    let sent = Command::new("kill")
-        .args(["-TERM", &pid])
-        .status()
-        .await
-        .is_ok_and(|s| s.success());
-    if !sent {
+    if !signal(child, "-TERM").await {
         return None;
     }
+    signal(child, "-CONT").await;
     tokio::time::timeout(SOFT_STOP, child.wait())
         .await
         .ok()?
@@ -236,6 +251,21 @@ async fn soft_stop(child: &mut Child) -> Option<ExitStatus> {
 #[cfg(not(unix))]
 async fn soft_stop(_child: &mut Child) -> Option<ExitStatus> {
     None
+}
+
+/// Send the signal `flag` of the `kill` command, for example `-TERM`, to `child`. Returns whether
+/// it was sent.
+#[cfg(unix)]
+async fn signal(child: &Child, flag: &str) -> bool {
+    // No id: the end of the process was read before.
+    let Some(pid) = child.id() else {
+        return false;
+    };
+    Command::new("kill")
+        .args([flag, &pid.to_string()])
+        .status()
+        .await
+        .is_ok_and(|s| s.success())
 }
 
 /// Log filter of the driver. Checks read its info and debug lines. `caller` is the `RUST_LOG`

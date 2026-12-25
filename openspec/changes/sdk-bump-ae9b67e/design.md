@@ -128,7 +128,7 @@ Failure Mode Analysis (standby and wake):
   connection after a resume, and a quick standby comes] → A `Disconnect` while not `Connected`
   closes at once, so the session still ends with `SIRI_CLOSED` (test
   `waiting_voice_start_ends_at_a_disconnect_and_connect`). Not handled until a device shows it
-  (ADR 0019); task 3.4 says to watch the log for it.
+  (ADR 0019); tasks 3.4 and 3.5 say to watch the log for it.
 - [Siri starts inside the wait of a `Disconnect` that ends in a close, while a command holds the
   command lock, up to `DISCONNECT_WAIT`] → The close then ends Siri. Accepted.
 - [A release before the `Connect` of the link] → Taken as seen when the `Connect` is sent; no
@@ -151,7 +151,7 @@ Bounds: none new.
   for example with repeat or `UC_PRESS_AND_HOLD`] → The command can reach the actor before the
   `Disconnect` of the link, and `Disconnect` ends the run or the hold. A single press is not cut:
   it takes the command lock at once, and the `Disconnect` waits for it. Not handled until a device
-  shows it (ADR 0019); task 3.3 watches for it.
+  shows it (ADR 0019); tasks 3.3 and 3.5 watch for it.
 
 Open points:
 
@@ -172,7 +172,8 @@ Open points:
   in `src/driver/manager.rs`, `waiting_voice_start_goes_on_when_a_connect_keeps_the_connection`
   and `waiting_voice_start_ends_when_a_disconnect_closes_the_connection` in
   `src/device/actor/siri.rs`, and the full test run
-  at the new pin. A device check by the maintainer (tasks.md, 3.1 to 3.3).
+  at the new pin. remote-sim runs and one check on a real Remote by the maintainer (tasks.md,
+  3.2 to 3.5).
 - Nothing to migrate: no stored data changes.
 
 ## Open Questions
