@@ -461,9 +461,9 @@ Failure Mode Analysis (voice audio streaming, standby and wake, the connection):
   The end event of the session and the next session come up to 10 s late. `SIRI_WAIT` (15 s)
   covers it. A start (5 s) and a `finish` after it reach 15 s only when the Apple TV answers no
   message for 15 s; the new session then ends with `UNEXPECTED_ERROR` (`Error::SiriActive`).
-- [A `_siriEndpoint` is lost in lagged events] → The session ends as without the signal: at the
-  end of the audio, after 10 s without audio or at the session time limit. On tvOS 27.2.1 the
-  dimmed layer can then stay.
+- [A `_siriEndpoint` is lost in lagged events, or the Apple TV does not send it] → The session
+  ends as without the signal: at the end of the audio, after 10 s without audio or at the
+  session time limit. On tvOS 27.2.1 the dimmed layer can then stay.
 - [A `_siriEndpoint` comes before the first chunk and no audio follows] → The ignored signal
   starts the 10 s wait for audio again, as a let go without an abort does. A session with no
   audio can live up to 10 s after the signal. Kept: a deadline across the turns of the audio
@@ -547,6 +547,10 @@ Results of the device runs, tvOS 27.2.1, tools/remote-sim, all checks passed:
   `Siri ended the session after 1536 ms of 2240 ms of audio`. The session has no audio count
   line. So the driver ended the session at the signal (D5), and 1500 ms of silence is enough
   for this proof (Open Question 1). The dimmed Siri layer did not stay on the TV.
+- Later pin `fb2d33b`: ratv does not register `_siriEndpoint`. A `siri_wake --siri-hold` run
+  passed: the Apple TV sent the signal without the registration, the note says
+  `Siri ended the session after 1536 ms of 2240 ms of audio`, and the connect time did not
+  change (Companion 34 and 48 ms, 52 and 36 ms at `a99f1fc`).
 - The step on the real Remote (task 7.6) is open.
 
 ## Open Questions
