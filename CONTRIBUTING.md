@@ -55,7 +55,8 @@ Describe breaking changes in the PR and explain why they are needed.
       words that users of the Remote understand.
 5. Add tests for your change, if applicable.
     - In a test that waits for something that must come, use the `until` helpers and `WAIT_LIMIT`
-      from `src/test_support.rs`. A test that talks to the driver as a Remote uses `TestDriver`.
+      from `src/test_support.rs`. A test that talks to the driver as a Remote uses `TestDriver`,
+      except `tests/process.rs`, which starts the built binary.
       See [Waits in tests](README.md#waits-in-tests).
     - Commit new files in `proptest-regressions/`. A property test that fails makes this folder
       and writes the case there, and the test runs it first after that.

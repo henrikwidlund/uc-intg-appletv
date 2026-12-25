@@ -20,6 +20,10 @@
 //! Only `test_support.rs` builds a test Remote (see [`TEST_REMOTE_STARTS`]): its helper gives
 //! the test Remote `WAIT_LIMIT` for each wait. The default of the test Remote is shorter.
 //!
+//! The check reads only `src/`. `tests/process.rs` runs the built binary and cannot use
+//! `test_support.rs`: it builds its own test Remote and follows the rules of `test_support.rs` by
+//! hand.
+//!
 //! It reads the code as text, so it has limits. Not known: a limit in a variable or given to a
 //! helper, a deadline from a saved `Instant` or from an alias of `Instant` or of `TestRemote`
 //! (`use .. as`), a loop in a `timeout`, strings over lines, raw strings, block comments, a `'"'`

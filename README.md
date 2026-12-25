@@ -622,7 +622,8 @@ Tests that talk to the driver as a Remote use `TestDriver` in `src/test_support.
 time.
 
 - Only `TestDriver::remote` builds a test Remote. It gives the test Remote `WAIT_LIMIT` for each
-  wait for a message.
+  wait for a message. `tests/process.rs` starts the built binary, so it cannot use `TestDriver`:
+  it builds its own test Remote with the same `WAIT_LIMIT`.
 - `expect_silence` of the test Remote waits a fixed time. It needs the label
   `// Time for ... that must not come`, as a sleep of that class.
 

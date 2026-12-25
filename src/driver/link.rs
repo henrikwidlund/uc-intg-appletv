@@ -570,6 +570,29 @@ mod tests {
     }
 
     #[test]
+    fn connection_maps_each_status() {
+        use DeviceConnection as C;
+        use DeviceStatus as D;
+        let cases = [
+            (D::Connected, false, Some(C::Connected)),
+            (D::Connected, true, Some(C::Connected)),
+            (D::Connecting, false, None),
+            (D::Connecting, true, None),
+            (D::Disconnected, false, Some(C::Disconnected)),
+            (D::Disconnected, true, Some(C::Unreachable)),
+            (D::AuthError, false, Some(C::Unauthorized)),
+            (D::AuthError, true, Some(C::Unauthorized)),
+        ];
+        for (status, wanted, expected) in cases {
+            assert_eq!(
+                connection(status, wanted),
+                expected,
+                "{status:?} wanted {wanted}"
+            );
+        }
+    }
+
+    #[test]
     fn select_and_sensor_kinds_index_their_entities() {
         for (i, &kind) in SelectKind::VARIANTS.iter().enumerate() {
             assert_eq!(i, kind as usize, "{kind:?}");
