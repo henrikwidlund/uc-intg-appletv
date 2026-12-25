@@ -74,7 +74,8 @@ motivation.
   one count of real closes for both. Rejected: a command that waits behind another one at a
   standby would run while the Remote sleeps, and delay the close. Con: a command that waits for
   the command lock at a quick standby is still not sent. The button press that wakes the Remote
-  takes the lock at once when no other command waits, so it runs.
+  takes the lock at once when no other command waits, so it runs. The change
+  `release-with-wake-keeps-commands` handles the case where the release comes with the wake.
 
 ### Library changes at the new pin
 
@@ -120,6 +121,11 @@ Checked against the library source at `ae9b67e`:
 
 ## Risks / Trade-offs
 
+Note: for a release that comes with its wake, the change `release-with-wake-keeps-commands`
+replaces the path of `Disconnect` then `Connect` below, the risk of `SIRI_CLOSED` while
+`Connecting`, and the link tests `a_quick_standby_disconnects_and_connects` and
+`a_release_sends_the_connect_of_its_wake_at_once`.
+
 Failure Mode Analysis (standby and wake):
 
 - [A release and a wake come together] → `Disconnect`, then `Connect`, in one call of the link;
@@ -151,7 +157,8 @@ Bounds: none new.
   for example with repeat or `UC_PRESS_AND_HOLD`] → The command can reach the actor before the
   `Disconnect` of the link, and `Disconnect` ends the run or the hold. A single press is not cut:
   it takes the command lock at once, and the `Disconnect` waits for it. Not handled until a device
-  shows it (ADR 0019); tasks 3.3 and 3.5 watch for it.
+  shows it (ADR 0019); tasks 3.3 and 3.5 watch for it. The change
+  `release-with-wake-keeps-commands` handles the case where the release comes with the wake.
 
 Open points:
 
