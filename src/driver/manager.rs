@@ -1469,6 +1469,52 @@ pub(crate) mod tests {
         .await;
     }
 
+    /// A pairing error shows the device as unauthorized in the library: the answer to a refused
+    /// command names `DEVICE_UNAUTHORIZED` as its reason.
+    #[tokio::test]
+    async fn a_pairing_error_answers_device_unauthorized() {
+        local(async {
+            let (actors, start) = fake_actors();
+            let cfg = device();
+            let running = Running::start("unauthorized", &[&cfg], &[], start).await;
+            let mut remote = running.driver.remote().await;
+            let player = EntityKind::MediaPlayer.entity_id(&cfg.key);
+            subscribe(&mut remote, &[&player]).await;
+            until("the connect", || {
+                actors.borrow_mut()[0].messages() == ["Connect"]
+            })
+            .await;
+            actors.borrow()[0].status(DeviceStatus::AuthError, true);
+            until_async(
+                "the unavailable state",
+                async || state(&mut remote, &player).await,
+                |s| *s == "UNAVAILABLE",
+            )
+            .await;
+            let mut rx = take_rx(&actors, 0);
+            let text = "Pairing is not valid, pair the Apple TV again";
+            let data = json!({ "entity_id": player, "cmd_id": "play_pause" });
+            let (answer, ()) = tokio::join!(remote.request("entity_command", Some(data)), async {
+                let msg = tokio::time::timeout(WAIT_LIMIT, rx.recv());
+                let Ok(Some(DeviceMsg::Command(_, reply))) = msg.await else {
+                    panic!("the command reaches the actor");
+                };
+                let error = crate::errors::ServiceError::ServiceUnavailable(text.into());
+                let _ = reply.send(Err(error));
+            });
+            let answer = answer.expect("an answer");
+            assert_eq!(503, answer["code"], "{answer}");
+            assert_eq!(
+                "DEVICE_UNAUTHORIZED", answer["msg_data"]["code"],
+                "{answer}"
+            );
+            let message = answer["msg_data"]["message"].as_str().unwrap_or_default();
+            assert!(message.ends_with(text), "{answer}");
+            running.stop([remote]).await;
+        })
+        .await;
+    }
+
     /// A removed device leaves the library, and its actor deletes the cache file after a save
     /// that it had queued.
     #[tokio::test]
@@ -2108,6 +2154,31 @@ pub(crate) mod tests {
             // The restarts start again.
             fake_panic(&actors, RESTARTS + 1).await;
             until("a restart", || actors.borrow().len() == RESTARTS + 3).await;
+            running.stop([remote]).await;
+        })
+        .await;
+    }
+
+    /// A given-up device shows as unreachable in the library: the answer to a command names
+    /// `DEVICE_UNREACHABLE` as its reason.
+    #[tokio::test]
+    async fn a_given_up_device_answers_device_unreachable() {
+        local(async {
+            let (actors, start) = fake_actors();
+            let cfg = device();
+            let running = Running::start("given-up", &[&cfg], &[], start).await;
+            let mut remote = running.driver.remote().await;
+            past_the_limit(&actors, &running, 0).await;
+            // A real actor has ended after the stop.
+            actors.borrow_mut()[RESTARTS].rx.close();
+            let player = EntityKind::MediaPlayer.entity_id(&cfg.key);
+            let data = json!({ "entity_id": player, "cmd_id": "play_pause" });
+            let answer = remote.request("entity_command", Some(data)).await;
+            let answer = answer.expect("an answer");
+            assert_eq!(503, answer["code"], "{answer}");
+            assert_eq!("DEVICE_UNREACHABLE", answer["msg_data"]["code"], "{answer}");
+            let message = answer["msg_data"]["message"].as_str().unwrap_or_default();
+            assert!(message.ends_with(DEVICE_STOPPED), "{answer}");
             running.stop([remote]).await;
         })
         .await;

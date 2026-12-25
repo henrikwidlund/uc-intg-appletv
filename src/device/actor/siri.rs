@@ -26,10 +26,10 @@ const SIRI_AUDIO_TIMEOUT: Duration = Duration::from_secs(10);
 const SIRI_QUEUE: usize = 256;
 /// Longest wait for the session before to end.
 const SIRI_WAIT: Duration = Duration::from_secs(15);
-/// Text of the error for a Siri session that did not start Siri, because a disconnect or a
-/// reconnect for a new configuration came while it waited for the connect or for the session
-/// before, or whose connection closed while Siri started, while the Apple TV woke up or before
-/// the first audio chunk was sent to Siri.
+/// Text of the error for a Siri session that did not start Siri, because the connection closed
+/// for a disconnect, or a reconnect for a new configuration came, while it waited for the connect
+/// or for the session before. Also for a session whose connection closed while Siri started,
+/// while the Apple TV woke up or before the first audio chunk was sent to Siri.
 const SIRI_CLOSED: &str = "The connection to the Apple TV closed before Siri started";
 /// Longest wait for a sleeping Apple TV to be awake, from the failed start of Siri. The wake
 /// key is sent in this time.
@@ -51,9 +51,9 @@ pub(super) struct SiriFlags {
     /// Set when a newer session replaces this one.
     replaced: AtomicBool,
     /// Set by the session future after each wait before the start (for the connect, for the
-    /// session before, for the Apple TV to wake), when a [`Disconnect`] or a reconnect for a new
-    /// configuration came in the wait. The connection can then be another one than the session was
-    /// started for. See [`AppleTvActor::disconnects`].
+    /// session before, for the Apple TV to wake), when in the wait the connection closed for a
+    /// [`Disconnect`], or a reconnect for a new configuration came. The connection can then be
+    /// another one than the session was started for. See [`AppleTvActor::closes`].
     ///
     /// [`Disconnect`]: crate::device::DeviceMsg::Disconnect
     closed: AtomicBool,
@@ -102,9 +102,9 @@ impl SiriFlags {
     }
 
     /// [`Self::no_start`] for the session future, after each wait before the start. Sets
-    /// `closed` first, if `counter` ([`AppleTvActor::disconnects`]) is not at `disconnects`.
-    fn no_start_after_wait(&self, counter: &AtomicU64, disconnects: u64) -> Option<NoStart> {
-        if counter.load(Ordering::Relaxed) != disconnects {
+    /// `closed` first, if `counter` ([`AppleTvActor::closes`]) is not at `closes`.
+    fn no_start_after_wait(&self, counter: &AtomicU64, closes: u64) -> Option<NoStart> {
+        if counter.load(Ordering::Relaxed) != closes {
             self.closed.store(true, Ordering::Relaxed);
         }
         self.no_start()
@@ -234,10 +234,11 @@ impl AppleTvActor {
             events,
         } = msg;
         self.connect_for_command(ctx);
-        // As for entity commands: after a `Disconnect` or a reconnect for a new configuration,
-        // the session does not start Siri.
-        let disconnects = self.disconnect_count();
-        let counter = self.disconnects.clone();
+        // After a close for a `Disconnect` or a reconnect for a new configuration, the session
+        // does not start Siri. A `Connect` in the wait of a `Disconnect` keeps the connection,
+        // and the session goes on.
+        let closes = self.close_count();
+        let counter = self.closes.clone();
         let mode = self.cfg.siri_mode;
         // For the log lines of the wake.
         let name = self.cfg.name.clone();
@@ -260,7 +261,7 @@ impl AppleTvActor {
         let lock = self.siri_lock.clone();
         let ended = flags.clone();
         let fut = move |tv: Option<AppleTv>| async move {
-            let no_start = || flags.no_start_after_wait(&counter, disconnects);
+            let no_start = || flags.no_start_after_wait(&counter, closes);
             // Closed, replaced or aborted during the wait for the connect.
             if let Some(no) = no_start() {
                 return Ok(SiriRun::NotStarted(no));
@@ -819,8 +820,9 @@ mod tests {
         .await;
     }
 
-    /// A `Disconnect` and a `Connect` in one mailbox run: the new connect is not the one that
-    /// the session waited for.
+    /// A `Disconnect` and a `Connect` in one mailbox run while the actor connects: the
+    /// `Disconnect` closes at once, and the new connect is not the one that the session waited
+    /// for.
     #[tokio::test]
     async fn waiting_voice_start_ends_at_a_disconnect_and_connect() {
         local(async {
@@ -829,6 +831,71 @@ mod tests {
             actor.do_send(DeviceMsg::Connect);
             let _ = step(&actor, Step::ConnectFailed).await;
             assert_eq!(SIRI_CLOSED, one_event(&mut events).await);
+        })
+        .await;
+    }
+
+    /// A connected actor without a handle, and a voice start with session id 5 that waits for
+    /// the MRP join. The test ends the join, or a close ends it.
+    async fn joining_voice_start(name: &str) -> (DeviceAddr, SiriEvents) {
+        let actor = idle_actor(name);
+        actor
+            .send(Run(|act: &mut AppleTvActor| {
+                act.want = true;
+                act.set_status(DeviceStatus::Connected);
+                // Own limit: the end of the join, far past the test, so only the test ends it.
+                let end = tokio::time::Instant::now() + Duration::from_secs(60);
+                act.mrp_join.send_replace(Some(end));
+            }))
+            .await
+            .unwrap();
+        let (events, tx) = SiriEvents::new();
+        let start = VoiceStart {
+            token: VoiceToken::next(),
+            session_id: 5,
+            events: tx,
+        };
+        actor.send(start).await.unwrap().expect("accepted");
+        assert_eq!((true, 1), sessions(&actor).await);
+        (actor, events)
+    }
+
+    /// A `Disconnect` and a `Connect` in one mailbox run while connected, as at a quick standby
+    /// of the Remote: the connection stays, and the waiting session goes on to the start of
+    /// Siri, which needs a handle.
+    #[tokio::test]
+    async fn waiting_voice_start_goes_on_when_a_connect_keeps_the_connection() {
+        local(async {
+            let (actor, mut events) = joining_voice_start("siri-kept").await;
+            actor.do_send(DeviceMsg::Disconnect);
+            actor.do_send(DeviceMsg::Connect);
+            // Time for the wait of the `Disconnect`: the command lock is free.
+            let _ = step(&actor, Step::Nothing).await;
+            assert_eq!(
+                (DeviceStatus::Connected, true),
+                status_and_want(&actor).await
+            );
+            actor
+                .send(Run(|act: &mut AppleTvActor| act.end_mrp_join()))
+                .await
+                .unwrap();
+            assert_eq!("Apple TV is not connected", one_event(&mut events).await);
+        })
+        .await;
+    }
+
+    /// A `Disconnect` while connected closes the connection after its wait: the waiting session
+    /// ends.
+    #[tokio::test]
+    async fn waiting_voice_start_ends_when_a_disconnect_closes_the_connection() {
+        local(async {
+            let (actor, mut events) = joining_voice_start("siri-close").await;
+            actor.send(DeviceMsg::Disconnect).await.unwrap();
+            assert_eq!(SIRI_CLOSED, one_event(&mut events).await);
+            assert_eq!(
+                (DeviceStatus::Disconnected, false),
+                status_and_want(&actor).await
+            );
         })
         .await;
     }
@@ -895,12 +962,12 @@ mod tests {
                     act.drop_siri(SiriDrop::Done);
                     // The session future does this after a wait before the start.
                     let closed = session(act);
-                    let count = act.disconnect_count();
-                    assert_eq!(None, closed.no_start_after_wait(&act.disconnects, count));
-                    act.disconnects.fetch_add(1, Ordering::Relaxed);
+                    let count = act.close_count();
+                    assert_eq!(None, closed.no_start_after_wait(&act.closes, count));
+                    act.closes.fetch_add(1, Ordering::Relaxed);
                     assert_eq!(
                         Some(NoStart::Closed),
-                        closed.no_start_after_wait(&act.disconnects, count)
+                        closed.no_start_after_wait(&act.closes, count)
                     );
                     let replaced = session(act);
                     let aborted = session(act);
@@ -1473,16 +1540,16 @@ mod tests {
         Error(String),
     }
 
-    /// Runs [`start_awake`] on `tv` with `flags` and the disconnect counter `disconnects`,
+    /// Runs [`start_awake`] on `tv` with `flags` and the close counter `closes`,
     /// which was 0 at the start of the session. `act` runs when `start_awake` waits. Returns
     /// how it ended and the time that it took, in whole seconds.
     async fn wake(
         tv: &FakeTv<'_>,
         flags: &SiriFlags,
-        disconnects: &AtomicU64,
+        closes: &AtomicU64,
         act: impl Future<Output = ()>,
     ) -> (Ended, Duration) {
-        let no_start = || flags.no_start_after_wait(disconnects, 0);
+        let no_start = || flags.no_start_after_wait(closes, 0);
         let begin = tokio::time::Instant::now();
         let (result, ()) = tokio::join!(start_awake(tv, flags, &no_start, "tv", 1), act);
         let start = match result {
@@ -1690,10 +1757,10 @@ mod tests {
 
     /// The actor lets go of the session during the wake, also while `turn_on` runs: the wait
     /// ends at once and Siri is not started. An abort, a newer session and a changed
-    /// disconnect count give their reason. A let go with no reason is a close of the start.
+    /// close count give their reason. A let go with no reason is a close of the start.
     #[tokio::test(start_paused = true)]
     async fn start_awake_ends_when_the_actor_lets_go() {
-        let closed = || Ended::StartClosed(ratv::Error::Closed.to_string());
+        let start_closed = || Ended::StartClosed(ratv::Error::Closed.to_string());
         let cases = [
             (
                 SiriDrop::Aborted,
@@ -1706,7 +1773,7 @@ mod tests {
                 Ended::NotStarted(NoStart::Replaced),
             ),
             (SiriDrop::Done, true, Ended::NotStarted(NoStart::Closed)),
-            (SiriDrop::Done, false, closed()),
+            (SiriDrop::Done, false, start_closed()),
         ];
         for (why, disconnect, expected) in cases {
             for hangs in [false, true] {
@@ -1715,16 +1782,16 @@ mod tests {
                     ..FakeTv::asleep()
                 };
                 let flags = SiriFlags::new(VoiceToken::next());
-                let disconnects = AtomicU64::new(0);
+                let closes = AtomicU64::new(0);
                 let let_go = async {
                     // Part of the time check: the let go comes 1 s into the wait.
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     if disconnect {
-                        disconnects.fetch_add(1, Ordering::Relaxed);
+                        closes.fetch_add(1, Ordering::Relaxed);
                     }
                     flags.let_go(why);
                 };
-                let (start, took) = wake(&tv, &flags, &disconnects, let_go).await;
+                let (start, took) = wake(&tv, &flags, &closes, let_go).await;
                 assert_eq!(expected, start, "turn_on hangs: {hangs}");
                 assert_eq!(Duration::from_secs(1), took, "{expected:?}");
                 assert_eq!((1, 1), tv.calls(), "one start, one wake: {expected:?}");
@@ -1732,23 +1799,23 @@ mod tests {
         }
     }
 
-    /// A disconnect count that changed during the wake, with no let go: the check after the
+    /// A close count that changed during the wake, with no let go: the check after the
     /// awake state finds it, and Siri is not started again.
     #[tokio::test(start_paused = true)]
-    async fn start_awake_checks_the_disconnect_count_when_awake() {
+    async fn start_awake_checks_the_close_count_when_awake() {
         let tv = FakeTv::asleep();
         let flags = SiriFlags::new(VoiceToken::next());
-        let disconnects = AtomicU64::new(0);
+        let closes = AtomicU64::new(0);
         let awake = async {
             // Fake delay: the awake state comes 1 s into the wait.
             tokio::time::sleep(Duration::from_secs(1)).await;
-            disconnects.fetch_add(1, Ordering::Relaxed);
+            closes.fetch_add(1, Ordering::Relaxed);
             tv.power.set(AttentionState::Awake);
             flags.power.notify_one();
         };
         assert_eq!(
             Ended::NotStarted(NoStart::Closed),
-            wake(&tv, &flags, &disconnects, awake).await.0
+            wake(&tv, &flags, &closes, awake).await.0
         );
         assert_eq!((1, 1), tv.calls(), "one start, one wake");
     }

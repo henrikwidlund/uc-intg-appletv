@@ -374,7 +374,7 @@ The link (`driver/link.rs`) sets the connection of the device in the library (`c
 | `Connecting`                        | no change          | no change              |
 | `Disconnected` after a `Disconnect` | `Disconnected`     | keep their state       |
 | `Disconnected` while wanted         | `Unreachable`      | unavailable            |
-| `AuthError`                         | `Unreachable`      | unavailable            |
+| `AuthError`                         | `Unauthorized`     | unavailable            |
 
 - "While wanted" in the table: the `wanted` field of `DeviceEvent::Status` is true. The actor
   wants a connection: a `Connect` or a command asked for one, and no `Disconnect` came since. This
@@ -388,9 +388,16 @@ The link (`driver/link.rs`) sets the connection of the device in the library (`c
   sends `Connect` if `Wanted` is true at that moment. `Connect` connects, or reads the state again
   when connected. After a pairing error it tries again. If a connect runs and fails, the next one
   starts at once, see [Device connection](#device-connection).
-- When `Wanted` turns false after a `Connect` of the link, the link sends `Disconnect`. A command
+- When `Wanted` turns false after a `Connect` of the link (`Wanted::released`), the link sends
+  `Disconnect`. This also counts when `Wanted` is already true again: a driver that runs on the
+  Remote is suspended with it, and can find `enter_standby` and `exit_standby` at once. The link
+  then sends `Disconnect` and `Connect`, as for a standby with a quick wake. A connected actor
+  keeps the connection: the `Disconnect` ends a long remote run and a held button, and the
+  `Connect` reads the state again. A release before the `Connect` does not count. A command
   also connects a device when `Wanted` is false. The link sends no `Disconnect` for that
   connection: it stays until `Wanted` turns true and then false again.
+- `Unreachable` and `Unauthorized` look the same on the Remote. A 503 answer for an entity of the
+  device names the reason in its text code: `DEVICE_UNREACHABLE` or `DEVICE_UNAUTHORIZED`.
 - A link sends `Connect` at its start if `Wanted` is true. The manager takes `Wanted` right
   after it adds the device, before the entities, so no wake is missed.
 
@@ -757,9 +764,12 @@ sequenceDiagram
   the session was sent, the session drops the audio that waits in its queue and ends Siri with
   `finish`, and the Remote gets `Finished`. A signal before the first chunk is ignored: it can be
   a late signal of the session before. A session over MRP does not end at the signal.
-- A `Disconnect` or a reconnect for a new configuration during the wait before the start, and a
-  close of the connection while Siri starts or before the first audio chunk was sent, give the
-  error `SIRI_CLOSED`. A pairing error gives `PAIRING_INVALID`.
+- A close for a `Disconnect` or a reconnect for a new configuration during the wait before the
+  start, and a close of the connection while Siri starts or before the first audio chunk was
+  sent, give the error `SIRI_CLOSED`. The actor counts the closes before the start in `closes`. A `Disconnect`
+  whose wait a `Connect` ends keeps the connection, and the session goes on. Commands read
+  another count, `disconnects`, that each `Disconnect` raises when it comes: a command that waits
+  behind another one at a standby is not sent. A pairing error gives `PAIRING_INVALID`.
 
 ## Browse
 

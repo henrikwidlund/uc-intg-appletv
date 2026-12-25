@@ -222,8 +222,9 @@ impl TestDriver {
     /// [`WAIT_LIMIT`].
     ///
     /// The library reads its environment variables at the start: an invalid
-    /// `UC_INTEGRATION_HTTP_PORT`, `UC_INTEGRATION_INTERFACE` or `UC_SETUP_TIMEOUT` makes the start
-    /// fail, and a valid `UC_API_MSG_TRACING` is used.
+    /// `UC_INTEGRATION_HTTP_PORT` or `UC_INTEGRATION_INTERFACE` makes the start fail, and a valid
+    /// `UC_API_MSG_TRACING` is used. A `UC_INTEGRATION_WEBSOCKET_TOKEN` makes the test Remotes fail
+    /// to connect, so a test run must not set it.
     pub async fn start_with(
         configure: impl FnOnce(IntegrationBuilder) -> IntegrationBuilder,
     ) -> Self {

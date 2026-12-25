@@ -764,6 +764,7 @@ impl AppleTvActor {
     pub(super) fn reconnect_for_config(&mut self, ctx: &mut Ctx<Self>) {
         info!("[{}] configuration changed, reconnecting", self.cfg.name);
         self.disconnects.fetch_add(1, Ordering::Relaxed);
+        self.closes.fetch_add(1, Ordering::Relaxed);
         self.reconnect_now(ctx);
     }
 

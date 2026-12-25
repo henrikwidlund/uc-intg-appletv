@@ -178,32 +178,34 @@ After the driver starts, add it on the Remote:
 
 The driver reads these environment variables:
 
-| Variable                   | Default              | Description                                                                 |
-|----------------------------|----------------------|-----------------------------------------------------------------------------|
-| `UC_CONFIG_HOME`           | working directory    | Folder for the configuration files.                                         |
-| `UC_DATA_HOME`             | `UC_CONFIG_HOME`     | Folder for the cache files, and the image cache in its folder `artwork`.    |
-| `UC_INTEGRATION_INTERFACE` | all IPv4 addresses   | IP address to listen on.                                                    |
-| `UC_INTEGRATION_HTTP_PORT` | `9090`               | WebSocket port. Also the port of the images, see below.                     |
-| `UC_ARTWORK_CACHE_SIZE_MB` | `16`                 | Size limit of the image cache in MB. `0`: at most 8 MiB, in memory only.    |
-| `UC_ARTWORK_BASE_URL`      | none                 | Start of the image URLs, see below.                                         |
-| `UC_DISABLE_MDNS_PUBLISH`  | `false`              | `true` or `1`: do not announce the driver with mDNS.                        |
-| `UC_MDNS_LOCAL_HOSTNAME`   | `appletv-rs.local.`  | Host name in the mDNS announcement.                                         |
-| `UC_SETUP_TIMEOUT`         | none                 | Setup timeout in seconds. `0` or not set: no limit.                         |
-| `UC_CLIENT_NAME`           | host name            | Name shown on the Apple TV for the pairing. Control characters are removed. |
-| `UC_PRESS_AND_HOLD`        | off                  | `1` or `true`: press-and-hold, for tests. See below.                        |
-| `UC_API_MSG_TRACING`       | off                  | Log the WebSocket messages at debug level: `all`, `in` or `out`.            |
-| `UC_LOG_LEVEL`             | `info`               | Log level: `trace`, `debug`, `info`, `warn` or `error`.                     |
-| `RUST_LOG`                 | none                 | Log level and levels per target, for example `info,uc_intg_appletv=debug`.  |
+| Variable                         | Default             | Description                                                                 |
+|----------------------------------|---------------------|-----------------------------------------------------------------------------|
+| `UC_CONFIG_HOME`                 | working directory   | Folder for the configuration files.                                         |
+| `UC_DATA_HOME`                   | `UC_CONFIG_HOME`    | Folder for the cache files, and the image cache in its folder `artwork`.    |
+| `UC_INTEGRATION_INTERFACE`       | all IPv4 addresses  | IP address to listen on.                                                    |
+| `UC_INTEGRATION_HTTP_PORT`       | `9090`              | WebSocket port. Also the port of the images, see below.                     |
+| `UC_INTEGRATION_WEBSOCKET_TOKEN` | none                | Token a Remote must send to connect, for a driver not on the Remote.        |
+| `UC_ARTWORK_CACHE_SIZE_MB`       | `16`                | Size limit of the image cache in MB. `0`: at most 8 MiB, in memory only.    |
+| `UC_ARTWORK_BASE_URL`            | none                | Start of the image URLs, see below.                                         |
+| `UC_DISABLE_MDNS_PUBLISH`        | `false`             | `true` or `1`: do not announce the driver with mDNS.                        |
+| `UC_MDNS_LOCAL_HOSTNAME`         | `appletv-rs.local.` | Host name in the mDNS announcement.                                         |
+| `UC_SETUP_TIMEOUT`               | none                | Setup timeout in seconds. `0` or not set: no limit.                         |
+| `UC_CLIENT_NAME`                 | host name           | Name shown on the Apple TV for the pairing. Control characters are removed. |
+| `UC_PRESS_AND_HOLD`              | off                 | `1` or `true`: press-and-hold, for tests. See below.                        |
+| `UC_API_MSG_TRACING`             | off                 | Log the WebSocket messages at debug level: `all`, `in` or `out`.            |
+| `UC_LOG_LEVEL`                   | `info`              | Log level: `trace`, `debug`, `info`, `warn` or `error`.                     |
+| `RUST_LOG`                       | none                | Log level and levels per target, for example `info,uc_intg_appletv=debug`.  |
 
 An empty variable counts as not set. Without `UC_CLIENT_NAME` and without a usable host name, the
 name is `Remote`.
 
-When `UC_INTEGRATION_INTERFACE`, `UC_INTEGRATION_HTTP_PORT`, `UC_ARTWORK_CACHE_SIZE_MB`,
-`UC_ARTWORK_BASE_URL` or `UC_SETUP_TIMEOUT` has a value that cannot be used, the driver does not
-start and logs an error.
-Except for `UC_ARTWORK_BASE_URL`, a value with spaces cannot be used. `UC_INTEGRATION_INTERFACE`
-must be an IP address, for example `192.168.1.20` or `::`, without brackets. A host name or an
-interface name does not work.
+When `UC_INTEGRATION_INTERFACE`, `UC_INTEGRATION_HTTP_PORT`, `UC_ARTWORK_CACHE_SIZE_MB` or
+`UC_ARTWORK_BASE_URL` has a value that cannot be used, the driver does not start and logs an error.
+A `UC_SETUP_TIMEOUT` that is not a whole number of seconds is logged as an error, and the setup has
+no time limit.
+Except for `UC_ARTWORK_BASE_URL`, a value with spaces cannot be used for these four variables.
+`UC_INTEGRATION_INTERFACE` must be an IP address, for
+example `192.168.1.20` or `::`, without brackets. A host name or an interface name does not work.
 
 The driver serves the images that the Apple TV sends without a URL on the WebSocket port. JPEG,
 PNG, WebP and GIF images are shown. The image URLs have the address that the Remote is connected

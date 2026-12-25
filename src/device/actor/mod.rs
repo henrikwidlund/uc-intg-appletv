@@ -267,11 +267,16 @@ pub struct AppleTvActor {
     connected_at: Option<Instant>,
     /// Incremented on each connect and disconnect. Results of older connections are ignored.
     generation: u64,
-    /// Incremented by each [`DeviceMsg::Disconnect`] and by each reconnect for a new
-    /// configuration. A command from before is not sent, unless it runs (see
-    /// `run::Start::running`). A voice start from before that has not started Siri does not start
-    /// it. Shared with the Siri session futures.
+    /// Incremented by each [`DeviceMsg::Disconnect`] when it comes, and by each reconnect for a
+    /// new configuration. Read by commands: a command from before is not sent, unless it runs
+    /// (see `run::Start::running`), so a press from before a standby does not run after the
+    /// wake. Also read by the wait of a `Disconnect`, to find a later `Disconnect`.
     disconnects: Arc<AtomicU64>,
+    /// Incremented when [`Self::disconnect`] runs and by each reconnect for a new configuration.
+    /// Not by a `Disconnect` whose wait a `Connect` ends: that connection stays. Read by Siri: a
+    /// voice start from before that has not started Siri does not start it. Shared with the Siri
+    /// session futures.
+    closes: Arc<AtomicU64>,
     /// Set when the address, pairing or device ids change during the wait of a
     /// [`DeviceMsg::Disconnect`].
     /// A connect or command in the wait then connects again with them.
@@ -401,6 +406,7 @@ impl AppleTvActor {
             connected_at: None,
             generation: 0,
             disconnects: Arc::default(),
+            closes: Arc::default(),
             stale_config: false,
             companion_gen: 0,
             mrp_gen: 0,
@@ -471,6 +477,11 @@ impl AppleTvActor {
     /// Current value of [`Self::disconnects`].
     fn disconnect_count(&self) -> u64 {
         self.disconnects.load(Ordering::Relaxed)
+    }
+
+    /// Current value of [`Self::closes`].
+    fn close_count(&self) -> u64 {
+        self.closes.load(Ordering::Relaxed)
     }
 
     /// Set the status and show it, if the shown status is different. `Disconnected` is shown
@@ -800,7 +811,8 @@ impl AppleTvActor {
         }
     }
 
-    /// See [`DeviceMsg::Disconnect`].
+    /// See [`DeviceMsg::Disconnect`]. Counts in [`Self::disconnects`] at once, and in
+    /// [`Self::closes`] only when the connection closes.
     fn disconnect_asked(&mut self, ctx: &mut Ctx<Self>) {
         self.want = false;
         self.disconnects.fetch_add(1, Ordering::Relaxed);
@@ -843,8 +855,9 @@ impl AppleTvActor {
         );
     }
 
-    /// Close the connection that is not wanted anymore.
+    /// Close the connection that is not wanted anymore, and count it in [`Self::closes`].
     fn disconnect(&mut self, ctx: &mut Ctx<Self>) {
+        self.closes.fetch_add(1, Ordering::Relaxed);
         self.cancel_timers(ctx);
         // Asked for, for example at standby: the entities keep their state. Only a lost
         // connection makes them unavailable.

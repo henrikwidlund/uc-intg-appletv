@@ -16,9 +16,13 @@ their notes only on GitHub.
 
 - Press-and-hold also for the buttons of the media player, for tests. `UC_PRESS_AND_HOLD` turns
   it on for the remote entity and the media player.
+- A driver that does not run on the Remote, for example in Docker, can ask the Remote for a token
+  with `UC_INTEGRATION_WEBSOCKET_TOKEN`.
 
 ### Changed
 
+- A `UC_SETUP_TIMEOUT` that is not a whole number of seconds no longer stops the driver. The
+  driver logs an error, and the setup has no time limit.
 - When the Apple TV cannot be reached, the driver waits at most 5 seconds between tries instead
   of up to 30 seconds. An Apple TV that comes back is found sooner.
 - Pressing buttons fast while the Apple TV connects or is busy no longer shows an error on the
