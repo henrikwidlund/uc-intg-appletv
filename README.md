@@ -455,7 +455,10 @@ does not announce it.
 
 The release build for the Remote is a static binary for `aarch64-unknown-linux-musl`, built on
 an arm64 Linux host with `RUSTFLAGS="-C target-cpu=cortex-a55"`, the CPU of the Remote. It needs
-no toolchain download. See `.github/workflows/build.yml`.
+no toolchain download. It is built with `--no-default-features`, which leaves out the mDNS
+announcement of the driver: the Remote turns the announcement off for a driver that it runs. The
+search for Apple TVs with mDNS is not part of that feature and stays. See
+`.github/workflows/build.yml`.
 A tag like `v1.2.3` creates a GitHub release with the archive
 for the Remote and binaries for Linux and Windows, for amd64 and arm64.
 A tag with `-`, like `v1.2.3-beta.1`, creates a pre-release.

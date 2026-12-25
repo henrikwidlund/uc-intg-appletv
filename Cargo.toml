@@ -10,7 +10,7 @@ publish = false
 
 [features]
 default = ["mdns"]
-# mDNS service publishing. The Remote needs it to find the driver.
+# mDNS service publishing. The Remote needs it to find a driver that runs on another computer.
 # Pure Rust, works on all platforms and in cross builds.
 mdns = ["ucr-integration/mdns"]
 # Trace logs with the full Apple TV messages, and debug logs with the fields of MRP messages during

@@ -146,7 +146,9 @@ jobs:
         run: |
           # build.rs uses UC_VERSION, so the binary has the same version as driver.json.
           export UC_VERSION="$VERSION"
-          cargo build --locked --release --target=${{ env.TARGET }}
+          # Without the default feature `mdns`: the Remote turns the mDNS announcement off for a
+          # driver that it runs (UC_DISABLE_MDNS_PUBLISH), so the code is not needed there.
+          cargo build --locked --release --no-default-features --target=${{ env.TARGET }}
 
       - name: Package
         run: |
