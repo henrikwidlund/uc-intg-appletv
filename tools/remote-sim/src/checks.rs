@@ -6885,6 +6885,14 @@ async fn siri_case_steps(ctx: &mut Ctx, short: &[u8], long: &[u8]) -> Check {
             Ok(note) => notes.push(format!("({case}) {note}")),
             Err(e) => {
                 result = Err(Fail::new(format!("({case}) {}", e.msg)));
+                // A case that failed can leave a session open: Siri then stays open on the
+                // Apple TV.
+                if let Some(session) = ctx.voice_session.take() {
+                    let _ = ctx
+                        .client
+                        .send_binary(voice_message(&Voice::End, session))
+                        .await;
+                }
                 break;
             }
         }
@@ -7080,10 +7088,13 @@ async fn siri_second_start(ctx: &mut Ctx, pcm: &[u8]) -> Result<String, Fail> {
             "audio_cfg": { "channels": 1, "sample_rate": 16000, "sample_format": "I16" },
         }),
     )
-    .await?;
+    .await;
+    // The end of the first session is sent also when the command failed, so that Siri does not
+    // stay open on the Apple TV.
     ctx.client
         .send_binary(voice_message(&Voice::End, first))
         .await?;
+    let code = code?;
     if code != 200 {
         let first_end = match early {
             Some(end) => event_text(Some(&end)),
@@ -7101,9 +7112,10 @@ async fn siri_second_start(ctx: &mut Ctx, pcm: &[u8]) -> Result<String, Fail> {
         Some(end) => event_text(Some(&end)),
         None => {
             let aborted = format!("Siri session {first} aborted");
-            wait_log(ctx, mark, &aborted, 5)
-                .await
-                .map_err(|e| Fail::new(format!("first session: {}", e.msg)))?;
+            if let Err(e) = wait_log(ctx, mark, &aborted, 5).await {
+                voice_end(ctx, second).await?;
+                return Err(Fail::new(format!("first session: {}", e.msg)));
+            }
             "aborted without events".to_owned()
         }
     };
