@@ -16,8 +16,8 @@ their notes only on GitHub.
 
 - Press-and-hold also for the buttons of the media player, for tests. `UC_PRESS_AND_HOLD` turns
   it on for the remote entity and the media player.
-- A driver that does not run on the Remote, for example in Docker, can ask the Remote for a token
-  with `UC_INTEGRATION_WEBSOCKET_TOKEN`.
+- A driver that does not run on the Remote, for example in Docker, can accept only clients that
+  send the token that `UC_INTEGRATION_WEBSOCKET_TOKEN` sets.
 
 ### Changed
 

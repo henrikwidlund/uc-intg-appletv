@@ -251,9 +251,10 @@ are kept.
 A `log_level.json` that cannot be read is ignored with a warning in the log. A `settings.json`
 from an earlier version is not used and can be deleted.
 
-The driver does not check who connects. Each client that can reach the WebSocket port can send
-commands, run the setup and read the backup with the pairing keys. Run the driver only on a
-network that you trust.
+Without `UC_INTEGRATION_WEBSOCKET_TOKEN`, the driver does not check who connects. Each client that
+can reach the WebSocket port can send commands, run the setup and read the backup with the pairing
+keys. Set the token, and still run the driver only on a network that you trust: the connection is
+not encrypted, so others on the network can read the token, the commands and the backup.
 
 ### Docker
 
@@ -347,6 +348,12 @@ The list also has the levels _error_, _warn_, _info_, _debug_ and _trace_ for th
 _Trace for this driver only_. A chosen level overrides `UC_LOG_LEVEL` and `RUST_LOG`. Levels that
 `RUST_LOG` sets for other targets stay.
 
+At the level _trace_ for the whole log, the WebSocket library (`tungstenite`) logs every message
+between the Remote and the driver in full. This is also the case with `UC_LOG_LEVEL=trace`, and
+with a `RUST_LOG` that has the trace level for `tungstenite`. Such a log holds the values of a
+setup, the PIN and the data of a backup: do not share it. _Trace for this driver only_ does not
+log these messages.
+
 [Log format](#log-format) explains the log lines.
 
 ## Backup and restore
@@ -361,8 +368,9 @@ list removes all devices. The options of each Apple TV are in the backup, the lo
 not. A backup of an earlier version cannot be restored: make a new backup after the update.
 
 The backup contains the pairing keys of the Apple TV devices. Do not share it. The driver never
-writes the backup data to the log. With `UC_API_MSG_TRACING`, the backup data and the PIN are
-shown as `***`.
+writes the backup data to the log, but the level _trace_ for the whole log does, see
+[Debug log](#debug-log). The messages of `UC_API_MSG_TRACING` show the backup data and the PIN
+as `***`.
 
 ## Details
 
