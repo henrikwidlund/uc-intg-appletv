@@ -533,10 +533,11 @@ cargo clippy --locked --all-targets --manifest-path tools/remote-sim/Cargo.toml 
 cargo test --locked --manifest-path tools/remote-sim/Cargo.toml --no-fail-fast
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --document-private-items --manifest-path tools/remote-sim/Cargo.toml
 cargo llvm-cov --locked --all-features --summary-only --ignore-filename-regex '(test_support|tests)\.rs' --fail-under-lines 75
-cargo deny check
-cargo deny --manifest-path tools/remote-sim/Cargo.toml check
+cargo deny --locked check
+cargo deny --locked --manifest-path tools/remote-sim/Cargo.toml check
 cargo audit
 cargo audit --file tools/remote-sim/Cargo.lock
+OPENSPEC_TELEMETRY=0 npx --yes --ignore-scripts @fission-ai/openspec@2.4.1 schema validate spec-driven-with-adr
 OPENSPEC_TELEMETRY=0 npx --yes --ignore-scripts @fission-ai/openspec@2.4.1 validate --changes --strict --no-interactive
 OPENSPEC_TELEMETRY=0 npx --yes --ignore-scripts @fission-ai/openspec@2.4.1 validate --specs --strict --no-interactive
 python3 tools/openspec-version.py
@@ -544,7 +545,8 @@ python3 tools/openspec-version.py
 
 These are the checks of CI. The `test` line checks that the Dockerfile and `rust-toolchain.toml`
 name the same Rust version. CI also runs the tests on the computer targets of the release, and
-`cargo check` with the minimum Rust version (`rust-version` in `Cargo.toml`).
+`cargo check` with the minimum Rust version (`rust-version` in `Cargo.toml`). `cargo audit` and
+`cargo deny` run when a `Cargo.toml`, a `Cargo.lock` or `deny.toml` changes, and daily.
 CI sets `RUSTFLAGS="-D warnings"` for all steps, so a compiler warning also fails the test and
 coverage steps there. The OpenSpec checks need Node 22.20 or newer; see
 [docs/workflow.md](docs/workflow.md).

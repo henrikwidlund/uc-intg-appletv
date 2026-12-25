@@ -46,8 +46,8 @@ jobs:
         run: cargo audit --file tools/remote-sim/Cargo.lock
       - name: Deny
         if: ${{ !cancelled() }}
-        run: cargo deny check
+        run: cargo deny --locked check
       - name: Deny remote-sim
         if: ${{ !cancelled() }}
         # cargo deny reads deny.toml from the current directory: the sim uses the rules of the driver.
-        run: cargo deny --manifest-path tools/remote-sim/Cargo.toml check
+        run: cargo deny --locked --manifest-path tools/remote-sim/Cargo.toml check

@@ -59,14 +59,8 @@ the affected capability, which makes the behavior change reviewable next to the 
 ## Applying a change
 
 - Complete the artifacts, then **apply** — work the `tasks.md` checklist. Every pull request
-  passes the checks of the CI workflow: the Rust version check, the SPDX header check, the release
-  notes check, `cargo fmt --all --check`, the comment wrap check, clippy over the feature sets,
-  the documentation build, the third-party license list check, the tests on the release targets,
-  the remote-sim checks, coverage, `cargo check` with the minimum supported Rust version and
-  OpenSpec validate. When a `Cargo.toml`, `Cargo.lock` or `deny.toml` changes, CI also runs
-  `cargo audit` and `cargo deny check`. CI and the OpenSpec version workflow check that every
-  command names the pinned OpenSpec version (`python3 tools/openspec-version.py`). The commands
-  are in [README.md, Development](../README.md#development).
+  passes the checks of the CI workflow. The checks and the commands to run them are in
+  [README.md, Development](../README.md#development).
 - When the code has to differ from the plan, update **the change's artifacts** in the same PR. Do
   not change the code without a note in the artifacts.
 - A change is **archived after its pull request has merged**, not in that pull request: archiving

@@ -29,13 +29,12 @@ Project and docs: <https://openspec.dev> · <https://github.com/Fission-AI/OpenS
 ```shell
 npx @fission-ai/openspec@2.4.1 new change <slug>      # start a change (or /openspec-propose)
 npx @fission-ai/openspec@2.4.1 status --change <slug> # which artifacts are done
-OPENSPEC_TELEMETRY=0 npx --yes --ignore-scripts @fission-ai/openspec@2.4.1 validate --changes --strict --no-interactive   # open changes, every check
-OPENSPEC_TELEMETRY=0 npx --yes --ignore-scripts @fission-ai/openspec@2.4.1 validate --specs --strict --no-interactive     # living specs
 npx @fission-ai/openspec@2.4.1 archive <change>       # on completion (or /openspec-archive-change)
 npx @fission-ai/openspec@2.4.1 init --tools <tool> --scope project   # skills (untracked)
 ```
 
-Set `OPENSPEC_TELEMETRY=0` to send no usage statistics.
+Set `OPENSPEC_TELEMETRY=0` to send no usage statistics. The validate commands that CI runs are in
+[README.md, Development](../README.md#development).
 
 New here? Start with [docs/workflow.md](../docs/workflow.md).
 

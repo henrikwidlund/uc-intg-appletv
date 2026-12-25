@@ -39,12 +39,13 @@ context: |
   --all-targets` with the toolchain of `rust-version` in Cargo.toml; `cargo llvm-cov --locked
   --all-features --summary-only --ignore-filename-regex '(test_support|tests)\.rs'
   --fail-under-lines 75`; the same fmt, clippy, test and doc checks in tools/remote-sim, which
-  reads driver log texts; `openspec validate --changes --strict --no-interactive` and `openspec
-  validate --specs --strict --no-interactive` with the pinned CLI version (openspec/README.md)
-  and `OPENSPEC_TELEMETRY=0`; `python3 tools/openspec-version.py`, which checks that every
-  command names the pinned OpenSpec version. When a Cargo.toml, a Cargo.lock or deny.toml
-  changes, CI also runs `cargo audit` and `cargo deny check` for the driver and for
-  tools/remote-sim. The commands to run them locally are in README.md, section "Development".
+  reads driver log texts; `openspec schema validate spec-driven-with-adr`, `openspec validate
+  --changes --strict --no-interactive` and `openspec validate --specs --strict --no-interactive`
+  with the pinned CLI version (openspec/README.md) and `OPENSPEC_TELEMETRY=0`; `python3
+  tools/openspec-version.py`, which checks that every command names the pinned OpenSpec version.
+  When a Cargo.toml, a Cargo.lock or deny.toml changes, CI also runs `cargo audit` and `cargo
+  deny --locked check` for the driver and for tools/remote-sim. The commands to run them locally
+  are in README.md, section "Development".
   Behavior that needs a real Apple TV is tested with tools/remote-sim, which acts as the Remote; a
   step needs the physical Remote only when nothing else can prove it.
 
