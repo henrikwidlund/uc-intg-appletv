@@ -673,7 +673,7 @@ sequenceDiagram
 - A command that waits is not sent after a `Disconnect` or a reconnect for a new configuration.
   A command that took the lock while connected counts as running: the `Disconnect` waits for it,
   up to 2 s. A long run does not get this wait: the `Disconnect` ends it. A `StandbyEnded` keeps
-  each command and long run that waits.
+  each command, long run and hold begin that waits.
 - When nothing of a command was sent when it ran (no connection, or the first call failed
   before it was sent), it keeps the lock, waits 200 ms (`SEND_AGAIN_DELAY`), waits for a new
   connect and is sent once more. This happens only when a new connection can help, the device
