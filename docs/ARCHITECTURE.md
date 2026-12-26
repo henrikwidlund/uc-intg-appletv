@@ -577,8 +577,10 @@ sequenceDiagram
 - Each exit of a kept hold goes through one method (`end_hold`), and its doc lists them: the
   release (also before a new hold), a `Disconnect` while connected, a `StandbyEnded` when the run
   of the hold has started (a hold whose begin waits, or whose run waits to be sent once more,
-  stays kept), a close of the connection (lost, a `Disconnect` while a connect runs, a reconnect
-  for a new configuration), and the stop of the actor (device removed, the driver stops, or its
+  stays kept), a close of the connection (lost, a failed connect, a `Disconnect` while a connect
+  runs, a reconnect for a new configuration), the close at a failed connect that the driver
+  retries at once because a Remote asked for the device while it ran (only when the run of the
+  hold has started), and the stop of the actor (device removed, the driver stops, or its
   link panicked; the device manager sends `Stop` in each case). The points below describe each
   exit. The state of the holds (the kept hold, the hold whose run started, the hold ids, the lost
   ends and the count of the waiting commands) is one type without IO (`HoldBook` in
@@ -599,11 +601,14 @@ sequenceDiagram
   command lock. When the begin was not sent, the end does nothing on the device. A tap of the
   end command is a normal command and turns the Apple TV on.
 - When the connection closes, the actor forgets the hold. The begin of a hold that was not sent by
-  then is not sent on a later connection. The end of a kept fast forward or rewind goes into the set
-  of lost ends (see below), and so does each end that still waits behind its begin. The run of a
-  held key is stopped and sends the key up. After a lost connection the key up fails, which gives
-  one line in the log. At a reconnect for a new configuration, the run still has the old
-  connection: the key up is sent on it, and the connection closes after the run.
+  then is not sent on a later connection. The close at a failed connect that the driver retries at
+  once is not such a close while the run of the kept hold has not started: the hold stays kept, its
+  begin waits on and is sent after the next connect, and its seek end stays behind the begin. The
+  end of a kept fast forward or rewind goes into the set of lost ends (see below), and so does each
+  end that still waits behind its begin. The run of a held key is stopped and sends the key up.
+  After a lost connection the key up fails, which gives one line in the log. At a reconnect for a
+  new configuration, the run still has the old connection: the key up is sent on it, and the
+  connection closes after the run.
 - At the stop of the actor, its runs are dropped, also runs that wait, and no later connection
   comes. With a connection, the actor sends the lost ends, with the end of a kept key hold or seek
   hold and each seek end that waits behind its begin, once in a task of its own. It also sends the
@@ -618,16 +623,16 @@ sequenceDiagram
   forward or rewind can also go on after the connection is gone. So the actor keeps these ends in a
   set of lost ends (in `HoldBook`): the key at a close with a key hold kept, and when the run of a
   key hold fails after it may have sent the key down; the seek end at the release, after the begin,
-  and at a close with a seek hold kept. The next command sends each lost end (key up, end of fast
-  forward, end of rewind) before its own calls, in a fixed order. At a connect the actor also waits
-  for the command lock and sends them, for when no command comes. After an end that worked, it is
-  forgotten. An extra key up or seek end does nothing on the device. The lost ends go out under the
-  command lock before the next command. A send of lost ends stops after the first call that times
-  out, and keeps the ends after it unsent for the next command or connect. A command waits at most
-  one request timeout for its own send of lost ends. The first command after a connect can also
-  wait for the send at the connect. A timeout of a
-  lost end counts toward the reconnect after 3 timeouts, as a timeout of a command does, while the
-  connection is the same.
+  and at a close with a seek hold kept. The close at a failed connect that the driver retries at
+  once adds no end while the run of the kept hold has not started. The next command sends each lost
+  end (key up, end of fast forward, end of rewind) before its own calls, in a fixed order. At a
+  connect the actor also waits for the command lock and sends them, for when no command comes. After
+  an end that worked, it is forgotten. An extra key up or seek end does nothing on the device. The
+  lost ends go out under the command lock before the next command. A send of lost ends stops after
+  the first call that times out, and keeps the ends after it unsent for the next command or connect.
+  A command waits at most one request timeout for its own send of lost ends. The first command after
+  a connect can also wait for the send at the connect. A timeout of a lost end counts toward the
+  reconnect after 3 timeouts, as a timeout of a command does, while the connection is the same.
 - In standby, the key up of `Menu` or `Home` wakes the Apple TV, also without its key down. The key
   ups of the other keys and the seek ends do not. So while Companion reports standby, these two ends
   stay in the set and the other ends go out as usual (`WakeEnds`, applied in each take of lost ends
@@ -777,13 +782,15 @@ sequenceDiagram
   `finish`, and the Remote gets `Finished`. A signal before the first chunk is ignored: it can be
   a late signal of the session before. A session over MRP does not end at the signal.
 - A close for a `Disconnect` or a reconnect for a new configuration during the wait before the
-  start, and a close of the connection while Siri starts or before the first audio chunk was
-  sent, give the error `SIRI_CLOSED`. The actor counts the closes before the start in `closes`. A `Disconnect`
-  whose wait a `Connect` ends keeps the connection, and the session goes on. Commands read
-  another count, `disconnects`, that each `Disconnect` raises when it comes: a command that waits
-  behind another one at a standby is not sent. A `StandbyEnded` raises neither count: it closes
-  nothing, and a voice start or a command that waits goes on. A pairing error gives
-  `PAIRING_INVALID`.
+  start, and a close of the connection while Siri starts or before the first audio chunk was sent,
+  give the error `SIRI_CLOSED`. The actor counts the closes before the start in `closes`. A
+  `Disconnect` whose wait a `Connect` ends keeps the connection, and the session goes on. A close
+  keeps a session that waits for the connect. When a failed connect is retried at once, the session
+  goes on with the next connect. A reconnect at once in the MRP join ends it with the text of a
+  missing connection. Commands read another count, `disconnects`, that each `Disconnect` raises when
+  it comes: a command that waits behind another one at a standby is not sent. A `StandbyEnded`
+  raises neither count: it closes nothing, and a voice start or a command that waits goes on. A
+  pairing error gives `PAIRING_INVALID`.
 
 ## Browse
 

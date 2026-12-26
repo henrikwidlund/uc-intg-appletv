@@ -55,6 +55,8 @@ their notes only on GitHub.
   changed.
 - A restore of a backup starts an Apple TV again that the driver had given up, also when the
   backup does not change it.
+- The voice button and held buttons (press-and-hold on) work when the Remote wakes while the
+  driver connects, a try to connect fails and the next one works.
 
 ## [0.0.4-pre05] - 2026-12-20
 

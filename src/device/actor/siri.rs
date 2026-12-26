@@ -43,6 +43,26 @@ pub(super) struct SiriSession {
     session_id: u32,
     /// Shared with the future that runs the session.
     flags: Arc<SiriFlags>,
+    /// Whether the session waits for the connect or the MRP join. A close keeps a session that
+    /// waits, see [`AppleTvActor::drop_siri_at_close`].
+    stage: ConnectStage,
+}
+
+impl SiriSession {
+    /// The session waits for the connect or the MRP join.
+    const fn waits_for_connect(&self) -> bool {
+        matches!(self.stage, ConnectStage::Waits)
+    }
+}
+
+/// Whether a Siri session waits for the connect, see [`SiriSession::stage`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConnectStage {
+    /// The session waits for the connect or the MRP join.
+    Waits,
+    /// The session is past the connect wait. It can still wait for the session before or for
+    /// the Apple TV to wake.
+    Past,
 }
 
 /// State of a Siri session that the actor sets and the session future reads.
@@ -157,10 +177,11 @@ pub(super) enum SiriDrop {
     ///
     /// [`VoiceAbort`]: crate::device::DeviceMsg::VoiceAbort
     Aborted,
-    /// The session ended, the connection closed or the actor stops. A session that waits for
-    /// the connect or for the session before goes on to the start of Siri, see
-    /// [`SiriFlags::closed`] for when it does not. A session that waits for the Apple TV to
-    /// wake does not start Siri, see [`start_awake`].
+    /// The session ended, or the connection closed or the actor stops while the session is
+    /// past its connect wait. A close keeps a session that waits for the connect, see
+    /// [`AppleTvActor::drop_siri_at_close`]. A session that waits for the session before goes
+    /// on to the start of Siri, see [`SiriFlags::closed`] for when it does not. A session that
+    /// waits for the Apple TV to wake does not start Siri, see [`start_awake`].
     Done,
 }
 
@@ -178,14 +199,37 @@ impl AppleTvActor {
         siri_result(&self.cfg.name, session_id, run, quiet, auth_error)
     }
 
-    /// Let go of the Siri session. Every path that ends or replaces the session calls this. A
-    /// replaced or aborted session is told so. A session that sends audio takes no new audio
-    /// and ends Siri after the audio in its queue. An aborted session drops that audio, and
-    /// so does a session at the end of listening on the Apple TV.
+    /// Let go of the Siri session. Every path that ends or replaces the session calls this,
+    /// except the stop of the actor for a session that waits for the connect: that session ends
+    /// with the actor. A replaced or aborted session is told so. A session that sends audio takes
+    /// no new audio and ends Siri after the audio in its queue. An aborted session drops that
+    /// audio, and so does a session at the end of listening on the Apple TV.
     pub(super) fn drop_siri(&mut self, why: SiriDrop) -> Option<SiriSession> {
         let siri = self.siri.take()?;
         siri.flags.let_go(why);
         Some(siri)
+    }
+
+    /// [`Self::drop_siri`] with [`SiriDrop::Done`] at a close of the connection. Keeps a session
+    /// that waits for the connect: it goes on with the next connect, or ends when its wait ends.
+    pub(super) fn drop_siri_at_close(&mut self) {
+        if !self
+            .siri
+            .as_ref()
+            .is_some_and(SiriSession::waits_for_connect)
+        {
+            self.drop_siri(SiriDrop::Done);
+        }
+    }
+
+    /// The wait for the connect of the session with `flags` has ended. A newer session keeps
+    /// its stage.
+    fn siri_connect_wait_ended(&mut self, flags: &Arc<SiriFlags>) {
+        if let Some(siri) = self.siri.as_mut()
+            && Arc::ptr_eq(&siri.flags, flags)
+        {
+            siri.stage = ConnectStage::Past;
+        }
     }
 
     /// The Apple TV tells that it stopped listening. Tells each session whose future runs.
@@ -205,8 +249,14 @@ impl AppleTvActor {
         }
     }
 
-    /// Replaces the Siri session. Returns the flags of the new one.
-    fn new_siri_session(&mut self, token: VoiceToken, session_id: u32) -> Arc<SiriFlags> {
+    /// Replaces the Siri session. `stage` tells whether it waits for the connect. Returns the
+    /// flags of the new one.
+    fn new_siri_session(
+        &mut self,
+        token: VoiceToken,
+        session_id: u32,
+        stage: ConnectStage,
+    ) -> Arc<SiriFlags> {
         if let Some(old) = self.drop_siri(SiriDrop::Replaced) {
             info!(
                 "[{}] Siri session {} replaced by {session_id}",
@@ -218,6 +268,7 @@ impl AppleTvActor {
         self.siri = Some(SiriSession {
             session_id,
             flags: flags.clone(),
+            stage,
         });
         flags
     }
@@ -243,14 +294,18 @@ impl AppleTvActor {
         // For the log lines of the wake.
         let name = self.cfg.name.clone();
         // The voice button can wake the Remote. Siri then starts when the connect has ended.
+        // When it fails and the driver connects again at once, Siri starts after that connect.
         let connecting = self.running_connect();
-        if connecting.is_none() {
+        let stage = if connecting.is_some() {
+            ConnectStage::Waits
+        } else {
             let tv = self.tv.as_ref().ok_or_else(|| not_connected(self.status))?;
             if !siri_available(tv, mode) {
                 return Err(ServiceError::ServiceUnavailable(siri_needs(mode).into()));
             }
-        }
-        let flags = self.new_siri_session(token, session_id);
+            ConnectStage::Past
+        };
+        let flags = self.new_siri_session(token, session_id, stage);
 
         debug!(
             "[{}] Siri session {session_id}: mode {}",
@@ -294,6 +349,7 @@ impl AppleTvActor {
             JoinWait::Deadline
         };
         ctx.spawn(connect_ended(connecting, join_wait), move |(), act, ctx| {
+            act.siri_connect_wait_ended(&ended);
             let session = fut(act.tv.clone()).into_span(act);
             ctx.spawn(session, move |result, act, _| {
                 if act
@@ -691,7 +747,8 @@ impl AppleTvActor {
 mod tests {
     use super::*;
     use crate::device::actor::tests::{
-        Run, RunCtx, SiriEvents, Step, idle_actor, local, new_address, status_and_want, step,
+        Run, RunCtx, SiriEvents, Step, end_connect, idle_actor, local, new_address,
+        status_and_want, step,
     };
     use crate::device::{DeviceAddr, DeviceMsg};
     use std::cell::{Cell, RefCell};
@@ -965,6 +1022,237 @@ mod tests {
         .await;
     }
 
+    /// When the Remote asks for the device in [`connect_at_once_session`].
+    #[derive(Clone, Copy)]
+    enum Ask {
+        /// While connect A runs: its failure starts connect B at once.
+        DuringTheConnect,
+        /// Right after the failure of connect A: the ask starts connect B.
+        AfterTheFailure,
+    }
+
+    /// What [`connect_at_once_session`] returns.
+    struct AtOnceSession {
+        actor: DeviceAddr,
+        events: SiriEvents,
+        token: VoiceToken,
+        /// The flags of the session, also when the actor let go of it.
+        flags: Arc<SiriFlags>,
+        /// The status, the number of connects started after connect A, whether the actor holds
+        /// the session, and the number of events.
+        state: (DeviceStatus, u64, bool, usize),
+    }
+
+    /// An actor with a voice start with session id 5 that waits for connect A. In the same
+    /// handler, connect A fails and connect B starts, with a Remote ask at `ask`. Both connects
+    /// are stopped before their first poll, so the test does no IO. Then two passes of the actor
+    /// poll the wait of the session.
+    async fn connect_at_once_session(name: &str, ask: Ask) -> AtOnceSession {
+        let actor = idle_actor(name);
+        let (mut events, tx) = SiriEvents::new();
+        let token = VoiceToken::next();
+        let start = VoiceStart {
+            token,
+            session_id: 5,
+            events: tx,
+        };
+        let (flags, connects) = actor
+            .send(RunCtx(move |act: &mut AppleTvActor, ctx: &mut Ctx<_>| {
+                act.voice_start(start, ctx).expect("accepted");
+                let connects = act.connects;
+                end_connect(act, ctx);
+                if matches!(ask, Ask::DuringTheConnect) {
+                    act.dispatch(DeviceMsg::Connect, ctx);
+                }
+                act.connect_failed(tokio::time::Instant::now(), ctx);
+                if matches!(ask, Ask::AfterTheFailure) {
+                    act.dispatch(DeviceMsg::Connect, ctx);
+                }
+                end_connect(act, ctx);
+                (act.siri_running[0].clone(), connects)
+            }))
+            .await
+            .unwrap();
+        // A wait that a handler starts is polled two passes later.
+        for _ in 0..2 {
+            let _ = step(&actor, Step::Nothing).await;
+        }
+        let held = flags.clone();
+        let (status, started, kept) = actor
+            .send(Run(move |act: &mut AppleTvActor| {
+                let kept = act
+                    .siri
+                    .as_ref()
+                    .is_some_and(|s| Arc::ptr_eq(&s.flags, &held));
+                (act.status, act.connects - connects, kept)
+            }))
+            .await
+            .unwrap();
+        let state = (status, started, kept, events.all().len());
+        AtOnceSession {
+            actor,
+            events,
+            token,
+            flags,
+            state,
+        }
+    }
+
+    /// Runs [`relay_audio`] with `flags` on an empty queue. Two chunks come after its first
+    /// poll, as the Remote sends audio only after `ready`, then the audio ends. Returns the
+    /// number of chunks sent.
+    async fn relay_late_audio(flags: &SiriFlags) -> u32 {
+        let (tx, mut rx) = mpsc::channel(SIRI_QUEUE);
+        let (pushed, finished) = (AtomicU32::new(0), AtomicU32::new(0));
+        let siri = FakeSiri::new(&pushed, &finished);
+        let audio = async move {
+            tokio::task::yield_now().await;
+            for _ in 0..2 {
+                // Fails when the queue is closed.
+                let _ = tx.send(Bytes::from_static(b"pcm!")).await;
+            }
+        };
+        let (run, ()) = tokio::join!(relay_audio(siri, &mut rx, flags), audio);
+        sent(run)
+    }
+
+    /// A voice start waits for a connect that fails after a Remote asked for the device: the
+    /// session waits for the connect that starts at once, and its audio reaches Siri. A plain
+    /// failure of that connect then ends it with the text of a missing connection.
+    #[tokio::test]
+    async fn waiting_voice_start_waits_for_the_connect_at_once() {
+        local(async {
+            let AtOnceSession {
+                actor,
+                mut events,
+                flags,
+                state,
+                ..
+            } = connect_at_once_session("siri-at-once", Ask::DuringTheConnect).await;
+            let relayed = relay_late_audio(&flags).await;
+            let _ = step(&actor, Step::ConnectFailed).await;
+            let text = one_event(&mut events).await;
+            assert_eq!(
+                (
+                    (DeviceStatus::Connecting, 1, true, 0),
+                    2,
+                    "Apple TV is not connected".to_owned(),
+                    (false, 0)
+                ),
+                (state, relayed, text, sessions(&actor).await)
+            );
+        })
+        .await;
+    }
+
+    /// A press or a Remote ask that starts a new connect right after a failed connect: the
+    /// waiting session goes on with that connect, and its audio reaches Siri.
+    #[tokio::test]
+    async fn waiting_voice_start_goes_on_with_a_connect_right_after_a_failure() {
+        local(async {
+            let AtOnceSession {
+                actor: _actor,
+                flags,
+                state,
+                ..
+            } = connect_at_once_session("siri-after-failure", Ask::AfterTheFailure).await;
+            assert_eq!(
+                ((DeviceStatus::Connecting, 1, true, 0), 2),
+                (state, relay_late_audio(&flags).await)
+            );
+        })
+        .await;
+    }
+
+    /// A sleeping Apple TV after the connect at once: the session wakes it and starts Siri.
+    #[tokio::test]
+    async fn waiting_voice_start_wakes_after_the_connect_at_once() {
+        local(async {
+            let AtOnceSession {
+                actor: _actor,
+                flags,
+                state,
+                ..
+            } = connect_at_once_session("siri-at-once-wake", Ask::DuringTheConnect).await;
+            let tv = FakeTv {
+                power_after_turn_on: Some(AttentionState::Awake),
+                ..FakeTv::asleep()
+            };
+            let (ended, _) = wake(&tv, &flags, &AtomicU64::new(0), std::future::ready(())).await;
+            assert_eq!(
+                ((DeviceStatus::Connecting, 1, true, 0), Ended::Siri(2), 1),
+                (state, ended, tv.calls().1)
+            );
+        })
+        .await;
+    }
+
+    /// An abort while the connect at once runs: Siri is not started, and the session ends once.
+    #[tokio::test]
+    async fn abort_during_the_connect_at_once_ends_the_session_once() {
+        local(async {
+            let AtOnceSession {
+                actor,
+                mut events,
+                token,
+                ..
+            } = connect_at_once_session("siri-at-once-abort", Ask::DuringTheConnect).await;
+            aborted_session_ends_once(&actor, &mut events, token).await;
+        })
+        .await;
+    }
+
+    /// A close keeps a session that waits for the connect, and lets go of a session past that
+    /// wait. Each case has its own actor: a second session replaces the first.
+    #[tokio::test]
+    async fn close_keeps_only_a_session_that_waits_for_the_connect() {
+        local(async {
+            let mut kept = Vec::new();
+            for stage in [ConnectStage::Waits, ConnectStage::Past] {
+                let actor = idle_actor(&format!("siri-close-{stage:?}"));
+                let flags = actor
+                    .send(Run(move |act: &mut AppleTvActor| {
+                        act.new_siri_session(VoiceToken::next(), 1, stage)
+                    }))
+                    .await
+                    .unwrap();
+                let _ = step(&actor, Step::Close).await;
+                let held = actor
+                    .send(Run(|act: &mut AppleTvActor| act.siri.is_some()))
+                    .await
+                    .unwrap();
+                kept.push((held, is_notified(&flags.let_go)));
+            }
+            assert_eq!(vec![(true, false), (false, true)], kept);
+        })
+        .await;
+    }
+
+    /// The end of the connect wait of a session sets only that session past the wait.
+    #[tokio::test]
+    async fn connect_wait_end_clears_only_its_own_session() {
+        local(async {
+            let actor = idle_actor("siri-wait-end");
+            let stages = actor
+                .send(Run(|act: &mut AppleTvActor| {
+                    let stage = |act: &AppleTvActor| act.siri.as_ref().map(|s| s.stage);
+                    let old = act.new_siri_session(VoiceToken::next(), 1, ConnectStage::Waits);
+                    let new = act.new_siri_session(VoiceToken::next(), 2, ConnectStage::Waits);
+                    act.siri_connect_wait_ended(&old);
+                    let after_old = stage(act);
+                    act.siri_connect_wait_ended(&new);
+                    (after_old, stage(act))
+                }))
+                .await
+                .unwrap();
+            assert_eq!(
+                (Some(ConnectStage::Waits), Some(ConnectStage::Past)),
+                stages
+            );
+        })
+        .await;
+    }
+
     /// What `no_start` gives for a session dropped with `Done`, a closed one, a replaced one
     /// and an aborted one.
     #[tokio::test]
@@ -973,8 +1261,9 @@ mod tests {
             let actor = idle_actor("siri-drop");
             let reasons = actor
                 .send(Run(|act: &mut AppleTvActor| {
-                    let session =
-                        |act: &mut AppleTvActor| act.new_siri_session(VoiceToken::next(), 1);
+                    let session = |act: &mut AppleTvActor| {
+                        act.new_siri_session(VoiceToken::next(), 1, ConnectStage::Past)
+                    };
                     let done = session(act);
                     act.drop_siri(SiriDrop::Done);
                     // The session future does this after a wait before the start.
@@ -1015,7 +1304,7 @@ mod tests {
                     // No connect starts in this state, so the start fails. The test sets the state
                     // by hand, because it cannot hold a connection.
                     act.set_status(DeviceStatus::AuthError);
-                    act.new_siri_session(VoiceToken::next(), 5)
+                    act.new_siri_session(VoiceToken::next(), 5, ConnectStage::Past)
                 }))
                 .await
                 .unwrap();
@@ -1389,8 +1678,8 @@ mod tests {
             let actor = idle_actor("siri-endpoint");
             let ready = actor
                 .send(Run(|act: &mut AppleTvActor| {
-                    let old = act.new_siri_session(VoiceToken::next(), 1);
-                    let new = act.new_siri_session(VoiceToken::next(), 2);
+                    let old = act.new_siri_session(VoiceToken::next(), 1, ConnectStage::Past);
+                    let new = act.new_siri_session(VoiceToken::next(), 2, ConnectStage::Past);
                     assert_eq!(2, act.siri_running.len(), "both futures run");
                     let is_ready = |flags: &SiriFlags| is_notified(&flags.endpoint);
                     let before = [is_ready(&old), is_ready(&new)];
@@ -1416,8 +1705,8 @@ mod tests {
             let actor = idle_actor("siri-power");
             let ready = actor
                 .send(Run(|act: &mut AppleTvActor| {
-                    let old = act.new_siri_session(VoiceToken::next(), 1);
-                    let new = act.new_siri_session(VoiceToken::next(), 2);
+                    let old = act.new_siri_session(VoiceToken::next(), 1, ConnectStage::Past);
+                    let new = act.new_siri_session(VoiceToken::next(), 2, ConnectStage::Past);
                     assert_eq!(2, act.siri_running.len(), "both futures run");
                     let is_ready = |flags: &SiriFlags| is_notified(&flags.power);
                     let before = [is_ready(&old), is_ready(&new)];
@@ -1442,7 +1731,7 @@ mod tests {
             let actor = idle_actor("siri-attention");
             let ready = actor
                 .send(RunCtx(|act: &mut AppleTvActor, ctx: &mut Ctx<_>| {
-                    let flags = act.new_siri_session(VoiceToken::next(), 1);
+                    let flags = act.new_siri_session(VoiceToken::next(), 1, ConnectStage::Past);
                     let before = is_notified(&flags.power);
                     act.set_attention(ctx, AttentionState::Awake);
                     (before, is_notified(&flags.power))

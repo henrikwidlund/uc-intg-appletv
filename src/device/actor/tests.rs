@@ -537,6 +537,14 @@ pub(super) async fn task(actor: &DeviceAddr, slot: Slot) -> Arc<AtomicBool> {
     flag
 }
 
+/// Stops the running connect, as a connect ends: its slot is free. In the handler that started
+/// the connect, it stops it before its first poll, so the test does no IO.
+pub(super) fn end_connect(act: &mut AppleTvActor, ctx: &mut Ctx<AppleTvActor>) {
+    if let Some(handle) = act.timers.connect.take() {
+        ctx.cancel(handle);
+    }
+}
+
 /// Run `step`, then one more message, so that the actor has run a pass after it.
 pub(super) async fn step(actor: &DeviceAddr, step: Step) -> bool {
     let r = actor.send(step).await.expect("send");

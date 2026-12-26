@@ -39,7 +39,7 @@ use ratv::{AppleTv, Endpoints, Protocol};
 use reconnect::Reconnect;
 use run::Stops;
 use serde::{Deserialize, Serialize};
-use siri::{SiriDrop, SiriFlags, SiriSession, siri_available};
+use siri::{SiriFlags, SiriSession, siri_available};
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -109,6 +109,16 @@ enum WatchChanged {
     Volume(u64),
 }
 
+/// Why the connection closes, see [`AppleTvActor::close_for`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseKind {
+    /// Each close but the one below. The kept hold ends at [`HoldExit::Close`].
+    Plain,
+    /// A connect failed, and the driver connects again at once, because a Remote asked for the
+    /// device while it ran. The kept hold ends at [`HoldExit::ConnectRetry`].
+    ConnectRetry,
+}
+
 /// Companion event, or `None` if events were lost.
 #[derive(Debug)]
 struct CompanionEvent {
@@ -135,9 +145,9 @@ struct Timers {
     now_playing: Option<SpawnHandle>,
     volume: Option<SpawnHandle>,
     companion: Option<SpawnHandle>,
-    /// Running connect. Only [`AppleTvActor::close`] stops it.
+    /// Running connect. Only [`AppleTvActor::close_for`] stops it.
     connect: Option<SpawnHandle>,
-    /// Running try to connect a missing protocol. Only [`AppleTvActor::close`] stops it.
+    /// Running try to connect a missing protocol. Only [`AppleTvActor::close_for`] stops it.
     missing_try: Option<SpawnHandle>,
 }
 
@@ -543,8 +553,17 @@ impl AppleTvActor {
         self.generation
     }
 
-    /// Close the connection and stop all tasks of it.
+    /// [`Self::close_for`] with [`CloseKind::Plain`].
     fn close(&mut self, ctx: &mut Ctx<Self>) {
+        self.close_for(CloseKind::Plain, ctx);
+    }
+
+    /// Close the connection and stop all tasks of it. `kind` gives the exit of the kept hold:
+    /// [`HoldExit::Close`] or [`HoldExit::ConnectRetry`]. A Siri session that waits for the
+    /// connect stays, see [`Self::drop_siri_at_close`].
+    fn close_for(&mut self, kind: CloseKind, ctx: &mut Ctx<Self>) {
+        // With no handle, no begin of a hold was sent on this connection.
+        debug_assert!(kind == CloseKind::Plain || self.tv.is_none());
         self.generation += 1;
         self.companion_gen += 1;
         self.mrp_gen += 1;
@@ -552,8 +571,12 @@ impl AppleTvActor {
         self.np = None;
         self.volume = None;
         self.seek = None;
-        self.end_hold(HoldExit::Close, ctx);
-        self.drop_siri(SiriDrop::Done);
+        let exit = match kind {
+            CloseKind::Plain => HoldExit::Close,
+            CloseKind::ConnectRetry => HoldExit::ConnectRetry,
+        };
+        self.end_hold(exit, ctx);
+        self.drop_siri_at_close();
         if self.home.take().is_some() {
             debug!(
                 "[{}] Home Screen clear ended: connection closed",

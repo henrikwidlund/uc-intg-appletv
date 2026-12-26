@@ -101,7 +101,8 @@ impl AppleTvActor {
     /// Stop the long remote runs that run or wait, and the repeat or the held key of the run of
     /// a hold: raise [`Stops::all`]. Each new command does this, and also the release of a repeat
     /// hold or a key hold, a `Stop` of the Remote, a `Disconnect`, and a close of the connection
-    /// with a repeat hold or a key hold kept.
+    /// with a repeat hold or a key hold kept. A close for a failed connect that the driver retries
+    /// at once does not, while the run of the hold has not started.
     ///
     /// A `Disconnect` stops them so that a long run sends nothing while the Remote sleeps. A
     /// close without such a hold does not: after a lost connection, a long run of which nothing
@@ -145,7 +146,8 @@ impl AppleTvActor {
     /// Start the hold of a button with `action`, see [`HoldKind`]. [`Self::holds`] keeps what
     /// the release must end, if the hold started. A hold that is kept gets an id, and its run
     /// carries the id: the run is not sent after a close of the connection, see
-    /// [`Self::end_hold`].
+    /// [`Self::end_hold`]. A close for a failed connect that the driver retries at once is no
+    /// such close.
     fn hold(
         &mut self,
         name: &'static str,
@@ -238,8 +240,10 @@ impl AppleTvActor {
     /// [`HoldEnd::stop_run`] is `false`. A hold whose begin waits, or whose run waits to be sent
     /// once more, stays kept: the button that woke the Remote goes on, and its release ends it.
     ///
-    /// At a close ([`HoldExit::Close`]: lost connection, [`Disconnect`] while a connect runs,
-    /// reconnect for a new configuration), the hold is forgotten:
+    /// At a close ([`HoldExit::Close`]: lost connection, failed connect, [`Disconnect`] while a
+    /// connect runs, reconnect for a new configuration), the hold is forgotten (the close for a
+    /// failed connect that the driver retries at once keeps a hold whose run has not started, see
+    /// below):
     /// - The begin of each hold up to now is not sent after this, see [`Skip::HoldDropped`]: a run
     ///   that still waits for a connect or for the command before it, and a run that waits to be
     ///   sent again. So no fast forward or rewind begins after its hold was forgotten.
@@ -255,6 +259,14 @@ impl AppleTvActor {
     ///   connection, which closes after the run. In both cases the key goes into the lost ends, so
     ///   the next connection sends its key up once more. An extra key up does nothing on the
     ///   device.
+    ///
+    /// At the close for a failed connect that the driver retries at once
+    /// ([`HoldExit::ConnectRetry`], a Remote asked for the device while it ran), a hold whose run
+    /// has not started stays kept: no id is dropped, no stop comes, and the seek ends stay behind
+    /// their begin. The begin waits on and is sent after the next connect, and the release ends
+    /// the hold. A begin whose wait ends before that connect has ended is skipped as `waited too
+    /// long`, see [`Skip::TooLate`]. A run that has started ends as at a close; the driver does
+    /// not reach this fallback, because no begin runs while a connect runs with no handle.
     ///
     /// Over MRP, ratv gives `Ok` for the key up when it is only queued. After a silent loss of
     /// the connection, the run then ends with `Ok`, the key is not kept, and it can stay down
@@ -307,7 +319,8 @@ impl AppleTvActor {
     /// is never refused, see [`MAX_WAITING_CMDS`]. Until then it is in [`HoldBook::queued`], not
     /// in the lost ends: so no run sends it before the begin. Then it goes into the lost ends,
     /// and all lost ends are sent, see [`Self::send_lost_ends_locked`]. After a close it is
-    /// already there.
+    /// already there; not after the close for a failed connect that the driver retries at once
+    /// while the run of the hold has not started: the end stays in [`HoldBook::queued`].
     ///
     /// [`HoldBook::queued`]: super::holds::HoldBook::queued
     /// [`MAX_WAITING_CMDS`]: super::MAX_WAITING_CMDS
@@ -822,8 +835,9 @@ struct RunEnd {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Skip {
     Stopped,
-    /// The run is the begin of a hold, and the connection closed after the hold started: the
-    /// hold is forgotten, see [`AppleTvActor::end_hold`].
+    /// The run is the begin of a hold, and a close that drops the holds came after the hold
+    /// started: the hold is forgotten, see [`AppleTvActor::end_hold`]. The close for a failed
+    /// connect that the driver retries at once does not drop a hold whose run has not started.
     HoldDropped,
     /// A [`Disconnect`] or a reconnect for a new configuration came after the command, and the
     /// command is not [`Start::running`].
@@ -1107,8 +1121,10 @@ impl StopAt {
 
 /// Resolves when a stop came after `at`, see [`StopAt`]: a new command, the release of a repeat
 /// hold or a key hold, a `Stop` of the Remote, a `Disconnect`, or a close of the connection with
-/// such a hold kept, see [`AppleTvActor::stop_runs`], and with [`StopAt::sends`] also a standby
-/// found with its end, see [`AppleTvActor::stop_sends`]. Without `at` it never resolves.
+/// such a hold kept (not the close for a failed connect that the driver retries at once while the
+/// run of the hold has not started), see [`AppleTvActor::stop_runs`], and with [`StopAt::sends`]
+/// also a standby found with its end, see [`AppleTvActor::stop_sends`]. Without `at` it never
+/// resolves.
 async fn stopped(mut rx: watch::Receiver<Stops>, at: Option<StopAt>) {
     let Some(at) = at else {
         return std::future::pending().await;
@@ -1493,7 +1509,7 @@ mod tests {
     use super::*;
     use crate::device::actor::tests::{
         LONG, Run, RunCtx, Slot, Step, command, connected_with_running_command, connecting_actor,
-        idle_actor, local, status_and_want, step, task, waiting_commands,
+        end_connect, idle_actor, local, status_and_want, step, task, waiting_commands,
     };
     use crate::device::{DeviceAddr, DeviceMsg, VoiceStart, VoiceToken};
     use crate::entities::command::EntityCommand;
@@ -3364,6 +3380,148 @@ mod tests {
         .await;
     }
 
+    /// Whether the release of the library follows the hold in [`hold_through_connect_at_once`].
+    #[derive(Clone, Copy)]
+    enum Release {
+        No,
+        BeforeTheFailure,
+    }
+
+    /// A hold of `action` on a new [`idle_actor`], which starts connect A, and the release when
+    /// `release` says so. In the same handler, a Remote asks for the device, connect A fails and
+    /// connect B starts at once. Both connects are stopped before their first poll, so the test
+    /// does no IO. Then two passes of the actor poll the wait of the begin. Gives the actor, the
+    /// stop count after the hold, and the setup: whether the ask set the connect at once, the
+    /// number of connects started after connect A, and the status.
+    async fn hold_through_connect_at_once(
+        name: &str,
+        action: Action,
+        release: Release,
+    ) -> (DeviceAddr, u64, (bool, u64, DeviceStatus)) {
+        let actor = idle_actor(name);
+        let setup = actor
+            .send(RunCtx(move |act: &mut AppleTvActor, ctx: &mut Ctx<_>| {
+                let name = "send_cmd";
+                let hold = HoldCommand {
+                    name,
+                    command: PressAndHold::Hold(action),
+                };
+                act.hold_command(hold, ctx).expect("accepted");
+                let stops = act.stop.borrow().all;
+                let connects = act.connects;
+                if matches!(release, Release::BeforeTheFailure) {
+                    let release = HoldCommand {
+                        name,
+                        command: PressAndHold::Release,
+                    };
+                    act.hold_command(release, ctx).expect("ok");
+                }
+                end_connect(act, ctx);
+                act.dispatch(DeviceMsg::Connect, ctx);
+                let at_once = act.retry.at_once();
+                act.connect_failed(Instant::now(), ctx);
+                end_connect(act, ctx);
+                (stops, (at_once, act.connects - connects, act.status))
+            }))
+            .await
+            .unwrap();
+        // A wait that a handler starts is polled two passes later.
+        for _ in 0..2 {
+            step(&actor, Step::Nothing).await;
+        }
+        (actor, setup.0, setup.1)
+    }
+
+    /// A held button wakes the Remote while a connect runs, and that connect fails: the driver
+    /// connects again at once, and the hold stays kept. Its id is not dropped, no stop comes, no
+    /// end is lost, and the begin waits for the next connect. When that connect fails too, the
+    /// begin is not sent: the queue is empty and the lock is free.
+    #[tokio::test(start_paused = true)]
+    async fn hold_begin_waits_for_the_connect_at_once() {
+        local(async {
+            let mut got = Vec::new();
+            for (name, action) in [
+                ("hold-at-once-repeat", Action::VolumeUp),
+                ("hold-at-once-key", Action::Press(Key::Up)),
+                ("hold-at-once-seek", Action::FastForwardBegin),
+            ] {
+                let (actor, stops, setup) =
+                    hold_through_connect_at_once(name, action, Release::No).await;
+                let kept = actor
+                    .send(Run(move |act: &mut AppleTvActor| {
+                        (
+                            act.holds.held().is_some(),
+                            act.stop.borrow().all == stops,
+                            act.holds.is_dropped(act.holds.last_hold()),
+                            act.holds.waiting(),
+                            act.holds.lost().is_empty(),
+                        )
+                    }))
+                    .await
+                    .unwrap();
+                step(&actor, Step::ConnectFailed).await;
+                got.push((name, setup, kept, queue_soon(&actor).await));
+            }
+            let want = |name| {
+                (
+                    name,
+                    (true, 1, DeviceStatus::Connecting),
+                    (true, true, false, 1, true),
+                    (0, true),
+                )
+            };
+            assert_eq!(
+                vec![
+                    want("hold-at-once-repeat"),
+                    want("hold-at-once-key"),
+                    want("hold-at-once-seek")
+                ],
+                got
+            );
+        })
+        .await;
+    }
+
+    /// The release of a held fast forward before the connect fails: through the connect at once,
+    /// the end stays behind its begin. A plain failure of the next connect moves it into the lost
+    /// ends.
+    #[tokio::test(start_paused = true)]
+    async fn seek_end_stays_behind_its_begin_through_the_connect_at_once() {
+        local(async {
+            let (actor, _, setup) = hold_through_connect_at_once(
+                "hold-at-once-seek-end",
+                Action::FastForwardBegin,
+                Release::BeforeTheFailure,
+            )
+            .await;
+            let dropped = actor
+                .send(Run(|act: &mut AppleTvActor| {
+                    act.holds.is_dropped(act.holds.last_hold())
+                }))
+                .await
+                .unwrap();
+            let fast_forward = ends(&[LostEnd::FastForward]);
+            let none = LostEnds::default();
+            assert_eq!(
+                (
+                    (true, 1, DeviceStatus::Connecting),
+                    (fast_forward, none),
+                    false,
+                    2
+                ),
+                (
+                    setup,
+                    seek_ends(&actor).await,
+                    dropped,
+                    waiting_commands(&actor).await
+                )
+            );
+            step(&actor, Step::ConnectFailed).await;
+            assert_eq!((none, fast_forward), seek_ends(&actor).await);
+        })
+        .await;
+    }
+
     /// A command while [`MAX_WAITING_CMDS`] commands wait is refused, also the begin of a hold.
     /// The refusal is answered OK. The commands that wait stay, and the refused one stops no run.
     #[tokio::test(start_paused = true)]
@@ -3905,6 +4063,7 @@ mod tests {
             HoldExit::StandbyEnded,
             HoldExit::Close,
             HoldExit::Stop,
+            HoldExit::ConnectRetry,
         ];
         local(async {
             for (index, exit) in exits.into_iter().enumerate() {

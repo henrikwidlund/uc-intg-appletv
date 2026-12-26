@@ -7,7 +7,7 @@ use super::playing::POLL_INTERVAL;
 use super::reconnect::{NETWORK_RETRY_INTERVAL, retry_policy, retry_window_open};
 use super::siri::siri_available;
 use super::{
-    AppleTvActor, COMMAND_TIMEOUT_WINDOW, CONNECT_WAIT, CompanionEvent, Ctx, IntoSpan,
+    AppleTvActor, COMMAND_TIMEOUT_WINDOW, CONNECT_WAIT, CloseKind, CompanionEvent, Ctx, IntoSpan,
     MAX_COMMAND_TIMEOUTS, MISSING_RETRY_STEPS, MRP_JOIN_WAIT, STALL_TIMEOUT, WatchChanged, changes,
     replace_handle,
 };
@@ -63,7 +63,9 @@ impl AppleTvActor {
     /// What to wait on while a connect runs and there is no connection yet, or while MRP
     /// connects after a connect with Companion only.
     /// The status stays `Connecting` between quick retries while the network is not ready, so
-    /// the wait goes on over them.
+    /// the wait goes on over them. It also goes on over the connect that starts at once after a
+    /// failed connect when a Remote asked for the device while it ran: the status is
+    /// `Connecting` again in the same handler.
     pub(super) fn running_connect(&self) -> Option<ConnectWait> {
         let connecting = self.tv.is_none() && self.status == DeviceStatus::Connecting;
         (connecting || self.joining()).then(|| ConnectWait {
@@ -109,8 +111,8 @@ impl AppleTvActor {
     }
 
     /// Start a connect. The caller has checked that there is no connection and that no connect
-    /// runs. Only [`Self::close`] stops the connect, so its result comes while the connection is
-    /// still wanted and the status is still `Connecting`: a [`Disconnect`] closes at once in
+    /// runs. Only [`Self::close_for`] stops the connect, so its result comes while the connection
+    /// is still wanted and the status is still `Connecting`: a [`Disconnect`] closes at once in
     /// this status. A connection that comes in another state is dropped, which closes it; the
     /// status `Connecting` then becomes `Disconnected`.
     ///
@@ -205,14 +207,16 @@ impl AppleTvActor {
     /// A connect failed for another reason than the pairing, and no fast retry for a network
     /// that is not ready follows. After a [`Self::start_connect_for_remote`] while it ran,
     /// a new row of attempts starts at once, see [`Self::connect_anew`]: a Remote wants the
-    /// device now. Else the next connect waits, see [`Self::attempt_failed`].
+    /// device now. The close then keeps the holds whose begin waits, see
+    /// [`CloseKind::ConnectRetry`], so they go on with the next connect. Else the next connect
+    /// waits, see [`Self::attempt_failed`].
     pub(super) fn connect_failed(&mut self, start: Instant, ctx: &mut Ctx<Self>) {
         if self.retry.take_at_once() && self.want {
             info!(
                 "[{}] connect asked during the failed connect, connecting again",
                 self.cfg.name
             );
-            self.lost_connection(ctx);
+            self.lost_connection_for(CloseKind::ConnectRetry, ctx);
             self.connect_anew(ctx);
         } else {
             self.attempt_failed(start, ctx);
@@ -555,17 +559,24 @@ impl AppleTvActor {
         }));
     }
 
-    /// Drop the connection and mark the entities unavailable. Without `want`, a [`Disconnect`]
-    /// waits for a running command: the loss is handled as that disconnect, and the entities
-    /// keep their state.
+    /// [`Self::lost_connection_for`] with [`CloseKind::Plain`].
+    pub(super) fn lost_connection(&mut self, ctx: &mut Ctx<Self>) {
+        self.lost_connection_for(CloseKind::Plain, ctx);
+    }
+
+    /// Drop the connection, with `kind` for [`Self::close_for`], and mark the entities
+    /// unavailable. Without `want`, a [`Disconnect`] waits for a running command: the loss is
+    /// handled as that disconnect, which closes with [`CloseKind::Plain`] and ignores `kind`, and
+    /// the entities keep their state.
     ///
     /// [`Disconnect`]: crate::device::DeviceMsg::Disconnect
-    pub(super) fn lost_connection(&mut self, ctx: &mut Ctx<Self>) {
+    fn lost_connection_for(&mut self, kind: CloseKind, ctx: &mut Ctx<Self>) {
+        debug_assert!(kind == CloseKind::Plain || self.want);
         if !self.want {
             self.disconnect(ctx);
             return;
         }
-        self.close(ctx);
+        self.close_for(kind, ctx);
         self.set_status(DeviceStatus::Disconnected);
         if self.s.connected {
             let dirty = self.s.disconnected();
@@ -1238,8 +1249,8 @@ fn missing_retry_wait(step: usize) -> Duration {
 mod tests {
     use super::*;
     use crate::device::actor::tests::{
-        LONG, Run, RunCtx, Seen, Slot, Step, command, idle_actor, idle_actor_with, local,
-        new_address, step, take_seen, task,
+        LONG, Run, RunCtx, Seen, Slot, Step, command, end_connect, idle_actor, idle_actor_with,
+        local, new_address, step, take_seen, task,
     };
     use crate::device::{DeviceAddr, DeviceMsg};
     use crate::entities::EntityKind;
@@ -1720,13 +1731,6 @@ mod tests {
             .unwrap();
         state.seen = take_seen(&mut events);
         state
-    }
-
-    /// The connect at once ends as a connect ends: its slot is free.
-    fn end_connect(act: &mut AppleTvActor, ctx: &mut Ctx<AppleTvActor>) {
-        if let Some(handle) = act.timers.connect.take() {
-            ctx.cancel(handle);
-        }
     }
 
     /// A stable connection that is lost, and each reconnect for timeouts or a new configuration,

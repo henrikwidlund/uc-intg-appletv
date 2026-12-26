@@ -49,15 +49,17 @@ pub(super) struct HoldBook {
     last_hold: u64,
     /// The id of the last hold whose run has started, see [`Self::run_started`]. `None` before
     /// the first such run, and while that run waits to be sent once more. The kept hold ends at
-    /// [`HoldExit::StandbyEnded`] only when this is its id.
+    /// [`HoldExit::StandbyEnded`] and [`HoldExit::ConnectRetry`] only when this is its id.
     started: Option<HoldId>,
-    /// The value of [`Self::last_hold`] at the last close of the connection. The begin of a hold
-    /// with an id up to this one is not sent.
+    /// The value of [`Self::last_hold`] at the last close of the connection that dropped the
+    /// holds. A close at [`HoldExit::ConnectRetry`] does not change it while the run of the kept
+    /// hold has not started. The begin of a hold with an id up to this one is not sent.
     dropped_holds: u64,
     /// Keys that can still be down and seeks that can still run on the device: the run of a key
     /// hold failed after it may have sent the key down, a seek hold was released, a lost end
-    /// failed, or the connection closed while a key hold or seek hold was kept. The device keeps
-    /// such a key down also after a reconnect, until this pairing sends its key up. The next
+    /// failed, or the connection closed while a key hold or seek hold was kept (not at a
+    /// [`HoldExit::ConnectRetry`] while the run of the kept hold has not started). The device
+    /// keeps such a key down also after a reconnect, until this pairing sends its key up. The next
     /// command, or the connect when no command comes, sends each key up or seek end once, see
     /// [`AppleTvActor::release_lost_ends`](super::AppleTvActor::release_lost_ends). An end that
     /// may not have reached the Apple TV stays in the set, see `run::may_go_on`. Ends are added
@@ -69,7 +71,8 @@ pub(super) struct HoldBook {
     lost: LostEnds,
     /// The ends of released seek holds that wait behind the begin of their hold, see
     /// [`AppleTvActor::queue_seek_end`](super::AppleTvActor::queue_seek_end). A close or a stop
-    /// moves them into [`Self::lost`].
+    /// moves them into [`Self::lost`], but not a close at [`HoldExit::ConnectRetry`] while the run
+    /// of the kept hold has not started.
     queued: QueuedEnds,
     /// The ends that the run or send with the command lock may be sending now: the lost ends
     /// that it took, and the key of a key hold. A stop drops that run, so the stop sends them
@@ -119,7 +122,8 @@ impl HoldBook {
         HoldId(self.last_hold)
     }
 
-    /// Whether a close came after the hold `id` started, so its begin is not sent.
+    /// Whether a close that drops the holds came after the hold `id` started, so its begin is not
+    /// sent.
     pub(super) const fn is_dropped(&self, id: HoldId) -> bool {
         id.0 <= self.dropped_holds
     }
@@ -159,7 +163,8 @@ impl HoldBook {
     /// [`AppleTvActor::end_hold`](super::AppleTvActor::end_hold). `stops` is the count of all
     /// stops now (`run::Stops::all`), `wake` the rule for the ends that can wake the Apple TV, and
     /// `handle` whether a handle exists. After this no hold is kept, except at
-    /// [`HoldExit::StandbyEnded`] when the run of the kept hold has not started.
+    /// [`HoldExit::StandbyEnded`] and [`HoldExit::ConnectRetry`] when the run of the kept hold has
+    /// not started.
     ///
     /// - [`HoldExit::Release`], [`HoldExit::Disconnect`]: a repeat or key hold gets its stop, see
     ///   [`HoldEnd::stop_run`]. The end of a seek hold waits behind the begin, see
@@ -171,6 +176,8 @@ impl HoldBook {
     /// - [`HoldExit::Close`]: the ids of the holds up to now are dropped, the seek ends that wait
     ///   and the end of the kept key hold or seek hold go into the lost ends, and a repeat or key
     ///   hold gets its stop.
+    /// - [`HoldExit::ConnectRetry`]: as [`HoldExit::Close`] when the run of the kept hold has
+    ///   started. Otherwise nothing changes, also with no kept hold: no ids are dropped.
     /// - [`HoldExit::Stop`]: as a close, and the ends that the run with the lock may be sending go
     ///   into the lost ends too. With a handle, the lost ends that go out with `wake` are taken for
     ///   [`HoldEnd::send_at_stop`].
@@ -182,7 +189,9 @@ impl HoldBook {
         handle: bool,
     ) -> HoldEnd {
         let standby_ended = exit == HoldExit::StandbyEnded;
-        if standby_ended && !self.kept_run_started() {
+        if matches!(exit, HoldExit::StandbyEnded | HoldExit::ConnectRetry)
+            && !self.kept_run_started()
+        {
             return HoldEnd::default();
         }
         let held = self.held.take();
@@ -204,7 +213,7 @@ impl HoldBook {
                     end.seek_end = Some((HoldId(self.last_hold), seek));
                 }
             }
-            HoldExit::Close | HoldExit::Stop => {
+            HoldExit::Close | HoldExit::ConnectRetry | HoldExit::Stop => {
                 self.dropped_holds = self.last_hold;
                 // Not through `keep_lost_ends`: the handle is dropped right after, so the next
                 // connect sends the ends. The ends that wait behind their begin are moved into
@@ -370,11 +379,16 @@ pub(super) enum HoldExit {
     ///
     /// [`StandbyEnded`]: crate::device::DeviceMsg::StandbyEnded
     StandbyEnded,
-    /// The connection closes: it is lost, a [`Disconnect`] comes while a connect runs, or a
-    /// new configuration needs a reconnect.
+    /// The connection closes: it is lost, a connect fails, a [`Disconnect`] comes while a
+    /// connect runs, or a new configuration needs a reconnect. A failed connect that the driver
+    /// retries at once uses [`Self::ConnectRetry`].
     ///
     /// [`Disconnect`]: crate::device::DeviceMsg::Disconnect
     Close,
+    /// The close at a failed connect that the driver retries at once, because a Remote asked
+    /// for the device while it ran. Ends the kept hold as [`Self::Close`] does, but only when its
+    /// run has started, see [`HoldBook::end`].
+    ConnectRetry,
     /// The actor stops: the device is removed, the driver stops, or its link panicked. In each
     /// case the device manager sends [`Stop`].
     ///
@@ -668,8 +682,10 @@ pub(super) mod tests {
         Option<(HoldId, Seek)>,
     );
 
-    /// Each exit but `StandbyEnded` ends each kind of kept hold, see
-    /// `standby_end_ends_only_a_hold_whose_run_started` for that exit. With the connection open, a
+    /// Each exit but `StandbyEnded` and `ConnectRetry` ends each kind of kept hold, see
+    /// `standby_end_ends_only_a_hold_whose_run_started`,
+    /// `connect_retry_keeps_a_hold_whose_run_has_not_started` and
+    /// `connect_retry_ends_a_hold_whose_run_started` for those exits. With the connection open, a
     /// repeat or key hold gets its stop, and the end of a seek hold waits behind the begin. At a
     /// close or a stop, the hold is forgotten, and a key hold or seek hold keeps its end with the
     /// lost ends from before. Without a handle, the stop sends nothing, so the ends stay in the
@@ -748,6 +764,7 @@ pub(super) mod tests {
             HoldExit::Disconnect,
             HoldExit::StandbyEnded,
             HoldExit::Close,
+            HoldExit::ConnectRetry,
             HoldExit::Stop,
         ] {
             let mut book = book_with(LostEnds::default(), None);
@@ -817,6 +834,56 @@ pub(super) mod tests {
                 ),
                 "{held:?}: ended as at a disconnect"
             );
+        }
+    }
+
+    /// A book with `held` kept, a seek end that waits behind its begin, and a lost end from
+    /// before.
+    fn book_with_a_queued_end(held: Held) -> HoldBook {
+        let mut book = book_with(lost(&[Key::Left]), Some(held));
+        book.queued.add(Seek::FastForward);
+        book.wait_started();
+        book
+    }
+
+    /// The kept holds of each kind, with the stop count `epoch`.
+    const fn held_of_each_kind(epoch: u64) -> [Held; 3] {
+        [
+            Held::Key {
+                epoch,
+                key: Key::Up,
+            },
+            Held::Repeat { epoch },
+            Held::Seek(Seek::Rewind),
+        ]
+    }
+
+    /// At the close for a failed connect that the driver retries at once, a kept hold whose run
+    /// has not started is not ended: the hold, its id, the seek ends that wait and the lost ends
+    /// stay, and no stop comes.
+    #[test]
+    fn connect_retry_keeps_a_hold_whose_run_has_not_started() {
+        let epoch = 5;
+        for held in held_of_each_kind(epoch) {
+            let mut book = book_with_a_queued_end(held);
+            let before = book.clone();
+            let end = book.end(HoldExit::ConnectRetry, epoch, WakeEnds::Send, false);
+            assert_eq!((HoldEnd::default(), &before), (end, &book), "{held:?}");
+        }
+    }
+
+    /// When the run of the kept hold has started, the close for a failed connect that the driver
+    /// retries at once ends it as a close does.
+    #[test]
+    fn connect_retry_ends_a_hold_whose_run_started() {
+        let epoch = 5;
+        for held in held_of_each_kind(epoch) {
+            let mut book = book_with_a_queued_end(held);
+            book.run_started(HoldId(2));
+            let mut closed = book.clone();
+            let close = closed.end(HoldExit::Close, epoch, WakeEnds::Send, false);
+            let end = book.end(HoldExit::ConnectRetry, epoch, WakeEnds::Send, false);
+            assert_eq!((close, &closed), (end, &book), "{held:?}");
         }
     }
 
@@ -1216,6 +1283,7 @@ pub(super) mod tests {
                     Just(HoldExit::Release),
                     Just(HoldExit::Disconnect),
                     Just(HoldExit::Close),
+                    Just(HoldExit::ConnectRetry),
                     Just(HoldExit::StandbyEnded),
                 ]
                 .prop_map(Op::End),
@@ -1295,7 +1363,7 @@ pub(super) mod tests {
                 let end = self.book.end(exit, self.stops, wake, handle);
                 let standby_ended = exit == HoldExit::StandbyEnded;
                 let run_started = self.kept.is_some() && self.kept == self.started;
-                if standby_ended && !run_started {
+                if matches!(exit, HoldExit::StandbyEnded | HoldExit::ConnectRetry) && !run_started {
                     // The begin of the kept hold waits, or nothing is kept.
                     prop_assert_eq!(end, HoldEnd::default());
                     prop_assert_eq!(&self.book, &before);
@@ -1322,7 +1390,7 @@ pub(super) mod tests {
                             self.seeks.push(seek_end);
                         }
                     }
-                    HoldExit::Close | HoldExit::Stop => {
+                    HoldExit::Close | HoldExit::ConnectRetry | HoldExit::Stop => {
                         prop_assert_eq!(end.seek_end, None);
                         prop_assert!(book.queued_ends().is_empty());
                         prop_assert!(book.is_dropped(HoldId(book.last_hold)));
@@ -1384,7 +1452,7 @@ pub(super) mod tests {
                             want.waiting += 1;
                         }
                     }
-                    HoldExit::Close | HoldExit::Stop => {
+                    HoldExit::Close | HoldExit::ConnectRetry | HoldExit::Stop => {
                         want.dropped_holds = before.last_hold;
                         want.queued = QueuedEnds::default();
                         want.lost.add_all(before.queued_ends());
@@ -1569,7 +1637,7 @@ pub(super) mod tests {
                     }
                     Op::End(exit) => {
                         self.end(exit, WakeEnds::Send, true)?;
-                        if exit == HoldExit::Close {
+                        if matches!(exit, HoldExit::Close | HoldExit::ConnectRetry) {
                             may_add_seek = SEEK_BITS;
                         }
                     }
@@ -1621,8 +1689,8 @@ pub(super) mod tests {
                         may_add_seek = kept.0 & SEEK_BITS;
                     }
                 }
-                // A seek end reaches the lost ends only after it waited, at a close or a stop,
-                // or when a send kept it.
+                // A seek end reaches the lost ends only after it waited, at a close, at the
+                // fallback of `ConnectRetry` or a stop, or when a send kept it.
                 let added = self.book.lost.0 & !before.lost.0 & SEEK_BITS;
                 prop_assert_eq!(added & !may_add_seek, 0, "a seek end came too early");
                 Ok(())
