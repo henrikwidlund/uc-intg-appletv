@@ -141,6 +141,16 @@ jobs:
       - name: Install Rust
         run: rustup toolchain install && rustup target add ${{ matrix.target }}
 
+      # ring has C code: its build script needs a C compiler for the musl target.
+      - name: Install the musl C compiler
+        if: contains(matrix.target, 'linux-musl')
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          echo "CC_${TARGET//-/_}=musl-gcc" >> "$GITHUB_ENV"
+
       - name: Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:

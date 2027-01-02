@@ -7,6 +7,7 @@
 //! `ucr-integration` serves the Integration-API. The Apple TV devices are controlled with the
 //! `ratv` library.
 
+mod apple_music;
 mod config_store;
 mod configuration;
 mod device;
@@ -34,6 +35,7 @@ use log::{error, info, warn};
 use startup::{APP_VERSION, built_info};
 use std::io;
 use std::sync::Arc;
+use tokio::sync::watch;
 use ucr_integration::ShutdownSignal;
 use ucr_integration::artwork::ArtworkConfig;
 
@@ -78,6 +80,8 @@ async fn run() -> io::Result<()> {
             configuration::ENV_PRESS_AND_HOLD
         );
     }
+    // Before the library starts: a library feature that needs a crypto provider finds it.
+    apple_music::install_crypto_provider();
     let metadata = configuration::driver_metadata()
         .inspect_err(|e| error!("Cannot read the driver metadata: {e}"))
         .map_err(io::Error::other)?;
@@ -88,6 +92,10 @@ async fn run() -> io::Result<()> {
         .map_err(io::Error::other)?;
     config_store::move_caches(&settings.config_home, &settings.data_home);
     let store = FileStore::new(settings.data_home);
+    // The media players follow the stored token, and the setup changes it.
+    let (developer_token, developer_tokens) =
+        watch::channel(apple_music::token::load(&settings.config_home).await);
+    let apple_music_api = apple_music::api_of(apple_music::api::client());
 
     let network = Ratv {
         client_name: settings.client_name.clone(),
@@ -111,6 +119,11 @@ async fn run() -> io::Result<()> {
         password_marks.clone(),
         access_marks.clone(),
         host,
+        setup::MusicSetup::new(
+            apple_music_api.clone(),
+            settings.config_home.clone(),
+            developer_token,
+        ),
     )
     .inspect_err(|e| error!("Cannot read the setup texts: {e}"))
     .map_err(io::Error::other)?
@@ -124,11 +137,15 @@ async fn run() -> io::Result<()> {
         .map_err(io::Error::other)?;
     info!("Listening on: {}", integration.local_addr());
 
+    let languages = apple_music::Languages::Remotes(integration.handle().remotes());
+    let apple_music = apple_music::AppleMusic::new(apple_music_api, languages);
     let ctx = Arc::new(DeviceContext {
         client_name: settings.client_name,
         store: store.clone(),
         artwork: integration.handle().artwork(),
         press_and_hold: settings.press_and_hold,
+        developer_token: apple_music.tokens(developer_tokens),
+        apple_music,
     });
     let manager = Manager::new(
         integration.handle(),

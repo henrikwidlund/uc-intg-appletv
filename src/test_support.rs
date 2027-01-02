@@ -105,6 +105,48 @@ pub fn take_logs() -> Vec<(log::Level, String)> {
     LOG_LINES.with_borrow_mut(|lines| lines.as_mut().map_or_default(std::mem::take))
 }
 
+/// A layer of `tracing` that keeps each event and each new span with its target and fields, as
+/// one line of text, for a test that checks what the crates trace.
+pub struct KeepEvents(pub std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+/// Writes each field as ` name=value`.
+struct Fields<'a>(&'a mut String);
+
+impl tracing::field::Visit for Fields<'_> {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn Debug) {
+        use std::fmt::Write as _;
+        let _ = write!(self.0, " {}={value:?}", field.name());
+    }
+}
+
+impl KeepEvents {
+    fn push(&self, line: String) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(line);
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for KeepEvents {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        let mut line = event.metadata().target().to_owned();
+        event.record(&mut Fields(&mut line));
+        self.push(line);
+    }
+
+    fn on_new_span(
+        &self,
+        attrs: &tracing::span::Attributes<'_>,
+        _: &tracing::span::Id,
+        _: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        let mut line = attrs.metadata().target().to_owned();
+        attrs.record(&mut Fields(&mut line));
+        self.push(line);
+    }
+}
+
 /// A command handler that accepts each command.
 pub async fn accept<K: EntityKind>(_: EntityHandle<K>, _: K::Command) -> Result<(), CommandError> {
     Ok(())

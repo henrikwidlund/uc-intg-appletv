@@ -15,11 +15,14 @@
 //! allows only people of its home, see [`LostPairings`], [`PasswordMarks`] and [`AccessMarks`].
 //! A pairing does not start with an Apple TV that announces that it allows only people of its
 //! home. With a log handle, the library flow also offers the log level in the menu of
-//! the advanced setup.
+//! the advanced setup. The Apple Music actions of the menu are in [`music`].
 //! The library runs one setup at a time and ends a setup that takes longer than
 //! `UC_SETUP_TIMEOUT`, if it is set.
 
+mod music;
 mod pages;
+
+pub use music::MusicSetup;
 
 use crate::config_store::{
     AirplayPassword, DeviceConfig, UnknownFields, clean_text, device_key, usable_id,
@@ -473,8 +476,8 @@ fn matching_config<'a>(
 /// The configuration of a new pairing, with the identifiers and credentials of `found`, and the
 /// address of [`device_address`] with the address `field` of the path. `existing`, the
 /// configuration of the same device, keeps its key, pairing id, name, volume option,
-/// play/pause option and the fields that this version does not know. A new device has the
-/// volume option and the play/pause option on.
+/// play/pause option, Music User Token and the fields that this version does not know. A new device
+/// has the volume option and the play/pause option on.
 ///
 /// `password` is the AirPlay password that ended the pairing, and the device stores it. `None`
 /// after a pairing with a PIN: `existing` then keeps its stored password, and a new device has
@@ -512,6 +515,7 @@ fn paired_config(
             global_volume: true,
             play_pause_key: true,
             airplay_password: password,
+            apple_music_user_token: None,
             unknown: UnknownFields::default(),
         },
     }
@@ -544,7 +548,8 @@ fn checked(cfg: DeviceConfig) -> Result<DeviceConfig, SetupError> {
 /// that need an AirPlay password, and `access` the devices whose Apple TV allows only people of
 /// its home, see [`DeviceSetup::attention`]. `host` asks the device manager
 /// to start a device without an actor, see [`ManagerHost::start_again`], and tells it that the
-/// user entered the stored AirPlay password again, see [`ManagerHost::password_stored`].
+/// user entered the stored AirPlay password again, see [`ManagerHost::password_stored`]. `music`
+/// is for the Apple Music actions of the menu.
 ///
 /// # Errors
 ///
@@ -556,6 +561,7 @@ pub fn apple_tv_flow<N: Network>(
     passwords: PasswordMarks,
     access: AccessMarks,
     host: ManagerHost,
+    music: MusicSetup,
 ) -> Result<DeviceSetupFlow<AppleTvSetup<N>>, CatalogError> {
     let texts = Catalog::builder().language("en_US", TEXTS).build()?;
     let setup = AppleTvSetup {
@@ -565,6 +571,7 @@ pub fn apple_tv_flow<N: Network>(
         passwords,
         access,
         host,
+        music,
     };
     Ok(DeviceSetupFlow::new(setup, store).with_texts(&texts))
 }
@@ -782,6 +789,8 @@ pub struct AppleTvSetup<N = Ratv> {
     /// tells it that the user entered the stored AirPlay password again, see
     /// [`Self::configure_device`].
     host: ManagerHost,
+    /// The Apple Music actions of the menu.
+    music: MusicSetup,
 }
 
 impl<N: Network> AppleTvSetup<N> {
@@ -918,10 +927,10 @@ impl<N: Network> AppleTvSetup<N> {
 
     /// `cfg` as [`checked`] gives it, for the library to store. Then ask the device manager to
     /// start the device again if it has no actor, see [`ManagerHost::start_again`]. The pairing,
-    /// the pairing again and the options of a configured device end with it: a setup starts a
-    /// device that the driver gave up, also when it stores the same values. The settings page
-    /// of [`DeviceSetup::apply_settings`] and the restore ([`DeviceSetup::check_restore`]) send
-    /// the request themselves.
+    /// the pairing again, the options of a configured device and the Apple Music sign-in end
+    /// with it: a setup starts a device that the driver gave up, also when it stores the same
+    /// values. The settings page of [`DeviceSetup::apply_settings`] and the restore
+    /// ([`DeviceSetup::check_restore`]) send the request themselves.
     fn to_store(&self, cfg: DeviceConfig) -> Result<DeviceConfig, SetupError> {
         let cfg = checked(cfg)?;
         self.host.start_again(&cfg.key);
@@ -1103,13 +1112,26 @@ impl<N: Network> DeviceSetup for AppleTvSetup<N> {
         }
     }
 
+    /// The own actions, then the Apple Music actions, see [`MusicSetup`]. The library reads them
+    /// each time it shows the menu.
     fn menu_actions(&self) -> Vec<MenuAction> {
-        vec![
+        let mut actions = vec![
             MenuAction::for_device(CONFIGURE_DEVICE, "Configure a device"),
             MenuAction::for_device(PAIR, "Pair a device again").advanced(),
-        ]
+        ];
+        self.music.menu_actions(&mut actions);
+        actions
     }
 
+    /// The Apple Music sign-in applies only to some devices, see [`MusicSetup`]. The other own
+    /// actions apply to each device.
+    fn action_applies(&self, action: &str, device: &DeviceConfig) -> bool {
+        action != music::SIGN_IN_ACTION || self.music.sign_in_applies(device)
+    }
+
+    /// The developer token page changes no device. The sign-in stores the device with its new
+    /// Music User Token, or without one, and starts a device without an actor again, see
+    /// [`Self::to_store`].
     async fn action(
         &self,
         ui: &mut SetupUi,
@@ -1119,6 +1141,11 @@ impl<N: Network> DeviceSetup for AppleTvSetup<N> {
         match (action, device) {
             (CONFIGURE_DEVICE, Some(cfg)) => self.configure_device(ui, cfg).await.map(Some),
             (PAIR, Some(cfg)) => self.pair_again(ui, cfg).await.map(Some),
+            (music::TOKEN_ACTION, None) => self.music.token_page(ui).await.map(|()| None),
+            (music::SIGN_IN_ACTION, Some(cfg)) => {
+                let cfg = self.music.sign_in(ui, cfg).await?;
+                self.to_store(cfg).map(Some)
+            }
             _ => Err(SetupError::not_supported()),
         }
     }

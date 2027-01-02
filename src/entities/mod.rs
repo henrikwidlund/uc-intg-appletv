@@ -334,7 +334,7 @@ pub(crate) mod tests {
                     "select_source", "select_sound_mode", "audio_track", "subtitle", "play_media",
                     "browse_media", "volume", "volume_up_down", "mute_toggle", "mute", "unmute",
                 ],
-                "options": { "simple_commands": simple, "stable_id_support": 1 },
+                "options": { "simple_commands": simple, "stable_id_support": 5 },
             }),
             EntityKind::Remote => json!({ "features": ["send_cmd", "on_off", "toggle"] }),
             EntityKind::VoiceAssistant => json!({

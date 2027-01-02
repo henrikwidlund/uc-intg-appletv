@@ -674,14 +674,21 @@ impl Manager {
         // Commands wait in the queue until the actor runs.
         let (tx, rx) = mpsc::unbounded_channel();
         let actor = DeviceAddr::new(tx);
-        let (entities, features) =
-            match add_entities(&handle, &cfg, &actor, self.ctx.press_and_hold).await {
-                Ok(added) => added,
-                Err(e) => {
-                    let _ = handle.remove().await;
-                    return Err(e);
-                }
-            };
+        let (entities, features) = match add_entities(
+            &handle,
+            &cfg,
+            &actor,
+            self.ctx.press_and_hold,
+            self.ctx.search(),
+        )
+        .await
+        {
+            Ok(added) => added,
+            Err(e) => {
+                let _ = handle.remove().await;
+                return Err(e);
+            }
+        };
         let mut device = Device {
             cfg,
             actor,
@@ -901,20 +908,23 @@ impl Manager {
 /// Add the entities of the device of `cfg`, one of each [`EntityKind`], with handlers that
 /// send to `actor`. `press_and_hold`: the media player and the remote entity have the
 /// press-and-hold feature. The handlers share a new [`ReleaseGate`], which [`Entities::gate`]
-/// keeps. The media player has all features. Also returns the cell of its features for the
-/// actors of the device, see [`ActorStart::features`].
+/// keeps. The media player has all features that follow the Apple TV, and the search features
+/// with `search`. Also returns the cell of its features for the actors of the device, see
+/// [`ActorStart::features`].
 pub(super) async fn add_entities(
     device: &DeviceHandle,
     cfg: &DeviceConfig,
     actor: &DeviceAddr,
     press_and_hold: bool,
+    search: bool,
 ) -> Result<(Entities, Rc<Cell<MediaFeatures>>), Error> {
+    let features = MediaFeatures::ALL.with_search(search);
     // Before the first entity: a Remote can start to use the device as soon as it has one.
     let gate = ReleaseGate::new(device);
     let addr = || actor.clone();
     let media_player = device
         .add_media_player(
-            media_player::entity(cfg, press_and_hold, MediaFeatures::ALL),
+            media_player::entity(cfg, press_and_hold, features),
             MediaPlayerHandler {
                 actor: addr(),
                 gate: gate.clone(),
@@ -968,7 +978,7 @@ pub(super) async fn add_entities(
         sensors: sensors.try_into().map_err(|_| count())?,
     };
     // After the last await: the cell is not `Send`.
-    let features = Rc::new(Cell::new(MediaFeatures::ALL));
+    let features = Rc::new(Cell::new(features));
     Ok((entities, features))
 }
 
@@ -998,7 +1008,8 @@ async fn redefine(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::config_store::tests::{device, password, test_dir, with_unknown};
+    use crate::apple_music::token::DeveloperToken;
+    use crate::config_store::tests::{device, password, test_dir, user_token, with_unknown};
     use crate::config_store::{FileStore, UnknownFields, device_key, open_devices};
     use crate::device::{
         DEVICE_STOPPED, DeviceEvent, SiriEvent, local, panic_msg, save_cache_now,
@@ -1016,6 +1027,7 @@ pub(crate) mod tests {
     use std::cell::{Cell, RefCell};
     use std::path::PathBuf;
     use std::rc::Rc;
+    use tokio::sync::watch;
     use ucr_integration::artwork::ArtworkSource;
     use ucr_integration_testing::TestRemote;
 
@@ -1152,6 +1164,21 @@ pub(crate) mod tests {
         cfg
     }
 
+    /// More settings of [`Running::start_extra`].
+    #[derive(Default)]
+    pub(crate) struct Extra {
+        /// The Apple Music API of the setup. `None`: the menu has no Apple Music actions.
+        pub(crate) api: Option<crate::apple_music::api::Api>,
+        /// The settings and the limits of the sign-in page. `None`: a free port on 127.0.0.1
+        /// and the default limits.
+        pub(crate) sign_in: Option<(
+            crate::apple_music::sign_in::Settings,
+            crate::apple_music::sign_in::Limits,
+        )>,
+        /// The driver traces each message, see `UC_API_MSG_TRACING`.
+        pub(crate) tracing: bool,
+    }
+
     /// A driver with a running manager and the setup flow.
     pub(crate) struct Running {
         pub(crate) driver: TestDriver,
@@ -1169,6 +1196,8 @@ pub(crate) mod tests {
         pub(crate) passwords: PasswordMarks,
         /// The devices whose Apple TV allows only people of its home.
         pub(crate) access: AccessMarks,
+        /// The developer token of the media players.
+        pub(crate) developer_token: watch::Sender<Option<DeveloperToken>>,
         /// A drop keeps the manager running.
         pub(crate) manager: ManagerTask,
     }
@@ -1201,6 +1230,19 @@ pub(crate) mod tests {
             make: MakeActor,
             network: impl Network,
         ) -> Self {
+            Self::start_extra(name, devices, files, make, network, Extra::default()).await
+        }
+
+        /// [`Self::start_with`] with `extra`.
+        #[allow(clippy::future_not_send, reason = "`MakeActor` is not `Send`")]
+        pub(crate) async fn start_extra(
+            name: &str,
+            devices: &[&DeviceConfig],
+            files: &[(&str, &str)],
+            make: MakeActor,
+            network: impl Network,
+            extra: Extra,
+        ) -> Self {
             // Boxed: the future is large.
             Box::pin(Self::start_hooked(
                 name,
@@ -1209,6 +1251,7 @@ pub(crate) mod tests {
                 make,
                 network,
                 false,
+                extra,
                 async |_| {},
             ))
             .await
@@ -1218,6 +1261,7 @@ pub(crate) mod tests {
         /// before it runs. `press_and_hold`: the value of the switch, see
         /// [`DeviceContext::press_and_hold`].
         #[allow(clippy::future_not_send, reason = "`MakeActor` is not `Send`")]
+        #[allow(clippy::too_many_arguments, reason = "a test helper with its settings")]
         async fn start_hooked(
             name: &str,
             devices: &[&DeviceConfig],
@@ -1225,6 +1269,7 @@ pub(crate) mod tests {
             make: MakeActor,
             network: impl Network,
             press_and_hold: bool,
+            extra: Extra,
             hook: impl AsyncFnOnce(&DeviceStore<DeviceConfig>),
         ) -> Self {
             let dir = test_dir(name);
@@ -1240,6 +1285,22 @@ pub(crate) mod tests {
             let pairings = LostPairings::default();
             let passwords = PasswordMarks::default();
             let access = AccessMarks::default();
+            // The token of the file `apple_music.json` in `dir`, which a test can change through
+            // the sender, and the setup too.
+            let (developer_token, tokens) =
+                watch::channel(crate::apple_music::token::load(&dir).await);
+            let local = crate::apple_music::sign_in::Settings {
+                port: 0,
+                interface: std::net::Ipv4Addr::LOCALHOST,
+                url: None,
+            };
+            let limits = crate::apple_music::sign_in::Limits::DEFAULT;
+            let music = crate::setup::MusicSetup {
+                api: extra.api,
+                dir: dir.clone(),
+                tokens: developer_token.clone(),
+                sign_in: Some(extra.sign_in.unwrap_or((local, limits))),
+            };
             let flow = apple_tv_flow(
                 network,
                 store.clone(),
@@ -1247,14 +1308,31 @@ pub(crate) mod tests {
                 passwords.clone(),
                 access.clone(),
                 host.clone(),
+                music,
             )
             .expect("texts");
-            let driver = TestDriver::start_with(|builder| builder.setup(flow)).await;
+            let tracing = extra.tracing;
+            let driver = TestDriver::start_with(|builder| {
+                let builder = builder.setup(flow);
+                if tracing {
+                    builder.message_tracing(ucr_integration::MessageTracing::All)
+                } else {
+                    builder
+                }
+            })
+            .await;
+            // No HTTPS client for the actors: the search features follow the token alone, and
+            // no browse request goes to Apple.
             let ctx = Arc::new(DeviceContext {
                 client_name: "test".into(),
                 store: files.clone(),
                 artwork: driver.handle().artwork(),
                 press_and_hold,
+                developer_token: tokens,
+                apple_music: crate::apple_music::AppleMusic {
+                    api: None,
+                    languages: crate::apple_music::Languages::Fixed(None),
+                },
             });
             let manager = Manager::new(
                 driver.handle().clone(),
@@ -1279,6 +1357,7 @@ pub(crate) mod tests {
                 lost: pairings,
                 passwords,
                 access,
+                developer_token,
                 manager,
             }
         }
@@ -1465,6 +1544,7 @@ pub(crate) mod tests {
                     start,
                     network,
                     press_and_hold,
+                    Extra::default(),
                     async |_| {},
                 ))
                 .await;
@@ -2026,6 +2106,117 @@ pub(crate) mod tests {
         .await;
     }
 
+    /// The file of a stored developer token, for [`Running::start`].
+    const TOKEN_FILE: (&str, &str) = ("apple_music.json", r#"{"developer_token":"dev-token"}"#);
+
+    /// With a stored developer token, the media player has the search features from the start.
+    /// A removed token and a new token change them at once, also without a connection, and keep the
+    /// entity.
+    #[tokio::test]
+    async fn the_search_features_follow_the_developer_token() {
+        local(async {
+            let (made, start) = real_actors();
+            let cfg = device();
+            let running = Running::start("search-token", &[&cfg], &[TOKEN_FILE], start).await;
+            let mut remote = running.driver.remote().await;
+            hear_definitions(&mut remote).await;
+            let player = EntityKind::MediaPlayer.entity_id(&cfg.key);
+            let search = player_definition(&cfg.name, MediaFeatures::ALL.with_search(true));
+            assert_eq!(search, name_and_features(&mut remote, &player).await);
+            running.developer_token.send_replace(None);
+            let none = player_definition(&cfg.name, MediaFeatures::ALL);
+            until_async(
+                "the features without search",
+                async || name_and_features(&mut remote, &player).await,
+                |now| *now == none,
+            )
+            .await;
+            let token = DeveloperToken::parse("new-token").expect("token");
+            running.developer_token.send_replace(Some(token));
+            until_async(
+                "the search features",
+                async || name_and_features(&mut remote, &player).await,
+                |now| *now == search,
+            )
+            .await;
+            assert_eq!(
+                vec![none, search],
+                definitions_of(&mut remote, &player).await
+            );
+            assert_eq!(1, made.get(), "the same actor");
+            running.stop([remote]).await;
+        })
+        .await;
+    }
+
+    /// Without a developer token, the media player has no search features. It has the media
+    /// classes of a search from the start: a later token adds only the features.
+    #[tokio::test]
+    async fn no_developer_token_gives_no_search_features() {
+        local(async {
+            let (actors, start) = fake_actors();
+            let cfg = device();
+            let running = Running::start("no-search-token", &[&cfg], &[], start).await;
+            assert_eq!(MediaFeatures::ALL, actors.borrow()[0].features.get());
+            let mut remote = running.driver.remote().await;
+            let player = EntityKind::MediaPlayer.entity_id(&cfg.key);
+            assert_eq!(
+                player_definition(&cfg.name, MediaFeatures::ALL),
+                name_and_features(&mut remote, &player).await
+            );
+            subscribe(&mut remote, &[&player]).await;
+            let states = request(&mut remote, "get_entity_states", None).await;
+            let attributes = states
+                .as_array()
+                .expect("list")
+                .iter()
+                .find(|s| s["entity_id"] == player)
+                .map(|s| s["attributes"].clone());
+            assert_eq!(
+                Some(json!(["album", "playlist", "artist", "track", "directory"])),
+                attributes.map(|a| a["search_media_classes"].clone())
+            );
+            running.stop([remote]).await;
+        })
+        .await;
+    }
+
+    /// A restart after a panic and a rename keep the search features. The new actor sends the
+    /// definition that the entity has, so the Remote gets only the one of the rename.
+    #[tokio::test]
+    async fn a_restart_and_a_rename_keep_the_search_features() {
+        local(async {
+            let (made, start) = real_actors();
+            let cfg = device();
+            let running = Running::start("search-restart", &[&cfg], &[TOKEN_FILE], start).await;
+            let mut remote = running.driver.remote().await;
+            hear_definitions(&mut remote).await;
+            let player = EntityKind::MediaPlayer.entity_id(&cfg.key);
+            let shared = running.reader.actor(&cfg.key).await.expect("the device");
+            shared.do_send(panic_msg());
+            until("the new actor", || made.get() == 2).await;
+            let renamed = DeviceConfig {
+                name: "Bedroom".into(),
+                ..cfg.clone()
+            };
+            running
+                .devices
+                .replace(vec![renamed])
+                .await
+                .expect("restored");
+            let after = player_definition("Bedroom", MediaFeatures::ALL.with_search(true));
+            until_async(
+                "the new name",
+                async || name_and_features(&mut remote, &player).await,
+                |now| *now == after,
+            )
+            .await;
+            assert_eq!(vec![after], definitions_of(&mut remote, &player).await);
+            running.stop([remote]).await;
+        })
+        .await;
+    }
+
     /// Found values go into the stored device: the fields that this version does not know
     /// stay, also when the found configuration does not have them.
     #[tokio::test]
@@ -2079,6 +2270,36 @@ pub(crate) mod tests {
             let stored = || running.devices.get(&cfg.key).expect("stored");
             until("the stored name", || stored().name == "Kitchen").await;
             assert_eq!(cfg.airplay_password, stored().airplay_password);
+            running.stop([]).await;
+        })
+        .await;
+    }
+
+    /// Found values keep the Music User Token, also when the found configuration has none.
+    #[tokio::test]
+    async fn found_values_keep_the_user_token() {
+        local(async {
+            let (actors, start) = fake_actors();
+            let cfg = DeviceConfig {
+                apple_music_user_token: user_token("user-token"),
+                ..device()
+            };
+            let running = Running::start("found-user-token", &[&cfg], &[], start).await;
+            let found = DeviceConfig {
+                name: "Kitchen".into(),
+                address: Some("192.0.2.77".parse().expect("ip")),
+                apple_music_user_token: None,
+                ..cfg.clone()
+            };
+            let changed = ConfigChanged {
+                key: actors.borrow()[0].key.clone(),
+                cfg: found,
+                version: 0,
+            };
+            actors.borrow()[0].sink.send_config(changed);
+            let stored = || running.devices.get(&cfg.key).expect("stored");
+            until("the stored name", || stored().name == "Kitchen").await;
+            assert_eq!(cfg.apple_music_user_token, stored().apple_music_user_token);
             running.stop([]).await;
         })
         .await;
@@ -3308,8 +3529,18 @@ pub(crate) mod tests {
                 store.remove(&b.key).await.expect("removed");
             };
             let name = "manager-removed-early";
-            let running =
-                Running::start_hooked(name, &[&a, &b], &[], start, network, false, remove).await;
+            let extra = Extra::default();
+            let running = Box::pin(Running::start_hooked(
+                name,
+                &[&a, &b],
+                &[],
+                start,
+                network,
+                false,
+                extra,
+                remove,
+            ))
+            .await;
             until_async(
                 "the removal",
                 async || running.reader.devices().await.len(),

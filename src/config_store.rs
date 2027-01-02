@@ -8,6 +8,7 @@
 //! wait for the disk. The library writes each file to a temporary file first and then
 //! renames it, so a crash never leaves a broken file. On Unix, only the owner can read the files.
 
+use crate::apple_music::token::MusicUserToken;
 use crate::device::DeviceCache;
 use crate::logging::{is_one_line, one_line};
 use crate::panics::abort_on_panic;
@@ -62,6 +63,9 @@ pub struct DeviceConfig {
     /// AirPlay password, for an Apple TV with `Require Password` on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub airplay_password: Option<AirplayPassword>,
+    /// The Music User Token of the sign-in to Apple Music, for the library of the user.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub apple_music_user_token: Option<MusicUserToken>,
     /// Stored fields that this version does not know.
     #[serde(flatten)]
     pub unknown: UnknownFields,
@@ -236,7 +240,8 @@ fn text(value: Value) -> Option<String> {
 /// - A name that is missing, not a text or fails [`DeviceConfig::check`] is replaced by the
 ///   identifier. A known identifier that is not a text or fails it is dropped.
 /// - Another field that cannot be used takes its default. A manual address needs an address. An
-///   AirPlay password that is not a text of 1 to 255 characters is dropped.
+///   AirPlay password that is not a text of 1 to 255 characters is dropped. A Music User Token that
+///   is not a text or fails the check of [`MusicUserToken::parse`] is dropped.
 /// - Each replaced or dropped field is logged by name. A `null` field other than the name takes its
 ///   default without a log.
 /// - `siri_mode`, a field of earlier versions, is dropped without a log.
@@ -326,6 +331,9 @@ impl DeviceConfig {
                 .filter(|text| AirplayPassword::fits(text))
                 .map(AirplayPassword::from)
         });
+        let apple_music_user_token = fields.get("apple_music_user_token", |v| {
+            text(v).and_then(|text| MusicUserToken::parse(&text).ok())
+        });
         let cfg = Self {
             pairing_id,
             key,
@@ -337,6 +345,7 @@ impl DeviceConfig {
             global_volume,
             play_pause_key,
             airplay_password,
+            apple_music_user_token,
             unknown: UnknownFields(fields.object),
         };
         debug_assert_eq!(Ok(()), cfg.check());
@@ -632,6 +641,7 @@ async fn write_files(dir: Arc<Path>, mut jobs: mpsc::UnboundedReceiver<Job>) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::test_support::{keep_logs, take_logs};
     use ucr_integration::config::DeviceConfig as _;
 
     const CREDS: &str = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1:\
@@ -650,6 +660,7 @@ pub(crate) mod tests {
             global_volume: true,
             play_pause_key: true,
             airplay_password: None,
+            apple_music_user_token: None,
             unknown: UnknownFields::default(),
         }
     }
@@ -1034,6 +1045,103 @@ pub(crate) mod tests {
             };
             assert_eq!(reason, d.check());
         }
+    }
+
+    /// `text` as a Music User Token.
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "the value of the config field, which is an Option"
+    )]
+    pub(crate) fn user_token(text: &str) -> Option<MusicUserToken> {
+        Some(MusicUserToken::parse(text).expect("a token"))
+    }
+
+    /// A device of an earlier version has no Music User Token, and a write adds no field.
+    #[test]
+    fn a_device_without_a_user_token_writes_no_field() {
+        let v = serde_json::to_value(device()).expect("json");
+        assert!(v.get("apple_music_user_token").is_none(), "{v}");
+        let (read, replaced) = DeviceConfig::read::<serde_json::Error>(v).expect("device");
+        assert_eq!(None, read.apple_music_user_token);
+        assert_eq!(Vec::<&str>::new(), replaced);
+    }
+
+    #[test]
+    fn a_user_token_is_stored() {
+        let d = DeviceConfig {
+            apple_music_user_token: user_token("AkJ0+user/token=="),
+            ..device()
+        };
+        let v = serde_json::to_value(&d).expect("json");
+        assert_eq!("AkJ0+user/token==", v["apple_music_user_token"]);
+        let (read, replaced) = DeviceConfig::read::<serde_json::Error>(v).expect("device");
+        assert_eq!(d, read);
+        assert_eq!(Vec::<&str>::new(), replaced);
+    }
+
+    /// A stored token with white space at the end is read without it.
+    #[test]
+    fn a_stored_user_token_is_trimmed() {
+        let mut v = serde_json::to_value(device()).expect("json");
+        v["apple_music_user_token"] = Value::from(" Bearer tok\n");
+        let (read, replaced) = DeviceConfig::read::<serde_json::Error>(v).expect("device");
+        assert_eq!(user_token("tok"), read.apple_music_user_token);
+        assert_eq!(Vec::<&str>::new(), replaced);
+    }
+
+    /// A token that is not a text or fails the check is dropped, and the warning names the
+    /// field and not its value.
+    #[test]
+    fn a_bad_user_token_is_dropped_and_named() {
+        let good = serde_json::to_value(device()).expect("json");
+        keep_logs();
+        for value in [
+            Value::from(12),
+            Value::from(""),
+            Value::from("secret<"),
+            Value::from("sec ret"),
+            Value::from("s".repeat(crate::apple_music::token::MAX_CHARS + 1)),
+            serde_json::json!({ "token": "secret" }),
+        ] {
+            let mut v = good.clone();
+            v["apple_music_user_token"] = value.clone();
+            let read: DeviceConfig = serde_json::from_value(v).expect("device");
+            assert_eq!(device(), read, "{value}");
+            let logs = take_logs();
+            assert_eq!(
+                vec![(
+                    log::Level::Warn,
+                    "[Living Room] stored values that cannot be used were replaced or dropped: \
+                     apple_music_user_token"
+                        .to_owned()
+                )],
+                logs,
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_null_user_token_gives_none_without_a_warning() {
+        let mut v = serde_json::to_value(device()).expect("json");
+        v["apple_music_user_token"] = Value::Null;
+        let (read, replaced) = DeviceConfig::read::<serde_json::Error>(v).expect("device");
+        assert_eq!(device(), read);
+        assert_eq!(Vec::<&str>::new(), replaced);
+    }
+
+    #[test]
+    fn debug_of_a_device_hides_the_user_token() {
+        let d = DeviceConfig {
+            apple_music_user_token: user_token("secret-marker"),
+            ..device()
+        };
+        let debug = format!("{d:?}");
+        assert!(
+            debug.contains("apple_music_user_token: Some(***)"),
+            "{debug}"
+        );
+        assert!(!debug.contains("secret-marker"), "{debug}");
     }
 
     /// The files in `dir` that a read error moved there.

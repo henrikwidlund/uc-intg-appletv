@@ -4,7 +4,7 @@
 use super::*;
 use crate::config_store::UnknownFields;
 use crate::config_store::open_devices;
-use crate::config_store::tests::{device, password, test_dir, with_unknown};
+use crate::config_store::tests::{device, password, test_dir, user_token, with_unknown};
 use crate::device::{DeviceEvent, DeviceStatus, local};
 use crate::driver::manager::tests::{Actors, Running, fake_actors, other, past_the_limit};
 use crate::panics::RESTARTS;
@@ -15,6 +15,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use ucr_integration::i18n::Args;
 use ucr_integration_testing::{SetupPage, SetupResult, SetupSession, SetupStep, TestRemote};
+
+mod music_tests;
 
 #[test]
 fn pin_error_refuses_empty_and_non_digit_pins() {
@@ -661,6 +663,38 @@ fn merged_keeps_found_values_that_the_setup_did_not_change() {
     // Another device.
     let edited = other();
     assert_eq!(edited, merged(Some(&base), &stored, edited.clone()));
+}
+
+/// The Music User Token comes from the device that the setup returns: a sign-in sets it, a
+/// sign-out removes it, and a setup that did not change it keeps it.
+#[test]
+fn merged_takes_the_user_token_of_the_setup() {
+    let base = device();
+    let signed_in = DeviceConfig {
+        apple_music_user_token: user_token("user-token"),
+        ..base.clone()
+    };
+    let stored = DeviceConfig {
+        name: "Renamed".into(),
+        ..base.clone()
+    };
+    let merged_in = merged(Some(&base), &stored, signed_in.clone());
+    assert_eq!(user_token("user-token"), merged_in.apple_music_user_token);
+    let stored_in = DeviceConfig {
+        name: "Renamed".into(),
+        ..signed_in.clone()
+    };
+    let merged_out = merged(Some(&signed_in), &stored_in, base);
+    assert_eq!(None, merged_out.apple_music_user_token);
+    let options = DeviceConfig {
+        global_volume: false,
+        ..signed_in.clone()
+    };
+    let merged_options = merged(Some(&signed_in), &stored_in, options);
+    assert_eq!(
+        user_token("user-token"),
+        merged_options.apple_music_user_token
+    );
 }
 
 /// A setup keeps the fields that this version does not know.
@@ -1343,6 +1377,7 @@ async fn a_first_setup_pairs_and_replaces_the_devices() {
             global_volume: false,
             play_pause_key: true,
             airplay_password: None,
+            apple_music_user_token: None,
             unknown: UnknownFields::default(),
         };
         assert_eq!(vec![expected], setup.stored());
@@ -2511,7 +2546,7 @@ async fn backup_page_has_the_devices() {
         let backup = answer(&mut session, json!({ "uc.action": "backup" }), "Backup").await;
         assert_eq!(
             "To back up, copy the text in the field below and keep it safe: it holds the \
-             pairing keys and the AirPlay passwords.",
+             pairing keys, the AirPlay passwords and the Apple Music sign-ins.",
             field_value(&backup, "uc.info")["en"]
         );
         assert_eq!("Backup", field_label(&backup, "uc.config"));
@@ -2690,6 +2725,7 @@ async fn attention_marks_only_a_lost_pairing() {
         passwords: PasswordMarks::default(),
         access: AccessMarks::default(),
         host: crate::driver::host::host().0,
+        music: MusicSetup::new(None, dir.clone(), tokio::sync::watch::channel(None).0),
     };
     let (cfg, den) = (device(), other());
     let mut living_room = lost.mark(cfg.key.as_str().into());
@@ -3306,6 +3342,55 @@ async fn a_pairing_without_the_flag_keeps_the_stored_password() {
         let stored = setup.stored();
         assert_eq!(new_credentials(), stored[0].credentials);
         assert_eq!(password("old"), stored[0].airplay_password);
+    })
+    .await;
+}
+
+/// `Pair a device again` keeps the Music User Token of the device.
+#[tokio::test]
+async fn a_pairing_keeps_the_user_token() {
+    local(async {
+        let cfg = DeviceConfig {
+            apple_music_user_token: user_token("user-token"),
+            ..device()
+        };
+        let setup = Setup::start("user-token-pair", &[&cfg], Vec::new()).await;
+        *setup.network.again.lock().expect("lock") = Some(found_again());
+        let mut remote = setup.remote().await;
+        let mut session = start_expert(&mut remote, true).await;
+        menu_action(&mut session, PAIR, PIN).await;
+        let result = last(&mut session, json!({ "pin": "1234" })).await;
+        assert_eq!(SetupResult::Completed, result);
+        let stored = setup.stored();
+        assert_eq!(new_credentials(), stored[0].credentials);
+        assert_eq!(user_token("user-token"), stored[0].apple_music_user_token);
+    })
+    .await;
+}
+
+/// A change of the options keeps the Music User Token of the device.
+#[tokio::test]
+async fn options_keep_the_user_token() {
+    local(async {
+        let cfg = DeviceConfig {
+            apple_music_user_token: user_token("user-token"),
+            ..device()
+        };
+        let setup = Setup::start("user-token-options", &[&cfg], vec![found_again()]).await;
+        let mut remote = setup.remote().await;
+        let mut session = start(&mut remote, true).await;
+        page(&mut session, MENU).await;
+        answer(
+            &mut session,
+            json!({ "uc.action": CONFIGURE_DEVICE }),
+            OPTIONS,
+        )
+        .await;
+        let values = json!({ "device": "UUID-1", "global_volume": "false" });
+        assert_eq!(SetupResult::Completed, last(&mut session, values).await);
+        let stored = setup.stored();
+        assert!(!stored[0].global_volume);
+        assert_eq!(user_token("user-token"), stored[0].apple_music_user_token);
     })
     .await;
 }
@@ -3937,6 +4022,7 @@ async fn the_access_mark_shows_after_the_other_marks() {
         passwords: passwords.clone(),
         access: access.clone(),
         host: crate::driver::host::host().0,
+        music: MusicSetup::new(None, dir.clone(), tokio::sync::watch::channel(None).0),
     };
     let cfg = device();
     let key: Arc<str> = cfg.key.as_str().into();

@@ -16,7 +16,7 @@
 //! before the command, see [`ReleaseGate`]: the actor ends the runs that send at that message,
 //! and the command comes after it.
 
-use crate::device::{Browse, Command, DeviceAddr, HoldCommand, Request};
+use crate::device::{Browse, Command, DeviceAddr, HoldCommand, Request, Search};
 use crate::driver::link::send_standby_ended;
 use crate::driver::release_gate::ReleaseGate;
 use crate::entities::command::EntityCommand;
@@ -32,14 +32,16 @@ use ucr_integration::entity::{
     CommandError, CommandHandler, EntityHandle, EntityKind as LibKind, MediaPlayer,
     MediaPlayerCommand, Remote, RemoteCommand, Select, SelectCommand,
 };
-use ucr_integration::media::{BrowseRequest, BrowseResult, MediaBrowser};
+use ucr_integration::media::{
+    BrowseRequest, BrowseResult, MediaBrowser, SearchRequest, SearchResult,
+};
 
 /// The command handler and media browser of the media player entity.
 pub struct MediaPlayerHandler {
     pub actor: DeviceAddr,
     /// The release gate of the device, see [`send_parsed`].
     pub gate: ReleaseGate,
-    /// For the log of a browse error.
+    /// For the log of a browse or search error.
     pub entity_id: String,
     /// The entity has the press-and-hold feature: the hold and the release of the library go to
     /// the device actor. Without it the library does not send them.
@@ -90,6 +92,34 @@ impl MediaBrowser for MediaPlayerHandler {
                     log!(
                         error_level(&e),
                         "browse for {} not done: {e}",
+                        self.entity_id
+                    );
+                    CommandError::from(e)
+                })
+        }
+    }
+
+    /// The search of Apple Music. The log line of an error has no search text.
+    fn search(
+        &self,
+        request: SearchRequest,
+    ) -> impl Future<Output = Result<SearchResult, CommandError>> + Send {
+        let search = Search {
+            query: request.query,
+            media_id: request.media_id,
+            media_classes: request.media_classes,
+            paging: request.paging,
+        };
+        // As a browse: no order with the commands.
+        let answer = self.actor.send(search);
+        async move {
+            answer
+                .await
+                .unwrap_or_else(|e| Err(ServiceError::from_device_stopped(e)))
+                .map_err(|e| {
+                    log!(
+                        error_level(&e),
+                        "search for {} not done: {e}",
                         self.entity_id
                     );
                     CommandError::from(e)
@@ -292,7 +322,7 @@ mod tests {
     use crate::entities::media_player::{Action, MediaFeatures, SelectOp};
     use crate::entities::remote::RemoteRun;
     use crate::entities::{EntityKind, select};
-    use crate::test_support::{AT_ONCE, TestDriver, WAIT_LIMIT, subscribe};
+    use crate::test_support::{AT_ONCE, TestDriver, WAIT_LIMIT, keep_logs, subscribe, take_logs};
     use ratv::mrp::{RepeatMode, ShuffleMode};
     use serde_json::{Value, json};
     use std::time::{Duration, Instant};
@@ -845,6 +875,7 @@ mod tests {
             mute: false,
             shuffle: false,
             repeat: false,
+            search: false,
         };
         let (driver, _device, mut remote) =
             driver_and_device(DeviceAddr::new(tx), false, features).await;
@@ -956,6 +987,89 @@ mod tests {
             .expect("an answer");
         assert_eq!(503, answer["code"], "{answer}");
         assert!(answer.to_string().contains(DEVICE_STOPPED), "{answer}");
+        stop(driver, remote).await;
+    }
+
+    /// A search reaches the actor with the query, the media id, the classes and the paging, and
+    /// the Remote gets the result. A failed search is logged at the level of a failed browse,
+    /// without the query.
+    #[tokio::test]
+    async fn search_goes_to_the_actor() {
+        let (tx, mut actor) = mpsc::unbounded_channel();
+        let (driver, mut remote) = driver(DeviceAddr::new(tx)).await;
+        let player = id(EntityKind::MediaPlayer);
+        let data = json!({
+            "entity_id": player,
+            "query": "abbey road",
+            "media_id": "am:lib/albums",
+            "filter": { "media_classes": ["album", "directory"] },
+            "paging": { "page": 2, "limit": 5 },
+        });
+        let fake = async {
+            let DeviceMsg::Search(search, reply) = next(&mut actor).await else {
+                panic!("a search request");
+            };
+            let found = MediaItem::new("am:album:1", "Abbey Road").playable();
+            let _ = reply.send(Ok(SearchResult::new([found]).total(6)));
+            search
+        };
+        let (answer, search) = tokio::join!(remote.request("search_media", Some(data)), fake);
+        let answer = answer.expect("an answer");
+        assert_eq!("abbey road", search.query);
+        assert_eq!(Some("am:lib/albums"), search.media_id.as_deref());
+        assert_eq!(vec!["album", "directory"], search.media_classes);
+        assert_eq!((2, 5), (search.paging.page, search.paging.limit));
+        assert!(!format!("{search:?}").contains("abbey"));
+        assert_eq!(200, answer["code"], "{answer}");
+        assert_eq!(
+            "am:album:1", answer["msg_data"]["media"][0]["media_id"],
+            "{answer}"
+        );
+
+        keep_logs();
+        let data = json!({ "entity_id": player, "query": "secret words" });
+        for (error, code) in [
+            (
+                ServiceError::ServiceUnavailable("Apple Music is busy".into()),
+                503,
+            ),
+            (ServiceError::NotSupported("media search".into()), 501),
+        ] {
+            let fake = async {
+                let DeviceMsg::Search(_, reply) = next(&mut actor).await else {
+                    panic!("a search request");
+                };
+                let _ = reply.send(Err(error));
+            };
+            let (answer, ()) =
+                tokio::join!(remote.request("search_media", Some(data.clone())), fake);
+            let answer = answer.expect("an answer");
+            assert_eq!(code, answer["code"], "{answer}");
+        }
+        let logs = take_logs();
+        assert!(
+            !logs.iter().any(|(_, line)| line.contains("secret")),
+            "{logs:?}"
+        );
+        let lines: Vec<_> = logs
+            .into_iter()
+            .filter(|(_, line)| line.starts_with("search for"))
+            .collect();
+        assert_eq!(
+            vec![
+                (
+                    Level::Warn,
+                    format!(
+                        "search for {player} not done: Service unavailable: Apple Music is busy"
+                    )
+                ),
+                (
+                    Level::Info,
+                    format!("search for {player} not done: Not supported: media search")
+                ),
+            ],
+            lines
+        );
         stop(driver, remote).await;
     }
 

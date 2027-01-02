@@ -28,3 +28,7 @@ The column "tvOS" names a version only where the linked text names one.
 | Siri over MRP gave no answer in tests. | 27.2.1 | `siri_wake` in [remote-sim, Checks in detail](../tools/remote-sim/README.md#checks-in-detail) |
 | A Siri that is held past the end of listening can leave the dimmed Siri overlay on the Apple TV. | 27.2.1 | [remote-sim, Siri checks](../tools/remote-sim/README.md#siri-checks) |
 | The Apple TV app lists commands, but not shuffle or not repeat. | 27.2.1 | `unlisted` in [remote-sim, Checks in detail](../tools/remote-sim/README.md#checks-in-detail) |
+| A new queue of the Music app plays in the background. An app that played is paused and stays on the screen. | 27.3.1 | [ARCHITECTURE.md, Apple Music](ARCHITECTURE.md#apple-music) |
+| After a start song of a new queue, _Previous_ goes to the songs before it. | 27.3.1 | [ARCHITECTURE.md, Apple Music](ARCHITECTURE.md#apple-music) |
+| A queue with a song id that Apple does not know is refused. The Music app stops, and its old queue is gone. | 27.3.1 | [ARCHITECTURE.md, Apple Music](ARCHITECTURE.md#apple-music) |
+| A queue works while the Music app does not run. The Apple TV does not check the album id of a queue. A queue for a user without an Apple Music subscription was refused with handler status 104. | 27.3.1 | [ARCHITECTURE.md, Apple Music](ARCHITECTURE.md#apple-music) |

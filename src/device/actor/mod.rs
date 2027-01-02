@@ -13,6 +13,7 @@ mod artwork;
 mod connect;
 mod ctx;
 mod holds;
+mod music;
 mod playing;
 mod reconnect;
 mod run;
@@ -20,6 +21,7 @@ mod siri;
 #[cfg(test)]
 pub(super) mod tests;
 
+use crate::apple_music::token::DeveloperToken;
 use crate::config_store::{AirplayPassword, DeviceConfig};
 use crate::device::commands::Seek;
 use crate::device::state::{AppInfo, Dirty, ItemArtwork, Power, Snapshot};
@@ -34,7 +36,7 @@ use artwork::ArtworkFetchState;
 use connect::Link;
 pub(crate) use ctx::Ctx;
 use ctx::SpawnHandle;
-use futures::Stream;
+use futures::{Stream, StreamExt as _};
 use holds::{HoldBook, HoldExit};
 use log::{debug, info};
 use playing::{HomeClear, MissedOutputs};
@@ -55,6 +57,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
+use tokio_stream::wrappers::WatchStream;
 use tracing::Instrument;
 use ucr_integration::artwork::ArtworkStore;
 
@@ -266,9 +269,13 @@ pub struct AppleTvActor {
     /// The features of the media player definition that the entity has, see
     /// [`MediaFeatures::next`]. Only the actor sends the media player definition.
     shown: MediaFeatures,
-    /// Shared with the next actor of the device. [`Self::emit`] writes [`Self::shown`] to it.
+    /// Shared with the next actor of the device. [`Self::emit`] and a change of the developer
+    /// token write [`Self::shown`] to it.
     features: Rc<Cell<MediaFeatures>>,
     tv: Option<AppleTv>,
+    /// A fake that takes the calls of the runs in place of [`Self::tv`].
+    #[cfg(test)]
+    fake_lane: Option<Rc<tests::FakeLane>>,
     s: Snapshot,
     /// The shown status, set with [`Self::set_status`]. It stays `Connecting` between the quick
     /// connects while the network is not ready, see [`Self::waits_network_retry`].
@@ -432,6 +439,8 @@ pub struct AppleTvActor {
     expected_power: Option<Power>,
     /// Times of the last timeouts of commands and state reads.
     command_timeouts: VecDeque<Instant>,
+    /// What Apple said about the Music User Token, and the Apple Music tasks.
+    music: music::MusicState,
 }
 
 impl AppleTvActor {
@@ -462,6 +471,8 @@ impl AppleTvActor {
             shown: features.get(),
             features,
             tv: None,
+            #[cfg(test)]
+            fake_lane: None,
             s,
             status: DeviceStatus::Disconnected,
             status_tx: watch::Sender::new(DeviceStatus::Disconnected),
@@ -514,6 +525,7 @@ impl AppleTvActor {
             expected_mute: None,
             expected_power: None,
             command_timeouts: VecDeque::with_capacity(MAX_COMMAND_TIMEOUTS),
+            music: music::MusicState::default(),
             cmd_lock: Arc::default(),
             stop: watch::Sender::new(Stops::default()),
             timers: Timers::default(),
@@ -539,6 +551,7 @@ impl AppleTvActor {
                 mute,
                 shuffle,
                 repeat,
+                search: _,
             } = next;
             info!(
                 "[{}] media player features: volume slider {slider}, volume keys {keys}, mute \
@@ -779,10 +792,14 @@ impl AppleTvActor {
     /// future and stream once and runs the callbacks of the ended futures and of each ready
     /// stream item. After a full batch the task
     /// yields to other tasks. The loop ends after [`DeviceMsg::Stop`], or when all addresses are
-    /// dropped and no future is left.
+    /// dropped and no future is left. The changes of the developer token are read while an
+    /// address is left: they do not keep the actor alive.
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<DeviceMsg>) {
         let mut ctx = Ctx::new();
-        self.started();
+        let mut token = self.ctx.developer_token.clone();
+        self.started(&mut token);
+        // Ends when the sender is dropped, at the end of the driver.
+        let mut tokens = WatchStream::from_changes(token).fuse();
         let mut open = true;
         std::future::poll_fn(|cx| {
             loop {
@@ -797,6 +814,12 @@ impl AppleTvActor {
                         Poll::Ready(None) => open = false,
                         Poll::Pending => break,
                     }
+                }
+                while open
+                    && !ctx.stopping()
+                    && let Poll::Ready(Some(token)) = tokens.poll_next_unpin(cx)
+                {
+                    self.developer_token_changed(token.as_ref());
                 }
                 if ctx.stopping() {
                     return Poll::Ready(());
@@ -851,9 +874,19 @@ impl AppleTvActor {
                 let _ = reply.send(self.hold_command(msg, ctx));
             }
             DeviceMsg::Browse(msg, reply) => {
-                let result = browse::browse(&self.s, msg.media_id.as_deref(), msg.paging);
-                let _ = reply.send(result);
+                if msg
+                    .media_id
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with(crate::apple_music::ids::PREFIX))
+                {
+                    self.music_browse(msg, reply, ctx);
+                } else {
+                    let id = msg.media_id.as_deref();
+                    let result = browse::browse(&self.s, id, msg.paging, self.music_on());
+                    let _ = reply.send(result);
+                }
             }
+            DeviceMsg::Search(msg, reply) => self.music_search(msg, reply, ctx),
             DeviceMsg::VoiceStart(msg, reply) => {
                 let _ = reply.send(self.voice_start(msg, ctx));
             }
@@ -865,10 +898,26 @@ impl AppleTvActor {
 
     /// Send the media player definition and all attributes. The definition has the name and the
     /// features of this actor, also after a restart: the library sends nothing for a definition
-    /// that the entity has.
-    fn started(&mut self) {
+    /// that the entity has. The search features follow the developer token that `token` has
+    /// seen.
+    fn started(&mut self, token: &mut watch::Receiver<Option<DeveloperToken>>) {
+        self.shown.search = token.borrow_and_update().is_some();
+        self.features.set(self.shown);
         self.send_media_player();
         self.emit(Dirty::ALL);
+    }
+
+    /// The setup stored or removed the developer token: the search features follow it at once,
+    /// also while the Apple TV is not connected (ADR 0039).
+    fn developer_token_changed(&mut self, token: Option<&DeveloperToken>) {
+        let search = token.is_some();
+        if self.shown.search == search {
+            return;
+        }
+        self.shown.search = search;
+        info!("[{}] media player features: search {search}", self.cfg.name);
+        self.send_media_player();
+        self.features.set(self.shown);
     }
 
     /// Runs at the end of the actor loop: after [`DeviceMsg::Stop`] (the device is removed, the
@@ -1057,6 +1106,10 @@ impl AppleTvActor {
         let option =
             cfg.play_pause_key != self.cfg.play_pause_key && self.status != DeviceStatus::AuthError;
         let password = cfg.airplay_password != self.cfg.airplay_password;
+        // A sign-in or a sign-out: no reconnect, the waiting commands stay.
+        if cfg.apple_music_user_token != self.cfg.apple_music_user_token {
+            self.music_user_token_changed();
+        }
         self.set_config(cfg);
         self.cfg_version += 1;
         if target {

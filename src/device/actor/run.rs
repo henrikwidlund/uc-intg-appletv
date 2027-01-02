@@ -8,7 +8,8 @@ use super::holds::{
     Held, HoldExit, HoldId, LostEnd, LostEnds, PowerRead, WakeEnds, releases_on_newer_handle,
 };
 use super::{AppleTvActor, COMMAND_MAX_WAIT, Ctx, IntoSpan, PAIRING_INVALID, SEND_AGAIN_DELAY};
-use crate::device::commands::{Call, Planner, RunError, Seek, Sender, exec_all};
+use crate::apple_music::browse::{Learned, SessionStart};
+use crate::device::commands::{Call, CallError, Planner, RunError, Seek, Sender, exec_all};
 use crate::device::state::{Dirty, Power};
 use crate::device::{Command, DeviceStatus, HoldCommand};
 use crate::entities::media_player::Action;
@@ -36,6 +37,7 @@ impl AppleTvActor {
             muted: self.expected_mute.or(self.s.muted),
             volume_due: self.volume_due(),
             app_missing: false,
+            music: self.play_tokens(),
         };
         self.app_missing = false;
         let capacity = plan_capacity(run.actions.len(), run.repeat as usize, !run.delay.is_zero());
@@ -581,7 +583,7 @@ impl AppleTvActor {
     ) -> Result<Start, ServiceError> {
         // A command can come right after the Remote wakes up, while the connect still runs.
         let connecting = self.running_connect();
-        if self.tv.is_none() && connecting.is_none() {
+        if !self.has_handle() && connecting.is_none() {
             let e = not_connected(self.status);
             // This command gets an OK answer, so this line is the only one above debug level.
             // It is info: an Apple TV that is off or not reachable is a normal case.
@@ -747,7 +749,7 @@ impl AppleTvActor {
             let connecting = act.running_connect();
             if connecting.is_none() {
                 // No connect starts after a pairing error.
-                if act.tv.is_none() {
+                if !act.has_handle() {
                     let e = not_connected(act.status);
                     log!(failure_level(&e), "[{}] {} failed: {e}", act.cfg.name, name);
                     return;
@@ -1185,8 +1187,10 @@ struct ExecEnd {
     unsent: bool,
     /// The handle has no client for the protocol of the call.
     missing: bool,
-    /// No answer, or the Apple TV does not read.
+    /// No answer, or the Apple TV does not read. An error of Apple Music is none.
     timed_out: bool,
+    /// What the song read of an Apple Music play learned about the Music User Token.
+    learned: Option<Learned>,
 }
 
 impl ExecEnd {
@@ -1196,6 +1200,7 @@ impl ExecEnd {
             unsent,
             missing: false,
             timed_out: false,
+            learned: None,
         }
     }
 }
@@ -1296,7 +1301,7 @@ async fn exec_run(
     phase: Option<RunPhase>,
     stop: watch::Receiver<Stops>,
     at: Option<StopAt>,
-    mut send: impl AsyncFnMut(Call) -> Result<(), ratv::Error>,
+    mut send: impl AsyncFnMut(Call) -> Result<(), CallError>,
 ) -> Result<bool, RunError> {
     let later = phase.map(|RunPhase { phase, at }| {
         let again = match phase {
@@ -1333,10 +1338,22 @@ async fn exec_run(
     })
 }
 
+/// Where the calls of a run go: the Apple TV. In tests also a fake, see
+/// `tests::FakeLane` of the actor.
+enum Handle {
+    Tv(AppleTv),
+    #[cfg(test)]
+    Fake(std::rc::Rc<super::tests::FakeLane>),
+}
+
+/// The handle, the planned calls and the start of the song read of a run, see
+/// [`AppleTvActor::prepare`].
+type Prepared = (Handle, Vec<Call>, Option<SessionStart>);
+
 /// Run the planned calls of a command until a stop, see [`exec_run`] for `phase` and `at`.
 /// `no_tv`: nothing was sent when the calls could not be planned.
 async fn exec_prepared(
-    prepared: Result<(AppleTv, Vec<Call>), ServiceError>,
+    prepared: Result<Prepared, ServiceError>,
     no_tv: bool,
     phase: Option<RunPhase>,
     stop: watch::Receiver<Stops>,
@@ -1344,20 +1361,38 @@ async fn exec_prepared(
 ) -> ExecEnd {
     match prepared {
         // Dropping the run releases held keys.
-        Ok((tv, calls)) => {
-            let mut sender = Sender::new(tv);
+        Ok((Handle::Tv(tv), calls, music)) => {
+            let mut sender = Sender::new(tv, music);
             let send = async |call| sender.exec(call).await;
-            match exec_run(calls, phase, stop, at, send).await {
-                Ok(done) => ExecEnd::of(Ok(done), false),
-                Err(e) => ExecEnd {
-                    missing: matches!(e.error, ratv::Error::NotConnected(_)),
-                    timed_out: crate::errors::timed_out(&e.error),
-                    unsent: e.unsent,
-                    result: Err(ServiceError::from(e.error)),
-                },
-            }
+            let end = exec_run(calls, phase, stop, at, send).await;
+            exec_end(end, sender.take_learned())
+        }
+        #[cfg(test)]
+        Ok((Handle::Fake(fake), calls, mut music)) => {
+            let mut learned = None;
+            let send = async |call| fake.exec(call, &mut music, &mut learned).await;
+            let end = exec_run(calls, phase, stop, at, send).await;
+            exec_end(end, learned)
         }
         Err(e) => ExecEnd::of(Err(e), no_tv),
+    }
+}
+
+/// The end of a run that ended with `end`, see [`exec_run`]. `learned`: what its song read
+/// learned about the Music User Token.
+fn exec_end(end: Result<bool, RunError>, learned: Option<Learned>) -> ExecEnd {
+    match end {
+        Ok(done) => ExecEnd {
+            learned,
+            ..ExecEnd::of(Ok(done), false)
+        },
+        Err(e) => ExecEnd {
+            missing: e.error.missing(),
+            timed_out: e.error.timed_out(),
+            unsent: e.unsent,
+            result: Err(ServiceError::from(e.error)),
+            learned,
+        },
     }
 }
 
@@ -1421,21 +1456,45 @@ impl AppleTvActor {
         }
     }
 
-    /// The handle and the planned calls of `run`, or the error of the plan or for no connection.
-    /// After a plan that fails for an app that is not in the app list, the list is read, see
-    /// [`Self::read_apps_for_missing_app`].
+    /// Where the calls of a run go, see [`Handle`]. `None` without a connection.
+    fn handle(&self) -> Option<Handle> {
+        #[cfg(test)]
+        if let Some(fake) = &self.fake_lane {
+            return Some(Handle::Fake(fake.clone()));
+        }
+        self.tv.clone().map(Handle::Tv)
+    }
+
+    /// The actor has a handle for the calls of a run, see [`Self::handle`].
+    const fn has_handle(&self) -> bool {
+        #[cfg(test)]
+        if self.fake_lane.is_some() {
+            return true;
+        }
+        self.tv.is_some()
+    }
+
+    /// The handle, the planned calls of `run` and the start of the song read of an Apple Music
+    /// play, or the error of the plan or for no connection. After a plan that fails for an app
+    /// that is not in the app list, the list is read, see [`Self::read_apps_for_missing_app`].
     fn prepare(
         &mut self,
         run: &remote::RemoteRun,
         ctx: &mut Ctx<Self>,
-    ) -> Result<(AppleTv, Vec<Call>), ServiceError> {
+    ) -> Result<Prepared, ServiceError> {
         // Plan only when connected: the plan changes the seek state.
-        let tv = self.tv.clone().ok_or_else(|| not_connected(self.status))?;
+        let tv = self.handle().ok_or_else(|| not_connected(self.status))?;
         let planned = self.plan(run);
         if std::mem::take(&mut self.app_missing) {
             self.read_apps_for_missing_app(ctx);
         }
-        planned.map(|calls| (tv, calls))
+        planned.map(|calls| {
+            let reads = calls
+                .iter()
+                .any(|c| matches!(c, Call::PlayMusic(p) if p.reads_songs()));
+            let music = if reads { self.music_start() } else { None };
+            (tv, calls, music)
+        })
     }
 
     /// Plan and run a command, then run `then` with the end of the run. `guard` is held until
@@ -1470,7 +1529,7 @@ impl AppleTvActor {
     ) where
         C: FnOnce(RunEnd, &mut Self, &mut Ctx<Self>) + 'static,
     {
-        let generation = self.generation;
+        let (generation, music_version) = (self.generation, self.music_version());
         // The power state comes from Companion, so an MRP join keeps the expected power.
         let companion_gen = self.companion_gen;
         let stop = self.stop.subscribe();
@@ -1479,7 +1538,7 @@ impl AppleTvActor {
             self.holds.run_started(id);
         }
         // Without a connection nothing was sent. A pairing error needs a new pairing.
-        let no_tv = self.tv.is_none() && self.status != DeviceStatus::AuthError;
+        let no_tv = !self.has_handle() && self.status != DeviceStatus::AuthError;
         let prepared = self.prepare(&run, ctx);
         let Expect {
             account,
@@ -1490,7 +1549,7 @@ impl AppleTvActor {
             home,
             channel_keys,
         } = match &prepared {
-            Ok((_, calls)) => {
+            Ok((_, calls, _)) => {
                 debug!("[{}] {} -> {calls:?}", self.cfg.name, name);
                 Expect::from_calls(calls)
             }
@@ -1514,10 +1573,12 @@ impl AppleTvActor {
                 unsent,
                 missing,
                 timed_out,
+                learned,
             } = exec;
+            act.music_learned(music_version, learned);
             let stays_missing = stays_missing(
                 missing,
-                act.generation == generation && act.tv.is_some(),
+                act.generation == generation && act.has_handle(),
                 act.joining(),
             );
             let send_again = sends_again(unsent, stays_missing, start, start.queued.elapsed());
@@ -1578,15 +1639,19 @@ impl AppleTvActor {
 mod tests {
     use super::super::holds::HoldBook;
     use super::super::holds::tests::{ends, lost};
-    use super::super::{DISCONNECT_WAIT, MAX_WAITING_CMDS};
+    use super::super::{COMMAND_TIMEOUT_WINDOW, DISCONNECT_WAIT, MAX_WAITING_CMDS};
     use super::*;
+    use crate::apple_music::fake::{FakeApple, Gate, Reply};
+    use crate::apple_music::play::Queue;
+    use crate::apple_music::play::fake::FakeTv;
     use crate::device::actor::tests::{
         LONG, Run, RunCtx, Slot, Step, command, connected_with_running_command, connecting_actor,
-        end_connect, idle_actor, local, status_and_want, step, task, waiting_commands,
+        end_connect, fake_lane_actor, fake_lane_got, idle_actor, local, status_and_want, step,
+        task, waiting_commands,
     };
     use crate::device::{DeviceAddr, DeviceMsg, VoiceStart, VoiceToken};
     use crate::entities::command::EntityCommand;
-    use crate::test_support::{until_async, until_async_within};
+    use crate::test_support::{keep_logs, take_logs, until, until_async, until_async_within};
     use ratv::Protocol;
     use serde_json::Value;
     use std::sync::atomic::Ordering;
@@ -2209,6 +2274,231 @@ mod tests {
                 (1, false),
                 queue(&actor).await,
                 "the first holds the lock, the second waits"
+            );
+        })
+        .await;
+    }
+
+    /// A `play_media` of the Apple Music id `id`.
+    fn play_music(id: &str) -> Command {
+        let params = serde_json::json!({ "media_id": id });
+        command(EntityKind::MediaPlayer, "play_media", params)
+    }
+
+    fn pause() -> Command {
+        command(EntityKind::MediaPlayer, "PAUSE", Value::Null)
+    }
+
+    /// A page of the catalog songs `ids`, as Apple answers a song read.
+    fn songs_page(ids: impl IntoIterator<Item = u64>) -> Reply {
+        let data: Vec<Value> = ids
+            .into_iter()
+            .map(|id| {
+                let id = id.to_string();
+                serde_json::json!({
+                    "id": id, "type": "songs", "attributes": { "playParams": { "id": id } }
+                })
+            })
+            .collect();
+        Reply::Json(200, serde_json::json!({ "data": data }))
+    }
+
+    /// The queue of the catalog songs `songs` without an album, from the first song.
+    fn queue_of(songs: &[u64]) -> Queue {
+        Queue {
+            songs: songs.to_vec(),
+            album: None,
+            start: 0,
+        }
+    }
+
+    /// Wait with paused time until no command runs or waits, less than `within` after the start
+    /// of the wait.
+    async fn lane_idle_within(what: &str, actor: &DeviceAddr, within: Duration) {
+        until_async_within(
+            what,
+            within,
+            async || queue(actor).await,
+            |&q| q == (0, true),
+        )
+        .await;
+    }
+
+    /// Three plays in 60 s whose song read ends after 8 s keep the connection: an error of Apple
+    /// is no command timeout of the Apple TV. A ratv timeout after them counts.
+    #[tokio::test(start_paused = true)]
+    async fn hanging_song_reads_do_not_reconnect() {
+        local(async {
+            let fake = FakeApple::start(|_| Reply::Hang).await;
+            let tv = FakeTv {
+                answer: || Err(ratv::Error::Timeout),
+                ..FakeTv::new()
+            };
+            let (actor, _token) = fake_lane_actor("play-hangs", fake.paused_api(), tv);
+            let begin = Instant::now();
+            // Own limit: the read ends at its deadline, see `the_read_ends_after_8_s`.
+            let read_end = crate::apple_music::api::DEADLINE + Duration::from_secs(1);
+            for _ in 0..3 {
+                let play = play_music("am:album:1");
+                actor.send(play).await.unwrap().expect("accepted");
+                lane_idle_within("the end of the song read", &actor, read_end).await;
+            }
+            assert!(begin.elapsed() < COMMAND_TIMEOUT_WINDOW);
+            let counts = || {
+                actor.send(Run(|act: &mut AppleTvActor| {
+                    (act.command_timeouts.len(), act.connects, act.status)
+                }))
+            };
+            assert_eq!((0, 0, DeviceStatus::Connected), counts().await.unwrap());
+            assert_eq!(3, fake.paths().len());
+            let (_, got) = fake_lane_got(&actor).await;
+            assert_eq!(Vec::<Queue>::new(), got, "no read gave a song");
+            // A ratv call that times out counts.
+            actor
+                .send(play_music("am:song:1"))
+                .await
+                .unwrap()
+                .expect("accepted");
+            lane_idle_within("the end of the play", &actor, read_end).await;
+            assert_eq!(1, counts().await.unwrap().0);
+            assert_eq!(vec![queue_of(&[1])], fake_lane_got(&actor).await.1);
+        })
+        .await;
+    }
+
+    /// A `pause` that comes while a play reads its songs runs after the play.
+    #[tokio::test]
+    async fn a_pause_runs_after_the_play() {
+        local(async {
+            let gate = Gate::new();
+            let held = gate.clone();
+            let fake =
+                FakeApple::start(move |_| Reply::Gated(held.clone(), Box::new(songs_page([1, 2]))))
+                    .await;
+            let (actor, _token) = fake_lane_actor("play-pause", fake.api(), FakeTv::new());
+            actor
+                .send(play_music("am:playlist:pl.1"))
+                .await
+                .unwrap()
+                .expect("accepted");
+            let mut seen = Vec::new();
+            until("the song read", || {
+                seen.extend(fake.take());
+                !seen.is_empty()
+            })
+            .await;
+            actor.send(pause()).await.unwrap().expect("accepted");
+            assert_eq!((1, false), queue(&actor).await, "the pause waits");
+            assert_eq!((Vec::new(), Vec::new()), fake_lane_got(&actor).await);
+            gate.open();
+            let mut calls = Vec::new();
+            until_async(
+                "the pause",
+                async || {
+                    calls.extend(fake_lane_got(&actor).await.0);
+                    calls.len()
+                },
+                |&n| n == 2,
+            )
+            .await;
+            assert!(
+                matches!(calls.as_slice(), [Call::PlayMusic(_), Call::Pause]),
+                "{calls:?}"
+            );
+            assert_eq!(1, seen.len(), "{seen:?}");
+        })
+        .await;
+    }
+
+    /// A `pause` that waits longer than 10 s behind a slow play is dropped. The play runs.
+    #[tokio::test(start_paused = true)]
+    async fn a_pause_behind_a_slow_play_is_dropped() {
+        local(async {
+            keep_logs();
+            let fake = FakeApple::start(|_| Reply::Status(500)).await;
+            let tv = FakeTv {
+                // Own limit: a ratv call longer than the wait of the pause.
+                delay: COMMAND_MAX_WAIT + Duration::from_secs(1),
+                ..FakeTv::new()
+            };
+            let (actor, _token) = fake_lane_actor("play-slow", fake.paused_api(), tv);
+            actor
+                .send(play_music("am:song:1"))
+                .await
+                .unwrap()
+                .expect("accepted");
+            actor.send(pause()).await.unwrap().expect("accepted");
+            // Own limit: the ratv call of the fake and a little more.
+            let within = COMMAND_MAX_WAIT + Duration::from_secs(2);
+            lane_idle_within("the end of the play", &actor, within).await;
+            let (calls, got) = fake_lane_got(&actor).await;
+            assert!(
+                matches!(calls.as_slice(), [Call::PlayMusic(_)]),
+                "{calls:?}"
+            );
+            assert_eq!(vec![queue_of(&[1])], got);
+            let logs = take_logs();
+            assert!(
+                logs.iter()
+                    .any(|(_, line)| line.ends_with("not sent: waited too long")),
+                "{logs:?}"
+            );
+            assert_eq!(Vec::<String>::new(), fake.paths(), "a song needs no read");
+        })
+        .await;
+    }
+
+    /// A play whose first try finds no MRP while an MRP join runs is sent once more. The first try
+    /// sends no request to Apple; the second try reads the songs in its own run and plays them.
+    #[tokio::test]
+    async fn the_send_once_more_reads_the_songs() {
+        local(async {
+            keep_logs();
+            let fake = FakeApple::start(|_| songs_page([1, 2])).await;
+            let tv = FakeTv {
+                mrp: std::cell::Cell::new(false),
+                joins: true,
+                ..FakeTv::new()
+            };
+            let (actor, _token) = fake_lane_actor("play-again", fake.api(), tv);
+            actor
+                .send(Run(|act: &mut AppleTvActor| {
+                    // A join whose deadline has come: the runs do not wait for it, and it still
+                    // counts as running at the end of the first try.
+                    act.mrp_join.send_replace(Some(Instant::now()));
+                }))
+                .await
+                .unwrap();
+            actor
+                .send(play_music("am:playlist:pl.1"))
+                .await
+                .unwrap()
+                .expect("accepted");
+            let mut got = Vec::new();
+            let mut calls = Vec::new();
+            // The lane keeps a call when it ends, after its queue reached ratv: wait for both.
+            until_async(
+                "the play of the second try",
+                async || {
+                    let (c, g) = fake_lane_got(&actor).await;
+                    calls.extend(c);
+                    got.extend(g);
+                    (calls.len(), got.len())
+                },
+                |&(c, g)| c >= 2 && g > 0,
+            )
+            .await;
+            assert_eq!(vec![queue_of(&[1, 2])], got);
+            assert!(
+                matches!(calls.as_slice(), [Call::PlayMusic(_), Call::PlayMusic(_)]),
+                "{calls:?}"
+            );
+            assert_eq!(1, fake.paths().len(), "one read, in the second try");
+            let logs = take_logs();
+            assert!(
+                logs.iter()
+                    .any(|(_, line)| line.ends_with("play_media not sent, sending again")),
+                "{logs:?}"
             );
         })
         .await;
@@ -4713,7 +5003,7 @@ mod tests {
             async move |call: Call| {
                 calls.borrow_mut().push(call.clone());
                 if call == failing {
-                    Err(ratv::Error::Closed)
+                    Err(CallError::Tv(ratv::Error::Closed))
                 } else {
                     Ok(())
                 }
@@ -4738,7 +5028,7 @@ mod tests {
         let end = exec_run(only_key, KEY_DOWN, tx.subscribe(), None, step).await;
         let error = end.expect_err("the key up fails");
         assert!(!error.unsent, "the key down was sent");
-        assert!(matches!(error.error, ratv::Error::Closed));
+        assert!(matches!(error.error, CallError::Tv(ratv::Error::Closed)));
         assert_eq!(
             vec![Call::KeyDown(Key::Select), Call::KeyUp],
             *calls.borrow()
@@ -4824,7 +5114,7 @@ mod tests {
         let step = async |call| {
             calls.borrow_mut().push(call);
             if calls.borrow().len() == 4 {
-                Err(ratv::Error::NotConnected(Protocol::Mrp))
+                Err(CallError::Tv(ratv::Error::NotConnected(Protocol::Mrp)))
             } else {
                 Ok(())
             }
@@ -4832,11 +5122,14 @@ mod tests {
         let end = exec_run(on_and_press(), REPEAT, tx.subscribe(), None, step).await;
         let error = end.expect_err("the fourth call fails");
         assert!(!error.unsent);
-        assert!(matches!(error.error, ratv::Error::NotConnected(_)));
+        assert!(matches!(
+            error.error,
+            CallError::Tv(ratv::Error::NotConnected(_))
+        ));
         assert_eq!(4, calls.borrow().len());
 
         // The same error at the first call: nothing was sent.
-        let step = async |_| Err(ratv::Error::NotConnected(Protocol::Mrp));
+        let step = async |_| Err(CallError::Tv(ratv::Error::NotConnected(Protocol::Mrp)));
         let end = exec_run(on_and_press(), REPEAT, tx.subscribe(), None, step).await;
         assert!(end.expect_err("the first call fails").unsent);
     }
@@ -4846,7 +5139,7 @@ mod tests {
     async fn repeat_without_calls_ends_at_once() {
         let tx = watch::Sender::new(Stops::default());
         let step =
-            async |call: Call| -> Result<(), ratv::Error> { panic!("no call to run: {call:?}") };
+            async |call: Call| -> Result<(), CallError> { panic!("no call to run: {call:?}") };
         let start = Instant::now();
         let end = exec_run(Vec::new(), REPEAT, tx.subscribe(), None, step).await;
         assert!(matches!(end, Ok(true)), "{end:?}");

@@ -9,7 +9,8 @@
 //! `open_url`, `captions_toggle`, `app_icons`, `icon_fallback`, `launch_unlisted`,
 //! `now_playing_fields`, `channel_fields`, `wake_image`, `play_pause_ways`, `play_pause_home`,
 //! `play_pause_reconnect`, `mute_key`, `setup_search`, `siri_remote_wake`, `airplay_password`,
-//! `airplay_password_setting` and `home_only_access` run only when `--only` names them.
+//! `airplay_password_setting`, `home_only_access` and `apple_music_play` run only when `--only`
+//! names them.
 //!
 //! The driver pairing comes from a `config.json` of the driver: the setup restores it as a
 //! backup. Values are compared with a second connection that has its own pairing, see
@@ -31,7 +32,7 @@
 //! - `remote-sim <address> [--config <path>] [--driver <path>] [--credentials <path>] [--only a,b]
 //!   [--skip a,b] [--no-power] [--no-build] [--release] [--port <port>] [--siri-hold] [--music-url
 //!   <url>] [--interface <address>] [--search-address <address>] [--launch-ids a,b]
-//!   [--play-pause-app <name>] [--wrong-password]`
+//!   [--play-pause-app <name>] [--song-id <id>] [--wrong-password]`
 //!
 //! For an Apple TV with `Require Password` on, the environment variable `AIRPLAY_PASSWORD` has
 //! its AirPlay password, see [`oracle::PASSWORD_VAR`]. The tool never logs it. `--wrong-password`
@@ -44,6 +45,8 @@
 //! It is for testing that.
 //!
 //! `--music-url` is the `music.apple.com` link that `open_url` opens on the Apple TV.
+//!
+//! `--song-id` is the catalog song id that `apple_music_play` plays through the driver.
 //!
 //! `--launch-ids a,b` adds bundle ids to the ones that `launch_unlisted` tries.
 //! `--play-pause-app <name>` is the app that `play_pause_ways` and `play_pause_home` open, by its
@@ -64,7 +67,7 @@ use std::time::{Duration, Instant};
 use ws::Client;
 
 /// All steps in the order of [`run`].
-const STEPS: [&str; 78] = [
+const STEPS: [&str; 79] = [
     "metadata",
     "setup_input",
     "setup",
@@ -141,6 +144,7 @@ const STEPS: [&str; 78] = [
     "airplay_password",
     "airplay_password_setting",
     "home_only_access",
+    "apple_music_play",
     "restore_power",
     "log",
 ];
@@ -151,7 +155,7 @@ const BASE_STEPS: [&str; 3] = ["setup", "entities", "states"];
 const END_STEPS: [&str; 2] = ["restore_power", "log"];
 
 /// Steps that run only when `--only` names them.
-const OPT_IN_STEPS: [&str; 30] = [
+const OPT_IN_STEPS: [&str; 31] = [
     "third_party",
     "atv_restart",
     "conn_lost",
@@ -182,6 +186,7 @@ const OPT_IN_STEPS: [&str; 30] = [
     "airplay_password",
     "airplay_password_setting",
     "home_only_access",
+    "apple_music_play",
 ];
 
 /// A step runs if `--only` is empty or names it, or if it is in [`BASE_STEPS`] or
@@ -211,7 +216,7 @@ const USAGE: &str = "Usage:
              [--only a,b] [--skip a,b] [--no-power] [--no-build] [--release] [--port <port>]
              [--siri-hold] [--music-url <url>] [--interface <address>]
              [--search-address <address>] [--launch-ids a,b] [--play-pause-app <name>]
-             [--wrong-password]
+             [--song-id <id>] [--wrong-password]
   AIRPLAY_PASSWORD: the AirPlay password of an Apple TV with Require Password on";
 
 /// The repository folder of the driver.
@@ -397,6 +402,8 @@ pub struct Options {
     pub siri_hold: bool,
     /// The `music.apple.com` link that the `open_url` step opens.
     pub music_url: Option<String>,
+    /// The catalog song id that the `apple_music_play` step plays through the driver.
+    pub song_id: Option<u64>,
     /// Address that the `setup_search` step types into the setup.
     pub search_address: Option<IpAddr>,
     /// More bundle ids for the `launch_unlisted` step.
@@ -1134,6 +1141,7 @@ fn parse_from(args: impl Iterator<Item = String>) -> Result<Options, String> {
         no_power: false,
         siri_hold: false,
         music_url: None,
+        song_id: None,
         search_address: None,
         launch_ids: Vec::new(),
         play_pause_app: None,
@@ -1171,6 +1179,10 @@ fn parse_from(args: impl Iterator<Item = String>) -> Result<Options, String> {
             "--release" => opt.release = true,
             "--siri-hold" => opt.siri_hold = true,
             "--music-url" => opt.music_url = Some(args.next().ok_or("--music-url needs a link")?),
+            "--song-id" => {
+                let id = args.next().ok_or("--song-id needs a catalog song id")?;
+                opt.song_id = Some(id.parse().map_err(|_| "--song-id needs digits")?);
+            }
             "--search-address" => {
                 opt.search_address = Some(
                     args.next()
@@ -1723,6 +1735,8 @@ async fn middle_steps(ctx: &mut Ctx) {
         .await;
     // A person changes `Allow Access` on the Apple TV, so only with `--only home_only_access`.
     ctx.step("home_only_access", checks::home_only_access).await;
+    // Replaces the queue of the Music app, so only with `--only apple_music_play`.
+    ctx.step("apple_music_play", checks::apple_music_play).await;
 }
 
 #[cfg(test)]
@@ -1739,6 +1753,15 @@ mod tests {
         let opt = parse_from(args("10.0.0.1 --music-url https://music.apple.com/a")).unwrap();
         assert_eq!(Some("https://music.apple.com/a"), opt.music_url.as_deref());
         assert!(parse_from(args("10.0.0.1 --music-url")).is_err());
+    }
+
+    #[test]
+    fn song_id_option() {
+        assert_eq!(None, parse_from(args("10.0.0.1")).unwrap().song_id);
+        let opt = parse_from(args("10.0.0.1 --song-id 1440857781")).unwrap();
+        assert_eq!(Some(1_440_857_781), opt.song_id);
+        assert!(parse_from(args("10.0.0.1 --song-id")).is_err());
+        assert!(parse_from(args("10.0.0.1 --song-id l.1")).is_err());
     }
 
     #[test]

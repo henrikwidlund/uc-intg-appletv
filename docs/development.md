@@ -27,7 +27,8 @@ does not announce it.
 
 The release build for the Remote is a static binary for `aarch64-unknown-linux-musl`, built on
 an arm64 Linux host with `RUSTFLAGS="-C target-cpu=cortex-a55"`, the CPU of the Remote. It needs
-no toolchain download. It is built with `--no-default-features`, which leaves out the mDNS
+no Rust toolchain download, but `ring` has C code, so it needs the musl C compiler (`musl-tools`,
+with `CC_aarch64_unknown_linux_musl=musl-gcc`). It is built with `--no-default-features`, which leaves out the mDNS
 announcement of the driver: the Remote turns the announcement off for a driver that it runs. The
 search for Apple TVs with mDNS is not part of that feature and stays. See
 `.github/workflows/build.yml`.
@@ -170,6 +171,39 @@ ratv = { path = "/path/to/ratv/crates/ratv" }
 
 How to write an allocation test, and the rules for waits in tests:
 [CONTRIBUTING.md](../CONTRIBUTING.md#writing-tests).
+
+### Apple Music
+
+Apple Music browse and search need a MusicKit developer token, and the repository has none. The
+code is not tested with a real token. How it works:
+[docs/ARCHITECTURE.md, Apple Music](ARCHITECTURE.md#apple-music) and
+[README.md, Apple Music](../README.md#apple-music).
+
+To try it with your own developer token:
+
+1. Make a MusicKit developer token with the MusicKit key of your Apple Developer account. Make it
+   without a limit to web origins, so that it works on the sign-in page (not checked, see
+   [README.md, Apple Music](../README.md#apple-music)).
+2. Start the driver and add it to a Remote, see [Run on a computer](../README.md#run-on-a-computer).
+3. In the setup, enter the token in _Apple Music developer token_ (_Advanced setup_). Or write
+   `{"developer_token": "<token>"}` to `apple_music.json` in the config folder before the start:
+   the driver reads the file only at the start.
+4. Browse the media player: the top level has `Apple Music`. Its charts need no sign-in.
+5. For the library, choose _Sign in to Apple Music_ and open the address that the setup shows, on a
+   computer or a phone in the same network. A firewall must let it reach port 9091, or the port of
+   `UC_APPLE_MUSIC_SIGN_IN_PORT`.
+
+The driver never logs the tokens, but a trace of `tungstenite` has them, see
+[README.md, Debug log](../README.md#debug-log). Do not share such a log.
+
+The tests make no request to Apple. `src/apple_music/fake.rs` is a fake Apple Music API for them:
+a local `hyper` server on `127.0.0.1` that answers each request with the reply that the test gives
+for its path and query (`Reply`), and keeps the path and the two token headers of each request
+(`FakeApple::take`). A test gives the address of the fake to `Api::new`, for example with
+`FakeApple::api`. The replies cover a JSON answer, a status, a redirect, a slow answer, an answer
+that waits for the test (`Gate`), no answer, a large body and a body that breaks off. Tests with
+paused Tokio time use `FakeApple::paused_api`. The sign-in tests open the sign-in page on a free
+port of `127.0.0.1`.
 
 ## Device tests
 

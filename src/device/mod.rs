@@ -5,7 +5,7 @@
 
 mod actor;
 mod browse;
-mod commands;
+pub(crate) mod commands;
 pub mod discovery;
 pub mod state;
 
@@ -17,6 +17,8 @@ pub(crate) use actor::tests::{
 pub use actor::{AppleTvActor, DeviceCache};
 pub use commands::Seek;
 
+use crate::apple_music::AppleMusic;
+use crate::apple_music::token::DeveloperToken;
 use crate::config_store::{DeviceConfig, FileStore};
 use crate::entities::media_player::MediaFeatures;
 use crate::entities::remote::{PressAndHold, RemoteRun};
@@ -25,15 +27,16 @@ use crate::errors::ServiceError;
 use bytes::Bytes;
 use std::cell::Cell;
 use std::convert::Infallible;
+use std::fmt;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 use ucr_integration::artwork::ArtworkStore;
 use ucr_integration::entity::{Entity, MediaPlayer};
-use ucr_integration::media::{BrowseResult, Paging};
+use ucr_integration::media::{BrowseResult, Paging, SearchResult};
 use ucr_integration::voice::VoiceError;
 
 /// Shared settings of all device actors.
@@ -49,6 +52,18 @@ pub struct DeviceContext {
     /// The remote entities and the media players have the press-and-hold feature, see
     /// [`ENV_PRESS_AND_HOLD`](crate::configuration::ENV_PRESS_AND_HOLD).
     pub press_and_hold: bool,
+    /// The stored Apple Music developer token. The search features of the media players follow
+    /// it (ADR 0039).
+    pub developer_token: watch::Receiver<Option<DeveloperToken>>,
+    /// The client of the Apple Music API and the languages of the Remotes.
+    pub apple_music: AppleMusic,
+}
+
+impl DeviceContext {
+    /// A developer token is stored: the media players have the search features.
+    pub fn search(&self) -> bool {
+        self.developer_token.borrow().is_some()
+    }
 }
 
 /// The pairing does not work with the device at this address: the device rejected the
@@ -278,12 +293,34 @@ impl VoiceStart {
     }
 }
 
-/// Browse the apps and the Up Next queue.
+/// Browse the apps, the Up Next queue and Apple Music.
 #[derive(Debug)]
 pub struct Browse {
     pub media_id: Option<String>,
     /// Checked by the library: the page is 1 or more, the limit is 1 to 100.
     pub paging: Paging,
+}
+
+/// Search Apple Music. `Debug` leaves out the search text.
+pub struct Search {
+    /// What the user typed. Never logged.
+    pub query: String,
+    /// The folder to search in. `None` for all media.
+    pub media_id: Option<String>,
+    /// The media classes to search for. Empty for all.
+    pub media_classes: Vec<String>,
+    /// Checked by the library: the page is 1 or more, the limit is 1 to 100.
+    pub paging: Paging,
+}
+
+impl fmt::Debug for Search {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Search")
+            .field("media_id", &self.media_id)
+            .field("media_classes", &self.media_classes)
+            .field("paging", &self.paging)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Message to a device actor. The actor handles one message at a time, in the order they came.
@@ -323,6 +360,8 @@ pub enum DeviceMsg {
     Hold(HoldCommand, oneshot::Sender<Result<(), ServiceError>>),
     /// With the channel for the answer.
     Browse(Browse, oneshot::Sender<Result<BrowseResult, ServiceError>>),
+    /// With the channel for the answer.
+    Search(Search, oneshot::Sender<Result<SearchResult, ServiceError>>),
     /// With the channel for the answer.
     VoiceStart(VoiceStart, oneshot::Sender<Result<(), ServiceError>>),
     /// End the voice session with this token, at any stage. Siri does not start, or it ends with
@@ -371,6 +410,14 @@ impl Request for Browse {
 
     fn into_msg(self, reply: oneshot::Sender<Self::Reply>) -> DeviceMsg {
         DeviceMsg::Browse(self, reply)
+    }
+}
+
+impl Request for Search {
+    type Reply = Result<SearchResult, ServiceError>;
+
+    fn into_msg(self, reply: oneshot::Sender<Self::Reply>) -> DeviceMsg {
+        DeviceMsg::Search(self, reply)
     }
 }
 

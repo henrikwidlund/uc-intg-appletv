@@ -13,6 +13,11 @@ their notes only on GitHub.
 
 ## [Unreleased]
 
+### Added
+
+- Browse, search and play Apple Music in the media browser (needs your own MusicKit developer
+  token; not tested yet).
+
 ## [0.0.4-pre06] - 2027-01-01
 
 ### Added

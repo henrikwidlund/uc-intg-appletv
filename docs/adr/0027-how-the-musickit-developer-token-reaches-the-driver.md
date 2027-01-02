@@ -3,6 +3,7 @@
 |                |                                                                          |
 | -------------- | ------------------------------------------------------------------------ |
 | **Status**     | Proposed, not decided: two options. Accept with ADR 0026.                |
+| **Updated**    | 2027-01-01: the proof of concept uses only the setting of rule 6.        |
 | **Supersedes** | — (none)                                                                 |
 | **Date**       | 2026-12-21                                                               |
 | **Deciders**   | uc-intg-appletv maintainers                                              |
@@ -45,12 +46,20 @@ sign-in page shows.
 1. The `.p8` private key stays with the driver author (in option B also as a CI secret). It is
    never in the repository, never in a release file and never on a Remote.
 2. The developer token is not in the source code.
-3. The token is never in a log, a debug text, the setup backup or an entity attribute.
+3. The token is never in a log, a debug text, the setup backup or an entity attribute, except the
+   trace of `tungstenite`, which shows each setup message (capability `logging-and-diagnostics`).
 4. A new token reaches users at least every 6 months, with a margin before the old one ends.
 5. The key and the token can change to another Apple Developer account without a change in the
    code.
 6. A configuration setting lets forks and own builds use their own token. A token that a user
    enters is stored outside the setup backup. After a restore, the user enters it again.
+
+## Proof of concept
+
+On 2027-01-01 the maintainer chose to build the first version with rule 6 only: the user enters
+the developer token in the setup. The driver stores it in `apple_music.json` in the config folder,
+outside `config.json`, so it is not in the setup backup. The first version has no bundled token
+and no secure store. Options A and B stay open for a release that ships a token.
 
 ## Options (not decided)
 

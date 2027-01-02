@@ -3,6 +3,9 @@
 
 //! Turn entity actions into Apple TV calls.
 
+use crate::apple_music::browse::{Learned, SessionStart};
+use crate::apple_music::ids;
+use crate::apple_music::play::{self, Play};
 use crate::device::browse::{APP_PREFIX, QUEUE_PREFIX};
 use crate::device::state::{Power, Snapshot};
 use crate::entities::media_player::{Action, SelectOp, Swipe};
@@ -85,6 +88,8 @@ pub enum Call {
     SwitchAccount(String),
     PlaybackRate(f32),
     Sleep(Duration),
+    /// Replace the queue of the Music app, see [`play::play`].
+    PlayMusic(Box<Play>),
 }
 
 /// State that changes how actions are run.
@@ -100,6 +105,8 @@ pub struct Planner<'a> {
     pub volume_due: bool,
     /// Set by the plan: it refused an app that is not in the app list, see [`play_media`].
     pub app_missing: bool,
+    /// The tokens for the play of an Apple Music id.
+    pub music: play::Tokens,
 }
 
 impl Planner<'_> {
@@ -198,7 +205,7 @@ impl Planner<'_> {
                     })?;
                 self.outputs(i)?
             }
-            Action::PlayMedia(id) => play_media(s, id, &mut self.app_missing)?,
+            Action::PlayMedia(id) => play_media(s, id, self.music, &mut self.app_missing)?,
             Action::CycleAudioTrack => {
                 let next = next_language(&s.audio_languages, s.audio_language.as_ref())
                     .ok_or_else(|| ServiceError::BadRequest("No audio tracks".into()))?;
@@ -350,12 +357,21 @@ fn check_support(s: &Snapshot, call: &Call) -> Result<(), ServiceError> {
     )))
 }
 
-/// Play an app or an Up Next item. With a known app list, an app that is not in it is not
+/// Play an app, an Up Next item or an Apple Music id. An Apple Music id is never opened as an
+/// app, see [`play::plan`] with `music`. With a known app list, an app that is not in it is not
 /// found: the Apple TV answers the launch of such an app without an error and opens nothing.
 /// The app list is read every 5 minutes, so an app that was installed after its last read
 /// is not found either. `app_missing` is set for an app that is not found: the device actor
 /// then reads the app list again, so a later command finds an app that is installed.
-fn play_media(s: &Snapshot, id: &str, app_missing: &mut bool) -> Result<Call, ServiceError> {
+fn play_media(
+    s: &Snapshot,
+    id: &str,
+    music: play::Tokens,
+    app_missing: &mut bool,
+) -> Result<Call, ServiceError> {
+    if id.starts_with(ids::PREFIX) {
+        return play::plan(id, music).map(|p| Call::PlayMusic(Box::new(p)));
+    }
     if let Some(queue_id) = id.strip_prefix(QUEUE_PREFIX) {
         // Only the index works: the device rejects content ids.
         let index = s
@@ -439,22 +455,69 @@ impl Call {
 /// Error of a run of calls.
 #[derive(Debug)]
 pub struct RunError {
-    pub error: ratv::Error,
+    pub error: CallError,
     /// Nothing of the run was sent, so it can be sent again.
     pub unsent: bool,
 }
 
+/// Error of one call of [`Sender::exec`].
+#[derive(Debug)]
+pub enum CallError {
+    /// The error of ratv.
+    Tv(ratv::Error),
+    /// The song read of a [`Call::PlayMusic`] failed, its songs cannot be played, or the Apple TV
+    /// refused them with a reason that the driver names. A new connection cannot help.
+    Music(ServiceError),
+}
+
+impl From<ratv::Error> for CallError {
+    fn from(e: ratv::Error) -> Self {
+        Self::Tv(e)
+    }
+}
+
+impl From<CallError> for ServiceError {
+    fn from(e: CallError) -> Self {
+        match e {
+            CallError::Tv(e) => e.into(),
+            CallError::Music(e) => e,
+        }
+    }
+}
+
+impl CallError {
+    /// The handle has no client for the protocol of the call.
+    pub const fn missing(&self) -> bool {
+        matches!(self, Self::Tv(ratv::Error::NotConnected(_)))
+    }
+
+    /// No answer, or the Apple TV does not read, see [`crate::errors::timed_out`]. An error of
+    /// Apple Music is none.
+    pub fn timed_out(&self) -> bool {
+        matches!(self, Self::Tv(e) if crate::errors::timed_out(e))
+    }
+
+    /// Nothing of the call was sent and a new connection can help, see [`not_sent`]. An error of
+    /// Apple Music is none.
+    pub const fn not_sent(&self, unsent_when_closed: bool) -> bool {
+        match self {
+            Self::Tv(e) => not_sent(e, unsent_when_closed),
+            Self::Music(_) => false,
+        }
+    }
+}
+
 /// Run the calls in order, each one with `step`: [`Sender::exec`] for the device. Stops
 /// at the first error. On error, `unsent` is `true` only if the first call failed and sent
-/// nothing (see [`not_sent`]).
+/// nothing (see [`CallError::not_sent`]).
 pub async fn exec_all(
     calls: Vec<Call>,
-    mut step: impl AsyncFnMut(Call) -> Result<(), ratv::Error>,
+    mut step: impl AsyncFnMut(Call) -> Result<(), CallError>,
 ) -> Result<(), RunError> {
     for (i, call) in calls.into_iter().enumerate() {
         let unsent_when_closed = call.unsent_when_closed();
         if let Err(error) = step(call).await {
-            let unsent = i == 0 && not_sent(&error, unsent_when_closed);
+            let unsent = i == 0 && error.not_sent(unsent_when_closed);
             return Err(RunError { error, unsent });
         }
     }
@@ -482,21 +545,39 @@ pub struct Sender {
     /// A [`Call::MuteToggle`] has waited for the volume capabilities. The next one does not
     /// wait, so all calls of a command wait at most [`CAPABILITIES_WAIT`].
     waited: bool,
+    /// How the song read of a [`Call::PlayMusic`] starts its session.
+    music: Option<SessionStart>,
+    /// What the song read learned about the Music User Token.
+    learned: Option<Learned>,
 }
 
 impl Sender {
-    pub const fn new(tv: AppleTv) -> Self {
+    /// A sender on `tv`. `music`: for the song read of a [`Call::PlayMusic`].
+    pub const fn new(tv: AppleTv, music: Option<SessionStart>) -> Self {
         Self {
             tv,
             key: None,
             waited: false,
+            music,
+            learned: None,
         }
     }
 
+    /// What the song read of a [`Call::PlayMusic`] learned about the Music User Token.
+    pub const fn take_learned(&mut self) -> Option<Learned> {
+        self.learned.take()
+    }
+
     /// Run one call.
-    pub async fn exec(&mut self, call: Call) -> Result<(), ratv::Error> {
+    pub async fn exec(&mut self, call: Call) -> Result<(), CallError> {
         let tv = &self.tv;
-        match call {
+        let result = match call {
+            Call::PlayMusic(p) => {
+                // Boxed: the song read makes the future large.
+                let (result, learned) = Box::pin(play::play(tv, &p, self.music.take())).await;
+                self.learned = learned;
+                return result;
+            }
             Call::KeyDown(k) => {
                 // A key that is still down is released first: its drop queues the release
                 // before the new key down.
@@ -587,7 +668,8 @@ impl Sender {
                 tokio::time::sleep(d).await;
                 Ok(())
             }
-        }
+        };
+        result.map_err(CallError::Tv)
     }
 }
 
@@ -633,6 +715,7 @@ mod tests {
             muted: s.muted,
             volume_due: false,
             app_missing: false,
+            music: play::Tokens::default(),
         };
         let mut out = Vec::new();
         for a in actions {
@@ -752,7 +835,7 @@ mod tests {
         let fails = |error: fn() -> ratv::Error| {
             async move |call: Call| {
                 if call == Call::Press(Key::Up) {
-                    Err(error())
+                    Err(CallError::Tv(error()))
                 } else {
                     Ok(())
                 }
@@ -770,6 +853,20 @@ mod tests {
             !end.expect_err("the press fails").unsent,
             "the first press was sent"
         );
+    }
+
+    /// A play without MRP is unsent, so it is sent once more after the join. A failed song read
+    /// is not: a new connection cannot help.
+    #[tokio::test]
+    async fn an_unsent_play() {
+        let play = || vec![Call::PlayMusic(Box::new(Play::Song(1)))];
+        let no_mrp = async |_| Err(CallError::Tv(ratv::Error::NotConnected(Protocol::Mrp)));
+        let end = exec_all(play(), no_mrp).await.expect_err("no MRP");
+        assert!(end.unsent && end.error.missing());
+        let read = async |_| Err(CallError::Music(ServiceError::Timeout));
+        let end = exec_all(play(), read).await.expect_err("a failed read");
+        assert!(!end.unsent && !end.error.missing() && !end.error.timed_out());
+        assert_eq!(ServiceError::Timeout, end.error.into());
     }
 
     /// Check on each ratv update. `true`: the ratv call in [`Sender::exec`] sends one message and
@@ -827,7 +924,8 @@ mod tests {
             | Call::Swipe(_)
             | Call::NextChapter
             | Call::PreviousChapter
-            | Call::Sleep(_) => false,
+            | Call::Sleep(_)
+            | Call::PlayMusic(_) => false,
         }
     }
 
@@ -875,15 +973,16 @@ mod tests {
             Call::SwitchAccount("id".into()),
             Call::PlaybackRate(1.0),
             Call::Sleep(Duration::ZERO),
+            Call::PlayMusic(Box::new(Play::Song(1))),
         ];
         for call in &calls {
             assert_eq!(sends_one_message(call), call.one_message(), "{call:?}");
         }
-        // 40 kinds of calls, and the volume call two times.
+        // 41 kinds of calls, and the volume call two times.
         let kinds: std::collections::HashSet<_> =
             calls.iter().map(std::mem::discriminant).collect();
-        assert_eq!(40, kinds.len());
-        assert_eq!(41, calls.len());
+        assert_eq!(41, kinds.len());
+        assert_eq!(42, calls.len());
     }
 
     #[test]
@@ -1038,6 +1137,7 @@ mod tests {
                 muted: s.muted,
                 volume_due: true,
                 app_missing: false,
+                music: play::Tokens::default(),
             };
             let mut out = Vec::new();
             for a in actions {
@@ -1198,30 +1298,72 @@ mod tests {
         let mut missing = false;
         assert_eq!(
             Call::PlayQueueItem(1),
-            play_media(&s, "queue:42", &mut missing).expect("ok")
+            play_media(&s, "queue:42", NO_MUSIC, &mut missing).expect("ok")
         );
-        assert!(play_media(&s, "queue:7", &mut missing).is_err());
-        assert!(play_media(&s, "app:", &mut missing).is_err());
+        assert!(play_media(&s, "queue:7", NO_MUSIC, &mut missing).is_err());
+        assert!(play_media(&s, "app:", NO_MUSIC, &mut missing).is_err());
         assert_eq!(
             Call::LaunchApp("com.apple.TVMusic".into()),
-            play_media(&s, "app:com.apple.TVMusic", &mut missing).expect("ok")
+            play_media(&s, "app:com.apple.TVMusic", NO_MUSIC, &mut missing).expect("ok")
         );
         assert_eq!(
             Call::LaunchApp("com.apple.TVMusic".into()),
-            play_media(&s, "com.apple.TVMusic", &mut missing).expect("ok")
+            play_media(&s, "com.apple.TVMusic", NO_MUSIC, &mut missing).expect("ok")
         );
         // Without an app list, the id is sent as given.
         assert_eq!(
             Call::LaunchApp("com.example.gone".into()),
-            play_media(&Snapshot::default(), "com.example.gone", &mut missing).expect("ok")
+            play_media(
+                &Snapshot::default(),
+                "com.example.gone",
+                NO_MUSIC,
+                &mut missing
+            )
+            .expect("ok")
         );
         assert!(!missing, "no app was refused");
         // An app that is not in the known list is not sent, and it is marked as missing.
         assert!(matches!(
-            play_media(&s, "app:com.example.gone", &mut missing),
+            play_media(&s, "app:com.example.gone", NO_MUSIC, &mut missing),
             Err(ServiceError::NotFound(text)) if text == "App not installed: \"com.example.gone\""
         ));
         assert!(missing);
+    }
+
+    const NO_MUSIC: play::Tokens = play::Tokens {
+        developer: false,
+        user: false,
+    };
+
+    /// An Apple Music id is never opened as an app, also when an app of that name is in the
+    /// list, and it is not marked as missing.
+    #[test]
+    fn apple_music_ids_are_not_apps() {
+        let s = Snapshot {
+            apps: vec![AppInfo {
+                bundle_id: "am:song:1".into(),
+                name: "Odd".into(),
+            }],
+            ..Snapshot::default()
+        };
+        let mut missing = false;
+        assert_eq!(
+            Call::PlayMusic(Box::new(Play::Song(1))),
+            play_media(&s, "am:song:1", NO_MUSIC, &mut missing).expect("ok")
+        );
+        for id in ["am:", "am:signin", "am:lib/songs", "am:x"] {
+            assert!(
+                matches!(
+                    play_media(&s, id, NO_MUSIC, &mut missing),
+                    Err(ServiceError::NotFound(text)) if text.starts_with("Unknown media_id")
+                ),
+                "{id}"
+            );
+        }
+        assert!(!missing);
+        let calls = plan(&s, &mut None, &[Action::PlayMedia("am:song:7".into())]);
+        assert_eq!(vec![Call::PlayMusic(Box::new(Play::Song(7)))], calls);
+        assert!(!calls[0].one_message() && !calls[0].unsent_when_closed());
     }
 
     #[test]
@@ -1261,6 +1403,7 @@ mod tests {
             muted: None,
             volume_due: false,
             app_missing: false,
+            music: play::Tokens::default(),
         };
         let mut out = Vec::new();
         assert_eq!(
@@ -1281,6 +1424,7 @@ mod tests {
             muted: None,
             volume_due: false,
             app_missing: false,
+            music: play::Tokens::default(),
         };
         for (action, name) in [
             (Action::Repeat(RepeatMode::All), "repeat"),
@@ -1381,6 +1525,7 @@ mod tests {
             muted: None,
             volume_due: false,
             app_missing: false,
+            music: play::Tokens::default(),
         };
         assert_eq!(
             Err(ServiceError::BadRequest("Invalid option".into())),
@@ -1397,6 +1542,7 @@ mod tests {
             muted: None,
             volume_due: false,
             app_missing: false,
+            music: play::Tokens::default(),
         };
         assert_eq!(
             Err(ServiceError::BadRequest("No subtitles".into())),
@@ -1448,6 +1594,7 @@ mod tests {
     )]
     mod props {
         use super::super::{Call, Planner};
+        use crate::apple_music::play;
         use crate::device::state::{AccountInfo, AppInfo, Power, Snapshot};
         use crate::entities::SelectKind;
         use crate::entities::media_player::{Action, SelectOp};
@@ -1664,6 +1811,7 @@ mod tests {
                 muted: s.muted,
                 volume_due: false,
                 app_missing: false,
+                music: play::Tokens::default(),
             };
             let mut out = Vec::new();
             for action in &actions {

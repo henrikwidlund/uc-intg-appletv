@@ -1046,7 +1046,7 @@ mod tests {
         let actor = DeviceAddr::new(tx.clone());
         // Only actors use the features cell, and these tests have none.
         let (entities, _features) =
-            crate::driver::manager::add_entities(&device, cfg, &actor, press_and_hold)
+            crate::driver::manager::add_entities(&device, cfg, &actor, press_and_hold, false)
                 .await
                 .expect("the entities");
         (device, wanted, entities, tx, rx)

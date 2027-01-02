@@ -97,6 +97,8 @@ const FEATURES: &[lib::MediaPlayerFeature] = {
         T::Subtitle,
         T::PlayMedia,
         T::BrowseMedia,
+        T::SearchMedia,
+        T::SearchMediaClasses,
         T::Volume,
         T::VolumeUpDown,
         T::MuteToggle,
@@ -105,8 +107,13 @@ const FEATURES: &[lib::MediaPlayerFeature] = {
     ]
 };
 
-/// The features of the media player that follow what the Apple TV reports (ADR 0035). Each
-/// switch is on while the media player lists its features.
+/// The media classes that a search can be limited to. `directory` searches the library of a
+/// signed-in Apple TV, else the catalog.
+const SEARCH_CLASSES: [&str; 5] = ["album", "playlist", "artist", "track", "directory"];
+
+/// The features of the media player that can change: those that follow what the Apple TV reports
+/// (ADR 0035), and the search features, which follow the Apple Music developer token (ADR 0039).
+/// Each switch is on while the media player lists its features.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(
     clippy::struct_excessive_bools,
@@ -123,22 +130,34 @@ pub struct MediaFeatures {
     pub shuffle: bool,
     /// `repeat`: the app lists [`Command::ChangeRepeatMode`].
     pub repeat: bool,
+    /// `search_media` and `search_media_classes`: an Apple Music developer token is stored.
+    pub search: bool,
 }
 
 impl MediaFeatures {
-    /// All features, as the media player has them when the driver adds the Apple TV.
+    /// All features that follow the Apple TV, as the media player has them when the driver adds
+    /// the Apple TV without an Apple Music developer token. [`Self::with_search`] sets the
+    /// search features.
     pub const ALL: Self = Self {
         slider: true,
         keys: true,
         mute: true,
         shuffle: true,
         repeat: true,
+        search: false,
     };
+
+    /// `self` with the search features on or off.
+    #[must_use]
+    pub const fn with_search(self, search: bool) -> Self {
+        Self { search, ..self }
+    }
 
     /// The features after the snapshot `s`, from the features `self` that the media player has.
     /// A switch changes only when the value it depends on is known: the volume switches keep
     /// while the volume control is unknown, `slider` and `mute` also while the capabilities are
-    /// unknown, and `shuffle` and `repeat` keep while the command list is empty.
+    /// unknown, and `shuffle` and `repeat` keep while the command list is empty. `search` does
+    /// not depend on the Apple TV and keeps.
     #[must_use]
     pub fn next(self, s: &Snapshot) -> Self {
         let mut f = self;
@@ -173,14 +192,17 @@ impl MediaFeatures {
             T::Mute | T::Unmute => self.mute,
             T::Shuffle => self.shuffle,
             T::Repeat => self.repeat,
+            T::SearchMedia | T::SearchMediaClasses => self.search,
             _ => true,
         }
     }
 }
 
-/// The media player entity of a device, with the `features` that follow the Apple TV. With
+/// The media player entity of a device, with the `features` that can change. With
 /// `press_and_hold`, it has the press-and-hold feature of the library as its last feature: a held
-/// button comes as one hold and one release, see [`parse_held`].
+/// button comes as one hold and one release, see [`parse_held`]. The attribute
+/// `search_media_classes` is set also without the search features: the library applies the
+/// attributes of a definition only when it adds the entity, and keeps them when it redefines it.
 pub fn entity(
     cfg: &DeviceConfig,
     press_and_hold: bool,
@@ -193,8 +215,9 @@ pub fn entity(
         .with_device_class(lib::MediaPlayerDeviceClass::Tv)
         .with_features(FEATURES.iter().copied().filter(|f| features.lists(*f)))
         .with_simple_commands(SimpleCommand::VARIANTS.iter().map(AsRef::as_ref))
-        // Browse and play media ids are always stable. Search is not offered.
-        .with_stable_ids(lib::StableIds::Always, lib::StableIds::Never);
+        // The media ids of browse and search are always stable.
+        .with_stable_ids(lib::StableIds::Always, lib::StableIds::Always)
+        .with_attributes(lib::MediaPlayerUpdate::default().search_media_classes(SEARCH_CLASSES));
     if press_and_hold {
         entity.with_press_and_hold()
     } else {
@@ -1270,8 +1293,9 @@ mod tests {
     #[test]
     fn press_and_hold_feature_follows_the_switch() {
         let cfg = crate::config_store::tests::device();
-        let mut off = entity(&cfg, false, MediaFeatures::ALL).definition();
-        let mut on = entity(&cfg, true, MediaFeatures::ALL).definition();
+        let all = MediaFeatures::ALL.with_search(true);
+        let mut off = entity(&cfg, false, all).definition();
+        let mut on = entity(&cfg, true, all).definition();
         let mut features = off["features"].as_array().cloned().expect("features");
         assert_eq!(FEATURES.len(), features.len());
         assert_eq!(Some(&json!("unmute")), features.last());
@@ -1304,7 +1328,7 @@ mod tests {
     /// `press_and_hold` stays the last feature, also without the volume features.
     #[test]
     fn features_filter_the_list_in_order() {
-        let all = feature_names(false, MediaFeatures::ALL);
+        let all = feature_names(false, MediaFeatures::ALL.with_search(true));
         assert_eq!(FEATURES.len(), all.len());
         let without = |names: &[&str]| -> Vec<Value> {
             all.iter()
@@ -1313,7 +1337,7 @@ mod tests {
                 .collect()
         };
         let one_off = |f: fn(&mut MediaFeatures)| {
-            let mut features = MediaFeatures::ALL;
+            let mut features = MediaFeatures::ALL.with_search(true);
             f(&mut features);
             features
         };
@@ -1326,6 +1350,10 @@ mod tests {
             (one_off(|f| f.mute = false), &["mute", "unmute"]),
             (one_off(|f| f.shuffle = false), &["shuffle"]),
             (one_off(|f| f.repeat = false), &["repeat"]),
+            (
+                one_off(|f| f.search = false),
+                &["search_media", "search_media_classes"],
+            ),
         ] {
             let names = feature_names(false, features);
             assert_eq!(all.len() - removed.len(), names.len(), "{features:?}");
@@ -1335,7 +1363,47 @@ mod tests {
         let volume = ["volume", "volume_up_down", "mute_toggle", "mute", "unmute"];
         let mut expected = without(&volume);
         expected.push(json!("press_and_hold"));
-        assert_eq!(expected, feature_names(true, NO_VOLUME));
+        assert_eq!(expected, feature_names(true, NO_VOLUME.with_search(true)));
+    }
+
+    /// Without a developer token the media player has 35 features, with one 37, and
+    /// press-and-hold adds one more as the last feature.
+    #[test]
+    fn feature_counts_with_and_without_a_token() {
+        for (search, count) in [(false, 35), (true, 37)] {
+            let features = MediaFeatures::ALL.with_search(search);
+            let names = feature_names(false, features);
+            assert_eq!(count, names.len(), "{search}");
+            assert_eq!(Some(&json!("unmute")), names.last(), "{search}");
+            let held = feature_names(true, features);
+            assert_eq!(count + 1, held.len(), "{search}");
+            assert_eq!(Some(&json!("press_and_hold")), held.last(), "{search}");
+        }
+        assert_eq!(FEATURES.len(), 37);
+    }
+
+    /// The search features come right after `browse_media`.
+    #[test]
+    fn search_features_follow_browse_media() {
+        let names = feature_names(false, MediaFeatures::ALL.with_search(true));
+        let browse = names
+            .iter()
+            .position(|f| f == "browse_media")
+            .expect("browse_media");
+        assert_eq!(
+            [json!("search_media"), json!("search_media_classes")],
+            names[browse + 1..browse + 3]
+        );
+    }
+
+    /// `next` keeps the search features: they do not depend on the Apple TV.
+    #[test]
+    fn next_keeps_the_search_features() {
+        for search in [false, true] {
+            let features = MediaFeatures::ALL.with_search(search);
+            let next = features.next(&volume(Some(false), None));
+            assert_eq!(search, next.search);
+        }
     }
 
     /// A snapshot with this volume control and these capabilities.

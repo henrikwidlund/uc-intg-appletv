@@ -5,8 +5,8 @@
 //!
 //! The driver unwinds at a panic. The panic hook prints the message of each panic.
 //!
-//! - The library catches a panic of a command, setup, browse or voice handler and answers the
-//!   Remote with an error.
+//! - The library catches a panic of a command, setup, browse, search or voice handler and answers
+//!   the Remote with an error.
 //! - The device manager runs the actor and the link of a device with [`PanicReport::spawn_local`].
 //!   A panic while the task runs or while it is dropped at its end goes to the manager. A drop
 //!   through the [`tokio::task::AbortHandle`], or at the end of the driver, is not reported. A

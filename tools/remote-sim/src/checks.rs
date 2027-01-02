@@ -3122,6 +3122,62 @@ pub async fn open_url(ctx: &mut Ctx) -> Check {
     Ok(p.lines.join("; "))
 }
 
+/// Whether `play_media` with `am:song:<--song-id>` plays one catalog song through the driver,
+/// with no developer token, and whether the screen keeps its app. It sends the command, logs it
+/// with its time, watches the second connection for a new item, and asks the owner. Then it
+/// pauses over the second connection. It fails when the owner answers No. Only with
+/// `--only apple_music_play`: it replaces the queue of the Music app.
+pub async fn apple_music_play(ctx: &mut Ctx) -> Check {
+    let Some(song) = ctx.opt.song_id else {
+        return Err(Fail::skip("no --song-id: give the catalog id of a song"));
+    };
+    reopen_oracle(ctx).await?;
+    turn_on(ctx).await?;
+    let mut p = Probe {
+        name: "apple_music_play",
+        start: Instant::now(),
+        lines: Vec::new(),
+    };
+    let before = UrlView::read(ctx)?;
+    p.note(format!("before: {before}"));
+    let mp = ctx.mp();
+    let media_id = format!("am:song:{song}");
+    p.note(format!("play_media {media_id}"));
+    let code = command_code(
+        ctx,
+        "media_player",
+        &mp,
+        "play_media",
+        json!({ "media_id": media_id }),
+    )
+    .await?;
+    p.note(format!("play_media answer: {code}"));
+    ensure!(code == 200, "play_media answered {code}");
+    let new = url_watch(ctx, &mut p, &before, 8).await?;
+    let plays = ask(
+        ctx,
+        Ask::Question {
+            yes: "the song plays and the screen shows the same app as before",
+            no: "it does not play, or the screen changed to another app",
+            skip: SKIP_CHECK,
+        },
+        "Does the song play, with the same app on the screen as before?",
+    )
+    .await?;
+    p.note(format!(
+        "plays, same screen: {plays:?}, new item seen: {new}"
+    ));
+    let sent = oracle_mrp(ctx)?.pause().await;
+    p.note(format!("MRP pause: {}", sent_text(&sent)));
+    if plays == Answer::No {
+        return Err(Fail::new(format!(
+            "the song did not play with the same app on the screen: {}",
+            p.lines.join("; ")
+        )));
+    }
+    Ok(p.lines.join("; "))
+}
+
 /// Whether `CAPTIONS_TOGGLE` of the remote entity changes the captions of the video that plays.
 /// It reads the caption state of the Companion now playing value on the second connection, sends
 /// the command through the driver, and waits up to 5 s for the other state. Then it sends the
@@ -8988,16 +9044,23 @@ fn media_ids(answer: &Value) -> Vec<String> {
 }
 
 /// Browse the top level, the apps with a second page, and Up Next. Each answer comes within 10 s
-/// and has the items and the `pagination` count of its level.
+/// and has the items and the `pagination` count of its level. With `apple_music.json` in the
+/// config folder of the driver, the top level also has `Apple Music` (`am:`).
 pub async fn browse(ctx: &mut Ctx) -> Check {
+    let apple_music = ctx.driver.dir.join("apple_music.json").exists();
+    let expected: &[&str] = if apple_music {
+        &["apps", "up_next", "am:"]
+    } else {
+        &["apps", "up_next"]
+    };
     let root = browse_media(ctx, "root", None).await?;
     ensure!(
-        media_ids(&root) == ["apps", "up_next"],
+        media_ids(&root) == expected,
         "root items: {}",
         root["media"]
     );
     ensure!(
-        root["pagination"]["count"] == 2,
+        root["pagination"]["count"] == expected.len(),
         "root pagination: {}",
         root["pagination"]
     );
@@ -9014,15 +9077,15 @@ pub async fn browse(ctx: &mut Ctx) -> Check {
         "app ids: {apps:?}"
     );
     let page = browse_media(ctx, "apps", Some((2, 3))).await?;
-    let expected: Vec<String> = apps.iter().skip(3).take(3).cloned().collect();
+    let want: Vec<String> = apps.iter().skip(3).take(3).cloned().collect();
     ensure!(
-        media_ids(&page) == expected,
-        "apps page 2 of 3: {:?}, expected {expected:?}",
+        media_ids(&page) == want,
+        "apps page 2 of 3: {:?}, expected {want:?}",
         media_ids(&page)
     );
     let paging = &page["pagination"];
     ensure!(
-        paging["page"] == 2 && paging["limit"] == expected.len() && paging["count"] == apps.len(),
+        paging["page"] == 2 && paging["limit"] == want.len() && paging["count"] == apps.len(),
         "apps page 2 of 3: pagination {paging}"
     );
     let up_next = browse_media(ctx, "up_next", None).await?;
@@ -9039,7 +9102,8 @@ pub async fn browse(ctx: &mut Ctx) -> Check {
         up_next["pagination"]
     );
     Ok(format!(
-        "root with 2 items, {} apps, page 2 of 3 apps right, {} Up Next items",
+        "root with {} items, {} apps, page 2 of 3 apps right, {} Up Next items",
+        expected.len(),
         apps.len(),
         count.unwrap_or_default()
     ))

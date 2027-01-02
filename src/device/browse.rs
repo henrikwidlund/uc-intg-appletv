@@ -1,7 +1,8 @@
 // Copyright (c) 2026 Henrik Widlund
 // SPDX-License-Identifier: MPL-2.0
 
-//! Media browsing: the installed apps and the Up Next queue.
+//! Media browsing: the installed apps and the Up Next queue. The top level also lists the
+//! `Apple Music` directory while Apple Music is on; its pages come from `crate::apple_music`.
 
 use crate::device::state::Snapshot;
 use crate::errors::ServiceError;
@@ -18,15 +19,22 @@ const APPS: &str = "apps";
 const UP_NEXT: &str = "up_next";
 
 /// Browse one level: the item `media_id` with the items of the page that `paging` asks for, and
-/// the number of its items. No `media_id`, or an empty one, is the top level. The library checks
-/// the paging: the page is 1 or more, the limit is 1 to 100.
+/// the number of its items. No `media_id`, or an empty one, is the top level. With `apple_music`,
+/// the top level also has the `Apple Music` directory. The library checks the paging: the page is
+/// 1 or more, the limit is 1 to 100.
 pub fn browse(
     s: &Snapshot,
     media_id: Option<&str>,
     paging: Paging,
+    apple_music: bool,
 ) -> Result<BrowseResult, ServiceError> {
-    let (media, total) = page(s, media_id, paging)?;
+    let (media, total) = page(s, media_id, paging, apple_music)?;
     Ok(BrowseResult::new(media).total(total))
+}
+
+/// Returns `true` for the id of a folder of this module: the top level, the apps or Up Next.
+pub fn is_folder(media_id: &str) -> bool {
+    matches!(media_id, ROOT | "" | APPS | UP_NEXT)
 }
 
 /// The item of [`browse`] with the items of the page, and the number of its items.
@@ -34,20 +42,27 @@ fn page(
     s: &Snapshot,
     media_id: Option<&str>,
     paging: Paging,
+    apple_music: bool,
 ) -> Result<(MediaItem, u32), ServiceError> {
     let offset = paging.offset();
     let limit = paging.limit as usize;
     let (root, count, items): (MediaItem, usize, Vec<MediaItem>) = match media_id.unwrap_or(ROOT) {
         ROOT | "" => {
             let items = [
-                directory(APPS, "Apps", "app"),
-                directory(UP_NEXT, "Up Next", "playlist"),
+                Some(directory(APPS, "Apps", "app")),
+                Some(directory(UP_NEXT, "Up Next", "playlist")),
+                apple_music.then(crate::apple_music::browse::directory),
             ];
-            let count = items.len();
+            let count = items.iter().flatten().count();
             (
                 directory(ROOT, "Apple TV", "directory"),
                 count,
-                items.into_iter().skip(offset).take(limit).collect(),
+                items
+                    .into_iter()
+                    .flatten()
+                    .skip(offset)
+                    .take(limit)
+                    .collect(),
             )
         }
         APPS => {
@@ -110,8 +125,13 @@ mod tests {
     use serde_json::{Value, json};
 
     /// The item of a page as JSON, with the number of items.
-    fn page_json(s: &Snapshot, media_id: Option<&str>, paging: Paging) -> (Value, u32) {
-        let (media, total) = page(s, media_id, paging).expect("ok");
+    fn page_json(
+        s: &Snapshot,
+        media_id: Option<&str>,
+        paging: Paging,
+        apple_music: bool,
+    ) -> (Value, u32) {
+        let (media, total) = page(s, media_id, paging, apple_music).expect("ok");
         (serde_json::to_value(media).expect("json"), total)
     }
 
@@ -140,7 +160,7 @@ mod tests {
     #[test]
     fn browse_root_and_apps() {
         let s = apps(15);
-        let (root, total) = page_json(&s, None, Paging::default());
+        let (root, total) = page_json(&s, None, Paging::default(), false);
         assert_eq!(2, total);
         assert_eq!(
             json!({
@@ -160,9 +180,9 @@ mod tests {
             }),
             root
         );
-        assert_eq!(root, page_json(&s, Some(""), Paging::default()).0);
+        assert_eq!(root, page_json(&s, Some(""), Paging::default(), false).0);
 
-        let (apps, total) = page_json(&s, Some(APPS), Paging::new(2, 10));
+        let (apps, total) = page_json(&s, Some(APPS), Paging::new(2, 10), false);
         assert_eq!(15, total);
         assert_eq!(
             vec!["app:id10", "app:id11", "app:id12", "app:id13", "app:id14"],
@@ -173,9 +193,35 @@ mod tests {
             apps["items"][0]
         );
         assert!(matches!(
-            browse(&s, Some("x"), Paging::default()),
+            browse(&s, Some("x"), Paging::default(), false),
             Err(ServiceError::NotFound(_))
         ));
+    }
+
+    /// With Apple Music on, the top level ends with the `Apple Music` directory, which can be
+    /// browsed and searched.
+    #[test]
+    fn the_root_with_apple_music() {
+        let s = apps(1);
+        let (root, total) = page_json(&s, None, Paging::default(), true);
+        assert_eq!(3, total);
+        assert_eq!(vec!["apps", "up_next", "am:"], ids(&root));
+        assert_eq!(
+            json!({
+                "media_id": "am:",
+                "title": "Apple Music",
+                "media_class": "directory",
+                "media_type": "music",
+                "can_browse": true,
+                "can_search": true
+            }),
+            root["items"][2]
+        );
+        let (second, total) = page_json(&s, None, Paging::new(2, 2), true);
+        assert_eq!(3, total);
+        assert_eq!(vec!["am:"], ids(&second));
+        assert!(is_folder("root") && is_folder("") && is_folder("apps") && is_folder("up_next"));
+        assert!(!is_folder("am:") && !is_folder("movies"));
     }
 
     /// The page and limit that the library gives: the page starts at its offset, a page after
@@ -191,7 +237,7 @@ mod tests {
             (u32::MAX, 100, None, 0),
         ] {
             let what = format!("page {page}, limit {limit}");
-            let (media, total) = page_json(&s, Some(APPS), Paging::new(page, limit));
+            let (media, total) = page_json(&s, Some(APPS), Paging::new(page, limit), false);
             let ids = ids(&media);
             assert_eq!(len, ids.len(), "{what}");
             assert_eq!(first, ids.first().copied(), "{what}");
@@ -214,7 +260,7 @@ mod tests {
             up_next: vec![QueueItem::default(), a, b],
             ..Snapshot::default()
         };
-        let (media, total) = page_json(&s, Some(UP_NEXT), Paging::default());
+        let (media, total) = page_json(&s, Some(UP_NEXT), Paging::default(), false);
         assert_eq!(2, total);
         assert_eq!(
             json!([
@@ -296,7 +342,8 @@ mod tests {
                 APPS => apps,
                 _ => queue,
             };
-            let (media, total) = page(&s, Some(level), Paging::new(number, limit)).expect("ok");
+            let (media, total) =
+                page(&s, Some(level), Paging::new(number, limit), false).expect("ok");
             prop_assert_eq!(count as u32, total);
             let media = serde_json::to_value(media).expect("json");
             let items = media["items"].as_array().expect("items");
