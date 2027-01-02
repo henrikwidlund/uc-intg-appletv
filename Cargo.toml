@@ -44,23 +44,18 @@ jiff = { version = "1.0", default-features = false, features = ["serde", "std"] 
 # HTTPS requests to the Apple Music API. No crypto provider: `main` installs the `ring` provider.
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-# The crypto provider of rustls, and the random part of the address of the sign-in page.
-ring = "0.17"
 # The root certificates of Mozilla, built into the binary: the Docker image has no CA files.
 webpki-roots = "1.0"
-# The sign-in page of Apple Music. The versions of `ucr-integration`.
-http-body-util = "0.1"
-hyper = { version = "1", default-features = false, features = ["http1", "server"] }
-hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
-# The QR code of the address of the sign-in page. It has no features and no dependencies.
-qrcodegen = "1.8"
-
 # Logging. The driver logs with `log` and makes spans with tracing. `ucr-integration` writes the
 # records of both.
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 log = "0.4"
 
 [dev-dependencies]
+# The fake Apple Music of the tests. The versions of `ucr-integration`.
+http-body-util = "0.1"
+hyper = { version = "1", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 # Pairing errors of ratv in setup tests. Same revision as `ratv`.
 ratv-hap = { git = "https://github.com/henrikwidlund/ratv", rev = "19ffda1e1d1f2e1a1e589fbe2430e154e6fcdbf1" }
 # AirPlay errors of ratv (password, home-only access) in device and setup tests. Same revision as

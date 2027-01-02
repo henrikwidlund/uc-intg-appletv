@@ -35,7 +35,6 @@ use log::{error, info, warn};
 use startup::{APP_VERSION, built_info};
 use std::io;
 use std::sync::Arc;
-use tokio::sync::watch;
 use ucr_integration::ShutdownSignal;
 use ucr_integration::artwork::ArtworkConfig;
 
@@ -93,9 +92,9 @@ async fn run() -> io::Result<()> {
     config_store::move_caches(&settings.config_home, &settings.data_home);
     let store = FileStore::new(settings.data_home);
     // The media players follow the stored token, and the setup changes it.
-    let (developer_token, developer_tokens) =
-        watch::channel(apple_music::token::load(&settings.config_home).await);
     let apple_music_api = apple_music::api_of(apple_music::api::client());
+    let (developer_token, developer_tokens) =
+        apple_music::web_player::open(apple_music_api.as_ref(), &settings.config_home).await;
 
     let network = Ratv {
         client_name: settings.client_name.clone(),

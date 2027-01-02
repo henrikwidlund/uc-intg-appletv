@@ -28,7 +28,7 @@ Contents:
   - [Discovery](#discovery)
   - [What a setup stores](#what-a-setup-stores)
   - [Backup and restore](#backup-and-restore)
-  - [Apple Music pages](#apple-music-pages)
+  - [Apple Music page](#apple-music-page)
 - [Device connection](#device-connection): when a device connects, reconnects and disconnects
   - [Reconnect](#reconnect)
   - [Two protocols](#two-protocols)
@@ -214,10 +214,10 @@ flowchart LR
   apart from the 16 MB), named by bundle id. An item without an image shows the icon of its
   app (`Snapshot::image`). The icon is never an image of the item
   ([ADR 0031](adr/0031-an-item-without-an-image-shows-the-icon-of-its-app.md)).
-- Apple Music (`apple_music/`): with a developer token, the media browser lists the Apple Music
-  catalog, and after a sign-in the library of the user, with HTTPS requests to the Apple Music
-  API. The actor of each device runs them. A play replaces the queue of the Music app through
-  MRP. See [Apple Music](#apple-music).
+- Apple Music (`apple_music/`): the media browser lists the Apple Music catalog, and with a Music
+  User Token the library of the user, with HTTPS requests to the Apple Music API. The actor of each
+  device runs them. A play replaces the queue of the Music app through MRP. See [Apple
+  Music](#apple-music).
 - `tools/remote-sim` runs the driver against a simulated Remote for tests.
 
 ### Device actor
@@ -296,8 +296,8 @@ A panic restarts only its device, so the other devices go on
 The library catches a panic of a command, setup, browse, search or voice handler. A panic of the
 actor or the link of a device restarts the device, at most 3 times in 10 minutes; then the
 device stays unreachable, without an actor, until a setup of the device finishes or the driver
-restarts. A setup that pairs the device, pairs it again, saves its options or runs its Apple
-Music sign-in asks the device manager to start it (`ManagerHost::start_again` in
+restarts. A setup that pairs the device, pairs it again, saves its options or its Apple
+Music page asks the device manager to start it (`ManagerHost::start_again` in
 `driver/host.rs`), so it also starts when the setup stores the same values. A restore of a
 backup that differs from the configured devices asks for each device of the backup, so a device
 that the backup does not change starts too. The request and the store change of one setup can
@@ -336,8 +336,7 @@ Use this table to find the code of a part of the driver.
 | `device/commands.rs`      | `Planner` and `Call`: entity actions as Apple TV calls               |
 | `device/browse.rs`        | Media browsing: the apps and the Up Next queue                       |
 | `apple_music/`            | Apple Music: the API client, browse, search and play, ids, tokens    |
-| `apple_music/qr.rs`       | The QR code of the sign-in address as a PNG image                    |
-| `apple_music/sign_in.rs`  | The sign-in page of Apple Music on its own port                      |
+| `apple_music/web_player.rs` | The developer token of the web player: load, store, renew          |
 | `device/discovery.rs`     | The search for Apple TVs and AirPlay outputs on the network          |
 | `entities/`               | The entities: ids, definitions, attributes and command mapping       |
 | `test_support.rs`         | Tests only: the wait helpers (`WAIT_LIMIT`) and `TestDriver`         |
@@ -397,18 +396,18 @@ The files of `device/actor/`:
   ([ADR 0036](adr/0036-the-airplay-password-is-stored-with-the-device.md)). A device without a
   password has no such field. The `Debug` text of `AirplayPassword` is `***`, so a log of a
   device config does not show the password.
-- The Music User Token of the Apple Music sign-in is the optional field `apple_music_user_token`
+- The Music User Token of an Apple TV is the optional field `apple_music_user_token`
   of a device (`DeviceConfig::apple_music_user_token`, type `MusicUserToken`). A device without
-  a sign-in has no such field. A value that fails the check of the tokens is dropped, and the
+  a token has no such field. A value that fails the check of the tokens is dropped, and the
   warning names the field, not the value. The `Debug` text of the type is `***`.
-- `apple_music.json` in the config folder holds the Apple Music developer token
-  (`apple_music/token.rs`), as `{"developer_token": "<token>"}`. It is not part of the backup
-  ([ADR 0027](adr/0027-how-the-musickit-developer-token-reaches-the-driver.md), proposed). The
-  driver reads it at the start, and the setup writes or deletes it. A file that cannot be read,
-  or whose token fails the check, gives no token and a warning that names the file.
+- `apple_music.json` in the config folder holds the developer token of the web player
+  (`apple_music/token.rs`), as `{"developer_token": "<token>"}`. It is not part of the backup ([ADR
+  0027](adr/0027-how-the-musickit-developer-token-reaches-the-driver.md), proposed). The driver
+  reads it at the start and renews it, and the setup writes or deletes it. A file that cannot be
+  read, or whose token fails the check, gives no token and a warning that names the file.
 - Both tokens have 1 to 4096 visible ASCII characters, without `"`, `'`, `<`, `>` and `\`, after
   the white space at both ends and a `Bearer ` in any case at the start are removed. So a token
-  is safe in a header value and in the sign-in page.
+  is safe in a header value.
 - The library writes each file (`ConfigStore`). `FileStore` in `config_store.rs` writes the cache
   files on one task, so the actors do not wait for the disk.
 
@@ -429,9 +428,9 @@ intro page, from `resources/driver.json`.
 The normal setup searches the network and has no address field. The checkbox _Advanced setup_
 (`uc.expert`) on the intro page chooses the advanced setup: in a first setup, a reset or an add, a
 page to search, to enter the IP address, or to restore a backup (restore not for add); in the
-menu, backup, restore, the log level (`log_level`, a library page) and the own actions `pair`
-and `apple_music_token`. The own action `apple_music_sign_in` is also in the normal menu. See
-[Apple Music pages](#apple-music-pages).
+menu, backup, restore, the log level (`log_level`, a library page) and the own action `pair`.
+The own action `apple_music` is also in the normal menu. See
+[Apple Music page](#apple-music-page).
 The device page and the options page show the IP address and the play/pause option only in the
 advanced setup.
 
@@ -455,8 +454,7 @@ stateDiagram-v2
     Menu --> Backup: backup (advanced)
     Menu --> Restore: restore (advanced)
     Menu --> Remove: remove
-    Menu --> MusicToken: apple_music_token (advanced)
-    Menu --> SignIn: apple_music_sign_in
+    Menu --> Music: apple_music
 
     Scan --> NotFound: none found, or only configured ones (add)
     NotFound --> Scan: next
@@ -479,9 +477,8 @@ stateDiagram-v2
     Restore --> Done: stored
     Backup --> Done
     Remove --> Done: removed
-    MusicToken --> MusicToken: token not usable or refused, or Apple not reached
-    MusicToken --> Done: stored, kept or removed
-    SignIn --> Done: signed in, sign-in removed, failed or timed out
+    Music --> Music: a token not usable or refused, or Apple not reached
+    Music --> Done: stored, kept or removed
     Done --> [*]
 ```
 
@@ -494,7 +491,7 @@ For an Apple TV that announces `Require Password`, the page `AirPlay password` t
   English, like the rest of the page. The ids of the library fields start with `uc.`; the ids of
   the own fields (`info` on the intro page, the PIN page and `Configure <name>`, `pin`,
   `airplay_password`, `device`, `address`, `global_volume`, `play_pause_key`, and on the Apple
-  Music pages `info`, `stored`, `developer_token`, `remove_token` and `remove_sign_in`) do not.
+  Music page `enabled`, `media_user_token` and `remove_user_token`) do not.
 - `locales/en_US.json` gives own English texts for some library pages, with the keys of the
   library. Other languages keep the library texts.
 - The library runs one setup at a time, and aborts the setup when its Remote sends
@@ -690,61 +687,25 @@ The backup is the device list of `config.json`.
   not know are kept. Invalid text shows the page again.
 - The text is not logged, only the device name in a warning.
 
-### Apple Music pages
+### Apple Music page
 
-The setup stores the two tokens of Apple Music: the developer token of the driver, and the Music
-User Token of each Apple TV (`MusicSetup` in `setup/music.rs`). The pairing has no Apple Music
-step; the two menu actions are the only way in.
+One page turns Apple Music on for the driver and stores the Music User Token of one Apple TV
+(`MusicSetup` in `setup/music.rs`). The pairing has no Apple Music step; the menu action
+`apple_music` (`Apple Music`) is the only way in. The menu has it only when the driver has its HTTPS
+client.
 
-- The menu has the actions only when the driver has its HTTPS client. `apple_music_token`
-  (`Apple Music developer token`) is in the advanced menu. `apple_music_sign_in`
-  (`Sign in to Apple Music`) is an action for one device. It applies to each device while a
-  developer token is stored, else only to a device with a Music User Token (`action_applies`):
-  the library leaves it out of the menu when it applies to no device.
-- The token page has the password field `developer_token`, and while a token is stored the label
-  `A token is stored.` and the checkbox `Remove the token`. A field that is empty after the trim
-  keeps the stored token. The checkbox wins over an entered token. A new token is checked with
-  `/v1/storefronts/us` while a page shows. A token that fails the character check, a 401 or 403,
-  and any other failure show the token page again with the reason. A failed write of
-  `apple_music.json` ends the setup with the store error of the library (`OTHER`).
+- The page has the steps to find the media user token, the checkbox `enabled`, and the password
+  field `media_user_token`. While a token is stored it also has the checkbox `remove_user_token`,
+  and an empty field keeps the stored token. An entered token turns Apple Music on.
+- When Apple Music is turned on, the setup loads the developer token of the web player
+  (`apple_music/web_player.rs`). It replaces a developer token of an earlier version. Turning Apple
+  Music off removes it.
+- The tokens are checked with Apple while a page shows. A token that cannot be used, a refused one,
+  and any other failure show the page again with the reason. A failed write of `apple_music.json`
+  ends the setup with the store error of the library (`OTHER`).
 - A stored or removed developer token goes to each actor at once by a `watch` channel, see
   [Media player features](#media-player-features).
-- The sign-in first shows the checkbox `Remove the sign-in` while the device has a token. A
-  checked box returns the device without it. Without a developer token that page is the only
-  one, and without the checkbox the device is returned as it is. Else the setup opens the
-  sign-in page (`apple_music/sign_in.rs`) and shows its address on a wait page
-  (`SetupUi::wait_for`), which drops the page when the setup is aborted. The library stores the
-  returned device through `merge`.
-- The sign-in page runs on its own port. It listens on `UC_APPLE_MUSIC_SIGN_IN_INTERFACE`
-  (default `0.0.0.0`, not `UC_INTEGRATION_INTERFACE`) and `UC_APPLE_MUSIC_SIGN_IN_PORT` (default
-  9091). The three variables are read at each sign-in. The address has a nonce of 16 random
-  bytes in hex.
-- Below the address, the wait page shows its QR code (`apple_music/qr.rs`, `qrcodegen` with the
-  error correction level medium): a 1-bit grayscale PNG, 6 pixels for each module, a quiet zone
-  of 4 modules, zlib with stored deflate blocks, base64 for `Confirmation::image`. A code over
-  version 10 (`MAX_VERSION`) gives no image and a debug line without the address, so the image
-  stays within the 32768 characters of the library. The image holds the nonce; the driver never
-  logs it (the message trace of the library shows it).
-- `GET /<nonce>` gives the page, which loads MusicKit JS v3 from Apple with the developer token
-  as a JSON string (`<` escaped). `POST /<nonce>/token` takes the Music User Token: at most
-  8 KiB (413), the character check (400), one token (409 for a later one). The driver checks
-  the token with `/v1/me/storefront` and answers the post with the result. Other paths get 404.
-  Each answer has `Cache-Control: no-store` and `Referrer-Policy: no-referrer`.
-- Bounds: 4 connections at a time (more are closed at once), 10 s to read a request, no
-  keep-alive, 5 minutes to wait for a token (`Limits::DEFAULT`). A check with Apple that has
-  started still ends. `UC_SETUP_TIMEOUT` can end the wait earlier.
-- The ends of a sign-in and their error kinds:
-
-  | End                                         | Kind                  |
-  |---------------------------------------------|-----------------------|
-  | Apple answers 403 to the check              | `AUTHORIZATION_ERROR` |
-  | Apple answers 401 to the check              | `AUTHORIZATION_ERROR` |
-  | Another status, or a network or time error  | `CONNECTION_REFUSED`  |
-  | No token in 5 minutes                       | `TIMEOUT`             |
-  | The port cannot be opened                   | `OTHER`               |
-  | No address of the page is known             | `OTHER`               |
-  | The system gives no random bytes            | `OTHER`               |
-
+- The driver renews the token 24 hours before its end, or when Apple refuses it.
 - A first setup and `reset` keep the Music User Token of the matching device, as they keep its
   key. Values that an actor finds on the network keep the stored token. A new Music User Token
   does not make the actor connect again, so waiting commands stay.
@@ -1614,12 +1575,13 @@ queue. With a developer token it also shows Apple Music, see [Apple Music](#appl
 The Apple TV protocols do not list the Apple Music catalog or the library of the user, so the
 driver asks the Apple Music REST API
 ([ADR 0026](adr/0026-the-driver-browses-the-apple-music-library-with-the-rest-api.md),
-proposed). This is a proof of concept: it is not tested with a real developer token.
+proposed). It uses the developer token of the Apple Music web player, which that ADR rejects:
+Apple can change or refuse it at any time.
 
 - Ids (`apple_music/ids.rs`) start with `am:`: `am:` is the `Apple Music` folder,
   `am:lib/<folder>` a library folder, `am:top/<folder>` a chart, `am:<kind>:<id>` an album,
   playlist, artist or song, `am:<kind>:<id>/<song>` a song of an album or a playlist by its
-  catalog id, and `am:signin` the item `Sign in to Apple Music again`. An id has at most 255
+  catalog id, and `am:signin` the item `Library access has expired`. An id has at most 255
   characters, and each part only ASCII letters, digits, `.`, `_` and `-`, with a letter or digit
   first, so an id cannot change the path of a URL. A library id starts with `l.`, `p.`, `i.` or
   `r.`.
@@ -1645,12 +1607,19 @@ proposed). This is a proof of concept: it is not tested with a real developer to
   after a token is set and kept in memory). Without it, it is the country part of the language
   of the first Remote that reports one (`Languages` in `apple_music/mod.rs`). A storefront that
   is not 2 ASCII letters is `us`.
-- Search (`api::search_kinds`, `api::searches_library`): the query without white space at both
-  ends, at least 2 characters, else no items and no request. The kinds are the media classes
-  other than `directory`, else the kind of the folder, else all four. It searches the library
-  when it starts in a library folder or has the class `directory`, and the device has a Music
-  User Token. One request asks for all kinds, with the page limit split between them (1 to 25
-  for each kind). The total is only on page 1, when no kind has more and the join was not cut.
+- Search (`api::search_kinds`, `api::searches_library`): the query without white space at both ends,
+  at least 2 characters, else no items and no request. The kinds are the media classes other than
+  `directory`, else the kind of the folder, else all four. It searches the library when it starts in
+  a library folder or has the class `directory`, and the device has a Music User Token. One request
+  asks for all kinds, with the page limit split between them (1 to 25 for each kind), in the order
+  albums, playlists, artists, songs. The total is only on page 1, when no kind has more and the join
+  was not cut.
+- The page of a folder has the class `music`, not the class of its items. The Remote shows a page of
+  the class `album` or `playlist` as the songs of one album or playlist: numbers in place of the
+  images, and play buttons for the page. Only real albums and playlists have these classes.
+- Library items without artwork get one within 3 s (`Session::add_artwork`): a playlist the one of
+  its first song, an artist the one of its catalog artist, and an artist or an album else the one
+  of the same name in a catalog search. A failure leaves the item without an image.
 - Items (`apple_music/api.rs`): the title is `name` (`---` without one), the subtitle the artist,
   or the curator of a playlist; each text is cut to 255 characters. The image URL asks for 480 by
   480 pixels. Albums and playlists have `can_browse` and `can_play`, artists `can_browse`, and
@@ -1897,12 +1866,6 @@ table does not list each timeout.
 | `MAX_SONGS`                 | 500         | Songs in the queue of one Apple Music play           |
 | `apple_music/token.rs`      |             |                                                      |
 | `MAX_CHARS`                 | 4096 chars  | Developer token or Music User Token                  |
-| `apple_music/sign_in.rs`    |             |                                                      |
-| `MAX_CONNECTIONS`           | 4           | Connections to the sign-in page at a time            |
-| `MAX_BODY`                  | 8 KiB       | Posted Music User Token                              |
-| `Limits::DEFAULT`           | 5 min       | Wait of the sign-in page for a token                 |
-| `apple_music/qr.rs`         |             |                                                      |
-| `MAX_VERSION`               | 10          | QR code of the sign-in address (26092 base64 chars)  |
 | `device/actor/music.rs`     |             |                                                      |
 | `MAX_TASKS`                 | 4           | Apple Music browses and searches of a device         |
 | `MARK`                      | 10 min      | Refused mark and check of a Music User Token         |

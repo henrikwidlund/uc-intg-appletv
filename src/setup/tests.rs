@@ -2546,7 +2546,7 @@ async fn backup_page_has_the_devices() {
         let backup = answer(&mut session, json!({ "uc.action": "backup" }), "Backup").await;
         assert_eq!(
             "To back up, copy the text in the field below and keep it safe: it holds the \
-             pairing keys, the AirPlay passwords and the Apple Music sign-ins.",
+             pairing keys, the AirPlay passwords and the Apple Music user tokens.",
             field_value(&backup, "uc.info")["en"]
         );
         assert_eq!("Backup", field_label(&backup, "uc.config"));

@@ -13,15 +13,26 @@ use super::api::{
     self, Api, ApiError, Auth, Failed, Fill, List, Request, Resource, Scope, Storefront,
 };
 use super::ids::{self, Folder, Kind, LibraryFolder, MediaId, TopFolder};
+use futures::StreamExt as _;
 use log::{debug, warn};
+use std::collections::HashMap;
+use std::time::Duration;
 use strum::VariantArray;
 use tokio::time::Instant;
 use ucr_integration::media::{MediaItem, Paging};
 
 /// The title of the `Apple Music` directory.
 const ROOT_TITLE: &str = "Apple Music";
-/// The title of the item that asks for a new sign-in.
-pub const SIGN_IN_TITLE: &str = "Sign in to Apple Music again";
+/// The media class of a page that lists other things than the songs of one album or playlist.
+const PAGE_CLASS: &str = "music";
+/// The most time for the artwork that the items of a page lack. The page then shows without it.
+const ARTWORK_TIME: Duration = Duration::from_secs(3);
+/// The most requests for artwork at the same time.
+const ARTWORK_REQUESTS: usize = 6;
+/// The most library artists of one request for artwork.
+const ARTWORK_ARTISTS: usize = 25;
+/// The title of the item that shows while Apple refuses the Music User Token.
+pub const SIGN_IN_TITLE: &str = "Library access has expired";
 
 /// The `Apple Music` directory, as an item of the top level of browse.
 pub fn directory() -> MediaItem {
@@ -32,7 +43,7 @@ pub fn directory() -> MediaItem {
         .searchable()
 }
 
-/// The item `Sign in to Apple Music again`. It cannot be browsed or played.
+/// The item `Library access has expired`. It cannot be browsed or played.
 pub fn sign_in() -> MediaItem {
     MediaItem::new(MediaId::SignIn.to_string(), SIGN_IN_TITLE)
 }
@@ -46,6 +57,13 @@ pub fn folder_item(folder: Folder) -> MediaItem {
         .searchable()
 }
 
+/// The page of `folder`. Its class is `music`, not the class of its items: the Remote shows a page
+/// of the class `album` or `playlist` as the songs of one album or playlist, with numbers in place
+/// of the images and with play buttons for the page.
+fn folder_page(folder: Folder) -> MediaItem {
+    folder_item(folder).media_class(PAGE_CLASS)
+}
+
 /// What the `Apple Music` directory lists before the charts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Library {
@@ -53,7 +71,7 @@ pub enum Library {
     None,
     /// The six folders of the library.
     Folders,
-    /// The item `Sign in to Apple Music again`: Apple refused the Music User Token.
+    /// The item `Library access has expired`: Apple refused the Music User Token.
     SignIn,
 }
 
@@ -80,12 +98,12 @@ pub fn root(library: Library, paging: Paging) -> (MediaItem, u32) {
 }
 
 /// The page of a library folder or item `media_id` while Apple refuses the Music User Token:
-/// the one item `Sign in to Apple Music again`.
+/// the one item `Library access has expired`.
 pub fn signed_out(media_id: &str, paging: Paging) -> (MediaItem, u32) {
     let parent = match MediaId::parse(media_id) {
-        Some(MediaId::Folder(folder)) => folder_item(folder),
+        Some(MediaId::Folder(folder)) => folder_page(folder),
         Some(MediaId::Item { kind, .. }) => MediaItem::new(media_id, ROOT_TITLE)
-            .media_class(kind.media_class())
+            .media_class(PAGE_CLASS)
             .media_type(kind.media_class())
             .browsable(),
         _ => directory(),
@@ -95,7 +113,7 @@ pub fn signed_out(media_id: &str, paging: Paging) -> (MediaItem, u32) {
 }
 
 /// The search result while Apple refuses the Music User Token: the one item
-/// `Sign in to Apple Music again` on page 1.
+/// `Library access has expired` on page 1.
 pub fn signed_out_search(paging: Paging) -> (Vec<MediaItem>, Option<u32>) {
     let items = (paging.page == 1).then(sign_in).into_iter().collect();
     (items, Some(1))
@@ -304,6 +322,73 @@ impl Session {
         Ok(fill.finish())
     }
 
+    /// The body of the answer to the artwork `request`. `None` also when it failed: the items show
+    /// without the image, and nothing is learned about the Music User Token.
+    async fn artwork_body(&self, request: &Request, deadline: Instant) -> Option<Vec<u8>> {
+        match self.api.get(request, &self.auth, deadline).await {
+            Ok(body) => body,
+            Err(f) => {
+                debug!("[{}] Apple Music: {f}", self.name);
+                None
+            }
+        }
+    }
+
+    /// Find artwork for the library items of `resources` that Apple gives none for, within
+    /// [`ARTWORK_TIME`]: for a playlist the artwork of its first song, for an artist the one of
+    /// its artist in the catalog, and for an artist or an album else the one of the same name in
+    /// a search of the catalog.
+    async fn add_artwork(&self, resources: &mut [Resource]) {
+        let deadline = self.deadline.min(Instant::now() + ARTWORK_TIME);
+        let artists: Vec<String> = resources
+            .iter()
+            .filter_map(Resource::without_artwork)
+            .filter(|(kind, _)| *kind == Kind::Artist)
+            .map(|(_, id)| id.to_owned())
+            .collect();
+        for ids in artists.chunks(ARTWORK_ARTISTS) {
+            let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+            let request = api::library_artists(&ids);
+            let Some(body) = self.artwork_body(&request, deadline).await else {
+                continue;
+            };
+            let found: HashMap<String, String> = api::catalog_artwork(&body).into_iter().collect();
+            for resource in &mut *resources {
+                let url = resource.without_artwork().and_then(|(_, id)| found.get(id));
+                if let Some(url) = url.cloned() {
+                    resource.set_artwork(url);
+                }
+            }
+        }
+        let (Catalog::Known(storefront)
+        | Catalog::Ask {
+            fallback: storefront,
+        }) = self.catalog;
+        let reads: Vec<_> = resources
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| Some((i, r, r.without_artwork()?)))
+            .map(|(i, resource, (kind, id))| async move {
+                let url = if kind == Kind::Playlist {
+                    let request = List::Children { kind, id }.request(storefront, 0, 1);
+                    api::first_artwork(&self.artwork_body(&request, deadline).await?)
+                } else {
+                    let request = resource.artwork_search(storefront, kind)?;
+                    let body = self.artwork_body(&request, deadline).await?;
+                    api::found_artwork(&body, resource, kind)
+                };
+                url.map(|url| (i, url))
+            })
+            .collect();
+        let found: Vec<Option<(usize, String)>> = futures::stream::iter(reads)
+            .buffer_unordered(ARTWORK_REQUESTS)
+            .collect()
+            .await;
+        for (i, url) in found.into_iter().flatten() {
+            resources[i].set_artwork(url);
+        }
+    }
+
     /// The `Apple Music` directory after a check of the Music User Token with Apple. `before`:
     /// what it lists when the check fails other than with a 403 or a 401; the failure is logged.
     pub async fn checked_root(
@@ -360,9 +445,10 @@ impl Session {
                     Folder::Library(f) => List::Library(f),
                     Folder::Top(f) => List::Chart(f),
                 };
-                let (resources, total) = self.fill(list, paging).await?;
+                let (mut resources, total) = self.fill(list, paging).await?;
+                self.add_artwork(&mut resources).await;
                 let items = resources.iter().filter_map(|r| api::media_item(r, None));
-                Ok((folder_item(*folder).items(items), total))
+                Ok((folder_page(*folder).items(items), total))
             }
             Target::Item { kind, id } => {
                 let kind = *kind;
@@ -379,12 +465,16 @@ impl Session {
                     }) => return Err(PageError::NotFound),
                     result => result?,
                 };
-                let resource = api::item_resource(&body).map_err(|error| Failed {
+                let mut resource = api::item_resource(&body).map_err(|error| Failed {
                     what: request.what,
                     error,
                 })?;
                 let list = List::Children { kind, id };
-                let (resources, total) = self.fill(list, paging).await?;
+                let (mut resources, total) = self.fill(list, paging).await?;
+                self.add_artwork(&mut resources).await;
+                if let (Kind::Album | Kind::Playlist, Some(first)) = (kind, resources.first()) {
+                    resource.take_artwork(first);
+                }
                 let parent = matches!(kind, Kind::Album | Kind::Playlist).then_some((kind, &**id));
                 let items = resources.iter().filter_map(|r| api::media_item(r, parent));
                 let media_id = MediaId::Item { kind, id }.to_string();
@@ -451,7 +541,7 @@ impl Session {
         Ok(songs)
     }
 
-    /// The items of `query` and the total, see [`api::search_results`]. A 403 in a library
+    /// The items of `query` and the total, see [`api::Found::items`]. A 403 in a library
     /// search gives [`signed_out_search`].
     pub async fn search(&mut self, query: &Query) -> Result<(Vec<MediaItem>, Option<u32>), Failed> {
         let scope = if query.library {
@@ -461,11 +551,15 @@ impl Session {
         };
         let request = api::search(scope, &query.text, &query.kinds, query.paging);
         match self.get(&request).await {
-            Ok(Some(body)) => api::search_results(&body, scope, &query.kinds, query.paging)
-                .map_err(|error| Failed {
-                    what: request.what,
-                    error,
-                }),
+            Ok(Some(body)) => {
+                let mut found =
+                    api::search_results(&body, scope, &query.kinds).map_err(|error| Failed {
+                        what: request.what,
+                        error,
+                    })?;
+                self.add_artwork(&mut found.resources).await;
+                Ok(found.items(query.paging))
+            }
             Ok(None) => Ok(api::no_search_results(query.paging)),
             Err(Failed {
                 error: ApiError::UserToken,
@@ -555,7 +649,7 @@ mod tests {
         assert_eq!(all[5..].to_vec(), ids(&page));
         let json = to_json(&media);
         assert_eq!(
-            json!({ "media_id": "am:signin", "title": "Sign in to Apple Music again" }),
+            json!({ "media_id": "am:signin", "title": "Library access has expired" }),
             json["items"][0]
         );
         assert_eq!(
@@ -642,6 +736,9 @@ mod tests {
         assert_eq!(None, total);
         assert_eq!(vec!["am:album:1", "am:album:2"], ids(&media));
         assert_eq!("am:top/albums", to_json(&media)["media_id"]);
+        // Not `album`: the Remote would show the albums as numbered songs without images.
+        assert_eq!("music", to_json(&media)["media_class"]);
+        assert_eq!("album", to_json(&media)["media_type"]);
         assert_eq!(
             vec!["/v1/catalog/ch/charts?types=albums&limit=2&offset=0".to_owned()],
             fake.paths()
@@ -717,6 +814,88 @@ mod tests {
             ],
             fake.paths()
         );
+    }
+
+    /// Library items without artwork get one: a playlist from its first song, artists from their
+    /// artists in the catalog, and else from a search for the same name. A failed request leaves
+    /// the item without an image, and says nothing about the token.
+    #[tokio::test]
+    async fn artwork_of_the_library() {
+        let art = |name: &str| json!({ "url": format!("https://a/{name}/{{w}}x{{h}}.jpg") });
+        let fake = FakeApple::start(move |path| {
+            let item = |id: &str, kind: &str, name: &str| json!({ "id": id, "type": kind, "attributes": { "name": name } });
+            let body = match path {
+                "/v1/me/library/playlists?limit=10&offset=0" => {
+                    let mut own = item("p.3", "library-playlists", "Own");
+                    own["attributes"]["artwork"] = art("own");
+                    json!({ "data": [
+                        item("p.1", "library-playlists", "One"),
+                        item("p.2", "library-playlists", "Two"),
+                        own,
+                    ] })
+                }
+                "/v1/me/library/playlists/p.1/tracks?limit=1&offset=0" => {
+                    let mut song = song("1");
+                    song["attributes"]["artwork"] = art("song");
+                    json!({ "data": [song] })
+                }
+                "/v1/me/library/artists?limit=10&offset=0" => json!({ "data": [
+                    item("r.1", "library-artists", "Abba"),
+                    item("r.2", "library-artists", "Zaz"),
+                    item("r.3", "library-artists", "Nobody"),
+                ] }),
+                "/v1/me/library/artists?ids=r.1,r.2,r.3&include=catalog" => {
+                    let mut abba = item("r.1", "library-artists", "Abba");
+                    let catalog = json!({ "id": "9", "type": "artists", "attributes": { "artwork": art("abba") } });
+                    abba["relationships"] = json!({ "catalog": { "data": [catalog] } });
+                    json!({ "data": [abba, item("r.2", "library-artists", "Zaz")] })
+                }
+                p if p.contains("/search?") => {
+                    let mut other = item("7", "artists", "Zazie");
+                    other["attributes"]["artwork"] = art("other");
+                    let mut zaz = item("8", "artists", "ZAZ");
+                    zaz["attributes"]["artwork"] = art("zaz");
+                    json!({ "results": { "artists": { "data": [other, zaz] } } })
+                }
+                _ => return Reply::Status(403),
+            };
+            Reply::Json(200, body)
+        })
+        .await;
+        let mut session = session(&fake, true, Catalog::Known(US));
+        for (folder, images) in [
+            (
+                LibraryFolder::Playlists,
+                [
+                    Some("https://a/song/480x480.jpg"),
+                    None,
+                    Some("https://a/own/480x480.jpg"),
+                ],
+            ),
+            (
+                LibraryFolder::Artists,
+                [
+                    Some("https://a/abba/480x480.jpg"),
+                    Some("https://a/zaz/480x480.jpg"),
+                    None,
+                ],
+            ),
+        ] {
+            let target = Target::Folder(Folder::Library(folder));
+            let (media, _) = session
+                .page(&target, Paging::default())
+                .await
+                .expect("page");
+            let json = to_json(&media);
+            let found: Vec<Option<&str>> = json["items"]
+                .as_array()
+                .expect("items")
+                .iter()
+                .map(|i| i.get("thumbnail").and_then(Value::as_str))
+                .collect();
+            assert_eq!(images.to_vec(), found);
+        }
+        assert_eq!(None, session.learned().token);
     }
 
     /// 404 on an item is not found, 404 on a list an empty page with the total before it.

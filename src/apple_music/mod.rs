@@ -2,16 +2,15 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! Apple Music: browse, search and play of the catalog and of the library of the user, with a
-//! `MusicKit` developer token and the Music User Token of a sign-in.
+//! developer token of the Apple Music web player and the Music User Token of the user.
 //!
 //! - [`api`]: the HTTPS client, the requests and the answers of the Apple Music API.
 //! - [`browse`]: the pages of browse and search, the song read of a play, and the requests that
 //!   they need.
 //! - [`ids`]: the media ids.
 //! - [`play`]: the play of an Apple Music id on the Apple TV.
-//! - [`qr`]: the QR code of the address of the sign-in page, as a PNG image.
-//! - [`sign_in`]: the sign-in page for the Music User Token.
 //! - [`token`]: the two tokens and the file of the developer token.
+//! - [`web_player`]: the developer token of the Apple Music web player.
 
 pub mod api;
 pub mod browse;
@@ -19,9 +18,8 @@ pub mod browse;
 pub(crate) mod fake;
 pub mod ids;
 pub mod play;
-pub mod qr;
-pub mod sign_in;
 pub mod token;
+pub mod web_player;
 
 use api::{Api, ClientError, Storefront};
 use log::error;

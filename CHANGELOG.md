@@ -15,8 +15,8 @@ their notes only on GitHub.
 
 ### Added
 
-- Browse, search and play Apple Music in the media browser (needs your own MusicKit developer
-  token; not tested yet).
+- Browse, search and play Apple Music in the media browser, without a developer account. Your own
+  library needs a media user token.
 
 ## [0.0.4-pre06] - 2027-01-01
 

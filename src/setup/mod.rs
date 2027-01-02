@@ -1123,15 +1123,8 @@ impl<N: Network> DeviceSetup for AppleTvSetup<N> {
         actions
     }
 
-    /// The Apple Music sign-in applies only to some devices, see [`MusicSetup`]. The other own
-    /// actions apply to each device.
-    fn action_applies(&self, action: &str, device: &DeviceConfig) -> bool {
-        action != music::SIGN_IN_ACTION || self.music.sign_in_applies(device)
-    }
-
-    /// The developer token page changes no device. The sign-in stores the device with its new
-    /// Music User Token, or without one, and starts a device without an actor again, see
-    /// [`Self::to_store`].
+    /// The Apple Music page stores the device with its new Music User Token, or without one, and
+    /// starts a device without an actor again, see [`Self::to_store`].
     async fn action(
         &self,
         ui: &mut SetupUi,
@@ -1141,9 +1134,8 @@ impl<N: Network> DeviceSetup for AppleTvSetup<N> {
         match (action, device) {
             (CONFIGURE_DEVICE, Some(cfg)) => self.configure_device(ui, cfg).await.map(Some),
             (PAIR, Some(cfg)) => self.pair_again(ui, cfg).await.map(Some),
-            (music::TOKEN_ACTION, None) => self.music.token_page(ui).await.map(|()| None),
-            (music::SIGN_IN_ACTION, Some(cfg)) => {
-                let cfg = self.music.sign_in(ui, cfg).await?;
+            (music::ACTION, Some(cfg)) => {
+                let cfg = self.music.page(ui, cfg).await?;
                 self.to_store(cfg).map(Some)
             }
             _ => Err(SetupError::not_supported()),

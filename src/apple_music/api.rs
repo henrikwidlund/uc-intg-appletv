@@ -15,16 +15,21 @@
 
 use super::ids::{self, Folder, Kind, LibraryFolder, MediaId, TopFolder};
 use super::token::{DeveloperToken, MusicUserToken};
-use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderName, HeaderValue};
+use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderName, HeaderValue, ORIGIN};
 use serde::Deserialize;
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::{Mutex, MutexGuard, Notify};
 use tokio::time::Instant;
 use ucr_integration::media::{MediaItem, Paging};
 
 /// The address of the Apple Music API.
 pub const BASE_URL: &str = "https://api.music.apple.com";
+/// The address of the Apple Music web player.
+pub const WEB_PLAYER_URL: &str = "https://music.apple.com";
+/// The address of the API that the web player uses, for its developer token.
+const WEB_PLAYER_API_URL: &str = "https://amp-api.music.apple.com";
 /// Time limit for a connect to Apple.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Time limit for one request, from the start to the end of the answer.
@@ -38,6 +43,8 @@ pub const MAX_BODY: usize = 2 * 1024 * 1024;
 pub const MAX_REQUESTS: usize = 10;
 /// The header of the Music User Token.
 const USER_TOKEN: &str = "music-user-token";
+/// The header of the Music User Token at the API of the web player.
+const WEB_PLAYER_USER_TOKEN: &str = "media-user-token";
 /// The answer that a request accepts.
 const JSON: &str = "application/json";
 /// The width and height of the images of the items, in pixels.
@@ -95,6 +102,14 @@ pub struct Api {
     client: reqwest::Client,
     /// [`BASE_URL`], or the address of a test server.
     base: Arc<str>,
+    /// [`WEB_PLAYER_API_URL`], or the address of a test server.
+    player_base: Arc<str>,
+    /// [`WEB_PLAYER_URL`], or the address of a test server.
+    web_player: Arc<str>,
+    /// Apple refused the developer token of the web player.
+    refused: Arc<Notify>,
+    /// Held while the stored developer token changes.
+    writes: Arc<Mutex<()>>,
 }
 
 /// The tokens of the requests of one browse or search.
@@ -133,12 +148,47 @@ fn transport(e: &reqwest::Error) -> ApiError {
 }
 
 impl Api {
-    /// The API at `base`, without a `/` at the end, with `client`.
+    /// The API at `base`, without a `/` at the end, with `client`. A test server at `base` is
+    /// also the web player and its API.
     pub fn new(client: reqwest::Client, base: &str) -> Self {
+        let (player_base, web_player) = if base == BASE_URL {
+            (WEB_PLAYER_API_URL, WEB_PLAYER_URL)
+        } else {
+            (base, base)
+        };
         Self {
             client,
             base: base.into(),
+            player_base: player_base.into(),
+            web_player: web_player.into(),
+            refused: Arc::default(),
+            writes: Arc::default(),
         }
+    }
+
+    /// The HTTPS client.
+    pub(super) const fn client(&self) -> &reqwest::Client {
+        &self.client
+    }
+
+    /// The address of the web player, without a `/` at the end.
+    pub(super) fn web_player(&self) -> &str {
+        &self.web_player
+    }
+
+    /// Apple refused the developer token of the web player: [`Self::refused`] ends.
+    pub(super) fn token_refused(&self) {
+        self.refused.notify_one();
+    }
+
+    /// Waits until Apple refuses the developer token of the web player.
+    pub(super) async fn refused(&self) {
+        self.refused.notified().await;
+    }
+
+    /// Hold it while the stored developer token changes.
+    pub async fn lock_token(&self) -> MutexGuard<'_, ()> {
+        self.writes.lock().await
     }
 
     /// Send `request` with the tokens of `auth`, and read the body of the answer, before
@@ -154,8 +204,14 @@ impl Api {
             what: request.what,
             error,
         };
-        let mut url = String::with_capacity(self.base.len() + request.path.len());
-        url.push_str(&self.base);
+        let web_player = auth.developer.web_player_end().is_some();
+        let (base, user_token) = if web_player {
+            (&self.player_base, WEB_PLAYER_USER_TOKEN)
+        } else {
+            (&self.base, USER_TOKEN)
+        };
+        let mut url = String::with_capacity(base.len() + request.path.len());
+        url.push_str(base);
         url.push_str(&request.path);
         let developer = secret_header("Bearer ", auth.developer.expose())
             .ok_or_else(|| failed(ApiError::DeveloperToken))?;
@@ -164,19 +220,26 @@ impl Api {
             .get(url)
             .header(ACCEPT, HeaderValue::from_static(JSON))
             .header(AUTHORIZATION, developer);
+        if web_player {
+            builder = builder.header(ORIGIN, HeaderValue::from_static(WEB_PLAYER_URL));
+        }
         if request.needs_user_token()
             && let Some(user) = &auth.user
         {
             let user =
                 secret_header("", user.expose()).ok_or_else(|| failed(ApiError::UserToken))?;
-            builder = builder.header(HeaderName::from_static(USER_TOKEN), user);
+            builder = builder.header(HeaderName::from_static(user_token), user);
         }
         let mut response = match tokio::time::timeout_at(deadline, builder.send()).await {
             Err(_) => return Err(failed(ApiError::Timeout)),
             Ok(Err(e)) => return Err(failed(transport(&e))),
             Ok(Ok(response)) => response,
         };
-        match status(response.status().as_u16(), request).map_err(failed)? {
+        let answer = status(response.status().as_u16(), request);
+        if web_player && answer == Err(ApiError::DeveloperToken) {
+            self.token_refused();
+        }
+        match answer.map_err(failed)? {
             Answer::Empty => return Ok(None),
             Answer::Body => {}
         }
@@ -278,7 +341,7 @@ pub enum ApiError {
     #[error("Apple Music did not accept the developer token")]
     DeveloperToken,
     /// 403 on a path that needs the Music User Token.
-    #[error("Apple Music did not accept the sign-in")]
+    #[error("Apple Music did not accept the media user token")]
     UserToken,
     /// 404 on an item.
     #[error("Apple Music does not know the item")]
@@ -835,6 +898,123 @@ fn describe(kind: Kind, id: String, attributes: Option<&Attributes>) -> MediaIte
     item
 }
 
+impl Resource {
+    /// The image URL of the artwork, as Apple gives it.
+    fn artwork_url(&self) -> Option<&str> {
+        let artwork = self.attributes.as_ref()?.artwork.as_ref()?;
+        given(artwork.url.as_ref())
+    }
+
+    /// The artwork of `other`, when this resource has none.
+    pub fn take_artwork(&mut self, other: &Self) {
+        if self.artwork_url().is_none()
+            && let Some(url) = other.artwork_url()
+        {
+            self.set_artwork(url.to_owned());
+        }
+    }
+
+    /// Use the image `url`, from [`catalog_artwork`], [`first_artwork`] or [`found_artwork`].
+    pub fn set_artwork(&mut self, url: String) {
+        self.attributes.get_or_insert_default().artwork = Some(ArtworkUrl { url: Some(url) });
+    }
+
+    /// The kind and the id of an album, a playlist or an artist of the library that has no
+    /// artwork. Apple gives library artists never one, and playlists of the user often none.
+    pub fn without_artwork(&self) -> Option<(Kind, &str)> {
+        let kind = Kind::of_resource(&self.kind).filter(|k| *k != Kind::Song)?;
+        (self.artwork_url().is_none() && ids::is_library(&self.id) && ids::is_id_part(&self.id))
+            .then_some((kind, &*self.id))
+    }
+
+    /// The request that searches the catalog for the artist or the album with the name of this
+    /// one, for its artwork, see [`found_artwork`]. `None` without a name.
+    pub fn artwork_search(&self, storefront: Storefront, kind: Kind) -> Option<Request> {
+        let attributes = self.attributes.as_ref()?;
+        let mut text = given(attributes.name.as_ref())?.to_owned();
+        if let Some(artist) = given(attributes.artist_name.as_ref()) {
+            text.push(' ');
+            text.push_str(artist);
+        }
+        // Three results: the first one can have another name.
+        let paging = Paging::new(1, 3);
+        let request = search(Scope::Catalog(storefront), &text, &[kind], paging);
+        Some(Request {
+            what: "artwork search",
+            ..request
+        })
+    }
+}
+
+/// The request for the library artists `ids` with their artists of the catalog, which have the
+/// artwork. At most [`SMALL_PAGE`] ids.
+pub fn library_artists(ids: &[&str]) -> Request {
+    Request {
+        what: "artwork of library artists",
+        path: format!(
+            "{USER_PATH}library/artists?ids={}&include=catalog",
+            ids.join(",")
+        ),
+        shape: Shape::List,
+    }
+}
+
+/// The ids and the image URLs of the answer `body` to [`library_artists`].
+pub fn catalog_artwork(body: &[u8]) -> Vec<(String, String)> {
+    #[derive(Deserialize)]
+    struct Body {
+        data: Vec<Artist>,
+    }
+    #[derive(Deserialize)]
+    struct Artist {
+        id: String,
+        relationships: Option<Relationships>,
+    }
+    #[derive(Deserialize)]
+    struct Relationships {
+        catalog: Option<ListBody>,
+    }
+    let Ok(body) = serde_json::from_slice::<Body>(body) else {
+        return Vec::new();
+    };
+    body.data
+        .into_iter()
+        .filter_map(|artist| {
+            let catalog = artist.relationships?.catalog?;
+            let url = catalog.data.iter().find_map(Resource::artwork_url)?;
+            Some((artist.id, url.to_owned()))
+        })
+        .collect()
+}
+
+/// The image URL of the first song of the answer `body` to a request of [`List::Children`].
+pub fn first_artwork(body: &[u8]) -> Option<String> {
+    let body: ListBody = serde_json::from_slice(body).ok()?;
+    body.data
+        .iter()
+        .find_map(Resource::artwork_url)
+        .map(str::to_owned)
+}
+
+/// The image URL of the answer `body` to [`Resource::artwork_search`] for `resource`: of the
+/// first result with the same name and the same artist, without regard to case.
+pub fn found_artwork(body: &[u8], resource: &Resource, kind: Kind) -> Option<String> {
+    let text = |r: &Resource| {
+        let a = r.attributes.as_ref()?;
+        let name = given(a.name.as_ref())?.to_lowercase();
+        Some((name, a.artist_name.as_ref().map(|t| t.to_lowercase())))
+    };
+    let wanted = text(resource)?;
+    let mut results = serde_json::from_slice::<SearchBody>(body).ok()?.results;
+    let found = results.take(kind, false)?;
+    found
+        .data
+        .iter()
+        .filter(|r| text(r).as_ref() == Some(&wanted))
+        .find_map(Resource::artwork_url)
+        .map(str::to_owned)
+}
+
 /// The search text of `query`: without white space at both ends. `None` for a text with fewer
 /// than 2 characters, which is not searched.
 pub fn search_text(query: &str) -> Option<&str> {
@@ -842,20 +1022,18 @@ pub fn search_text(query: &str) -> Option<&str> {
     (text.chars().nth(MIN_QUERY_CHARS - 1).is_some()).then_some(text)
 }
 
-/// The kinds of a search, in the order of the results: songs, albums, artists, playlists. They
+/// The kinds of a search in the order of the results.
+const SEARCH_ORDER: [Kind; 4] = [Kind::Album, Kind::Playlist, Kind::Artist, Kind::Song];
+
+/// The kinds of a search, in the order of the results, see [`SEARCH_ORDER`]. They
 /// are the kinds of the media classes `classes`, else the kind of `folder`, else all four.
 pub fn search_kinds(classes: &[String], folder: Option<Folder>) -> Vec<Kind> {
-    use strum::VariantArray;
     let of_class = |kind: Kind| classes.iter().any(|c| c == kind.media_class());
-    let mut kinds: Vec<Kind> = Kind::VARIANTS
-        .iter()
-        .copied()
-        .filter(|k| of_class(*k))
-        .collect();
+    let mut kinds: Vec<Kind> = SEARCH_ORDER.into_iter().filter(|k| of_class(*k)).collect();
     if kinds.is_empty() {
         kinds = folder
             .and_then(Folder::kind)
-            .map_or_else(|| Kind::VARIANTS.to_vec(), |kind| vec![kind]);
+            .map_or_else(|| SEARCH_ORDER.to_vec(), |kind| vec![kind]);
     }
     kinds
 }
@@ -920,33 +1098,43 @@ pub fn search(scope: Scope, text: &str, kinds: &[Kind], paging: Paging) -> Reque
     }
 }
 
-/// The items of the answer `body` to [`search`] with `scope`, `kinds` and `paging`, joined in
-/// the order of `kinds` and cut to the page limit, and the total: the count on page 1 when no
-/// kind has more and the join was not cut. An earlier page can have fewer items than the
-/// limit, so a later page has no total.
-pub fn search_results(
-    body: &[u8],
-    scope: Scope,
-    kinds: &[Kind],
-    paging: Paging,
-) -> Result<(Vec<MediaItem>, Option<u32>), ApiError> {
+/// What a search found.
+#[derive(Debug, Default)]
+pub struct Found {
+    /// The resources, joined in the order of the kinds.
+    pub resources: Vec<Resource>,
+    /// A kind has more results.
+    more: bool,
+}
+
+impl Found {
+    /// The items for the page `paging`, cut to the page limit, and the total: the count on page 1
+    /// when no kind has more and the join was not cut. An earlier page can have fewer items than
+    /// the limit, so a later page has no total.
+    pub fn items(&self, paging: Paging) -> (Vec<MediaItem>, Option<u32>) {
+        let items = self.resources.iter().filter_map(|r| media_item(r, None));
+        joined(items.collect(), self.more, paging)
+    }
+}
+
+/// What the answer `body` to [`search`] with `scope` and `kinds` has.
+pub fn search_results(body: &[u8], scope: Scope, kinds: &[Kind]) -> Result<Found, ApiError> {
     let mut results = serde_json::from_slice::<SearchBody>(body)
         .map_err(|_| ApiError::Unreadable)?
         .results;
-    let mut items = Vec::new();
-    let mut more = false;
+    let mut found = Found::default();
     for &kind in kinds {
         let Some(group) = results.take(kind, scope.is_library()) else {
             continue;
         };
-        more |= group.next.is_some();
-        items.extend(group.data.iter().filter_map(|r| media_item(r, None)));
+        found.more |= group.next.is_some();
+        found.resources.extend(group.data);
     }
-    Ok(joined(items, more, paging))
+    Ok(found)
 }
 
 /// The items of an empty search page, as a 404 gives it, with the total of
-/// [`search_results`].
+/// [`Found::items`].
 pub fn no_search_results(paging: Paging) -> (Vec<MediaItem>, Option<u32>) {
     joined(Vec::new(), false, paging)
 }
@@ -977,6 +1165,16 @@ mod tests {
             .iter()
             .map(|i| to_json(i)["media_id"].as_str().expect("id").to_owned())
             .collect()
+    }
+
+    /// The items and the total of the search answer `body`.
+    fn found(
+        body: &[u8],
+        scope: Scope,
+        kinds: &[Kind],
+        paging: Paging,
+    ) -> Result<(Vec<MediaItem>, Option<u32>), ApiError> {
+        search_results(body, scope, kinds).map(|f| f.items(paging))
     }
 
     fn bytes(value: &Value) -> Vec<u8> {
@@ -1655,12 +1853,12 @@ mod tests {
     #[test]
     fn kinds_of_a_search() {
         let classes = |list: &[&str]| list.iter().map(|c| (*c).to_owned()).collect::<Vec<_>>();
-        let all = vec![Kind::Song, Kind::Album, Kind::Artist, Kind::Playlist];
+        let all = vec![Kind::Album, Kind::Playlist, Kind::Artist, Kind::Song];
         let songs_folder = Some(Folder::Library(LibraryFolder::Songs));
         assert_eq!(vec![Kind::Album], search_kinds(&classes(&["album"]), None));
         // The order of the results, whatever the order of the classes.
         assert_eq!(
-            vec![Kind::Song, Kind::Playlist],
+            vec![Kind::Playlist, Kind::Song],
             search_kinds(&classes(&["playlist", "track", "track"]), None)
         );
         // The classes come before the folder.
@@ -1743,7 +1941,7 @@ mod tests {
         });
         // Songs first, then albums; artists were not asked for.
         let (items, total) =
-            search_results(&bytes(&body), CATALOG, &kinds, Paging::new(1, 10)).expect("results");
+            found(&bytes(&body), CATALOG, &kinds, Paging::new(1, 10)).expect("results");
         assert_eq!(
             vec!["am:song:10", "am:song:11", "am:album:1", "am:album:2"],
             ids_of(&items)
@@ -1751,19 +1949,19 @@ mod tests {
         assert_eq!(Some(4), total);
         // Cut to the limit: no total.
         let (items, total) =
-            search_results(&bytes(&body), CATALOG, &kinds, Paging::new(1, 3)).expect("results");
+            found(&bytes(&body), CATALOG, &kinds, Paging::new(1, 3)).expect("results");
         assert_eq!(3, items.len());
         assert_eq!(None, total);
         // Not page 1: no total.
         let (items, total) =
-            search_results(&bytes(&body), CATALOG, &kinds, Paging::new(2, 10)).expect("results");
+            found(&bytes(&body), CATALOG, &kinds, Paging::new(2, 10)).expect("results");
         assert_eq!(4, items.len());
         assert_eq!(None, total);
         // A kind with more: no total.
         let mut more = body;
         more["results"]["albums"]["next"] = json!("/v1/catalog/us/search?offset=2");
         let (_, total) =
-            search_results(&bytes(&more), CATALOG, &kinds, Paging::new(1, 10)).expect("results");
+            found(&bytes(&more), CATALOG, &kinds, Paging::new(1, 10)).expect("results");
         assert_eq!(None, total);
         // A library search reads the groups with the prefix.
         let library = json!({
@@ -1772,7 +1970,7 @@ mod tests {
                 "songs": { "data": [catalog_song("10", "S1")] }
             }
         });
-        let (items, total) = search_results(
+        let (items, total) = found(
             &bytes(&library),
             Scope::Library,
             &[Kind::Song],
@@ -1783,19 +1981,18 @@ mod tests {
         assert_eq!(Some(1), total);
         // No results.
         let (items, total) =
-            search_results(br#"{"results": {}}"#, CATALOG, &kinds, Paging::default())
-                .expect("results");
+            found(br#"{"results": {}}"#, CATALOG, &kinds, Paging::default()).expect("results");
         assert_eq!(Vec::<&str>::new(), ids_of(&items));
         assert_eq!(Some(0), total);
         assert_eq!(
             (Vec::new(), Some(0)),
-            search_results(b"{}", CATALOG, &kinds, Paging::default()).expect("results")
+            found(b"{}", CATALOG, &kinds, Paging::default()).expect("results")
         );
         assert_eq!((Vec::new(), Some(0)), no_search_results(Paging::default()));
         assert_eq!((Vec::new(), None), no_search_results(Paging::new(2, 10)));
         assert_eq!(
             Err(ApiError::Unreadable),
-            search_results(br#"{"results": 1}"#, CATALOG, &kinds, Paging::default())
+            found(br#"{"results": 1}"#, CATALOG, &kinds, Paging::default())
         );
     }
 

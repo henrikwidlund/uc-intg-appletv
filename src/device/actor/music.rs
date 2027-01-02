@@ -190,7 +190,7 @@ impl AppleTvActor {
             Some(TokenAnswer::Refused(what)) => {
                 if !self.music_refused() {
                     warn!(
-                        "[{}] Apple Music did not accept the sign-in: status 403 ({what})",
+                        "[{}] Apple Music did not accept the media user token: status 403 ({what})",
                         self.cfg.name
                     );
                 }
@@ -666,9 +666,9 @@ mod tests {
                 .collect();
             assert_eq!(
                 vec![
-                    "[Living Room] Apple Music did not accept the sign-in: status 403 (account \
+                    "[Living Room] Apple Music did not accept the media user token: status 403 (account \
                      storefront)",
-                    "[Living Room] Apple Music did not accept the sign-in: status 403 (library \
+                    "[Living Room] Apple Music did not accept the media user token: status 403 (library \
                      albums)",
                 ],
                 warnings
@@ -920,7 +920,7 @@ mod tests {
     async fn catalog_searches() {
         local(async {
             let m = music("am-search-catalog", true, None, None, |_| empty_search()).await;
-            let all = "/v1/catalog/us/search?term=ab&types=songs,albums,artists,playlists&limit=2\
+            let all = "/v1/catalog/us/search?term=ab&types=albums,playlists,artists,songs&limit=2\
                        &offset=0";
             let cases: &[(&str, Option<&str>, &[&str])] = &[
                 ("abbey road", None, &["album"]),
@@ -937,7 +937,7 @@ mod tests {
             assert_eq!(
                 vec![
                     "/v1/catalog/us/search?term=abbey%20road&types=albums&limit=10&offset=0",
-                    "/v1/catalog/us/search?term=ab&types=songs,albums&limit=5&offset=0",
+                    "/v1/catalog/us/search?term=ab&types=albums,songs&limit=5&offset=0",
                     "/v1/catalog/us/search?term=ab&types=playlists&limit=10&offset=0",
                     "/v1/catalog/us/search?term=ab&types=songs&limit=10&offset=0",
                     all,

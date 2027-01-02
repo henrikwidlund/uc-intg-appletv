@@ -20,7 +20,6 @@ Contents:
 - [Simple commands](#simple-commands)
   - [Buttons of the remote entity](#buttons-of-the-remote-entity)
 - [Apple Music](#apple-music)
-  - [Sign-in page](#sign-in-page)
 - [Run on a computer](#run-on-a-computer)
   - [Docker](#docker)
 - [Known limits](#known-limits)
@@ -67,8 +66,7 @@ Contents:
   repeat and shuffle, audio track and subtitles, captions on and off, navigation, swipes, channel
   up and down, Guide, Context Menu, Play/Pause hold, App Switcher, Control Center, Screensaver,
   like and dislike, app list, audio outputs, browse (apps and Up Next) and play media.
-  Browse, search and play of [Apple Music](#apple-music) with your own developer token (not
-  tested yet).
+  Browse, search and play of [Apple Music](#apple-music).
   It shows title, artist, album, artwork, position, duration and media type. When an item has no
   image, it shows the icon of the app that plays it. The simple command `CLEAR_IMAGE_CACHE` makes
   the driver forget the images that it remembers for items.
@@ -277,45 +275,35 @@ item: `PREVIOUS` and `NEXT` do that. A rewind or fast forward runs until `REWIND
 
 ## Apple Music
 
-With your own MusicKit developer token, the media browser has the folder _Apple Music_, and the
-media player can search and play Apple Music. This is a proof of concept. It is not tested with
-a real developer token.
+The media browser has the folder _Apple Music_, and the media player can search and play Apple
+Music. To turn it on, choose _Apple Music_ in the setup.
 
-What it needs:
-
-- A MusicKit developer token. Only a member of the paid Apple Developer Program can make one. The
-  driver comes with no token.
-- For the library: a sign-in to Apple Music for each Apple TV, on a computer or a phone in the
-  same network. See [Sign-in page](#sign-in-page).
-- Make the token without a limit to web origins. A token with such a limit cannot work on the
-  sign-in page, which has a local network address. This is from general knowledge and not
-  checked.
-
-The setup has two menu actions for it:
-
-- _Apple Music developer token_, with _Advanced setup_. Enter the token. White space at both ends
-  and a `Bearer ` at the start are removed. The driver checks the token with Apple before it
-  stores it. An empty field keeps the stored token, and _Remove the token_ removes it.
-- _Sign in to Apple Music_, while a developer token is stored. Choose the Apple TV. The page
-  shows an address and its QR code: open it, and sign in with the Apple ID of the Apple TV. For an
-  Apple TV that is signed in, a page with _Remove the sign-in_ comes first. Without a developer
-  token the action stays for an Apple TV that is signed in, with only that page, so the sign-in
-  can still be removed.
+- The driver uses the developer token of the Apple Music web player. It loads the token from
+  `music.apple.com`, stores it, and renews it before it ends. This is not an official interface: it
+  can stop working, and Apple can refuse the token.
+- The catalog and the search need nothing else. For your library, enter the media user token of the
+  Apple ID of the Apple TV:
+  1. Open [music.apple.com](https://music.apple.com) in a browser on a computer and sign in.
+  2. Open the developer tools: `F12`, or `Cmd+Option+I` on a Mac.
+  3. Chrome, Edge: _Application_ tab. Firefox, Safari: _Storage_ tab.
+  4. Select _Cookies_, `music.apple.com`, and copy the value of `media-user-token`.
+  5. Paste it in the setup. Keep it secret: it gives access to your library. It ends after about
+     6 months.
 
 What the media browser shows:
 
-- _Apple Music_ has _Top playlists_, _Top albums_ and _Top songs_ of the catalog. After a
-  sign-in, it has _Playlists_, _Albums_, _Artists_, _Songs_, _Recently added_ and
+- _Apple Music_ has _Top playlists_, _Top albums_ and _Top songs_ of the catalog. With a
+  media user token, it has _Playlists_, _Albums_, _Artists_, _Songs_, _Recently added_ and
   _Recently played_ of the library first.
-- The catalog is the one of the country of the Apple ID. Without a sign-in, it is the country of
-  the language of the Remote, for example `ch` for `de_CH`, and else `us`.
-- When Apple no longer accepts the sign-in, the item _Sign in to Apple Music again_ takes the
+- The catalog is the one of the country of the Apple ID. Without a media user token, it is the
+  country of the language of the Remote, for example `ch` for `de_CH`, and else `us`.
+- When Apple no longer accepts the media user token, the item _Library access has expired_ takes the
   place of the library. The catalog still works. The driver asks Apple again after 10 minutes,
-  or after a new sign-in.
+  or after a new token.
 - Songs without a catalog id, for example songs that the user uploaded, are left out. Music
   videos and stations are left out too. So a page can have fewer items than Apple counts.
 - A search finds songs, albums, artists and playlists in the catalog. In a library folder of an
-  Apple TV that is signed in, it searches the library. A search needs at least 2 characters.
+  Apple TV with a media user token, it searches the library. A search needs at least 2 characters.
 
 What a play does:
 
@@ -324,9 +312,9 @@ What a play does:
   that played is paused.
 - A song of an album or a playlist starts at that song, and _Previous_ goes to the songs before
   it. The queue has at most the first 500 songs. A start song after them plays alone.
-- A single song, for example from a search, needs no request to Apple, so it plays also without
-  a developer token. An album or a playlist needs the developer token, and one of the library
-  also the sign-in.
+- A single song, for example from a search, needs no request to Apple, so it plays also while
+  Apple Music is off in the setup. An album or a playlist of the library needs the media user
+  token.
 - An artist cannot be played. A play needs the MRP connection of the Apple TV.
 
 Limits and errors:
@@ -340,59 +328,18 @@ Limits and errors:
 - When the user of the Apple TV has no Apple Music, the Apple TV refused the queue in tests. The
   log then says `The Apple TV did not play the songs. Does its user have Apple Music?`.
 - When Apple does not accept the developer token, each browse and search fails, and the log says
-  `Apple Music did not accept the developer token`. Enter a new token.
+  `Apple Music did not accept the developer token`. The
+  driver then loads a new one.
 - Each Apple TV runs at most 4 Apple Music browses and searches at a time. One more gets the
   error `Apple Music is busy`.
-- The search features follow the developer token: they show as soon as a token is stored, and go
-  away when it is removed, also while the Apple TV is not connected.
+- The search features show as soon as Apple Music is on, and go away when it is off, also while the
+  Apple TV is not connected.
 - The driver never writes the developer token or a Music User Token to the log. A `RUST_LOG` with
   the trace level for `tungstenite` does, see [Debug log](#debug-log).
 
 The developer token is in `apple_music.json`, not in the backup: after a restore on another
-driver, enter it again. The sign-ins are in the backup. See [Files](#files) and
+driver, turn Apple Music on again. The media user tokens are in the backup. See [Files](#files) and
 [Backup and restore](#backup-and-restore).
-
-### Sign-in page
-
-The setup opens a small web page of the driver for the sign-in. It loads MusicKit JS from Apple,
-signs you in and sends the Music User Token back to the driver. The driver checks the token with
-Apple, and the page shows the result.
-
-- The page runs only while the setup waits for the sign-in, at most 5 minutes. It takes one
-  token.
-- The address has a random part, so only a person who sees the setup page can open it. The page
-  is plain `http`: the Music User Token crosses the local network once without encryption.
-  Anyone who opens the page can read the developer token in it.
-- The wait page shows the address as a text and as a QR code, for the camera of a phone. A very
-  long `UC_APPLE_MUSIC_SIGN_IN_URL` gets no QR code.
-- The message trace (`UC_API_MSG_TRACING`) shows the address and its QR code. Do not share such a
-  log while a sign-in waits.
-- When the port is in use, the setup ends with
-  `The sign-in page could not be started on port <port>.`
-- A `UC_SETUP_TIMEOUT` under 5 minutes ends the sign-in earlier. The Remote also ends a setup
-  after a time of its own while it does not charge; how long is not known.
-- The address shows only on the wait page of the setup. After you go on from that page, the
-  address is not shown again, but the sign-in page still waits until its time ends.
-
-| Variable                           | Default            | Description                                                |
-|------------------------------------|--------------------|------------------------------------------------------------|
-| `UC_APPLE_MUSIC_SIGN_IN_PORT`      | `9091`             | Port of the sign-in page.                                  |
-| `UC_APPLE_MUSIC_SIGN_IN_INTERFACE` | all IPv4 addresses | IPv4 address that the sign-in page listens on.             |
-| `UC_APPLE_MUSIC_SIGN_IN_URL`       | none               | Start of the address that the setup shows, see below.      |
-
-The page listens on all IPv4 addresses by default, also when `UC_INTEGRATION_INTERFACE` sets
-another address. The setup shows the address with its random part at the end:
-
-- `UC_APPLE_MUSIC_SIGN_IN_URL` when it is set, for example `http://nas.example:9091` for Docker
-  without host networking. A `/` at the end is removed.
-- Else `http://<address>:<port>`. The address is `UC_APPLE_MUSIC_SIGN_IN_INTERFACE` when it is
-  set to one address, else the IPv4 address of the driver in the network of the Apple TV.
-- When no address is known, the setup ends with
-  `The address of the sign-in page is not known. Set UC_APPLE_MUSIC_SIGN_IN_URL.`
-
-The variables are read at each sign-in. A value that cannot be used is logged as a warning, and
-the default is used: a port that is not 1 to 65535, an interface that is not an IPv4 address, or
-a URL that does not start with `http://` or `https://`.
 
 ## Run on a computer
 
@@ -443,8 +390,7 @@ The driver reads these environment variables:
 | `RUST_LOG`                       | none                | Log level and levels per target, for example `info,uc_intg_appletv=debug`.  |
 
 An empty variable counts as not set. Without `UC_CLIENT_NAME` and without a usable host name, the
-name is `Remote`. The variables of the Apple Music sign-in page are in
-[Sign-in page](#sign-in-page).
+name is `Remote`.
 
 When `UC_INTEGRATION_INTERFACE`, `UC_INTEGRATION_HTTP_PORT`, `UC_ARTWORK_CACHE_SIZE_MB` or
 `UC_ARTWORK_BASE_URL` has a value that cannot be used, the driver does not start and logs an error.
@@ -494,9 +440,6 @@ docker run -d --name uc-intg-appletv --network host \
 - Without host networking, publish the WebSocket port with `-p 9090:9090` and add
   `-e UC_DISABLE_MDNS_PUBLISH=true`. Add the driver to the Remote with the IP address of the
   computer. Enter the IP address of the Apple TV in the setup (_Advanced setup_).
-- The [Apple Music sign-in page](#sign-in-page) uses port 9091. Without host networking, also
-  publish it with `-p 9091:9091` and set `UC_APPLE_MUSIC_SIGN_IN_URL` to the address of the
-  computer with that port.
 - The image has no shell. To change a setting, use the variables in the table above.
 
 ## Known limits
@@ -688,9 +631,9 @@ list removes all devices. The options of each Apple TV are in the backup, the lo
 not. A backup made with a version before 0.0.4-pre05 cannot be restored: make a new backup
 after the update.
 
-The backup contains the pairing keys, the AirPlay passwords and the Apple Music sign-ins (Music
-User Tokens) of the Apple TV devices. Do not share it. The Apple Music developer token is not in
-the backup: after a restore on another driver, enter it again. The driver never writes the
+The backup contains the pairing keys, the AirPlay passwords and the Apple Music user tokens (Music
+User Tokens) of the Apple TV devices. Do not share it. After a restore on another
+driver, turn Apple Music on again in the setup. The driver never writes the
 backup data, an AirPlay password or an Apple Music token to the log, but a `RUST_LOG` with the
 trace level for `tungstenite` does, see [Debug log](#debug-log). The messages of
 `UC_API_MSG_TRACING` show the backup data, the PIN, the AirPlay password and the Apple Music
@@ -730,7 +673,7 @@ The driver keeps its files in two folders. `UC_CONFIG_HOME` sets the folder of t
 files and `UC_DATA_HOME` the folder of the cache files, see
 [Run on a computer](#run-on-a-computer).
 
-- `config.json` contains the pairing keys, the AirPlay passwords and the Apple Music sign-ins
+- `config.json` contains the pairing keys, the AirPlay passwords and the Apple Music user tokens
   (Music User Tokens), as plain text. On Linux and macOS, only the owner can read it.
 - The folder of `config.json` also holds `log_level.json` (a log level that was chosen in the
   setup), and `apple_music.json` with the Apple Music developer token, as plain text. On Linux

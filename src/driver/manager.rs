@@ -1169,12 +1169,6 @@ pub(crate) mod tests {
     pub(crate) struct Extra {
         /// The Apple Music API of the setup. `None`: the menu has no Apple Music actions.
         pub(crate) api: Option<crate::apple_music::api::Api>,
-        /// The settings and the limits of the sign-in page. `None`: a free port on 127.0.0.1
-        /// and the default limits.
-        pub(crate) sign_in: Option<(
-            crate::apple_music::sign_in::Settings,
-            crate::apple_music::sign_in::Limits,
-        )>,
         /// The driver traces each message, see `UC_API_MSG_TRACING`.
         pub(crate) tracing: bool,
     }
@@ -1289,17 +1283,10 @@ pub(crate) mod tests {
             // the sender, and the setup too.
             let (developer_token, tokens) =
                 watch::channel(crate::apple_music::token::load(&dir).await);
-            let local = crate::apple_music::sign_in::Settings {
-                port: 0,
-                interface: std::net::Ipv4Addr::LOCALHOST,
-                url: None,
-            };
-            let limits = crate::apple_music::sign_in::Limits::DEFAULT;
             let music = crate::setup::MusicSetup {
                 api: extra.api,
                 dir: dir.clone(),
                 tokens: developer_token.clone(),
-                sign_in: Some(extra.sign_in.unwrap_or((local, limits))),
             };
             let flow = apple_tv_flow(
                 network,

@@ -10,7 +10,7 @@
 //! | `am:top/<folder>`       | a chart of the catalog, see [`TopFolder`]               |
 //! | `am:<kind>:<id>`        | an album, a playlist, an artist or a song, see [`Kind`] |
 //! | `am:<kind>:<id>/<song>` | a song of an album or a playlist, by its catalog id     |
-//! | `am:signin`             | the item `Sign in to Apple Music again`                 |
+//! | `am:signin`             | the item `Library access has expired`                   |
 //!
 //! An id has at most [`MAX_CHARS`] characters. Each id part starts with an ASCII letter or
 //! digit and has only ASCII letters, digits, `.`, `_` and `-`, so that it cannot change the path
@@ -23,7 +23,7 @@ use strum::VariantArray;
 pub const PREFIX: &str = "am:";
 /// The most characters of a media id.
 pub const MAX_CHARS: usize = 255;
-/// The id of the item `Sign in to Apple Music again`.
+/// The id of the item `Library access has expired`.
 const SIGN_IN: &str = "signin";
 /// The start of the id of a library folder, after [`PREFIX`].
 const LIBRARY: &str = "lib/";
@@ -235,7 +235,7 @@ pub enum MediaId<'a> {
         id: &'a str,
         song: &'a str,
     },
-    /// `am:signin`, the item `Sign in to Apple Music again`.
+    /// `am:signin`, the item `Library access has expired`.
     SignIn,
 }
 

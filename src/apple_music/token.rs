@@ -4,16 +4,17 @@
 //! The two tokens of the Apple Music API, their character check, and the file
 //! `apple_music.json` with the developer token.
 //!
-//! A token is safe in a header value and in the sign-in page: it has 1 to [`MAX_CHARS`] visible
+//! A token is safe in a header value: it has 1 to [`MAX_CHARS`] visible
 //! ASCII characters, without `"`, `'`, `<`, `>` and `\`. White space at both ends and a `Bearer `
 //! (any case) at the start are removed first, so a token can be pasted with its header name.
 
 use log::warn;
 use ratv::{ExposeSecret, SecretString};
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
 use std::fmt;
 use std::path::Path;
+use std::time::Duration;
 use ucr_integration::config::{ConfigError, ConfigStore};
 
 /// The file of the developer token in the config folder. It is not part of the backup.
@@ -22,6 +23,8 @@ pub const FILE: &str = "apple_music.json";
 const KEY: &str = "developer_token";
 /// The most characters of a token.
 pub const MAX_CHARS: usize = 4096;
+/// The issuer of the developer token of the Apple Music web player.
+const WEB_PLAYER_ISSUER: &str = "AMPWebPlay";
 /// The start of a token that was copied with its header, in any case.
 const BEARER: &str = "bearer ";
 
@@ -68,6 +71,36 @@ const fn allowed(b: u8) -> bool {
     matches!(b, b'!'..=b'~') && !matches!(b, b'"' | b'\'' | b'<' | b'>' | b'\\')
 }
 
+/// The bytes of the base64url `text` without padding. `None` for another character.
+fn base64url(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let (mut bits, mut count) = (0_u32, 0);
+    for b in text.bytes() {
+        let digit = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            _ => return None,
+        };
+        bits = (bits << 6) | u32::from(digit);
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            out.push((bits >> count) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// The claims of a developer token that the driver reads.
+#[derive(Deserialize)]
+struct Claims {
+    iss: String,
+    exp: u64,
+}
+
 /// The `MusicKit` developer token of the driver. `Debug` prints `***`.
 #[derive(Clone)]
 pub struct DeveloperToken(SecretString);
@@ -78,9 +111,17 @@ impl DeveloperToken {
         checked(text).map(|token| Self(SecretString::from(token)))
     }
 
-    /// The token, for a header, the file and the sign-in page.
+    /// The token, for a header and the file.
     pub fn expose(&self) -> &str {
         self.0.expose_secret()
+    }
+
+    /// When the token ends, as the time since 1970, if it is the token of the Apple Music web
+    /// player. `None` for each other token. The signature is not checked.
+    pub fn web_player_end(&self) -> Option<Duration> {
+        let claims = base64url(self.expose().split('.').nth(1)?)?;
+        let claims: Claims = serde_json::from_slice(&claims).ok()?;
+        (claims.iss == WEB_PLAYER_ISSUER).then(|| Duration::from_secs(claims.exp))
     }
 }
 

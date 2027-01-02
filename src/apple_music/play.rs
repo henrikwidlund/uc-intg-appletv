@@ -24,7 +24,7 @@ pub const MAX_SONGS: usize = MAX_QUEUE_SONGS;
 /// The text of a play of an album or a playlist without a developer token.
 const NEEDS_TOKEN: &str = "Apple Music needs a developer token";
 /// The text of a play of a library item without a Music User Token.
-const NEEDS_SIGN_IN: &str = "Apple Music needs a sign-in";
+const NEEDS_SIGN_IN: &str = "Apple Music needs a media user token";
 /// The text of a play of an artist.
 const ARTIST: &str = "An artist cannot be played";
 /// The text of an album or a playlist without a song that can be played.

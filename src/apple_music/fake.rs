@@ -26,6 +26,8 @@ use tokio::task::JoinHandle;
 pub(crate) enum Reply {
     /// A status with a JSON body.
     Json(u16, Value),
+    /// `200` with a text body.
+    Text(String),
     /// A status without a body.
     Status(u16),
     /// A redirect `302` to `location`.
@@ -158,7 +160,9 @@ async fn serve(listener: TcpListener, answer: Arc<Answer>, seen: Arc<Mutex<Vec<S
                     .push(Seen {
                         path,
                         authorization: header("authorization"),
-                        user_token: header("music-user-token"),
+                        // The API of the web player has another name for it.
+                        user_token: header("music-user-token")
+                            .or_else(|| header("media-user-token")),
                     });
                 respond(reply)
             });
@@ -188,6 +192,7 @@ async fn respond(reply: Reply) -> Result<Response<Body>, Infallible> {
                 let body = serde_json::to_vec(&value).expect("json");
                 return Ok(response(code, full(body)));
             }
+            Reply::Text(text) => return Ok(response(200, full(text.into_bytes()))),
             Reply::Status(code) => return Ok(response(code, full(Vec::new()))),
             Reply::Redirect(location) => {
                 let mut response = response(302, full(Vec::new()));
